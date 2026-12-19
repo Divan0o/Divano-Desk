@@ -1,0 +1,314 @@
+// Local release helper, deliberately absent from the MCP tool list. The recovery
+// copy is self-contained and still works if the development checkout is offline.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import * as NodeCrypto from "node:crypto";
+import * as NodeChildProcess from "node:child_process";
+
+const { join, dirname, basename, resolve } = NodePath;
+const { existsSync: exists, readFileSync: read, renameSync: move, lstatSync: stat } = NodeFS;
+const env = {
+  PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  HOME: NodeOS.homedir(),
+  NODE_DISABLE_COMPILE_CACHE: "1",
+};
+const run = (name, args) =>
+  NodeChildProcess.execFileSync(name, args, {
+    encoding: "utf8",
+    env,
+    timeout: 30000,
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 4 * 1024 * 1024,
+  }).trim();
+const appName = "Divano Desk.app";
+const recovery = "恢复旧版.command";
+const controls = [".vite/manifest.json", "third-party-licenses.json", "index.html"];
+const hash = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const readJson = (path) => JSON.parse(read(path, "utf8"));
+const need = (value, message) => {
+  if (!value) throw new Error(message);
+};
+function real(path) {
+  need(NodeFS.realpathSync(path) === resolve(path), "检测到链接或路径变化，已停止版本切换。");
+}
+function describe(app) {
+  real(app);
+  need(basename(app) === appName && stat(app).isDirectory(), "请选择 Divano Desk 应用包。");
+  run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+  const contents = join(app, "Contents");
+  const info = JSON.parse(
+    run("/usr/bin/plutil", ["-convert", "json", "-o", "-", join(contents, "Info.plist")]),
+  );
+  const version = info.CFBundleShortVersionString;
+  need(
+    info.CFBundleIdentifier === "com.divano.desk.mac" &&
+      info.CFBundleExecutable === "DivanoDesk" &&
+      /^\d+\.\d+\.\d+$/u.test(version),
+    "版本或应用标识不正确。",
+  );
+  const res = join(contents, "Resources");
+  const web = join(res, "apps/web/dist");
+  const id = hash(read(join(contents, "MacOS/DivanoDesk")));
+  const entry = hash(read(join(res, "apps/server/dist/bin.mjs")));
+  return { app, res, web, id, entry, version, index: hash(read(join(web, "index.html"))) };
+}
+
+export function requireIdle(data, target) {
+  const programs = run("/bin/ps", ["-ww", "-axo", "comm="]);
+  need(
+    !programs.split("\n").some((p) => p.trim() === join(target, "Contents/MacOS/DivanoDesk")),
+    "请先保存工作并用 ⌘Q 退出 Divano Desk。不会自动关闭应用。",
+  );
+  const db = join(data, "userdata/statev2.sqlite");
+  if (!exists(db)) return;
+  real(db);
+  // Aggregate flags only. Never access message bodies, account data or keys.
+  const count = run("/usr/bin/sqlite3", [
+    "-readonly",
+    db,
+    "SELECT (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed','interrupted','failed','cancelled','rolled_back')) + " +
+      "(SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests WHERE status='pending') + " +
+      "(SELECT COUNT(*) FROM workflow_runs WHERE status IN ('running','waiting','paused'));",
+  ]);
+  need(count === "0", "仍有任务在执行、等待审批或暂停。请处理完后再切换版本。");
+}
+
+function swap(a, b) {
+  // RENAME_SWAP is atomic on APFS. Both copies remain in place on failure.
+  run("/usr/bin/swift", [
+    "-e",
+    "import Darwin; let args=CommandLine.arguments; guard args.count==3, renamex_np(args[1],args[2],UInt32(RENAME_SWAP)) == 0 else { exit(1) }",
+    a,
+    b,
+  ]);
+}
+function publish(from, to) {
+  const tmp = join(dirname(to), ".desk-" + NodeCrypto.randomUUID());
+  NodeFS.copyFileSync(
+    from,
+    tmp,
+    NodeFS.constants.COPYFILE_EXCL | NodeFS.constants.COPYFILE_FICLONE,
+  );
+  try {
+    move(tmp, to);
+  } finally {
+    if (exists(tmp)) NodeFS.unlinkSync(tmp);
+  }
+}
+function stageUI(client, from, to) {
+  real(client);
+  for (const filename of controls) {
+    const path = join(client, filename);
+    real(path);
+    need(
+      hash(read(path)) === hash(read(join(from.web, filename))),
+      "发现其他前端改动，保留原文件并停止切换。",
+    );
+  }
+  const added = [];
+  for (const name of NodeFS.readdirSync(to.web, { recursive: true })) {
+    if (controls.includes(name)) continue;
+    const src = join(to.web, name),
+      dest = join(client, name);
+    const info = stat(src);
+    need(!info.isSymbolicLink(), "候选版含未验证的链接。");
+    if (info.isDirectory()) continue;
+    if (exists(dest)) {
+      real(dest);
+      need(hash(read(src)) === hash(read(dest)), "前端资源同名但内容不同，保留旧版。");
+    } else {
+      need(name.startsWith("assets/"), "发现新增公共文件，需要人工核对版本兼容性。");
+      added.push({ src, dest });
+    }
+  }
+  // Only add fingerprinted assets. Older browser tabs keep their own files.
+  for (const { src, dest } of added) {
+    NodeFS.mkdirSync(dirname(dest), { recursive: true });
+    real(dirname(dest));
+    NodeFS.copyFileSync(
+      src,
+      dest,
+      NodeFS.constants.COPYFILE_EXCL | NodeFS.constants.COPYFILE_FICLONE,
+    );
+  }
+  return added.length;
+}
+async function sameVersion(port, expected, retry = true) {
+  // Code signing and the atomic swap can outlast an idle keep-alive socket.
+  // Only the idempotent local GET can be repeated, never the switch itself.
+  let actual;
+  try {
+    const response = await fetch("http://127.0.0.1:" + port + "/", {
+      redirect: "error",
+      headers: { connection: "close" },
+      signal: AbortSignal.timeout(3500),
+      cache: "no-store",
+    });
+    if (!response.ok || !response.body) throw new Error("unexpected status");
+    const data = NodeCrypto.createHash("sha256");
+    let bytes = 0;
+    for await (const part of response.body) {
+      bytes += part.length;
+      if (bytes > 512 * 1024) throw new Error("unexpected size");
+      data.update(part);
+    }
+    actual = data.digest("hex");
+  } catch (error) {
+    const code = error.cause?.code ?? error.code;
+    if (code === "ECONNREFUSED" && retry) return false;
+    if (retry && (code === "ECONNRESET" || code === "UND_ERR_SOCKET" || code === "EPIPE"))
+      return sameVersion(port, expected, false);
+    throw new Error("无法确认当前服务，已停止切换。", { cause: error });
+  }
+  need(actual === expected, "当前服务与应用界面不匹配，已保留两个版本。");
+  return true;
+}
+
+export const recoveryScript = `#!/bin/zsh -f
+set -eu
+umask 077
+here="\${0:A:h}"
+app="$here/Divano Desk.app"
+print '将恢复此目录中已验证的 Divano Desk，当前版本也会保留。'
+print '先保存草稿，确认没有进行中的任务，按 ⌘Q 退出应用。'
+read 'answer?确认恢复请输入 YES，直接回车取消  '
+[[ "$answer" == YES ]] || exit 0
+/usr/bin/codesign --verify --deep --strict "$app"
+exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin NODE_DISABLE_COMPILE_CACHE=1 "$app/Contents/MacOS/node" "$here/activate.mjs" --restore
+`;
+
+export async function activate({ source, target, repo, data, port, restore = false }) {
+  process.umask(0o077);
+  requireIdle(data, target);
+  const from = describe(target);
+  const to = describe(source);
+  need(from.version !== to.version, "当前版本与目标版本相同，无需切换。");
+  const backup = join(data, "版本备份");
+  const record = join(backup, from.version);
+  NodeFS.mkdirSync(backup, { recursive: true });
+  real(backup);
+  if (restore) {
+    need(source === join(backup, to.version, appName), "请使用原备份目录中的恢复工具。");
+    const receipt = readJson(join(dirname(source), "record.json"));
+    need(
+      receipt.previous === to.id && receipt.activated === from.id,
+      "备份不对应当前版本，已停止切换。",
+    );
+  } else {
+    const release = readJson(join(to.res, "divano/release.json"));
+    need(
+      release.previous === from.version &&
+        release.version === to.version &&
+        release.identity.index === to.index &&
+        release.identity.serverEntry === to.entry &&
+        release.recovery.helper === hash(read(import.meta.filename)) &&
+        release.recovery.command === hash(recoveryScript),
+      "候选版不匹配当前应用与资源。",
+    );
+    const tests = JSON.parse(run(join(to.res, "deskctl"), ["verify", "--json"]));
+    need(
+      tests.status === "ok" &&
+        tests.passed === tests.tests &&
+        tests.failed === 0 &&
+        tests.tests >= 10,
+      "离线回放未通过，已停止安装。",
+    );
+  }
+  const client = join(repo, "apps/web/dist");
+  const active = await sameVersion(port, from.index);
+  if (active)
+    need(
+      exists(client) &&
+        from.entry === to.entry &&
+        hash(read(join(repo, "apps/server/dist/bin.mjs"))) === to.entry,
+      "旧启动器正在使用不同版本的服务，请先安全退出旧启动器。",
+    );
+  if (exists(client)) real(client);
+  if (exists(record)) {
+    const preserved = describe(join(record, appName));
+    const receipt = readJson(join(record, "record.json"));
+    need(
+      preserved.id === from.id && receipt.previous === from.id && receipt.activated === to.id,
+      "同名备份已存在且内容不同，不覆盖任何旧版本。",
+    );
+  }
+  const staging = NodeFS.mkdtempSync(join(backup, ".switch-"));
+  const next = join(staging, appName);
+  let switched = false;
+  const published = [];
+  try {
+    run("/bin/cp", ["-cR", source, next]);
+    need(describe(next).id === to.id, "候选版复制后的内容不一致。");
+    NodeFS.copyFileSync(import.meta.filename, join(staging, "activate.mjs"));
+    NodeFS.writeFileSync(join(staging, recovery), recoveryScript, { mode: 0o700 });
+    NodeFS.writeFileSync(
+      join(staging, "record.json"),
+      JSON.stringify({
+        previous: from.id,
+        activated: to.id,
+        from: from.version,
+        to: to.version,
+        created: new Date().toISOString(),
+      }),
+    );
+    if (exists(client)) stageUI(client, from, to);
+    requireIdle(data, target);
+    need(describe(target).id === from.id, "当前应用已变化，请重新检查。");
+    swap(target, next);
+    switched = true;
+    if (exists(client))
+      for (const file of controls) {
+        publish(join(to.web, file), join(client, file));
+        published.push(file);
+      }
+    need(describe(target).id === to.id && describe(next).id === from.id, "切换后签名校验失败。");
+    if (active) need(await sameVersion(port, to.index), "切换过程中旧服务离线。");
+    if (!exists(record)) move(staging, record);
+    else {
+      need(describe(join(record, appName)).id === from.id, "旧版备份被修改，停止切换。");
+      NodeFS.rmSync(staging, { recursive: true });
+    }
+    console.log("PASS", from.version, "→", to.version, "· 已核验应用、静态资源和回退版本。");
+  } catch (error) {
+    if (switched) {
+      const original = join(next, "Contents/Resources/apps/web/dist");
+      for (const file of published.reverse()) publish(join(original, file), join(client, file));
+      swap(target, next);
+      switched = false;
+    }
+    if (!switched && exists(staging)) NodeFS.rmSync(staging, { recursive: true });
+    throw error;
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const [action, bundle, ...other] = process.argv.slice(2);
+    const home = NodeOS.homedir();
+    const restore = action === "--restore";
+    const target = join(home, "Applications", appName);
+    need(
+      !other.length &&
+        (restore ? !bundle : action === "--install" && bundle && NodePath.isAbsolute(bundle)),
+      "请指定已验证的独立候选版本。",
+    );
+    const source = restore ? join(import.meta.dirname, appName) : bundle;
+    await activate({
+      source,
+      target,
+      restore,
+      repo: join(home, "Documents/ChatGPT/Divano-Desk"),
+      data: join(home, "Library/Application Support/Divano Desk T3"),
+      port: 41873,
+    });
+    if (restore) run("/usr/bin/open", [target]);
+  } catch (error) {
+    console.error(
+      error.code || error.stderr
+        ? "版本切换未完成，请检查应用签名、工作目录和可用空间。"
+        : error.message,
+    );
+    process.exitCode = 1;
+  }
+}

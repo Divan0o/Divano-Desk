@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Divano Desk · Gemini 侧栏",
+  "description": "只在工作台打开的 Gemini 标签中显示会话导航，保留官网聊天、独立登录和输入框。",
+  "version": "0.2.0",
+  "permissions": ["storage"],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "js": ["link.js"], "run_at": "document_start" },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["nav.js", "gemini.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    { "resources": ["nav.css"], "matches": ["https://gemini.google.com/*"] }
+  ]
+}

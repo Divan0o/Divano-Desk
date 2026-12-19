@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "Divano Desk",
+  "short_name": "Divano Desk",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#161616",
+  "theme_color": "#161616",
+  "icons": [
+    {
+      "src": "/desk.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

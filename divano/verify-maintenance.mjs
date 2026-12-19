@@ -1,0 +1,76 @@
+// Explicit developer check. Exercise the signed app as a real stdio client,
+// including denials. No credentials, chat access or provider requests.
+import * as NodeAssert from "node:assert/strict";
+import * as NodePath from "node:path";
+import { root } from "./start.mjs";
+import { signedBundle } from "./macos/maintenance.mjs";
+import { sdkRequire } from "./macos/Packaging/bundle-agent.mjs";
+
+const app = process.argv[2];
+NodeAssert.ok(
+  app && NodePath.isAbsolute(app) && app.endsWith(".app"),
+  "Pass the candidate .app path",
+);
+const expectedVersion = await signedBundle(app);
+NodeAssert.ok(expectedVersion, "Candidate signature or bundle identifier is invalid");
+const sdk = sdkRequire(root);
+const { Client } = sdk("@modelcontextprotocol/sdk/client/index.js");
+const { StdioClientTransport } = sdk("@modelcontextprotocol/sdk/client/stdio.js");
+const client = new Client({ name: "divano-local-probe", version: "1.0.0" });
+const command = NodePath.join(app, "Contents/Resources/deskctl");
+const transport = new StdioClientTransport({ command, args: ["mcp"], stderr: "ignore" });
+try {
+  await client.connect(transport, { timeout: 12000 });
+  NodeAssert.equal(client.getServerVersion().version, expectedVersion);
+  const { tools } = await client.listTools();
+  NodeAssert.deepEqual(tools.map((t) => t.name).sort(), ["desk_inspect", "desk_verify"]);
+  NodeAssert.ok(
+    tools.every((t) => t.annotations.readOnlyHint && t.inputSchema.additionalProperties === false),
+  );
+  console.log("PASS stdio initialized · only read-only desk_inspect and desk_verify");
+  for (const [name, args] of [
+    ["send_message", {}],
+    ["desk_verify", { path: "out-of-scope" }],
+    ["desk_install", {}],
+    ["desk_inspect", { command: "forbidden" }],
+  ]) {
+    const denied = await client.callTool({ name, arguments: args });
+    NodeAssert.equal(denied.isError, true);
+    NodeAssert.equal(denied.structuredContent, undefined);
+  }
+  console.log("PASS rejected sending, installation, arbitrary path and command arguments");
+  const call = async (name) => {
+    const result = await client.callTool({ name, arguments: {} });
+    NodeAssert.ok(!result.isError);
+    const text = result.content[0].text;
+    NodeAssert.doesNotMatch(
+      text,
+      /\/Users\/|@.*\.|https?:\/\/|token=|apiKey|cookie|password|threadId|messageId|stackTrace/iu,
+    );
+    const report = JSON.parse(text);
+    NodeAssert.deepEqual(report, result.structuredContent);
+    NodeAssert.equal(report.scope, "application");
+    return report;
+  };
+  const tests = await call("desk_verify");
+  NodeAssert.equal(tests.status, "ok");
+  NodeAssert.ok(tests.tests >= 10 && tests.tests === tests.passed && tests.failed === 0);
+  console.log("PASS signed offline receipt checks", tests.passed, "/", tests.tests);
+  const check = await call("desk_inspect");
+  NodeAssert.equal(check.version, expectedVersion);
+  for (const id of ["bundle", "rules"])
+    NodeAssert.equal(check.checks.find((c) => c.id === id)?.status, "ok");
+  NodeAssert.ok(check.checks.some((c) => c.id === "service"));
+  if (process.argv.includes("--installed")) {
+    NodeAssert.equal(check.status, "ok");
+    NodeAssert.ok(check.previous);
+  }
+  console.log(
+    "PASS real MCP report (no account, path or chat content)",
+    check.version,
+    check.checks.map((c) => c.id + "=" + c.status).join(" "),
+  );
+  if (process.argv.includes("--installed")) console.log(JSON.stringify(check));
+} finally {
+  await client.close();
+}

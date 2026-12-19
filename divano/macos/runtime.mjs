@@ -1,0 +1,64 @@
+// Only inspect the public, static client and T3 build descriptor on loopback.
+// Never contact a provider, follow a redirect, read a thread or request a session.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+export const digest = (data) => NodeCrypto.createHash("sha256").update(data).digest("hex");
+
+export function buildIdentity(root, serverVersion) {
+  const index = NodeFS.readFileSync(NodePath.join(root, "apps/web/dist/index.html"));
+  const bin = NodeFS.readFileSync(NodePath.join(root, "apps/server/dist/bin.mjs"));
+  const assets = {};
+  for (const [, name] of index
+    .toString()
+    .matchAll(/(?:src|href)="\/?(assets\/[\w.-]+\.(?:js|css))"/gu)) {
+    assets[name] = digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/dist", name)));
+  }
+  if (!Object.keys(assets).some((x) => x.endsWith(".js"))) throw new Error("工作台入口资源不完整");
+  return { serverVersion, serverEntry: digest(bin), index: digest(index), assets };
+}
+
+export function identityFor(root) {
+  const manifest = NodePath.join(root, "divano/release.json");
+  const read = (path) => JSON.parse(NodeFS.readFileSync(path, "utf8"));
+  if (NodeFS.existsSync(manifest)) return read(manifest).identity;
+  return buildIdentity(root, read(NodePath.join(root, "apps/server/package.json")).version);
+}
+
+async function publicFile(port, path, limit) {
+  const response = await fetch("http://127.0.0.1:" + port + path, {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(3500),
+  });
+  if (!response.ok || !response.body) throw new Error("unavailable");
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    if (length > limit) throw new Error("unexpected size");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function probeRuntime(port, expected, deep = false) {
+  try {
+    const [descriptor, index] = await Promise.all([
+      publicFile(port, "/.well-known/t3/environment", 128 * 1024),
+      publicFile(port, "/", 512 * 1024),
+    ]);
+    if (JSON.parse(descriptor.toString()).serverVersion !== expected.serverVersion) return "server";
+    if (digest(index) !== expected.index) return "client";
+    if (deep) {
+      for (const [name, hash] of Object.entries(expected.assets)) {
+        if (!/^assets\/[\w.-]+\.(?:js|css)$/u.test(name)) return "client";
+        if (digest(await publicFile(port, "/" + name, 32 * 1024 * 1024)) !== hash) return "client";
+      }
+    }
+    return "ok";
+  } catch {
+    return "unavailable";
+  }
+}

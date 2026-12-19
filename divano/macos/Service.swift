@@ -1,0 +1,142 @@
+import Foundation
+
+enum DeskPaths {
+  #if DESK_QA
+    static let port = 42973
+  #else
+    static let port = 41873
+  #endif
+  static let base = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Divano Desk T3", isDirectory: true)
+  static let resources = Bundle.main.resourceURL!
+  static let local = URL(string: "http://127.0.0.1:\(port)/")!
+  static let gemini = URL(string: "https://gemini.google.com/app")!
+
+  static func isLocal(_ url: URL?) -> Bool {
+    guard let url else { return false }
+    return url.scheme == "http" && url.host == "127.0.0.1" && url.port == port
+      && url.user == nil && url.password == nil
+  }
+
+  static func isSite(_ url: URL?) -> Bool {
+    guard let url, url.scheme == "https", url.user == nil, url.password == nil,
+      url.port == nil || url.port == 443
+    else { return false }
+    return url.host == "gemini.google.com" || url.host == "accounts.google.com"
+  }
+
+  static func chat(_ url: URL?) -> URL? {
+    guard let url, isSite(url), url.host == "gemini.google.com",
+      url.path.range(
+        of: #"^/(?:u/\d+/)?(?:app|gem)(?:/[\w-]+){0,3}/?$"#,
+        options: .regularExpression) != nil
+    else { return nil }
+    return URL(string: "https://gemini.google.com" + url.path)
+  }
+}
+
+@MainActor
+final class DeskService {
+  private var process: Process?
+  private var input: Pipe?
+  private var buffer = Data()
+  private(set) var ownsServer = false
+  private var done = false
+  var onStart: ((URL) -> Void)?
+  var onFailure: ((String) -> Void)?
+  var onConnection: ((Bool) -> Void)?
+
+  func stop() {
+    done = true
+    let old = process
+    process = nil
+    try? input?.fileHandleForWriting.close()
+    input = nil
+    if let output = old?.standardOutput as? Pipe {
+      output.fileHandleForReading.readabilityHandler = nil
+    }
+    buffer.removeAll()
+  }
+
+  func launch() {
+    stop()
+    done = false
+    let task = Process()
+    let stdout = Pipe()
+    let stdin = Pipe()
+    let node = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/node")
+    task.executableURL = node
+    task.currentDirectoryURL = DeskPaths.resources
+    task.arguments = [DeskPaths.resources.appendingPathComponent("divano/macos/host.mjs").path]
+    let env = ProcessInfo.processInfo.environment
+    let allowed = [
+      "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "SSH_AUTH_SOCK",
+      "LC_ALL", "__CF_USER_TEXT_ENCODING", "HTTP_PROXY", "HTTPS_PROXY",
+      "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy",
+    ]
+    var clean = env.filter { allowed.contains($0.key) }
+    clean["PATH"] =
+      node.deletingLastPathComponent().path
+      + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    clean["NO_PROXY"] = "127.0.0.1,localhost"
+    clean["no_proxy"] = "127.0.0.1,localhost"
+    task.environment = clean
+    task.standardOutput = stdout
+    task.standardInput = stdin
+    task.standardError = FileHandle.nullDevice
+    process = task
+    input = stdin
+    stdout.fileHandleForReading.readabilityHandler = { [weak self, weak task] pipe in
+      let data = pipe.availableData
+      if data.isEmpty { pipe.readabilityHandler = nil }
+      DispatchQueue.main.async {
+        guard let self, let task, self.process === task, !self.done else { return }
+        if data.isEmpty {
+          self.done = true
+          self.onFailure?("本机服务连接已结束。请重新连接，已有任务不会自动重发。")
+          return
+        }
+        self.receive(data)
+      }
+    }
+    do { try task.run() } catch {
+      stop()
+      onFailure?("无法打开内置运行程序。请检查应用是否完整。")
+    }
+  }
+
+  private func receive(_ data: Data) {
+    buffer.append(data)
+    if buffer.count > 16384 {
+      stop()
+      onFailure?("收到无法识别的服务响应，已断开连接。")
+      return
+    }
+    while let newline = buffer.firstIndex(of: 10) {
+      let line = buffer.prefix(upTo: newline)
+      buffer.removeSubrange(...newline)
+      guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+        continue
+      }
+      if let owns = message["owned"] as? Bool { ownsServer = owns }
+      switch message["type"] as? String {
+      case "open":
+        guard let raw = message["link"] as? String, let url = URL(string: raw),
+          DeskPaths.isLocal(url), url.path == "/pair", url.query == nil,
+          url.fragment?.hasPrefix("token=") == true
+        else {
+          stop()
+          onFailure?("不能验证本机工作台地址，已停止连接。")
+          return
+        }
+        onStart?(url)
+      case "lost": onConnection?(false)
+      case "restored": onConnection?(true)
+      case "error":
+        done = true
+        onFailure?(message["reason"] as? String ?? "连接失败，请重试。")
+      default: break
+      }
+    }
+  }
+}
