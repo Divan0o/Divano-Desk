@@ -23,6 +23,11 @@ extension Workbench {
   }
 }
 
+private struct LibraryRequest: Equatable {
+  let id = UUID()
+  var folder: URL?
+}
+
 private struct SearchKey: Equatable {
   let id: UUID?
   let query: String
@@ -46,6 +51,9 @@ private struct KnowledgeReader: View {
   let size: CGSize
   let close: () -> Void
   @ReaderState private var store: KnowledgeStore?
+  @ReaderState private var request = LibraryRequest()
+  @ReaderState private var connecting = true
+  @ReaderState private var unavailable = false
   @ReaderState private var query = ""
   @ReaderState private var offset = 0
   @ReaderState private var revision = 0
@@ -67,10 +75,10 @@ private struct KnowledgeReader: View {
   }
   private let limit = 12
   private var searchKey: SearchKey {
-    SearchKey(id: store?.id, query: query, offset: offset, change: revision)
+    SearchKey(id: connecting ? nil : store?.id, query: query, offset: offset, change: revision)
   }
   private var pageKey: PageKey {
-    PageKey(id: store?.id, path: hit?.path ?? "", page: page, change: revision)
+    PageKey(id: connecting ? nil : store?.id, path: hit?.path ?? "", page: page, change: revision)
   }
 
   private func copy(_ text: String, _ message: String) {
@@ -97,6 +105,9 @@ private struct KnowledgeReader: View {
   }
 
   private func refresh(_ current: KnowledgeStore?) {
+    unavailable = false
+    loading = false
+    reading = false
     query = ""
     offset = 0
     error = ""
@@ -119,12 +130,24 @@ private struct KnowledgeReader: View {
     picker.message = "可读取所选目录内的 Markdown 笔记。跳过隐藏项、配置、附件、画布和链接。新接入的知识库客户端也可读取这些笔记。"
     picker.prompt = "连接此目录"
     guard picker.runModal() == .OK, let folder = picker.url else { return }
+    connecting = true
+    request = LibraryRequest(folder: folder)
+  }
+
+  private func connect(_ key: LibraryRequest) async {
     do {
-      let next = try KnowledgeStore(folder: folder)
-      try next.save(to: file)
-      refresh(try KnowledgeStore.load(from: file))
+      let next = try await KnowledgeStore.connect(file: file, folder: key.folder)
+      guard !Task.isCancelled, key == request else { return }
+      connecting = false
+      refresh(next)
     } catch {
-      self.error = "连接失败。请选取有读取权限的笔记目录，避开隐藏目录和链接。"
+      guard !Task.isCancelled, key == request else { return }
+      connecting = false
+      if key.folder == nil { unavailable = true }
+      self.error =
+        key.folder == nil
+        ? "无法读取原目录。请检查文件夹权限，或重新选择笔记目录。"
+        : "连接失败。请选取有读取权限的笔记目录，避开隐藏目录和链接。"
     }
   }
 
@@ -135,13 +158,10 @@ private struct KnowledgeReader: View {
     do {
       if !key.query.isEmpty { try await Task.sleep(for: .milliseconds(230)) }
       try Task.checkCancellation()
-      let worker = Task.detached(priority: .userInitiated) {
+      let response = try await store.authorized(file: file) {
         try store.search(query: key.query, offset: key.offset, limit: 12)
       }
-      let response = try await withTaskCancellationHandler(
-        operation: { try await worker.value }, onCancel: { worker.cancel() })
       guard !Task.isCancelled, key == searchKey else { return }
-      guard try KnowledgeStore.load(from: file) == store else { throw NoteError.unavailable }
       result = response
       error = ""
       if key.offset > 0 && response.results.isEmpty { offset = 0 }
@@ -159,13 +179,10 @@ private struct KnowledgeReader: View {
     notice = ""
     defer { if key == pageKey { reading = false } }
     do {
-      let worker = Task.detached(priority: .userInitiated) {
+      let note = try await store.authorized(file: file) {
         try store.read(path: key.path, page: key.page)
       }
-      let note = try await withTaskCancellationHandler(
-        operation: { try await worker.value }, onCancel: { worker.cancel() })
       guard !Task.isCancelled, key == pageKey else { return }
-      guard try KnowledgeStore.load(from: file) == store else { throw NoteError.unavailable }
       section = note
       error = ""
     } catch {
@@ -187,11 +204,12 @@ private struct KnowledgeReader: View {
           Text("只读").font(.caption.weight(.medium)).foregroundStyle(tint).padding(.horizontal, 7)
             .padding(.vertical, 3).background(tint.opacity(0.1), in: Capsule())
         }
-        Text(verbatim: store?.name ?? "尚未连接").font(.subheadline).foregroundStyle(.secondary)
+        Text(verbatim: connecting ? "正在连接…" : store?.name ?? "尚未连接").font(.subheadline)
+          .foregroundStyle(.secondary)
           .lineLimit(1)
       }
       Spacer()
-      if store != nil {
+      if store != nil && !connecting {
         Button("接入助手…") { explaining.toggle() }
           .popover(isPresented: $explaining, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
@@ -371,13 +389,29 @@ private struct KnowledgeReader: View {
     VStack(spacing: 0) {
       header
       Divider()
-      if store == nil {
+      if connecting {
+        VStack(spacing: 14) {
+          ProgressView().controlSize(.small)
+          Text("正在检查笔记目录").font(.title3.weight(.semibold))
+          Text("首次读取可能需要在系统弹窗中确认文件夹权限。\n等待时可以点「完成」返回工作台。")
+            .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(4)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if store == nil {
         VStack(spacing: 14) {
           Image(systemName: "folder.badge.plus").font(.system(size: 38)).foregroundStyle(tint)
           Text("选择本机 Markdown 文件夹").font(.title3.weight(.semibold))
           Text("在本机搜索和预览，跳过隐藏项、配置、附件和画布。\n只保存目录授权信息，不修改笔记。").multilineTextAlignment(.center)
             .lineSpacing(4).foregroundStyle(.secondary)
-          Button("选择笔记文件夹…", action: selectFolder).buttonStyle(.borderedProminent)
+          HStack(spacing: 12) {
+            if unavailable {
+              Button("断开知识库…", role: .destructive) { disconnect = true }
+              Button("重试") {
+                connecting = true
+                request = LibraryRequest()
+              }
+            }
+            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(.borderedProminent)
+          }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         HStack(spacing: 0) {
@@ -401,12 +435,7 @@ private struct KnowledgeReader: View {
       }.padding(.horizontal, 20).padding(.vertical, 13)
     }.frame(width: size.width, height: size.height)
       .background(Color(nsColor: .windowBackgroundColor))
-      .onAppear {
-        refresh(try? KnowledgeStore.load(from: file))
-        if store == nil && FileManager.default.fileExists(atPath: file.path) {
-          error = "原目录不可用，请重新选择。"
-        }
-      }
+      .task(id: request) { await connect(request) }
       .task(id: searchKey) { await find(searchKey) }
       .task(id: pageKey) { await readPage(pageKey) }
       .alert("断开本地知识库？", isPresented: $disconnect) {

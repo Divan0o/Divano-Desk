@@ -80,7 +80,7 @@ private func readBytes(_ fd: Int32, limit: Int) throws -> Data {
 struct KnowledgeStore: Codable, Equatable, Sendable {
   let root, device, inode: String
   let id: UUID
-  var name: String { URL(fileURLWithPath: root).lastPathComponent }
+  var name: String { URL(fileURLWithPath: root, isDirectory: true).lastPathComponent }
   private static let maxBytes = 4 * 1024 * 1024
   private static let ignoredFolders: Set<String> = [
     "assets", "attachments", "attachment", "images", "image", "media", "files", "resources", "附件",

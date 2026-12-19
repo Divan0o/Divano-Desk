@@ -2,7 +2,7 @@
 
 在同一个 Mac 窗口里用 Gemini 讨论需求，核对分工后交给 Antigravity 和 Codex，再把两份结果交叉评审。
 
-这是基于 [T3 Code 的个人改版](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c)。当前版本为 **0.5.0**，面向 Apple 芯片及 macOS 14 以上系统。与 T3 Tools、Google 和 OpenAI 无官方关联。
+这是基于 [T3 Code 的个人改版](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c)。当前版本为 **0.5.1**，面向 Apple 芯片及 macOS 14 以上系统。与 T3 Tools、Google 和 OpenAI 无官方关联。
 
 [使用说明](./使用说明.md) · [工作台源码](./apps/web/src/divano) · [Mac 客户端](./divano/macos) · [第三方许可](./apps/web/public/divano-credits/NOTICE.txt)
 
