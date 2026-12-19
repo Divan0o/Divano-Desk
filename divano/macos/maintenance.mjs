@@ -246,6 +246,12 @@ export async function inspect() {
 
 export async function main(argv) {
   const [op = "inspect", option] = argv;
+  if (bundled && argv.length === 2 && op === "kb" && option === "mcp") {
+    const {
+      default: { serveKnowledge },
+    } = await import("./agent.cjs");
+    return serveKnowledge(read(manifest).version);
+  }
   if (argv.length === 1 && op === "mcp") {
     if (!bundled) throw new Error("请从已签名的应用运行 deskctl mcp");
     const {
@@ -255,7 +261,7 @@ export async function main(argv) {
   }
   if (!["inspect", "verify"].includes(op) || argv.length > 2 || (option && option !== "--json")) {
     console.log(
-      "deskctl inspect [--json]    本机体检\ndeskctl verify [--json]     离线协作回放\ndeskctl mcp                 启动只读标准输入输出接口",
+      "deskctl inspect [--json]    本机体检\ndeskctl verify [--json]     离线协作回放\ndeskctl mcp                 启动只读维护接口\ndeskctl kb                  从标准输入接收单次知识库查询（JSON）\ndeskctl kb mcp              启动独立的只读知识库接口",
     );
     if (!["--help", "help"].includes(op)) process.exitCode = 64;
     return;

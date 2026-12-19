@@ -163,7 +163,11 @@ try {
   let confirmSend = false;
   const dialogs = [];
   p.on("dialog", (d) => {
-    if (team && fixture && /^(归档这个群聊|导出这个群聊|导入群聊「)/.test(d.message()))
+    if (
+      team &&
+      fixture &&
+      /^(归档这个群聊|导出这个群聊|导入群聊「|删除已保存的团队「|导出团队「)/.test(d.message())
+    )
       return d.accept();
     dialogs.push(d.message());
     return confirmSend && fixture && d.message().includes("发送给") ? d.accept() : d.dismiss();

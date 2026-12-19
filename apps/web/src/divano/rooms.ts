@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { isPlaybook, validChecks } from "./playbooks";
 import { randomUUID } from "../lib/utils";
 import { type Entry, type Room, members } from "./team";
 
@@ -20,6 +21,8 @@ const canRead = (item: Room, id: string) =>
   ].every((v) => typeof v === "string") &&
   idPattern.test(item.hostId) &&
   typeof item.scratch === "boolean" &&
+  (item.playbook === undefined || isPlaybook(item.playbook)) &&
+  validChecks(item.playbook, item.checked) &&
   Array.isArray(item.entries) &&
   item.entries.every(
     (e) =>

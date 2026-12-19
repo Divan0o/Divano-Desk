@@ -174,6 +174,12 @@ export function useDesk() {
       if (!bound) return;
       id = "team-" + bound.id;
     }
+    if (id === "team-library" && document.querySelector("[data-new-team]")) {
+      window.dispatchEvent(new Event("divano:open-teams"));
+      return;
+    }
+    if (id === "team-library" || /^team-repeat-[a-f0-9-]{36}$/u.test(id))
+      return void navigate({ to: "/", hash: id });
     if (id === "team" || id.startsWith("team-")) {
       const room = id === "team" ? (lastRoom()?.id ?? "new") : id.slice(5);
       if (room !== "new" && !/^[a-f0-9-]{36}$/.test(room)) return;

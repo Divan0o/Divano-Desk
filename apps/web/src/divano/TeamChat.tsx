@@ -10,6 +10,8 @@ import {
   ClipboardPaste,
   Copy,
   FileText,
+  ListChecks,
+  BookmarkPlus,
   MessagesSquare,
   Send,
 } from "lucide-react";
@@ -19,6 +21,8 @@ import { cn, randomUUID } from "../lib/utils";
 import styles from "./team.module.css";
 import { observeResize } from "../lib/observeResize";
 import { usePrimaryEnvironmentId } from "../state/environments";
+import { RunChecklist, TeamEditor } from "./PlaybookLibrary";
+import { baseTeam, reviewers, reviewNames, type Playbook } from "./playbooks";
 import { Mark } from "./products";
 import { hostChat, useDesk } from "./session";
 import { addEntry, useSelection, clearSelection } from "./rooms";
@@ -80,6 +84,10 @@ export function TeamChat({ room }: { room: Room }) {
   const key = "divano:edit:" + room.id;
   const [saved, setSaved] = useState<Panel | null>(() => initialPanel(key));
   const [line, setLine] = useState("");
+  const [checklist, setChecklist] = useState(false);
+  const [template, setTemplate] = useState<Playbook | null>(null);
+  const book = room.playbook;
+  const reviewMode = book?.review ?? "both";
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const staged = useSelection(room.id);
@@ -117,6 +125,12 @@ export function TeamChat({ room }: { room: Room }) {
     );
   };
   const progress = progressFor(room.entries, receipt, room.archived, retries);
+  const stage =
+    progress.stage === "review" && reviewMode === "none"
+      ? "report"
+      : progress.stage === "review" && reviewMode !== "both"
+        ? "one-review"
+        : progress.stage;
   const latest = (id: Member) => {
     // Do not silently fall back to a previous reply when the newest request failed.
     const pkt = packets.findLast((p) => p.to === id);
@@ -171,11 +185,11 @@ export function TeamChat({ room }: { room: Room }) {
   function review() {
     propose({
       kind: "review",
-      text: "交叉评审",
-      messages: members.map((id) => ({
+      text: reviewNames[reviewMode],
+      messages: reviewers(reviewMode).map((id) => ({
         to: id,
         from: other(id),
-        body: relay("review", other(id), latest(other(id))),
+        body: relay("review", other(id), latest(other(id)), book),
       })),
     });
   }
@@ -188,7 +202,7 @@ export function TeamChat({ room }: { room: Room }) {
         messages: members.map((id) => ({
           to: id,
           from: "gemini",
-          body: parsed ? assignment(room.goal, parsed[id], other(id)) : "",
+          body: parsed ? assignment(room.goal, parsed[id], other(id), book) : "",
         })),
       },
       revision,
@@ -198,14 +212,46 @@ export function TeamChat({ room }: { room: Room }) {
     propose({
       kind,
       text: names[id] + " → " + names[other(id)],
-      messages: [{ to: other(id), from: id, body: relay(kind, id, body) }],
+      messages: [{ to: other(id), from: id, body: relay(kind, id, body, book) }],
     });
   }
   function openHost() {
     hostChat(room.hostId, "主聊 · " + roomTitle(room));
   }
   function invite() {
-    show({ op: "export", title: "请 Gemini 主持分工", text: hostBrief(room.goal, room.scratch) });
+    show({
+      op: "export",
+      title: "请 Gemini 主持分工",
+      text: hostBrief(room.goal, room.scratch, book),
+    });
+  }
+  function asTemplate(text: string) {
+    const tasks = parsePlan(text);
+    if (!tasks) return;
+    setTemplate({ ...(book ?? baseTeam), ...tasks, name: "" });
+  }
+  function saveDraftDuties(proposal: Proposal) {
+    if (proposal.kind !== "plan" || pending) return;
+    const draft = { ...(book ?? baseTeam), name: "" };
+    for (const message of proposal.messages) {
+      const body = message.body.trim();
+      const boundary = body.lastIndexOf("\n\n共同目标\n" + room.goal + "\n\n");
+      draft[message.to] =
+        body.startsWith("任务\n") && boundary > 0 ? body.slice(3, boundary).trim() : body;
+    }
+    setTemplate(draft);
+  }
+  function prepareSavedDuties() {
+    if (!book || sent || firstHost || room.archived) return;
+    propose({
+      kind: "plan",
+      text: "团队分工 · " + book.name,
+      messages: members.map((id) => ({
+        to: id,
+        from: "me",
+        body: assignment(room.goal, book[id], other(id)) + "\n\n验收标准\n" + book.acceptance,
+      })),
+    });
   }
   function toHost() {
     show({ op: "export", title: "向 Gemini 汇报", text: recap(room, projections) });
@@ -411,10 +457,12 @@ export function TeamChat({ room }: { room: Room }) {
         <ClipboardPaste size={14} />
         导入 Gemini 回复
       </button>
-      <button className={styles.chip} onClick={review} disabled={!canReview || pending}>
-        <ArrowLeftRight size={14} />
-        交叉评审
-      </button>
+      {reviewMode !== "none" && (
+        <button className={styles.chip} onClick={review} disabled={!canReview || pending}>
+          <ArrowLeftRight size={14} />
+          {reviewMode === "both" ? "交叉评审" : reviewNames[reviewMode]}
+        </button>
+      )}
       <button className={styles.chip} onClick={toHost} disabled={!canReport}>
         <FileText size={14} />
         汇报给 Gemini
@@ -437,13 +485,25 @@ export function TeamChat({ room }: { room: Room }) {
         data-team-discussion
         data-team-host={room.hostId}
         data-team-archived={room.archived}
-        data-team-stage={progress.stage}
+        data-team-stage={stage}
         data-team-complete={progress.complete}
         data-team-expected={progress.expected}
         className={styles.discussion}
       >
         <div className={styles.channel}>
           <h2>{roomTitle(room)}</h2>
+          {book && (
+            <button
+              className={styles.chip}
+              disabled={!!panel || pending}
+              onClick={() => setChecklist(true)}
+              aria-label="查看本轮流程"
+            >
+              <ListChecks size={15} />
+              <span className="max-w-32 truncate">{book.name}</span> {room.checked?.length ?? 0}/
+              {book.steps.length}
+            </button>
+          )}
           <button className={styles.link} disabled={room.archived} onClick={openHost}>
             <Mark small kind="gemini" />
             Gemini 主聊
@@ -475,10 +535,17 @@ export function TeamChat({ room }: { room: Room }) {
                       ? "收到回复后，在官网选中分工带回群聊，或手动粘贴。"
                       : "收到回复后，复制分工并在这里点「导入 Gemini 回复」。"}
                   </p>
-                  <button className={cn(styles.button, styles.primary)} onClick={invite}>
-                    <Copy size={15} />
-                    准备分工提示
-                  </button>
+                  <div className={styles.actions}>
+                    <button className={cn(styles.button, styles.primary)} onClick={invite}>
+                      <Copy size={15} />
+                      准备分工提示
+                    </button>
+                    {book && (
+                      <button className={styles.button} onClick={prepareSavedDuties}>
+                        按已存分工预览
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -494,6 +561,15 @@ export function TeamChat({ room }: { room: Room }) {
                         <small>{clock(entry.time)}</small>
                       </div>
                       <p className={styles.copy}>{entry.text}</p>
+                      {parsePlan(entry.text) && (
+                        <button
+                          className={cn(styles.chip, "mt-3 mr-2")}
+                          onClick={() => asTemplate(entry.text)}
+                        >
+                          <BookmarkPlus size={14} />
+                          将分工存为团队
+                        </button>
+                      )}
                       {!room.archived &&
                         i === room.entries.findLastIndex((e) => e.kind === "host") &&
                         !room.entries.slice(i + 1).some((e) => e.kind === "plan") && (
@@ -661,6 +737,22 @@ export function TeamChat({ room }: { room: Room }) {
             </button>
           );
         })}
+        {book && (
+          <section>
+            <h3>
+              团队与流程 <small>{reviewNames[reviewMode]}</small>
+            </h3>
+            <p>{book.name}</p>
+            <button
+              className={styles.link}
+              onClick={() => setChecklist(true)}
+              disabled={!!panel || pending}
+            >
+              <ListChecks size={14} />
+              流程清单 · {room.checked?.length ?? 0}/{book.steps.length}
+            </button>
+          </section>
+        )}
         <section>
           <h3>开发项目</h3>
           <b>{room.projectName}</b>
@@ -693,13 +785,32 @@ export function TeamChat({ room }: { room: Room }) {
           </a>
         </section>
       </aside>
+      {checklist && !panel && (
+        <RunChecklist
+          room={room}
+          locked={pending}
+          close={() => setChecklist(false)}
+          repeat={() => go("team-repeat-" + room.id)}
+        />
+      )}
+      {template && (
+        <TeamEditor
+          initial={template}
+          fromPlan
+          close={() => setTemplate(null)}
+          saved={(item) => {
+            setNotice("已保存团队「" + item.book.name + "」，可在「团队与流程」中复用。");
+            setTemplate(null);
+          }}
+        />
+      )}
       <Dialog
-        open={!!panel}
+        open={!!panel && !template}
         onOpenChange={(open) => {
-          if (!open && !pending) show(null);
+          if (!open && !pending && !template) show(null);
         }}
       >
-        {panel && (
+        {panel && !template && (
           <DialogPopup
             showCloseButton={!pending}
             className="max-w-3xl overflow-y-auto"
@@ -820,6 +931,16 @@ export function TeamChat({ room }: { room: Room }) {
                 </p>
               )}
               <div className={styles.footer}>
+                {panel.op === "confirm" && panel.value.kind === "plan" && (
+                  <button
+                    className={styles.plain}
+                    disabled={pending}
+                    onClick={() => saveDraftDuties(panel.value)}
+                  >
+                    <BookmarkPlus size={15} />
+                    保存分工
+                  </button>
+                )}
                 <button className={styles.plain} disabled={pending} onClick={() => show(null)}>
                   取消
                 </button>

@@ -10,6 +10,8 @@ import {
   Folder,
   FolderPlus,
   LayoutDashboard,
+  ListChecks,
+  Repeat2,
   PencilLine,
   Plus,
   SlidersHorizontal,
@@ -30,6 +32,7 @@ import { SidebarInset, SidebarTrigger, useSidebarVisibility } from "../component
 import { Mark, products, type Product } from "./products";
 import { TeamPage } from "./TeamPage";
 import { useRooms } from "./rooms";
+import { roomTitle } from "./team";
 import { editWeb, labels, newWeb, useDesk } from "./session";
 
 export function DeskLinks() {
@@ -50,6 +53,10 @@ export function DeskLinks() {
       <button className={cls} onClick={() => go("team")}>
         <UsersRound className="size-4" />
         协作群聊
+      </button>
+      <button className={cls} onClick={() => go("team-library")}>
+        <Layers3 className="size-4" />
+        团队与流程
       </button>
       <button className={cls} onClick={newWeb}>
         <span className="text-base text-info">✦</span>Gemini 官网聊天
@@ -78,6 +85,9 @@ export function Desk() {
   const hash = useLocation({ select: (location) => location.hash.replace(/^#/, "") });
   const rooms = useRooms();
   const activeRooms = rooms.filter((room) => !room.archived);
+  const runs = activeRooms.flatMap((room) =>
+    room.playbook ? [{ room, book: room.playbook }] : [],
+  );
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState("");
@@ -143,7 +153,7 @@ export function Desk() {
     }
   }
   if (hash.startsWith("team-"))
-    return <TeamPage selected={hash.slice(5)} target={target} onTarget={setTarget} rooms={rooms} />;
+    return <TeamPage selected={hash.slice(5)} target={target} rooms={rooms} />;
   const waiting = tasks.filter((t) => ["error", "waiting"].includes(t.status));
   const busy = tasks.filter((t) => ["running", "working"].includes(t.status));
   const archive = rows
@@ -245,25 +255,87 @@ export function Desk() {
             Gemini 可直接打开官网。在 Chrome 加载 divano/extension 后，侧栏会跟随官网会话。
           </p>
         ) : null}
-        <button
-          data-team-entry
-          className="mt-3 flex w-full items-center gap-3 rounded-2xl border border-success/20 bg-success/5 px-4 py-4 text-left transition hover:bg-success/10 sm:px-5"
-          onClick={() => go("team")}
-        >
-          <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-success/10 text-success-foreground">
-            <UsersRound className="size-5" />
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="text-sm font-semibold">协作群聊</span>
-            <span className="text-xs leading-5 text-muted-foreground">
-              Gemini 主持，Antigravity 和 Codex 分工、提问和互评
+        <div className="mt-3 grid gap-3 md:grid-cols-[1.45fr_1fr]">
+          <button
+            data-team-entry
+            className="flex w-full items-center gap-3 rounded-2xl border border-success/20 bg-success/5 px-4 py-4 text-left transition hover:bg-success/10 sm:px-5"
+            onClick={() => go("team")}
+          >
+            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-success/10 text-success-foreground">
+              <UsersRound className="size-5" />
             </span>
-          </span>
-          <span className="hidden text-xs text-success-foreground sm:inline">
-            {activeRooms.length ? "继续群聊" : "新建群聊"}
-          </span>
-          <ChevronRight className="size-4 shrink-0 text-success-foreground" />
-        </button>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="text-sm font-semibold">协作群聊</span>
+              <span className="text-xs leading-5 text-muted-foreground">
+                Gemini 主持，Antigravity 和 Codex 分工、提问和互评
+              </span>
+            </span>
+            <span className="hidden text-xs text-success-foreground sm:inline">
+              {activeRooms.length ? "继续群聊" : "新建群聊"}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-success-foreground" />
+          </button>
+          <button
+            data-playbooks-entry
+            className="flex w-full items-center gap-3 rounded-2xl border bg-background px-4 py-4 text-left transition hover:bg-muted/60 sm:px-5"
+            onClick={() => go("team-library")}
+          >
+            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground">
+              <Layers3 className="size-5" />
+            </span>
+            <span className="flex min-w-0 grow flex-col gap-1">
+              <span className="text-sm font-semibold">团队与流程</span>
+              <span className="text-xs leading-5 text-muted-foreground">
+                保存分工，复用步骤和验收标准
+              </span>
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          </button>
+        </div>
+        {runs.length > 0 && (
+          <section data-team-runs className="mt-6">
+            <div className="mb-3 flex items-center gap-2">
+              <h2 className="text-base font-semibold">团队进度</h2>
+              <span className="text-xs text-muted-foreground">按本轮清单手动记录</span>
+            </div>
+            <div className="max-h-56 divide-y overflow-auto rounded-xl border">
+              {runs.map(({ room, book }) => {
+                const done = room.checked ?? [];
+                const next = book.steps.find((_, index) => !done.includes(index));
+                return (
+                  <div
+                    key={room.id}
+                    className="flex items-center gap-2 px-3 py-2 hover:bg-muted/40"
+                  >
+                    <button
+                      className="flex min-w-0 grow items-center gap-3 py-1 text-left"
+                      onClick={() => go("team-" + room.id)}
+                    >
+                      <ListChecks className="size-4 shrink-0 text-success-foreground" />
+                      <span className="flex min-w-0 grow flex-col gap-1">
+                        <span className="truncate text-sm font-medium">{roomTitle(room)}</span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {book.name} · {next ? "下一步　" + next : "清单已完成"}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-xs font-medium text-success-foreground tabular-nums">
+                        {done.length} / {book.steps.length}
+                      </span>
+                    </button>
+                    <button
+                      className={tools}
+                      aria-label={"复用团队 " + book.name + " · " + roomTitle(room)}
+                      onClick={() => go("team-repeat-" + room.id)}
+                    >
+                      <Repeat2 className="size-4" />
+                      复用
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
         <section className="mt-8">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-base font-semibold">任务看板</h2>

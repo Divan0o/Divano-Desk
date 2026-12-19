@@ -51,7 +51,9 @@ The owner approved a user-initiated maintenance cycle. Keep Gemini manual and ne
 
 | Rule                                                                                     | Enforcer                                                                          |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Only inspect a local build and replay offline checks over stdio                          | `divano/macos/Packaging/agent.mjs`, `divano/verify-maintenance.mjs`               |
+| Keep maintenance stdio limited to inspection and offline checks                          | `divano/macos/Packaging/agent.mjs`, `divano/verify-maintenance.mjs`               |
+| Isolate the selected Markdown vault in its own read-only stdio service                   | `divano/macos/KnowledgeStore.swift`, `divano/verify-knowledge.mjs`                |
+| Reuse duties and steps without copying permissions, chats, or automatic dispatch         | `apps/web/src/divano/playbooks.ts`, `divano/verify-playbooks.mjs`                 |
 | Reproduce before fixing, verify both workspaces and a real rollback                      | `divano/macos/candidate.zsh`, `divano/verify-activation.mjs`                      |
 | Install only with the user's approval, after work is idle, and keep the last working app | `divano/macos/Packaging/activate.mjs` and a post-install `deskctl inspect --json` |
 

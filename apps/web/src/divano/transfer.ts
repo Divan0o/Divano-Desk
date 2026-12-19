@@ -1,4 +1,5 @@
 import { maxBody, members, type Entry, type Packet, type Room } from "./team.ts";
+import { templateCopy, isPlaybook, validChecks } from "./playbooks.ts";
 import { retryIndex } from "./progress.ts";
 
 export const transferLimit = 4 * 1024 * 1024;
@@ -60,6 +61,8 @@ function cleanRoom(r: Room): Room {
     !date(r.created) ||
     typeof r.scratch !== "boolean" ||
     typeof r.archived !== "boolean" ||
+    (r.playbook !== undefined && !isPlaybook(r.playbook)) ||
+    !validChecks(r.playbook, r.checked) ||
     !Array.isArray(r.entries)
   )
     throw invalid();
@@ -116,6 +119,7 @@ function cleanRoom(r: Room): Room {
     created,
     archived,
     entries,
+    ...(r.playbook ? { playbook: templateCopy(r.playbook), checked: [...(r.checked ?? [])] } : {}),
   };
 }
 

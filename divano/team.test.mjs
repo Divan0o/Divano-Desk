@@ -2,6 +2,7 @@ import * as NodeTest from "node:test";
 import * as NodeAssert from "node:assert/strict";
 import {
   assignment,
+  hostBrief,
   matchesWorkspace,
   parsePlan,
   planInput,
@@ -18,7 +19,109 @@ import {
 
 import { progressFor, receiptFor, retryIndex } from "../apps/web/src/divano/progress.ts";
 import { exportRoom, importRoom } from "../apps/web/src/divano/transfer.ts";
+import {
+  examples,
+  exportPlaybook,
+  importPlaybook,
+  isPlaybook,
+  reviewers,
+  templateCopy,
+  validChecks,
+} from "../apps/web/src/divano/playbooks.ts";
 const test = NodeTest.test;
+test("reusable teams contain only reviewed fields and no previous permissions or chat state", () => {
+  for (const sample of examples) {
+    const book = templateCopy({
+      ...sample,
+      workspace: "private",
+      grant: "private",
+      hostId: "private",
+      checked: [0],
+    });
+    NodeAssert.deepEqual(book, sample);
+    NodeAssert.notEqual(book.steps, sample.steps);
+    const file = exportPlaybook({ ...book, threadId: "private" });
+    NodeAssert.doesNotMatch(file, /private/);
+    NodeAssert.deepEqual(importPlaybook(file), sample);
+  }
+  for (const patch of [
+    { name: " " },
+    { gemini: "" },
+    { antigravity: "a".repeat(4001) },
+    { codex: null },
+    { review: "__proto__" },
+    { review: "auto" },
+    { acceptance: "\0" },
+    { steps: Array(13).fill("a") },
+    { steps: ["one\ntwo"] },
+  ]) {
+    const bad = { ...examples[0], ...patch };
+    NodeAssert.equal(isPlaybook(bad), false);
+    NodeAssert.throws(() => templateCopy(bad));
+    NodeAssert.throws(() =>
+      importPlaybook(JSON.stringify({ format: "divano-desk/team/1", book: bad })),
+    );
+  }
+  for (const raw of [
+    "{}",
+    "not JSON",
+    "null",
+    "a".repeat(131073),
+    JSON.stringify({ format: "divano-desk/room/1", book: examples[0] }),
+  ])
+    NodeAssert.throws(() => importPlaybook(raw));
+});
+test("saved workflow applies duties to only their intended recipients and never schedules a message", () => {
+  const book = examples[1];
+  const brief = hostBrief("目标", true, book);
+  for (const text of [book.gemini, book.antigravity, book.codex, book.acceptance, ...book.steps])
+    NodeAssert.ok(brief.includes(text));
+  for (const [id, peer] of [
+    ["codex", "antigravity"],
+    ["antigravity", "codex"],
+  ]) {
+    const body = assignment("共同目标", "本轮任务", peer, book);
+    NodeAssert.ok(body.includes(book[id]) && body.includes(book.acceptance));
+    NodeAssert.ok(!body.includes(book[peer]) && !body.includes(book.gemini));
+    NodeAssert.ok(relay("review", peer, "原回复", book).includes(book.acceptance));
+  }
+  NodeAssert.deepEqual(reviewers("both"), ["antigravity", "codex"]);
+  NodeAssert.deepEqual(reviewers("none"), []);
+  NodeAssert.deepEqual(reviewers("codex"), ["codex"]);
+  NodeAssert.deepEqual(reviewers("antigravity"), ["antigravity"]);
+  NodeAssert.equal(recap({ goal: "本轮", playbook: book, entries: [] }, {}), "");
+});
+test("checklist progress belongs to exactly one room and imported indexes must be in range", () => {
+  const id = () => crypto.randomUUID();
+  const room = {
+    id: id(),
+    revision: id(),
+    hostId: id(),
+    goal: "第一轮",
+    environmentId: "local",
+    projectId: "scratch",
+    projectName: "临时工作区",
+    workspace: "/work",
+    scratch: true,
+    archived: false,
+    created: 1700000000000,
+    entries: [],
+    playbook: { ...examples[0], grant: "discard" },
+    checked: [1, 2],
+  };
+  const data = exportRoom(room);
+  NodeAssert.doesNotMatch(data, /discard/);
+  const restored = importRoom(data, "local", []).room;
+  NodeAssert.deepEqual(restored.playbook, examples[0]);
+  NodeAssert.deepEqual(restored.checked, [1, 2]);
+  for (const checked of [[1, 1], [4], [-1], [null], [1.5], {}, false]) {
+    NodeAssert.equal(validChecks(examples[0], checked), false);
+    const bad = JSON.parse(data);
+    bad.room.checked = checked;
+    NodeAssert.throws(() => importRoom(JSON.stringify(bad), "local", []));
+  }
+  NodeAssert.throws(() => exportRoom({ ...room, playbook: undefined }));
+});
 test("composer splits a moderator brief and protects unknown formatting", () => {
   const plan = "@Antigravity\n只读任务。设计流程。\n@Codex\n只读任务。写异常清单。";
   NodeAssert.equal(planInput(plan), "split");

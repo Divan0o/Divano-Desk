@@ -10,6 +10,8 @@ import {
   Download,
   FolderInput,
   Lightbulb,
+  Layers3,
+  ChevronDown,
   MessagesSquare,
   Plus,
   UsersRound,
@@ -28,18 +30,18 @@ import { saveRoom } from "./rooms";
 import { restoreHost, useDesk } from "./session";
 import { exportRoom, importRoom, transferLimit } from "./transfer";
 import { roomTitle, type Room } from "./team";
+import { PlaybookLibrary, TeamSpec } from "./PlaybookLibrary";
+import { reviewNames, templateCopy, type Playbook } from "./playbooks";
 import { TeamChat } from "./TeamChat";
 import { withBusy } from "./withBusy";
 
 export function TeamPage({
   selected,
   target,
-  onTarget,
   rooms,
 }: {
   selected: string;
   target: string;
-  onTarget: (id: string) => void;
   rooms: Room[];
 }) {
   const room = rooms.find((r) => r.id === selected);
@@ -50,7 +52,7 @@ export function TeamPage({
       const contents = exportRoom(r, rows.find((item) => item.id === r.hostId)?.url);
       if (
         !window.confirm(
-          "导出这个群聊？\n文件包含分工、转发内容、本机目录、会话编号和 Gemini 地址。请仅在本机使用。开发助手的回复仍保存在原服务上。",
+          "导出这个群聊？\n文件包含分工、团队流程、转发内容、本机目录、会话编号和 Gemini 地址。请仅在本机使用。开发助手的回复仍保存在原服务上。",
         )
       )
         return;
@@ -148,7 +150,12 @@ export function TeamPage({
         {room ? (
           <TeamChat key={room.id} room={room} />
         ) : (
-          <CreateRoom target={target} onTarget={onTarget} rooms={rooms} />
+          <CreateRoom
+            key={selected}
+            selected={selected}
+            initialProject={selected === "new" ? target : ""}
+            rooms={rooms}
+          />
         )}
       </div>
     </SidebarInset>
@@ -169,14 +176,28 @@ function openImportedRoom(
 }
 
 function CreateRoom({
-  target,
-  onTarget,
+  selected,
+  initialProject,
   rooms,
 }: {
-  target: string;
-  onTarget: (id: string) => void;
+  initialProject: string;
   rooms: Room[];
+  selected: string;
 }) {
+  const [target, onTarget] = useState(initialProject);
+  const [library, setLibrary] = useState(selected === "library");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a native menu command may reopen the library without discarding the current goal
+  useEffect(() => {
+    const open = () => setLibrary(true);
+    window.addEventListener("divano:open-teams", open);
+    return () => window.removeEventListener("divano:open-teams", open);
+  }, []);
+  const [book, setBook] = useState<Playbook | undefined>(() => {
+    const copy = selected.startsWith("repeat-")
+      ? rooms.find((r) => r.id === selected.slice(7))?.playbook
+      : undefined;
+    return copy ? templateCopy(copy) : undefined;
+  });
   const env = usePrimaryEnvironmentId();
   const allProjects = useProjects();
   const picker = useRef<HTMLInputElement>(null);
@@ -235,6 +256,7 @@ function CreateRoom({
           revision: "",
           created: new Date().getTime(),
           goal: goal.trim(),
+          ...(book ? { playbook: templateCopy(book), checked: [] } : {}),
           environmentId: env,
           projectId: project.id,
           projectName: target ? project.title : "临时工作区",
@@ -258,8 +280,59 @@ function CreateRoom({
             <Mark key={k} kind={k} />
           ))}
         </div>
-        <h2>让三个助手一起工作</h2>
+        <h2>{book ? "给团队一个新目标" : "让三个助手一起工作"}</h2>
         <p>在 Gemini 官网讨论目标，确认分工后同时派给 Antigravity 和 Codex。</p>
+        <div className="mt-5 flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/20 px-3 py-2.5">
+          <Layers3 className="size-4 shrink-0 text-success-foreground" />
+          <div className="min-w-0 grow">
+            <b className="block max-w-[min(310px,62cqw)] truncate text-sm">
+              {book?.name ?? "本次单独分工"}
+            </b>
+            <small>
+              {book
+                ? book.steps.length + " 个步骤 · " + reviewNames[book.review]
+                : "也可以选一套保存好的分工"}
+            </small>
+          </div>
+          {book && (
+            <Button
+              type="button"
+              variant="ghost-muted"
+              size="sm"
+              disabled={busy}
+              onClick={() => setBook(undefined)}
+            >
+              取消套用
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => setLibrary(true)}
+          >
+            {book ? "切换团队" : "团队与流程"}
+            <ChevronDown />
+          </Button>
+        </div>
+        {book && (
+          <details className="mt-2">
+            <summary>查看分工和验收标准</summary>
+            <div className="p-4 text-foreground">
+              <TeamSpec book={book} />
+            </div>
+          </details>
+        )}
+        {library && (
+          <PlaybookLibrary
+            close={() => setLibrary(false)}
+            pick={(value) => {
+              setBook(value);
+              setLibrary(false);
+            }}
+          />
+        )}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -323,10 +396,11 @@ function CreateRoom({
           )}
         </form>
         <p className={styles.hint}>
-          创建只会保存到本机。
+          {book ? "沿用分工，不带入旧任务或对话。" : "创建只会保存到本机。"}
           {target
             ? "两个助手共用项目目录，请划分各自要修改的文件。"
             : "临时工作区按助手分开目录。需要一起改代码时，请先选择同一个项目。"}
+          {document.documentElement.dataset.divanoMac && "按 ⇧⌘K 查阅本地笔记，按需复制摘录。"}
         </p>
         <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
           <Button

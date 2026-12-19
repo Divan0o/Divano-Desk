@@ -147,7 +147,11 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     panel.allowsMultipleSelection = parameters.allowsMultipleSelection
     panel.canChooseDirectories = parameters.allowsDirectories
     panel.canChooseFiles = true
-    if web === desk && group.stage == "new" {
+    if web === desk && group.panel == "library" {
+      panel.title = "导入团队"
+      panel.message = "选择 .divanoteam 文件，核对职责和流程后再保存。"
+      if let type = UTType(filenameExtension: "divanoteam") { panel.allowedContentTypes = [type] }
+    } else if web === desk && group.stage == "new" {
       panel.title = "导入本机群聊"
       panel.message = "请选择自己导出的 .divanodesk 文件。只恢复记录，不会派单。"
       if let type = UTType(filenameExtension: "divanodesk") { panel.allowedContentTypes = [type] }
@@ -169,23 +173,24 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     _ download: WKDownload, decideDestinationUsing response: URLResponse,
     suggestedFilename: String, completionHandler: @escaping (URL?) -> Void
   ) {
+    let team = suggestedFilename.hasSuffix(".divanoteam")
     guard download.webView === desk, window.attachedSheet == nil,
-      suggestedFilename.hasSuffix(".divanodesk")
+      suggestedFilename.hasSuffix(".divanodesk") || team
     else {
       completionHandler(nil)
       return
     }
     let save = NSSavePanel()
-    save.title = "导出群聊"
+    save.title = team ? "导出团队" : "导出群聊"
     save.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
-    save.message = "文件包含分工与本机目录，建议只保存在本机。"
+    save.message = team ? "文件含分工、清单和验收标准，不含群聊记录或授权。" : "文件包含分工与本机目录，建议只保存在本机。"
     save.beginSheetModal(for: window) { [weak self] result in
       guard result == .OK, let url = save.url else {
         completionHandler(nil)
         return
       }
       guard !FileManager.default.fileExists(atPath: url.path) else {
-        self?.tell("请选择新文件名", "已有的群聊文件保持不变。")
+        self?.tell("请选择新文件名", "已有文件保持不变。")
         completionHandler(nil)
         return
       }
@@ -202,7 +207,7 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
   func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
     if downloads.removeValue(forKey: ObjectIdentifier(download)) != nil {
-      tell("群聊导出失败", "请检查目标位置后重试。")
+      tell("导出失败", "请检查目标位置后重试。")
     }
   }
 }

@@ -124,7 +124,7 @@
   min-height: 0;
   overflow-y: auto;
   flex: 1;
-  padding: clamp(36px, 13vh, 156px) 24px 48px;
+  padding: clamp(24px, 6vh, 72px) 24px 48px;
 }
 .room .welcome {
   max-width: 668px;

@@ -33,10 +33,16 @@ extension Workbench {
     for (title, action, key) in [
       ("新建群聊", #selector(newRoom), "n"), ("任务看板", #selector(board), "1"),
       ("协作群聊", #selector(team), "2"), ("Gemini 主聊", #selector(gemini), "3"),
-      ("并排查看 Gemini", #selector(toggleSplit), "4"), ("带回选中文字", #selector(selection), "j"),
+      ("并排查看 Gemini", #selector(toggleSplit), "4"), ("团队与流程…", #selector(teams), "5"),
+      ("带回选中文字", #selector(selection), "j"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
     work.addItem(.separator())
-    let health = work.addItem(withTitle: "应用体检与升级…", action: #selector(showMaintenance), keyEquivalent: "u")
+    let library = work.addItem(
+      withTitle: "本地知识库…", action: #selector(showKnowledge), keyEquivalent: "k")
+    library.keyEquivalentModifierMask = [.command, .shift]
+    library.target = self
+    let health = work.addItem(
+      withTitle: "应用体检与升级…", action: #selector(showMaintenance), keyEquivalent: "u")
     health.keyEquivalentModifierMask = [.command, .shift]
     health.target = self
     work.addItem(withTitle: "刷新当前页面", action: #selector(refresh), keyEquivalent: "r").target = self
@@ -62,11 +68,17 @@ extension Workbench {
   }
 
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, .init("tabs"), .init("new"), .init("health"), .init("guide")]
+    [
+      .flexibleSpace, .init("tabs"), .init("new"), .init("knowledge"), .init("health"),
+      .init("guide"),
+    ]
   }
 
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, .init("tabs"), .flexibleSpace, .init("new"), .init("health"), .init("guide")]
+    [
+      .flexibleSpace, .init("tabs"), .flexibleSpace, .init("new"), .init("knowledge"),
+      .init("health"), .init("guide"),
+    ]
   }
 
   func toolbar(
@@ -85,6 +97,11 @@ extension Workbench {
       item.label = "新建群聊"
       item.view = iconButton("新群聊", symbol: "plus", target: self, action: #selector(newRoom))
       item.toolTip = "新建协作群聊  ⌘N"
+    case "knowledge":
+      item.label = "本地知识库"
+      item.view = iconButton(
+        "知识库", symbol: "books.vertical", target: self, action: #selector(showKnowledge))
+      item.toolTip = "在本机搜索和预览笔记  ⇧⌘K"
     case "health":
       item.label = "应用体检与升级"
       item.view = diagnostics
@@ -112,16 +129,16 @@ extension Workbench {
       "协作指南",
       """
       1　新建群聊
-      选择临时工作区试用，或选择真实项目。已有记录可在新群聊页导入。
+      按 ⌘5 选择团队或保存常用流程，再填写本次目标。试用可选临时工作区。
 
       2　请 Gemini 分工
-      准备提示，复制并打开官网，亲自粘贴和发送。
+      按 ⇧⌘K 可查阅本地笔记。准备提示后，复制并打开官网，亲自粘贴和发送。
 
       3　确认整份计划
       选中分工带回，或直接粘贴到群聊。确认导入后分别核对两个任务框，再决定是否发送。
 
-      4　交叉评审
-      双方回复后点「交叉评审」。每位助手收到另一方的结果，新的轮次要再次确认。
+      4　核对结果
+      可按团队设置选择互评、单人评审或直接汇总。新的轮次要再次确认。
 
       5　汇总结果
       点「汇报给 Gemini」查看摘要，选择要带回官网的内容。
@@ -157,6 +174,7 @@ extension Workbench {
   @objc func settings() { go("settings") }
   @objc func board() { go("board") }
   @objc func team() { go("team") }
+  @objc func teams() { go("team-library") }
   @objc func gemini() {
     reveal()
     guard paired else { return }

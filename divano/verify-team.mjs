@@ -2,6 +2,7 @@
 // No provider executable, Google page or account is used in these scenarios.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import { verifyPlaybooks } from "./verify-playbooks.mjs";
 
 export async function verifyTeam({
   ctx,
@@ -451,4 +452,6 @@ export async function verifyTeam({
   await stage("reviewed").waitFor();
   NodeAssert.deepEqual(counts(), [2, 5]);
   console.log("PASS single review 1/1 survives restart, no phantom second reviewer or resend");
+  await button("返回任务看板").click();
+  await verifyPlaybooks({ p, port, screenshot, setConfirm, counts, plan, workspace });
 }

@@ -80,6 +80,7 @@ for (const file of [
   "divano/macos/runtime.mjs",
   "divano/team.test.mjs",
   "apps/web/src/divano/team.ts",
+  "apps/web/src/divano/playbooks.ts",
   "apps/web/src/divano/transfer.ts",
   "apps/web/src/divano/progress.ts",
   "apps/web/src/divano/openmausbot/room-mentions.ts",
