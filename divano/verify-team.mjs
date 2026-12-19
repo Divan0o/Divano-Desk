@@ -129,7 +129,17 @@ export async function verifyTeam({
   );
   await screenshot("任务看板");
   NodeAssert.deepEqual(counts(), [0, 0]);
-  await fresh();
+  await p.keyboard.press("Meta+n");
+  await input.waitFor({ timeout: 4500 });
+  await input.fill("确认新对话不会投递草稿");
+  await input.press("Meta+n");
+  await p.waitForFunction(() => document.querySelector("[data-desk-input]")?.value === "", null, {
+    timeout: 4500,
+  });
+  NodeAssert.deepEqual(counts(), [0, 0]);
+  console.log(
+    "PASS new chat shortcut opens the multi-assistant composer and clears only a confirmed draft",
+  );
   await input.fill("");
   await mode("codex").click();
   NodeAssert.equal(await p.locator("[data-chair-picker]").innerText(), "主持 · 我");

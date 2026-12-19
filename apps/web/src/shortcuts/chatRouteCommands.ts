@@ -4,6 +4,7 @@ import { msg, mSource, type M } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { isPreviewAvailableFor } from "../browser/previewRuntime";
+import { isDeskWindow } from "../divano/window";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
@@ -155,6 +156,15 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         void scratch.startScratchThread(environmentId);
       },
       "chat.new": (event) => {
+        // WKWebView can handle ⌘N before the macOS menu. Use the same
+        // navigation and draft confirmation as the desktop sidebar.
+        if (isDeskWindow()) {
+          claim(event);
+          if (!event.repeat && !document.querySelector("[data-team-panel]")) {
+            window.dispatchEvent(new CustomEvent("divano:navigate", { detail: "team-new" }));
+          }
+          return;
+        }
         const { sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } =
           useUiStateStore.getState();
         const excludedEnvironmentIds = new Set(sidebarExcludedEnvironmentIds);
