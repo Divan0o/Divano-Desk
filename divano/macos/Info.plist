@@ -8,9 +8,9 @@
     <key>CFBundleIdentifier</key><string>com.divano.desk.mac</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Desk.icns</string>
-    <key>CFBundleShortVersionString</key><string>0.5.1</string>
-    <key>CFBundleVersion</key><string>7</string>
-    <key>DivanoPreviousVersion</key><string>0.5.0</string>
+    <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleVersion</key><string>8</string>
+    <key>DivanoPreviousVersion</key><string>0.5.1</string>
     <key>NSDocumentsFolderUsageDescription</key><string>在本机搜索、预览你所选知识库中的 Markdown 笔记。笔记不会自动发送给助手。</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>

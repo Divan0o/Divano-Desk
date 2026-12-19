@@ -1,456 +1,340 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Local Chinese collaboration UI. */
-import { useEffect, useRef, useState } from "react";
-import {
-  Archive,
-  ArchiveRestore,
-  ArrowLeft,
-  ArrowRight,
-  Folder,
-  FolderPlus,
-  Download,
-  FolderInput,
-  Lightbulb,
-  Layers3,
-  ChevronDown,
-  MessagesSquare,
-  Plus,
-  UsersRound,
-} from "lucide-react";
-import { Button } from "../components/ui/button";
-import { SidebarInset, SidebarTrigger, useSidebarVisibility } from "../components/ui/sidebar";
-import { useScratchProject } from "../hooks/useScratchProject";
+/* oxlint-disable t3code/no-untranslated-copy -- Personal Chinese desktop. */
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { ArrowRight, Bookmark, ChevronDown, FolderInput, Layers3, X } from "lucide-react";
+import { randomUUID, cn } from "../lib/utils";
 import { usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects } from "../state/entities";
-import { openCommandPalette } from "../commandPaletteBus";
-import { cn, randomUUID } from "../lib/utils";
-import styles from "./team.module.css";
-import { listenForRoomProject } from "./projectChoice";
+import { useSidebarVisibility } from "../components/ui/sidebar";
+import { Composer, useWriting } from "./Composer";
+import { emptyDraft, draftTitle, hasWriting, proposalFor, fromDuties } from "./compose";
+import { PlaybookLibrary, TeamEditor, TeamSpec } from "./PlaybookLibrary";
+import { templateCopy, type Playbook } from "./playbooks";
+import { usePlaybooks } from "./playbookStore";
+import { ProjectPicker, useWorkspace } from "./Workspace";
+import { SendPanel, type Preview } from "./SendPanel";
 import { Mark } from "./products";
 import { saveRoom } from "./rooms";
-import { restoreHost, useDesk } from "./session";
-import { exportRoom, importRoom, transferLimit } from "./transfer";
-import { roomTitle, type Room } from "./team";
-import { PlaybookLibrary, TeamSpec } from "./PlaybookLibrary";
-import { reviewNames, templateCopy, type Playbook } from "./playbooks";
-import { TeamChat } from "./TeamChat";
+import { useDesk } from "./session";
+import { outlineFor } from "./chair";
+import { AssistantLibrary, ChairPicker } from "./Roster";
+import { type Assistant, copyAssistants } from "./profiles";
+import { isChair, roomTitle, type Room, type Chair } from "./team";
+import { importRoom, transferLimit } from "./transfer";
 import { withBusy } from "./withBusy";
+import { HintButton } from "./HintButton";
+import styles from "./team.module.css";
 
-export function TeamPage({
-  selected,
-  target,
-  rooms,
-}: {
-  selected: string;
-  target: string;
-  rooms: Room[];
-}) {
-  const room = rooms.find((r) => r.id === selected);
-  const { go, rows } = useDesk();
-  const sidebar = useSidebarVisibility();
-  function downloadRoom(r: Room) {
-    try {
-      const contents = exportRoom(r, rows.find((item) => item.id === r.hostId)?.url);
-      if (
-        !window.confirm(
-          "导出这个群聊？\n文件包含分工、团队流程、转发内容、本机目录、会话编号和 Gemini 地址。请仅在本机使用。开发助手的回复仍保存在原服务上。",
-        )
-      )
-        return;
-      const url = URL.createObjectURL(new Blob([contents], { type: "application/octet-stream" }));
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = "Divano-" + r.id.slice(0, 8) + ".divanodesk";
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
-      setError("");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "这次导出未完成。");
-    }
-  }
-  const [error, setError] = useState("");
-  return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden">
-      <div className={styles.room}>
-        <header className={styles.bar}>
-          {!sidebar ? <SidebarTrigger /> : null}
-          <button className={styles.plain} onClick={() => go("board")} aria-label="返回任务看板">
-            <ArrowLeft size={16} />
-            <span className="hidden sm:inline">工作台</span>
-          </button>
-          <span className={styles.divider} />
-          <UsersRound size={17} />
-          <h1>协作群聊</h1>
-          {!!rooms.length && (
-            <select
-              aria-label="切换群聊"
-              value={room?.id ?? "new"}
-              onChange={(e) => {
-                setError("");
-                go("team-" + e.target.value);
-              }}
-            >
-              <option value="new">新建群聊</option>
-              {rooms.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.archived ? "已归档 · " : ""}
-                  {roomTitle(r)}
-                </option>
-              ))}
-            </select>
-          )}
-          <div className="grow" />
-          {room && (
-            <>
-              <Button
-                variant="ghost-muted"
-                size="sm"
-                aria-label="导出群聊"
-                title="导出群聊，带到 Mac 应用"
-                onClick={() => downloadRoom(room)}
-              >
-                <Download />
-                <span className="hidden lg:inline">导出群聊</span>
-              </Button>
-              <button
-                className={styles.plain}
-                aria-label={room.archived ? "恢复群聊" : "归档群聊"}
-                onClick={() => {
-                  try {
-                    if (
-                      !room.archived &&
-                      !window.confirm("归档这个群聊？原始开发会话仍会保留，运行中的任务不会停止。")
-                    )
-                      return;
-                    saveRoom({ ...room, archived: !room.archived });
-                    setError("");
-                  } catch {
-                    setError("无法归档，请刷新群聊后重试。");
-                  }
-                }}
-              >
-                {room.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
-                <span className="hidden sm:inline">{room.archived ? "恢复" : "归档"}</span>
-              </button>
-              <button
-                className={styles.button}
-                aria-label="新建群聊"
-                onClick={() => go("team-new")}
-              >
-                <Plus size={15} />
-                <span className="hidden sm:inline">新群聊</span>
-              </button>
-            </>
-          )}
-        </header>
-        {error && (
-          <p className={styles.error} role="alert">
-            {error}
-          </p>
-        )}
-        {room ? (
-          <TeamChat key={room.id} room={room} />
-        ) : (
-          <CreateRoom
-            key={selected}
-            selected={selected}
-            initialProject={selected === "new" ? target : ""}
-            rooms={rooms}
-          />
-        )}
-      </div>
-    </SidebarInset>
-  );
-}
-
-function openImportedRoom(
-  room: Room,
-  url: string | null | undefined,
-  go: ReturnType<typeof useDesk>["go"],
-) {
-  saveRoom(room);
+type DraftContext = { book?: Playbook; chair?: Chair; agents: Assistant[]; target: string };
+function readContext(key: string, source?: Playbook): DraftContext {
   try {
-    if (url) restoreHost(room.hostId, "主聊 · " + roomTitle(room), url);
-  } finally {
-    go("team-" + room.id);
+    const raw = sessionStorage.getItem(key);
+    if (raw) {
+      const parsed: DraftContext = JSON.parse(raw);
+      const agents = copyAssistants(parsed.agents);
+      if (typeof parsed.target === "string" && (!parsed.chair || isChair(parsed.chair))) {
+        return {
+          agents,
+          target: parsed.target,
+          ...(parsed.book ? { book: templateCopy(parsed.book) } : {}),
+          ...(parsed.chair
+            ? { chair: { member: parsed.chair.member, model: parsed.chair.model } }
+            : {}),
+        };
+      }
+    }
+  } catch {
+    // An unreadable setup can never select an account or a folder.
   }
+  return {
+    target: "",
+    agents: copyAssistants(source?.agents ?? []),
+    ...(source ? { book: templateCopy(source) } : {}),
+  };
 }
 
-function CreateRoom({
-  selected,
-  initialProject,
-  rooms,
-}: {
-  initialProject: string;
-  rooms: Room[];
-  selected: string;
-}) {
-  const [target, onTarget] = useState(initialProject);
-  const [library, setLibrary] = useState(selected === "library");
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a native menu command may reopen the library without discarding the current goal
-  useEffect(() => {
-    const open = () => setLibrary(true);
-    window.addEventListener("divano:open-teams", open);
-    return () => window.removeEventListener("divano:open-teams", open);
-  }, []);
-  const [book, setBook] = useState<Playbook | undefined>(() => {
-    const copy = selected.startsWith("repeat-")
-      ? rooms.find((r) => r.id === selected.slice(7))?.playbook
-      : undefined;
-    return copy ? templateCopy(copy) : undefined;
-  });
+export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] }) {
   const env = usePrimaryEnvironmentId();
-  const allProjects = useProjects();
-  const picker = useRef<HTMLInputElement>(null);
-  const projects = allProjects.filter(
-    (p) => p.environmentId === env && !p.archivedAt && !p.isScratch,
+  const repeat = selected.startsWith("repeat-");
+  const draftKey = String(env) + ":new:" + (repeat ? selected : "default");
+  const setupKey = "divano:draftContext:v2:" + draftKey;
+  const [initial] = useState(() =>
+    readContext(
+      setupKey,
+      repeat ? rooms.find((r) => r.id === selected.slice(7))?.playbook : undefined,
+    ),
   );
-  const scratch = useScratchProject();
-  const { go, rows } = useDesk();
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- bind the native project picker only while the room form is mounted
-  useEffect(() => listenForRoomProject(env, onTarget), [env, onTarget]);
-  const [goal, setGoal] = useState("");
+  const workspace = useWorkspace(initial.target);
+  const { all, target } = workspace;
+  const { go } = useDesk();
+  const sidebar = useSidebarVisibility();
+  const saved = usePlaybooks();
+  const picker = useRef<HTMLInputElement>(null);
+  const [library, setLibrary] = useState(selected === "library");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function restore(file: File) {
-    if (!env || busy) return;
+  const [notice, setNotice] = useState("");
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [editor, setEditor] = useState<Playbook | null>(null);
+  const [book, setBook] = useState(initial.book);
+  const [managing, setManaging] = useState(selected === "assistants");
+  const [chair, setChair] = useState(initial.chair);
+  const [agents, setAgents] = useState(initial.agents);
+  const { writing, change } = useWriting(
+    draftKey,
+    initial.book ? { ...emptyDraft("both"), selected: [] } : emptyDraft(),
+  );
+  const drafting = hasWriting(writing);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restore each tab's unsent recipients, model, template and folder with its text
+  useEffect(() => {
     try {
-      await withBusy(setBusy, async () => {
-        if (file.size > transferLimit) throw new Error("请选择小于 4 MB 的群聊文件。");
-        const { room, url } = importRoom(await file.text(), env, rooms);
-        const project = allProjects.find((p) => p.environmentId === env && p.id === room.projectId);
-        if (
-          !project ||
-          project.archivedAt ||
-          project.workspaceRoot !== room.workspace ||
-          (project.isScratch === true) !== room.scratch
-        )
-          throw new Error("找不到原来的开发目录，请先检查项目和当前连接。");
-        if (rows.some((r) => r.id === room.hostId))
-          throw new Error("这份文件的 Gemini 会话已在本机使用，未覆盖。");
-        if (
-          !window.confirm(
-            "导入群聊「" +
-              roomTitle(room) +
-              "」？\n" +
-              room.workspace +
-              "\n只从你自己的工作台导入。不会发送消息。导入后请在这里继续，两个窗口的群聊记录不会同步。",
-          )
-        )
-          return;
-        openImportedRoom(room, url, go);
-      });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "无法读取群聊文件。");
+      if (drafting)
+        sessionStorage.setItem(setupKey, JSON.stringify({ book, chair, agents, target }));
+      else sessionStorage.removeItem(setupKey);
+    } catch {
+      // The active tab remains editable even if session storage is full.
     }
+  }, [drafting, setupKey, book, chair, agents, target]);
+  function clear() {
+    setError("");
+    setNotice("");
   }
-  async function create() {
-    if (busy || !env || !goal.trim()) return;
+  function pick(value: Playbook) {
+    setLibrary(false);
+    setBook(templateCopy(value));
+    clear();
+    setAgents(copyAssistants(value.agents ?? []));
+    change({ ...writing, selected: [] });
+  }
+  function unpick() {
+    setAgents(agents.filter((agent) => !book?.agents?.some((a) => a.id === agent.id)));
+    setBook(undefined);
+    change({ ...writing, selected: [] });
+    clear();
+  }
+  const fresh = useEffectEvent(() => {
+    if (busy || preview || editor || library || managing) return;
+    if (hasWriting(writing) && !window.confirm("清空当前草稿并开始新对话？")) return;
+    clear();
+    setBook(undefined);
+    setAgents([]);
+    setChair(undefined);
+    change(emptyDraft());
+    workspace.select("");
+    document.querySelector<HTMLTextAreaElement>("[data-desk-input]")?.focus();
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- preserve the current input while opening the library from the native menu
+  useEffect(() => {
+    const open = () => setLibrary(true);
+    const reset = () => fresh();
+    const manage = () => setManaging(true);
+    window.addEventListener("divano:open-assistants", manage);
+    window.addEventListener("divano:open-teams", open);
+    window.addEventListener("divano:fresh", reset);
+    return () => {
+      window.removeEventListener("divano:open-teams", open);
+      window.removeEventListener("divano:fresh", reset);
+      window.removeEventListener("divano:open-assistants", manage);
+    };
+  }, []);
+  async function prepare(asChair = false) {
+    if (!env || busy || preview) return;
+    clear();
     try {
+      const proposal =
+        asChair && chair
+          ? outlineFor(writing.mode === "split" ? writing.common : writing.text, chair, book)
+          : proposalFor(writing, book, agents);
       await withBusy(setBusy, async () => {
-        const project = target
-          ? projects.find((p) => p.id === target)
-          : await scratch.openScratchProject(env);
-        if (!project) throw new Error("未找到开发目录，请重新选择项目。");
-        const room = saveRoom({
+        const project = await workspace.resolve();
+        const room: Room = {
           id: randomUUID(),
           revision: "",
           created: new Date().getTime(),
-          goal: goal.trim(),
+          goal: draftTitle(writing, book),
           ...(book ? { playbook: templateCopy(book), checked: [] } : {}),
+          ...(chair ? { chair } : {}),
+          agents: copyAssistants(agents),
           environmentId: env,
           projectId: project.id,
-          projectName: target ? project.title : "临时工作区",
+          projectName: project.isScratch ? "临时工作区" : project.title,
           workspace: project.workspaceRoot,
           scratch: project.isScratch === true,
-          hostId: randomUUID(),
           archived: false,
           entries: [],
-        });
+        };
+        setPreview({ room, proposal });
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "无法准备发送，请检查项目。");
+    }
+  }
+  async function restore(file: File) {
+    if (!env || busy) return;
+    clear();
+    try {
+      await withBusy(setBusy, async () => {
+        if (file.size > transferLimit) throw new Error("请选择不超过 4 MB 的 .divanodesk 文件。");
+        const { room } = importRoom(await file.text(), env, rooms);
+        const project = all.find((p) => p.id === room.projectId);
+        if (
+          !project ||
+          project.workspaceRoot !== room.workspace ||
+          (project.isScratch === true) !== room.scratch
+        )
+          throw new Error("找不到原来的开发目录，请检查项目与连接。");
+        if (
+          !window.confirm(
+            "导入对话「" +
+              roomTitle(room) +
+              "」？\n" +
+              room.workspace +
+              "\n仅恢复本机记录，不会发送消息。",
+          )
+        )
+          return;
+        saveRoom(room);
         go("team-" + room.id);
       });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "群聊创建失败，请稍后重试。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "无法导入对话。");
     }
   }
   return (
-    <div className={cn(styles.newScroll, "scrollbar-gutter-both")}>
-      <div data-new-team className={styles.welcome}>
-        <div className={styles.faces}>
-          {(["gemini", "agy", "codex"] as const).map((k) => (
-            <Mark key={k} kind={k} />
-          ))}
-        </div>
-        <h2>{book ? "给团队一个新目标" : "让三个助手一起工作"}</h2>
-        <p>在 Gemini 官网讨论目标，确认分工后同时派给 Antigravity 和 Codex。</p>
-        <div className="mt-5 flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/20 px-3 py-2.5">
-          <Layers3 className="size-4 shrink-0 text-success-foreground" />
-          <div className="min-w-0 grow">
-            <b className="block max-w-[min(310px,62cqw)] truncate text-sm">
-              {book?.name ?? "本次单独分工"}
-            </b>
-            <small>
-              {book
-                ? book.steps.length + " 个步骤 · " + reviewNames[book.review]
-                : "也可以选一套保存好的分工"}
-            </small>
-          </div>
-          {book && (
-            <Button
-              type="button"
-              variant="ghost-muted"
-              size="sm"
-              disabled={busy}
-              onClick={() => setBook(undefined)}
-            >
-              取消套用
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => setLibrary(true)}
-          >
-            {book ? "切换团队" : "团队与流程"}
-            <ChevronDown />
-          </Button>
-        </div>
-        {book && (
-          <details className="mt-2">
-            <summary>查看分工和验收标准</summary>
-            <div className="p-4 text-foreground">
-              <TeamSpec book={book} />
-            </div>
-          </details>
-        )}
-        {library && (
-          <PlaybookLibrary
-            close={() => setLibrary(false)}
-            pick={(value) => {
-              setBook(value);
-              setLibrary(false);
-            }}
-          />
-        )}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void create();
-          }}
-        >
-          <label htmlFor="team-goal">这次要一起完成什么？</label>
-          <textarea
-            id="team-goal"
-            value={goal}
-            onChange={(e) => setGoal(e.target.value)}
-            maxLength={4000}
-            rows={5}
-            placeholder="例如，给个人网站加一个搜索框。一个助手负责界面，另一个负责检索和测试，最后互相评审。"
-          />
-          <div className={styles.row}>
-            <Folder size={16} />
-            <select
-              aria-label="群聊开发项目"
-              value={target}
-              onChange={(e) => onTarget(e.target.value)}
-            >
-              <option value="">临时工作区</option>
-              {target && !projects.some((p) => p.id === target) && (
-                <option value={target}>正在核对项目…</option>
-              )}
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className={styles.plain}
-              onClick={() => openCommandPalette({ open: "add-project" })}
-            >
-              <FolderPlus size={15} />
-              添加项目
-            </button>
-            <div className="grow" />
-            <button
-              className={cn(styles.button, styles.primary)}
-              disabled={
-                !goal.trim() || busy || !env || (!!target && !projects.some((p) => p.id === target))
-              }
-            >
-              {busy ? "创建中…" : "创建群聊"}
-              <ArrowRight size={15} />
-            </button>
-          </div>
-          {target && (
-            <p className={cn(styles.hint, "mt-3")}>
-              {projects.find((p) => p.id === target)?.workspaceRoot}
-            </p>
-          )}
-          {error && (
-            <p className={styles.error} role="alert">
-              {error}
-            </p>
-          )}
-        </form>
-        <p className={styles.hint}>
-          {book ? "沿用分工，不带入旧任务或对话。" : "创建只会保存到本机。"}
-          {target
-            ? "两个助手共用项目目录，请划分各自要修改的文件。"
-            : "临时工作区按助手分开目录。需要一起改代码时，请先选择同一个项目。"}
-          {document.documentElement.dataset.divanoMac && "按 ⇧⌘K 查阅本地笔记，按需复制摘录。"}
-        </p>
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-          <Button
-            variant="ghost-muted"
-            size="sm"
-            disabled={busy || !!goal.trim() || !!target}
-            onClick={() =>
-              setGoal(
-                "为 Divano Desk 的 Mac 应用设计首次协作体验。请把界面流程和异常验收分给两位助手，明确各自的产出与互评问题。只用文字回答，每人不超过 200 字，不读写文件、不运行命令、不调用其他助手。信息已足够，请直接给两份分工。",
-              )
-            }
-          >
-            <Lightbulb />
-            填入演练目标
-          </Button>
-          <Button
-            variant="ghost-muted"
-            size="sm"
+    <section data-new-team className={styles.newPage}>
+      <header className={cn(styles.top, !sidebar && styles.inset)}>
+        <ProjectPicker workspace={workspace} disabled={busy} />
+        <div className={styles.tools}>
+          <ChairPicker choice={chair} save={setChair} disabled={busy} />
+          <HintButton
+            className={styles.plain}
             disabled={!env || busy}
             onClick={() => picker.current?.click()}
+            aria-label="导入对话"
+            hint="导入本机对话"
           >
-            <FolderInput />
-            导入群聊
-          </Button>
-          <input
-            ref={picker}
-            type="file"
-            accept=".divanodesk"
-            className="hidden"
-            aria-label="选择本机群聊文件"
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              if (file) void restore(file);
-            }}
-          />
+            <FolderInput size={19} />
+            <span className={styles.wideText}>导入对话</span>
+          </HintButton>
         </div>
-        {rooms.length > 0 && (
-          <div className={styles.recent}>
-            <h3>最近的群聊</h3>
-            {rooms.slice(0, 6).map((r) => (
-              <button key={r.id} onClick={() => go("team-" + r.id)}>
-                <MessagesSquare size={16} />
-                <span className="truncate">{roomTitle(r)}</span>
-                <small>{r.archived ? "已归档" : r.projectName}</small>
-              </button>
-            ))}
+        <input
+          type="file"
+          hidden
+          accept=".divanodesk"
+          ref={picker}
+          aria-label="选择本机对话文件"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (file) void restore(file);
+          }}
+        />
+      </header>
+      <div className={styles.newScroll}>
+        <div className={styles.welcome} data-split={writing.mode === "split"}>
+          <div className={styles.faces}>
+            <Mark kind="agy" />
+            <Mark kind="codex" />
           </div>
-        )}
+          <h1>{book ? "这次想完成什么？" : "今天想做什么？"}</h1>
+          {book && (
+            <div className={styles.picked}>
+              <details>
+                <summary>
+                  <Layers3 size={17} />
+                  <strong>{book.name}</strong>
+                  <ChevronDown size={16} />
+                </summary>
+                <div>
+                  <TeamSpec book={book} />
+                </div>
+              </details>
+              <HintButton aria-label="取消套用" hint="取消套用" onClick={unpick}>
+                <X size={17} />
+              </HintButton>
+            </div>
+          )}
+          <Composer
+            value={writing}
+            change={change}
+            preview={() => void prepare()}
+            disabled={!env || busy}
+            problem={error}
+            clearProblem={clear}
+            saveTeam={(v) => setEditor(fromDuties(v, book, agents))}
+            agents={agents}
+            manage={() => setManaging(true)}
+            chair={chair}
+            outline={() => void prepare(true)}
+          />
+          <div className={styles.quick}>
+            <button onClick={() => setLibrary(true)}>
+              <Layers3 size={18} />
+              {book ? "切换团队" : "使用团队"}
+            </button>
+            {!book &&
+              saved.slice(0, 2).map((team) => (
+                <button key={team.id} onClick={() => pick(team.book)}>
+                  <Bookmark size={17} />
+                  <span>{team.book.name}</span>
+                  <ArrowRight size={16} />
+                </button>
+              ))}
+          </div>
+          {notice && (
+            <p className={styles.notice} role="status">
+              {notice}
+            </p>
+          )}
+        </div>
       </div>
-    </div>
+      {managing && (
+        <AssistantLibrary
+          agents={agents}
+          join={(agent) => {
+            setAgents(copyAssistants([...agents, agent]));
+            clear();
+            setNotice("已加入 " + agent.name + "，在输入框下方勾选本轮收件人。");
+          }}
+          close={() => setManaging(false)}
+        />
+      )}
+      {library && <PlaybookLibrary pick={pick} close={() => setLibrary(false)} />}
+      {editor && (
+        <TeamEditor
+          fromPlan
+          initial={editor}
+          close={() => setEditor(null)}
+          saved={() => {
+            setEditor(null);
+            setNotice("已保存分工，可在「团队与流程」中复用。");
+          }}
+        />
+      )}
+      {preview && (
+        <SendPanel
+          preview={preview}
+          close={() => setPreview(null)}
+          done={() => {
+            if (preview.proposal.kind === "outline" && writing.mode === "split") {
+              try {
+                sessionStorage.setItem(
+                  "divano:draft:v2:" + preview.room.id,
+                  JSON.stringify(writing),
+                );
+              } catch {
+                /* Preview was explicit. */
+              }
+            }
+            change(emptyDraft());
+            try {
+              sessionStorage.removeItem(setupKey);
+            } catch {
+              // Storage may be disabled.
+            }
+            setPreview(null);
+            go("team-" + preview.room.id);
+          }}
+        />
+      )}
+    </section>
   );
 }

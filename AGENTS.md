@@ -47,7 +47,7 @@ Of note: Most T3 Code contributions will come from T3 Code itself, often control
 
 ## Divano Desk local Mac fork
 
-The owner approved a user-initiated maintenance cycle. Keep Gemini manual and never dispatch background turns. Use an isolated checkout, synthetic receipts and the local flow in [使用说明.md](使用说明.md). Never print or send credentials or live transcripts. The installed service may belong to the browser launcher.
+The owner approved a user-initiated maintenance cycle. Only the owner addresses Antigravity and Codex. No website handoff, automatic routing or background turns. Use an isolated checkout, synthetic receipts and the local flow in [使用说明.md](使用说明.md). Never print or send credentials or live transcripts. The installed service may belong to the browser launcher.
 
 | Rule                                                                                     | Enforcer                                                                          |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |

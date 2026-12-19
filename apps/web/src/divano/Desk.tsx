@@ -1,127 +1,84 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Personal fork. Keep the desk in Simplified Chinese regardless of the upstream UI locale. */
-import { withBusy } from "./withBusy";
+/* oxlint-disable t3code/no-untranslated-copy -- Personal Chinese desktop workspace. */
 import { useState } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import {
-  ArrowUpRight,
-  Archive,
-  ArchiveRestore,
-  ChevronRight,
-  Folder,
-  FolderPlus,
-  LayoutDashboard,
-  ListChecks,
-  Repeat2,
-  PencilLine,
-  Plus,
-  SlidersHorizontal,
-  Layers3,
-  MessagesSquare,
-  UsersRound,
-} from "lucide-react";
+import { Archive, ArrowUpRight, ChevronRight, ListChecks, Repeat2, SquarePen } from "lucide-react";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects } from "../state/entities";
 import { getDefaultProviderInstanceModel } from "../providerInstances";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
-import { useScratchProject } from "../hooks/useScratchProject";
 import { useComposerDraftStore } from "../composerDraftStore";
-import { openCommandPalette } from "../commandPaletteBus";
-import { SidebarInset, SidebarTrigger, useSidebarVisibility } from "../components/ui/sidebar";
+import { SidebarInset, useSidebarVisibility } from "../components/ui/sidebar";
+import { cn } from "../lib/utils";
 import { Mark, products, type Product } from "./products";
-import { TeamPage } from "./TeamPage";
 import { useRooms } from "./rooms";
+import { labels, useDesk } from "./session";
 import { roomTitle } from "./team";
-import { editWeb, labels, newWeb, useDesk } from "./session";
+import { TeamPage } from "./TeamPage";
+import { TeamChat } from "./TeamChat";
+import { withBusy } from "./withBusy";
+import { ProjectPicker, useWorkspace } from "./Workspace";
+import styles from "./team.module.css";
 
-export function DeskLinks() {
-  const { tasks, go } = useDesk();
-  const recent = tasks.filter((t) => t.kind === "gemini").slice(0, 3);
-  const active = tasks.filter((t) => ["running", "waiting", "working"].includes(t.status)).length;
-  const cls =
-    "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-foreground/5";
+export function Desk() {
+  const env = usePrimaryEnvironmentId();
+  const hash = useLocation({ select: (location) => location.hash.replace(/^#/u, "") });
+  const selected = hash.startsWith("team-") ? hash.slice(5) : "new";
+  const rooms = useRooms();
+  const room = rooms.find((r) => r.id === selected && r.environmentId === env);
   return (
-    <section className="shrink-0 border-b border-border/60 px-2.5 pb-2">
-      <button className={cls} onClick={() => go("board")}>
-        <LayoutDashboard className="size-4" />
-        任务看板
-        {active > 0 ? (
-          <small className="ml-auto rounded-sm bg-success/15 px-1.5">{active}</small>
-        ) : null}
-      </button>
-      <button className={cls} onClick={() => go("team")}>
-        <UsersRound className="size-4" />
-        协作群聊
-      </button>
-      <button className={cls} onClick={() => go("team-library")}>
-        <Layers3 className="size-4" />
-        团队与流程
-      </button>
-      <button className={cls} onClick={newWeb}>
-        <span className="text-base text-info">✦</span>Gemini 官网聊天
-        <Plus className="ml-auto size-4 text-muted-foreground" />
-      </button>
-      {recent.map((row) => (
-        <button
-          key={row.id}
-          className={cls + " pl-8 text-xs text-muted-foreground"}
-          onClick={() => go(row.id)}
-        >
-          <span className="truncate">{row.title}</span>
-          <span className="ml-auto shrink-0 text-xs">{labels[row.status]}</span>
-        </button>
-      ))}
-    </section>
+    <SidebarInset data-desk-home lang="zh-CN">
+      <div className={styles.desk}>
+        {!env ? (
+          <p role="status" className={styles.loading}>
+            正在连接本机工作台…
+          </p>
+        ) : hash === "board" ? (
+          <Board />
+        ) : room ? (
+          <TeamChat room={room} key={room.id} />
+        ) : (
+          <TeamPage
+            key={env + selected}
+            rooms={rooms.filter((r) => r.environmentId === env)}
+            selected={selected}
+          />
+        )}
+      </div>
+    </SidebarInset>
   );
 }
-const tools =
-  "inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground";
-export function Desk() {
-  const { connected, rows, tasks, providers, go } = useDesk();
-  const sidebarShown = useSidebarVisibility();
+
+function Board() {
+  const { tasks, providers, go } = useDesk();
+  const workspace = useWorkspace();
+  const { env } = workspace;
+  const sidebar = useSidebarVisibility();
   const [filter, setFilter] = useState("全部");
-  const [target, setTarget] = useState("");
-  const hash = useLocation({ select: (location) => location.hash.replace(/^#/, "") });
-  const rooms = useRooms();
-  const activeRooms = rooms.filter((room) => !room.archived);
-  const runs = activeRooms.flatMap((room) =>
-    room.playbook ? [{ room, book: room.playbook }] : [],
-  );
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
-  const [editing, setEditing] = useState("");
   const navigate = useNavigate();
-  const scratch = useScratchProject();
-  const env = usePrimaryEnvironmentId();
-  const projects = useProjects().filter(
-    (p) => p.environmentId === env && !p.archivedAt && !p.isScratch,
-  );
   const start = useNewThreadHandler();
-  function providerFor(kind: Product) {
-    return providers.find((p) => p.instanceId === (kind === "agy" ? "antigravity" : kind));
-  }
+  const rooms = useRooms().filter((r) => r.environmentId === env);
+  const runs = rooms.flatMap((room) =>
+    room.playbook && !room.archived && !room.historyOnly ? [{ room, book: room.playbook }] : [],
+  );
+  const bound = new Map(
+    rooms.flatMap((room) =>
+      room.entries.flatMap((entry) => entry.packets.map((p) => ["t:" + p.threadId, room] as const)),
+    ),
+  );
   function connection(kind: Product) {
-    if (kind === "gemini")
-      return connected
-        ? document.documentElement.dataset.divanoMac
-          ? "应用内打开官网"
-          : "官网侧栏已连接"
-        : "打开官网";
-    const p = providerFor(kind);
+    const p = providers.find((provider) => provider.instanceId === products[kind].member);
     if (!p) return providers.length ? "配置连接" : "检查连接中";
-    if (!p.enabled || !p.installed) return "配置连接";
-    if (kind === "agy" && p.auth.status !== "authenticated" && p.status !== "error")
-      return "登录 Google";
+    if (!p.enabled || !p.installed || p.status === "error") return "检查连接";
+    if (kind === "agy" && p.auth.status !== "authenticated") return "登录 Google";
     if (kind === "codex" && p.auth.type !== "chatgpt") return "登录 ChatGPT";
-    if (p.auth.status === "unauthenticated") return "登录账号";
-    if (p.status === "error") return "检查连接";
     return p.auth.status === "authenticated" && p.models.length ? "已连接" : "检查连接";
   }
   async function begin(kind: Product) {
     setError("");
-    if (kind === "gemini") return newWeb();
-    const instanceId = ProviderInstanceId.make(kind === "agy" ? "antigravity" : "codex");
+    const instanceId = ProviderInstanceId.make(products[kind].member);
     const model = getDefaultProviderInstanceModel(providers, instanceId);
     if (!model || connection(kind) !== "已连接") {
       return void navigate({
@@ -132,10 +89,7 @@ export function Desk() {
     try {
       await withBusy(setOpening, async () => {
         if (!env) throw new Error("本机服务还在连接，请稍后重试。");
-        const project = target
-          ? projects.find((p) => p.id === target)
-          : await scratch.openScratchProject(env);
-        if (!project) throw new Error("无法打开目录，请重新选择项目。");
+        const project = await workspace.resolve();
         const draft = await start(scopeProjectRef(env, project.id), {
           divanoSelection: { instanceId, model },
         });
@@ -148,343 +102,135 @@ export function Desk() {
             { explicit: true, replaceOptions: true },
           );
       });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "未能打开项目。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "未能打开项目。");
     }
   }
-  if (hash.startsWith("team-"))
-    return <TeamPage selected={hash.slice(5)} target={target} rooms={rooms} />;
-  const waiting = tasks.filter((t) => ["error", "waiting"].includes(t.status));
-  const busy = tasks.filter((t) => ["running", "working"].includes(t.status));
-  const archive = rows
-    .filter((t) => t.archived)
-    .map((row) => ({ ...row, kind: "gemini" as const }));
-  const list =
-    filter === "待处理"
-      ? waiting
-      : filter === "进行中"
-        ? busy
-        : filter === "已归档"
-          ? archive
-          : tasks;
+  const sections = [
+    { title: "全部", rows: tasks },
+    { title: "进行中", rows: tasks.filter((t) => t.status === "running") },
+    { title: "待处理", rows: tasks.filter((t) => t.status === "error" || t.status === "waiting") },
+  ];
+  const list = sections.find((f) => f.title === filter)?.rows ?? [];
   return (
-    <SidebarInset className="h-dvh min-h-0 overflow-y-auto scrollbar-gutter-both">
-      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border/60 px-4 md:px-7">
-        {!sidebarShown ? <SidebarTrigger className="shrink-0" /> : null}
-        <span className="text-sm font-medium">个人工作台</span>
-        <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
-          <i className={"size-1.5 rounded-full " + (env ? "bg-success" : "bg-warning")} />
-          {env ? "仅本机" : "连接中"}
-        </span>
-        <button onClick={() => go("settings")} className={tools}>
-          <SlidersHorizontal className="size-4" />
-          连接设置
+    <div data-desk-board className={styles.board}>
+      <header className={cn(styles.top, !sidebar && styles.inset)}>
+        <ProjectPicker workspace={workspace} disabled={opening} />
+        <button className={styles.plain} data-team-entry onClick={() => go("team-new")}>
+          <SquarePen size={18} />
+          新对话
         </button>
       </header>
-      <div className="mx-auto w-full max-w-5xl px-5 py-8 sm:px-10 md:py-14">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <h1 className="flex items-center gap-3 text-3xl font-semibold tracking-tight">
-            <span className="grid size-10 place-items-center rounded-xl bg-success-foreground text-background">
-              <Layers3 className="size-6" />
-            </span>
-            Divano Desk
-          </h1>
-          <div className="flex max-w-full items-center gap-2">
-            <label className="inline-flex h-9 max-w-full min-w-0 items-center gap-2 rounded-xl border bg-background px-3 text-xs">
-              <Folder className="size-4 shrink-0 text-muted-foreground" />
-              <select
-                aria-label="开发项目"
-                className="max-w-48 min-w-0 truncate bg-background"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-              >
-                <option value="">临时工作区</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className={tools + " shrink-0"}
-              onClick={() => openCommandPalette({ open: "add-project" })}
-            >
-              <FolderPlus className="size-4" />
-              添加项目
-            </button>
-          </div>
+      <div className={styles.boardPage}>
+        <h1>任务看板</h1>
+        <div className={styles.sectionTitle}>
+          <h2>独立开发会话</h2>
         </div>
-        <div className="mt-7 grid gap-3 sm:grid-cols-3">
-          {(["gemini", "agy", "codex"] as const).map((kind) => {
-            const info = products[kind],
-              status = connection(kind);
-            const ready = kind === "gemini" ? connected : status.includes("已连接");
+        <div className={styles.products}>
+          {(["codex", "agy"] as const).map((kind) => {
+            const status = connection(kind);
             return (
               <button
                 key={kind}
-                data-product={kind}
                 disabled={opening}
+                data-product={kind}
                 onClick={() => void begin(kind)}
-                className="group flex min-w-0 items-center gap-4 rounded-2xl border border-border bg-background p-4 text-left shadow-xs transition hover:border-success/50 hover:shadow-sm sm:flex-col sm:items-start sm:p-5"
               >
-                <div className="flex items-center justify-between sm:w-full">
-                  <Mark kind={kind} />
-                  <ArrowUpRight className="hidden size-4 text-muted-foreground group-hover:text-foreground sm:inline-block" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold tracking-tight sm:text-lg">{info.name}</h2>
-                  <p className="mt-0.5 text-xs text-muted-foreground">{info.purpose}</p>
-                </div>
-                <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground sm:ml-0">
-                  <i className={"size-1.5 rounded-full " + (ready ? "bg-success" : "bg-warning")} />
-                  {status}
-                  <ChevronRight className="size-3" />
+                <Mark kind={kind} />
+                <span>
+                  <strong>{products[kind].name}</strong>
+                  <span data-ready={status === "已连接"}>{status}</span>
                 </span>
+                <ArrowUpRight size={19} />
               </button>
             );
           })}
         </div>
-        {error ? (
-          <p role="alert" className="mt-3 text-sm text-destructive">
+        {error && (
+          <p role="alert" className={styles.error}>
             {error}
           </p>
-        ) : null}
-        {!connected ? (
-          <p className="mt-3 text-xs leading-5 text-muted-foreground">
-            Gemini 可直接打开官网。在 Chrome 加载 divano/extension 后，侧栏会跟随官网会话。
-          </p>
-        ) : null}
-        <div className="mt-3 grid gap-3 md:grid-cols-[1.45fr_1fr]">
-          <button
-            data-team-entry
-            className="flex w-full items-center gap-3 rounded-2xl border border-success/20 bg-success/5 px-4 py-4 text-left transition hover:bg-success/10 sm:px-5"
-            onClick={() => go("team")}
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-success/10 text-success-foreground">
-              <UsersRound className="size-5" />
-            </span>
-            <span className="flex min-w-0 flex-1 flex-col gap-1">
-              <span className="text-sm font-semibold">协作群聊</span>
-              <span className="text-xs leading-5 text-muted-foreground">
-                Gemini 主持，Antigravity 和 Codex 分工、提问和互评
-              </span>
-            </span>
-            <span className="hidden text-xs text-success-foreground sm:inline">
-              {activeRooms.length ? "继续群聊" : "新建群聊"}
-            </span>
-            <ChevronRight className="size-4 shrink-0 text-success-foreground" />
-          </button>
-          <button
-            data-playbooks-entry
-            className="flex w-full items-center gap-3 rounded-2xl border bg-background px-4 py-4 text-left transition hover:bg-muted/60 sm:px-5"
-            onClick={() => go("team-library")}
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground">
-              <Layers3 className="size-5" />
-            </span>
-            <span className="flex min-w-0 grow flex-col gap-1">
-              <span className="text-sm font-semibold">团队与流程</span>
-              <span className="text-xs leading-5 text-muted-foreground">
-                保存分工，复用步骤和验收标准
-              </span>
-            </span>
-            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
-          </button>
-        </div>
-        {runs.length > 0 && (
-          <section data-team-runs className="mt-6">
-            <div className="mb-3 flex items-center gap-2">
-              <h2 className="text-base font-semibold">团队进度</h2>
-              <span className="text-xs text-muted-foreground">按本轮清单手动记录</span>
+        )}
+        {!!runs.length && (
+          <section data-team-runs>
+            <div className={styles.sectionTitle}>
+              <h2>团队进度</h2>
             </div>
-            <div className="max-h-56 divide-y overflow-auto rounded-xl border">
-              {runs.map(({ room, book }) => {
-                const done = room.checked ?? [];
-                const next = book.steps.find((_, index) => !done.includes(index));
-                return (
-                  <div
-                    key={room.id}
-                    className="flex items-center gap-2 px-3 py-2 hover:bg-muted/40"
+            {runs.map(({ room, book }) => {
+              const checked = room.checked ?? [];
+              const next = book.steps.find((_, i) => !checked.includes(i));
+              return (
+                <div key={room.id} className={styles.taskRow}>
+                  <button onClick={() => go("team-" + room.id)}>
+                    <ListChecks size={19} />
+                    <span>
+                      <strong>{roomTitle(room)}</strong>
+                      <span>
+                        {book.name} · {next ?? "已完成"}
+                      </span>
+                    </span>
+                    <em>
+                      {checked.length}/{book.steps.length}
+                    </em>
+                  </button>
+                  <button
+                    className={styles.plain}
+                    aria-label={"复用团队 " + book.name + " · " + roomTitle(room)}
+                    onClick={() => go("team-repeat-" + room.id)}
                   >
-                    <button
-                      className="flex min-w-0 grow items-center gap-3 py-1 text-left"
-                      onClick={() => go("team-" + room.id)}
-                    >
-                      <ListChecks className="size-4 shrink-0 text-success-foreground" />
-                      <span className="flex min-w-0 grow flex-col gap-1">
-                        <span className="truncate text-sm font-medium">{roomTitle(room)}</span>
-                        <span className="truncate text-xs text-muted-foreground">
-                          {book.name} · {next ? "下一步　" + next : "清单已完成"}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-xs font-medium text-success-foreground tabular-nums">
-                        {done.length} / {book.steps.length}
-                      </span>
-                    </button>
-                    <button
-                      className={tools}
-                      aria-label={"复用团队 " + book.name + " · " + roomTitle(room)}
-                      onClick={() => go("team-repeat-" + room.id)}
-                    >
-                      <Repeat2 className="size-4" />
-                      复用
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+                    <Repeat2 size={17} />
+                    复用
+                  </button>
+                </div>
+              );
+            })}
           </section>
         )}
-        <section className="mt-8">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-base font-semibold">任务看板</h2>
-            <div className="flex flex-wrap items-center gap-1">
-              {["全部", "进行中", "待处理", "已归档"].map((f, i) => (
-                <button
-                  key={f}
-                  aria-pressed={filter === f}
-                  className={tools + (filter === f ? " bg-muted font-medium text-foreground" : "")}
-                  onClick={() => setFilter(f)}
-                >
-                  {f}
-                  {i < 3 ? (
-                    <span className="tabular-nums">{[tasks, busy, waiting][i]?.length}</span>
-                  ) : null}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="mt-4 divide-y rounded-2xl border px-4">
-            {filter === "已归档" ? (
-              <button className={tools + " my-2"} onClick={() => go("archive")}>
-                <Archive className="size-4" />
-                查看已归档的开发任务
-                <ChevronRight className="size-3" />
+        <div className={styles.sectionTitle}>
+          <h2>开发任务</h2>
+          <button className={styles.plain} onClick={() => go("archive")}>
+            <Archive size={17} />
+            已归档
+          </button>
+        </div>
+        <div className={styles.filters}>
+          {sections.map((group) => (
+            <button
+              key={group.title}
+              aria-pressed={filter === group.title}
+              onClick={() => setFilter(group.title)}
+            >
+              {group.title} {group.rows.length}
+            </button>
+          ))}
+        </div>
+        {list.map((task) => {
+          const room = bound.get(task.id);
+          return (
+            <div key={task.id} className={styles.taskRow}>
+              <button
+                onClick={() => go(room && task.status !== "waiting" ? "team-" + room.id : task.id)}
+              >
+                <Mark kind={task.kind} small />
+                <span>
+                  <strong>{room ? roomTitle(room) : task.title}</strong>
+                  <span>
+                    {products[task.kind].name}
+                    {room?.historyOnly ? " · 历史任务" : ""}
+                  </span>
+                </span>
+                <em data-state={task.status}>{labels[task.status]}</em>
+                <ChevronRight size={17} />
               </button>
-            ) : null}
-            {list.map((t) => (
-              <div key={t.id} className="flex min-h-16 items-center gap-2 py-2">
-                {editing === t.id ? (
-                  <form
-                    className="flex w-full items-center gap-2"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const value = String(new FormData(e.currentTarget).get("title") ?? "").trim();
-                      if (value) {
-                        editWeb(t.id, { title: value });
-                        setEditing("");
-                      }
-                    }}
-                  >
-                    <input
-                      autoFocus
-                      required
-                      maxLength={72}
-                      className="h-9 min-w-0 flex-1 rounded-lg border px-3 text-sm"
-                      name="title"
-                      aria-label="会话名称"
-                      defaultValue={t.title}
-                    />
-                    <button className={tools}>保存</button>
-                    <button type="button" className={tools} onClick={() => setEditing("")}>
-                      取消
-                    </button>
-                  </form>
-                ) : (
-                  <>
-                    <button
-                      disabled={filter === "已归档"}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                      onClick={() => go(t.id)}
-                    >
-                      <Mark small kind={t.kind} />
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="truncate text-sm font-medium">{t.title}</span>
-                        <span className="text-xs text-muted-foreground">
-                          {products[t.kind].name} ·{" "}
-                          {new Date(t.updated).toLocaleString("zh-CN", {
-                            month: "numeric",
-                            day: "numeric",
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                      </span>
-                      <span
-                        className={
-                          "shrink-0 text-xs " +
-                          (["working", "running"].includes(t.status)
-                            ? "text-success-foreground"
-                            : ["error", "waiting"].includes(t.status)
-                              ? "text-warning-foreground"
-                              : "text-muted-foreground")
-                        }
-                      >
-                        {labels[t.status]}
-                      </span>
-                    </button>
-                    {t.kind === "gemini" ? (
-                      filter === "已归档" ? (
-                        <button
-                          className={tools}
-                          aria-label="恢复"
-                          onClick={() => editWeb(t.id, { archived: false })}
-                        >
-                          <ArchiveRestore className="size-4" />
-                          <span className="hidden md:inline">恢复</span>
-                        </button>
-                      ) : (
-                        <div className="flex">
-                          <button
-                            className={tools}
-                            aria-label="重命名"
-                            onClick={() => setEditing(t.id)}
-                          >
-                            <PencilLine className="size-3.5" />
-                            <span className="hidden md:inline">重命名</span>
-                          </button>
-                          <button
-                            className={tools}
-                            aria-label="归档"
-                            onClick={() => editWeb(t.id, { archived: true })}
-                          >
-                            <Archive className="size-3.5" />
-                            <span className="hidden md:inline">归档</span>
-                          </button>
-                        </div>
-                      )
-                    ) : (
-                      <ChevronRight className="size-4 text-muted-foreground" />
-                    )}
-                  </>
-                )}
-              </div>
-            ))}
-            {!list.length ? (
-              <div className="flex flex-col items-center gap-2 py-12 text-center">
-                <MessagesSquare
-                  className="mb-1 size-7 text-muted-foreground/60"
-                  strokeWidth={1.4}
-                />
-                <h3 className="text-sm font-medium">
-                  {filter === "全部"
-                    ? "还没有会话"
-                    : "暂无" + filter + "的" + (filter === "已归档" ? "官网会话" : "任务")}
-                </h3>
-                {filter === "全部" ? (
-                  <p className="text-xs text-muted-foreground">
-                    选择上方的产品开始，回复进度和审批请求会显示在这里。
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        </section>
-        <p className="mt-5 text-center text-xs leading-5 text-muted-foreground">
-          独立会话 · 协作需确认 · 基于 T3 Code 的非官方个人版
-        </p>
+            </div>
+          );
+        })}
+        {!list.length && (
+          <p className={styles.empty}>
+            {filter === "全部" ? "还没有开发任务" : "暂无" + filter + "的任务"}
+          </p>
+        )}
       </div>
-    </SidebarInset>
+    </div>
   );
 }

@@ -1,3 +1,6 @@
+import { migratePlaybook } from "./migration.ts";
+import { copyAssistants, type Assistant } from "./profiles.ts";
+
 // A playbook is deliberately smaller than a room. Never persist a message, grant,
 // project, conversation id or a completed checklist as part of a reusable team.
 export const reviewNames = {
@@ -9,26 +12,24 @@ export const reviewNames = {
 export type ReviewMode = keyof typeof reviewNames;
 export type Playbook = {
   name: string;
-  gemini: string;
   antigravity: string;
   codex: string;
   steps: string[];
   acceptance: string;
   review: ReviewMode;
+  agents?: Assistant[];
 };
 export const baseTeam: Playbook = {
   name: "",
-  gemini: "主持讨论，澄清目标和边界，拆分任务，汇总双方的结论与分歧。",
   antigravity: "",
   codex: "",
-  steps: ["明确本轮目标", "核对两份分工", "检查双方的结果和证据", "汇总结论与待办"],
+  steps: ["明确本轮目标", "核对选中的助手和分工", "检查结果和证据", "汇总结论与待办"],
   acceptance: "分别说明产出、证据、还未解决的问题和建议的下一步。",
   review: "both",
 };
 export const examples: readonly Playbook[] = [
   {
     name: "产品开发",
-    gemini: "澄清用户场景，拆分交付范围。明确双方的文件边界和交接方式。",
     antigravity: "负责交互和界面，覆盖加载、空数据及失败状态，交付操作演示。",
     codex: "负责数据逻辑、接口和自动化测试，说明兼容性和回退方法。",
     steps: [
@@ -42,7 +43,6 @@ export const examples: readonly Playbook[] = [
   },
   {
     name: "资料研究",
-    gemini: "明确研究问题，将可核实的事实和需要判断的观点分开，汇总结论与分歧。",
     antigravity: "仅根据本轮提供的材料梳理原始证据，注明出处和适用条件。没有材料时先提问。",
     codex: "从反例和替代解释出发，核对数字、假设和证据缺口。不要修改文件。",
     steps: ["确定研究问题", "手动选择要分享的笔记摘录", "核对引文和反例", "整理结论及待核实项"],
@@ -51,7 +51,6 @@ export const examples: readonly Playbook[] = [
   },
   {
     name: "发布验收",
-    gemini: "明确发布范围和通过条件，汇总阻断项，给出上线建议。不得自行发布。",
     antigravity: "从首次使用者出发，核对关键路径和错误恢复，给出可复现步骤。",
     codex: "检查变更范围、回归证据和数据兼容性，列出阻断风险与回退方案。",
     steps: ["冻结本轮范围", "核对关键路径", "复查阻断项和恢复方案", "记录发布决定"],
@@ -63,15 +62,23 @@ export const examples: readonly Playbook[] = [
 const nonempty = (value: unknown, max: number): value is string =>
   typeof value === "string" && value.length <= max && !!value.trim() && !value.includes("\0");
 
-export function isPlaybook(value: unknown): value is Playbook {
+export function isPlaybook(value: unknown, legacy = false): value is Playbook {
   if (!value || typeof value !== "object") return false;
   const v = value as Partial<Playbook>;
+  if (!legacy && v.agents !== undefined) {
+    try {
+      copyAssistants(v.agents);
+    } catch {
+      return false;
+    }
+  }
+  const validDuty = (duty: unknown) => nonempty(duty, 4000) || (!legacy && duty === "");
   return (
     nonempty(v.name, 48) &&
     !/[\r\n]/u.test(v.name) &&
-    nonempty(v.gemini, 1500) &&
-    nonempty(v.antigravity, 4000) &&
-    nonempty(v.codex, 4000) &&
+    validDuty(v.antigravity) &&
+    validDuty(v.codex) &&
+    !!(v.antigravity || v.codex || (!legacy && v.agents?.length)) &&
     nonempty(v.acceptance, 1500) &&
     typeof v.review === "string" &&
     Object.hasOwn(reviewNames, v.review) &&
@@ -82,20 +89,22 @@ export function isPlaybook(value: unknown): value is Playbook {
   );
 }
 
-export function templateCopy(value: unknown): Playbook {
-  if (!isPlaybook(value))
+export function templateCopy(value: unknown, legacy = false): Playbook {
+  if (!isPlaybook(value, legacy))
     throw new Error(
-      "请填写团队名称、三位成员的职责和验收标准。流程用 1 至 12 行，每行最多 160 字。",
+      "请填写团队名称和验收标准，至少设置一位助手的职责或加入一位常用助手。流程用 1 至 12 行，每行最多 160 字。",
     );
-  const { name, gemini, antigravity, codex, acceptance, review, steps } = value;
+  const { name, antigravity, codex, acceptance, review, steps, agents } = legacy
+    ? migratePlaybook(value)
+    : value;
   return {
     name: name.trim(),
-    gemini: gemini.trim(),
     antigravity: antigravity.trim(),
     codex: codex.trim(),
     acceptance: acceptance.trim(),
     review,
     steps: steps.map((s) => s.trim()),
+    ...(agents === undefined ? {} : { agents: copyAssistants(agents) }),
   };
 }
 
@@ -110,19 +119,8 @@ export function validChecks(book: Playbook | undefined, checked: unknown) {
   );
 }
 
-export function guidance(t: Playbook) {
-  return [
-    "团队 · " + t.name,
-    "Gemini 主持职责\n" + t.gemini,
-    "Antigravity 职责\n" + t.antigravity,
-    "Codex 职责\n" + t.codex,
-    "本轮步骤\n" + t.steps.map((s, i) => String(i + 1) + ". " + s).join("\n"),
-    "收尾方式 · " + reviewNames[t.review],
-    "验收标准\n" + t.acceptance,
-    "分工仅供本轮参考，实际操作仍需单独确认。两份任务必须彼此独立。",
-  ].join("\n\n");
-}
 export function workerBrief(t: Playbook, id: "antigravity" | "codex") {
+  if (id !== "antigravity" && id !== "codex") throw new Error("请选择 Antigravity 或 Codex。");
   return "你的职责\n" + t[id] + "\n\n验收标准\n" + t.acceptance;
 }
 
@@ -131,10 +129,13 @@ export function reviewers(mode: ReviewMode) {
   return both.filter((id) => mode === "both" || mode === id);
 }
 
-const fileFormat = "divano-desk/team/1";
+const fileFormat = "divano-desk/team/2";
 export const playbookLimit = 128 * 1024;
 export function exportPlaybook(book: Playbook) {
-  return JSON.stringify({ format: fileFormat, book: templateCopy(book) }, null, 2);
+  const contents = JSON.stringify({ format: fileFormat, book: templateCopy(book) }, null, 2);
+  if (new TextEncoder().encode(contents).length > playbookLimit)
+    throw new Error("团队文件超过 128 KB，请缩短分工说明后再导出。");
+  return contents;
 }
 export function importPlaybook(raw: string) {
   const invalid = () => new Error("无法读取团队，请使用本工作台导出的 .divanoteam 文件。");
@@ -145,6 +146,8 @@ export function importPlaybook(raw: string) {
   } catch {
     throw invalid();
   }
-  if (data?.format !== fileFormat || !isPlaybook(data.book)) throw invalid();
-  return templateCopy(data.book);
+  const legacy = data?.format === "divano-desk/team/1";
+  if (!legacy && data?.format !== fileFormat) throw invalid();
+  if (!isPlaybook(data.book, legacy)) throw invalid();
+  return templateCopy(data.book, legacy);
 }

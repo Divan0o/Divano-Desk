@@ -1,5 +1,4 @@
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeURL from "node:url";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -8,7 +7,6 @@ import * as NodeUtil from "node:util";
 import * as NodeTimersPromises from "node:timers/promises";
 
 const { execFile, spawn } = NodeChildProcess;
-const { once } = NodeEvents;
 const { fileURLToPath } = NodeURL;
 const { dirname, join, resolve } = NodePath;
 const { homedir } = NodeOS;
@@ -19,12 +17,12 @@ const { setTimeout: wait } = NodeTimersPromises;
 process.umask(0o077);
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const base = join(homedir(), "Library/Application Support/Divano Desk T3");
-export const chrome = join(
-  base,
-  "runtime/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-);
 const cli = join(root, "apps/server/dist/bin.mjs");
 export const localPort = 41873;
+export function codexBinary() {
+  const local = join(base, "runtime/codex-cli/node_modules/.bin/codex");
+  return existsSync(local) ? local : join(homedir(), ".local/bin/codex");
+}
 export const origin = (port) => "http://127.0.0.1:" + port;
 const exec = promisify(execFile);
 const envFor = (home) => ({
@@ -60,7 +58,7 @@ export function configure(home, binaries = {}) {
   mkdirSync(join(home, "Workspace"), { recursive: true });
   const file = join(dir, "settings.json");
   const cfg = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  const codex = binaries.codex ?? join(homedir(), ".local/bin/codex");
+  const codex = binaries.codex ?? codexBinary();
   const agy = binaries.agy ?? join(base, "runtime/agy");
   for (const bin of [codex, agy, cli, join(root, "apps/web/dist/index.html")])
     if (!existsSync(bin)) throw new Error("找不到 " + bin);
@@ -164,48 +162,13 @@ export async function start(home, port, binaries = {}) {
     throw e;
   }
 }
-async function main() {
-  const system = process.argv.includes("--chrome");
-  let service;
-  const stop = () => {
-    if (service && service.exitCode === null) service.kill("SIGTERM");
-  };
-  for (const sig of ["SIGHUP", "SIGTERM", "SIGINT"]) process.once(sig, stop);
-  try {
-    if (!(await live(localPort))) service = await start(base, localPort);
-    let link;
-    for (let n = 0; n < 5 && !link; n++) {
-      try {
-        link = await session(base, localPort);
-      } catch {
-        await wait(700);
-      }
-    }
-    if (!link) throw new Error("无法配对，请检查本机 41873 端口和工作台日志。");
-    const args = system
-      ? ["-a", "Google Chrome", link]
-      : [
-          "--user-data-dir=" + join(base, "Chrome"),
-          "--load-extension=" + join(root, "divano/extension"),
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--new-window",
-          link,
-        ];
-    const browser = spawn(system ? "/usr/bin/open" : chrome, args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    await once(browser, "spawn");
-    browser.unref();
-    console.log(
-      "Divano Desk 已在本机打开。" + (service ? "保持此窗口开启。按 Control + C 停止服务。" : ""),
-    );
-    if (service) await once(service, "exit");
-  } catch (err) {
-    stop();
-    console.error(err.message?.split("\n")[0].slice(0, 140));
+// The standalone launcher opens only the installed Mac application.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const app = join(homedir(), "Applications/Divano Desk.app");
+  if (!existsSync(app)) {
+    console.error("请先安装 Divano Desk 应用。");
     process.exitCode = 1;
+  } else {
+    await exec("/usr/bin/open", [app]);
   }
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

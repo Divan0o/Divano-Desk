@@ -4,8 +4,7 @@ import WebKit
 
 extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
   private func mayNavigate(_ web: WKWebView, to url: URL) -> Bool {
-    if web === desk { return DeskPaths.isLocal(url) }
-    return web === site && DeskPaths.isSite(url)
+    web === desk && DeskPaths.isLocal(url)
   }
 
   func webView(
@@ -17,7 +16,11 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       return
     }
     if action.targetFrame?.isMainFrame == false {
-      decisionHandler(.allow)
+      let localFrame =
+        DeskPaths.isLocal(url) || url.absoluteString == "about:blank"
+        || url.absoluteString.hasPrefix("blob:" + DeskPaths.local.absoluteString)
+        || url.absoluteString == "about:srcdoc"
+      decisionHandler(localFrame ? .allow : .cancel)
       return
     }
     if web === desk && action.shouldPerformDownload && action.sourceFrame.isMainFrame
@@ -30,11 +33,7 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       decisionHandler(.allow)
       return
     }
-    if url.scheme == "https", url.user == nil, url.password == nil,
-      action.navigationType == .linkActivated || (web === desk && action.targetFrame == nil)
-    {
-      NSWorkspace.shared.open(url)
-    }
+    // Conversation links and page scripts cannot open a browser or another web view.
     decisionHandler(.cancel)
   }
 
@@ -42,21 +41,14 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     _ web: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
     for action: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
-    guard action.targetFrame == nil, let url = action.request.url else { return nil }
-    if web === site && DeskPaths.isSite(url) {
-      web.load(action.request)
-    } else if web === desk && DeskPaths.isLocal(url) && url.path.hasPrefix("/divano-credits/") {
+    if web === desk, action.sourceFrame.isMainFrame, let url = action.request.url,
+      DeskPaths.isLocal(url), url.path == "/divano-credits/NOTICE.txt"
+    {
       let localNotice = DeskPaths.resources.appendingPathComponent(
         "apps/web/dist/divano-credits/NOTICE.txt")
       NSWorkspace.shared.open(localNotice)
-    } else if url.scheme == "https" && url.user == nil && url.password == nil {
-      NSWorkspace.shared.open(url)
     }
     return nil
-  }
-
-  func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
-    if web === site { siteChanged() }
   }
 
   func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -80,17 +72,13 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     if web === desk {
       paired = false
       failed("本机工作台暂时不可用，请重新连接。")
-    } else if web === site && showingSite {
-      tell("没有打开 Gemini", "请检查网络或使用上方的「用 Chrome 打开」。群聊内容保留在应用内。")
     }
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     if webView === desk {
       paired = false
-      failed("工作台页面已停止。重新连接将恢复已保存的群聊，不会重发任务。")
-    } else if webView === site {
-      webView.reload()
+      failed("工作台页面已停止。重新连接将恢复已保存的对话，不会重发任务。")
     }
   }
 
@@ -104,17 +92,15 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       completionHandler(false)
       return
     }
-    let sending = web === desk && (message.hasPrefix("确认整份计划") || message.hasPrefix("确认发送"))
+    let sending = web === desk && (message.hasPrefix("确认发送") || message.hasPrefix("发送给 "))
     let dialog = NSAlert()
     let parts = message.split(separator: "\n", maxSplits: 1)
-    dialog.messageText = web === desk ? String((parts.first ?? "").prefix(150)) : "Gemini 官网请求确认"
-    dialog.informativeText =
-      web === desk
-      ? (parts.count > 1 ? String(parts[1].prefix(2000)) : "") : String(message.prefix(1000))
+    dialog.messageText = String((parts.first ?? "").prefix(150))
+    dialog.informativeText = parts.count > 1 ? String(parts[1].prefix(2000)) : ""
     dialog.addButton(withTitle: "取消")
     dialog.addButton(withTitle: sending ? "确认本轮发送" : "确认")
     dialog.beginSheetModal(for: window) { [weak self] result in
-      let correct = self?.desk === web ? DeskPaths.isLocal(web.url) : DeskPaths.isSite(web.url)
+      let correct = self?.desk === web && DeskPaths.isLocal(web.url)
       completionHandler(correct && result == .alertSecondButtonReturn)
     }
   }
@@ -128,7 +114,7 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       return
     }
     let alert = NSAlert()
-    alert.messageText = web === desk ? "Divano Desk" : "Gemini 官网"
+    alert.messageText = "Divano Desk"
     alert.informativeText = String(message.prefix(1600))
     alert.beginSheetModal(for: window) { _ in completionHandler() }
   }
@@ -152,11 +138,11 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       panel.message = "选择 .divanoteam 文件，核对职责和流程后再保存。"
       if let type = UTType(filenameExtension: "divanoteam") { panel.allowedContentTypes = [type] }
     } else if web === desk && group.stage == "new" {
-      panel.title = "导入本机群聊"
+      panel.title = "导入对话"
       panel.message = "请选择自己导出的 .divanodesk 文件。只恢复记录，不会派单。"
       if let type = UTType(filenameExtension: "divanodesk") { panel.allowedContentTypes = [type] }
     } else {
-      panel.message = web === desk ? "选择工作台附件" : "把所选文件提供给 Gemini 官网"
+      panel.message = "选择工作台附件"
     }
     panel.beginSheetModal(for: window) { result in
       completionHandler(result == .OK && web.url == url ? panel.urls : nil)
@@ -181,9 +167,9 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       return
     }
     let save = NSSavePanel()
-    save.title = team ? "导出团队" : "导出群聊"
+    save.title = team ? "导出团队" : "导出对话"
     save.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
-    save.message = team ? "文件含分工、清单和验收标准，不含群聊记录或授权。" : "文件包含分工与本机目录，建议只保存在本机。"
+    save.message = team ? "仅包含团队分工、流程和验收标准。" : "文件包含分工与本机目录，建议只保存在本机。"
     save.beginSheetModal(for: window) { [weak self] result in
       guard result == .OK, let url = save.url else {
         completionHandler(nil)

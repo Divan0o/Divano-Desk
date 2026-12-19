@@ -4,7 +4,7 @@ import type { ScopedProjectRef } from "@t3tools/contracts";
 // blank one-on-one thread. Other callers keep the palette's normal navigation.
 const eventName = "divano:project-picked";
 export function offerProjectToRoom(project: ScopedProjectRef) {
-  if (window.location.hash !== "#team-new") return false;
+  if (!document.querySelector("[data-new-team], [data-desk-board]")) return false;
   return !window.dispatchEvent(new CustomEvent(eventName, { cancelable: true, detail: project }));
 }
 export function listenForRoomProject(environmentId: string | null, select: (id: string) => void) {

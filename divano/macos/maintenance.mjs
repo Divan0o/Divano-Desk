@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { identityFor, probeRuntime, digest } from "./runtime.mjs";
-import { root, base, localPort } from "../start.mjs";
+import { root, base, localPort, codexBinary } from "../start.mjs";
 
 const { join, resolve, basename } = NodePath;
 const bundled = basename(root) === "Resources" && basename(resolve(root, "..")) === "Contents";
@@ -197,7 +197,7 @@ export async function inspect() {
     ),
   );
   const missing = [];
-  if (!canRun(join(NodeOS.homedir(), ".local/bin/codex"))) missing.push("Codex");
+  if (!canRun(codexBinary())) missing.push("Codex");
   if (!canRun(join(base, "runtime/agy"))) missing.push("Antigravity");
   checks.push(
     result(

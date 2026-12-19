@@ -10,7 +10,17 @@ export function isDivanoDesk() {
   );
 }
 
-// A room round is one local decision over one or two concrete messages. Never serialize
+// Before a turn can use any original T3 entry point, consult the current
+// workspace's historical and chair-only threads, including after a reload.
+let protectedThread: ((environmentId: string, threadId: string) => boolean) | undefined;
+export function guardDeskThreads(test: (environmentId: string, threadId: string) => boolean) {
+  protectedThread = test;
+  return () => {
+    if (protectedThread === test) protectedThread = undefined;
+  };
+}
+
+// One decision covers only the concrete messages the owner selected. Never serialize
 // the grant, put it on a thread or enable a "skip confirmation" flag for other callers.
 const permits = new WeakMap<
   StartThreadTurnInput,
@@ -26,17 +36,32 @@ export function confirmDeskRound(
   environmentId: string,
   workspace: string,
   turns: readonly StartThreadTurnInput[],
+  recipients?: readonly { id: string; name: string; member: string }[],
 ) {
   if (
     typeof window === "undefined" ||
     window.location.hostname !== "127.0.0.1" ||
     document.visibilityState !== "visible" ||
-    (turns.length !== 2 && turns.length !== 1)
+    !turns.length
   )
     return false;
-  const providers = new Set(turns.map((t) => t.modelSelection?.instanceId));
+  const people =
+    recipients ??
+    turns.map((t) => {
+      const id = t.modelSelection?.instanceId ?? "";
+      return { id, member: id, name: id === "codex" ? "Codex" : "Antigravity" };
+    });
   if (
-    providers.size !== turns.length ||
+    people.length !== turns.length ||
+    new Set(people.map((p) => p.id)).size !== turns.length ||
+    people.some(
+      (p, i) =>
+        !p.id ||
+        !p.name.trim() ||
+        /[\r\n\0]/u.test(p.name) ||
+        p.member !== turns[i]?.modelSelection?.instanceId,
+    ) ||
+    turns.some((turn) => protectedThread?.(environmentId, turn.threadId)) ||
     turns.some(
       (t) =>
         t.modelSelection?.instanceId !== "antigravity" && t.modelSelection?.instanceId !== "codex",
@@ -57,30 +82,47 @@ export function confirmDeskRound(
     )
   )
     return false;
-  const captions = turns.map(
-    (t) =>
-      (t.modelSelection?.instanceId === "codex" ? "Codex" : "Antigravity") +
+  const captions = turns.map((t, i) => {
+    const person = people[i]!;
+    const product = person.member === "codex" ? "Codex" : "Antigravity";
+    const name = person.name === product ? product : person.name + "（" + product + "）";
+    return (
+      name +
       " · " +
       t.modelSelection?.model +
-      "\n" +
-      t.message.text.slice(0, 160) +
-      (t.message.text.length > 160 ? "…" : ""),
-  );
+      (turns.length > 4
+        ? ""
+        : "\n" + t.message.text.slice(0, 160) + (t.message.text.length > 160 ? "…" : ""))
+    );
+  });
+  const title =
+    turns.length === 1 ? "确认发送给所选助手？" : "确认发送给选中的 " + turns.length + " 位助手？";
+  const prompt =
+    title +
+    "\n" +
+    workspace +
+    "\n\n" +
+    captions.join(turns.length > 4 ? "\n" : "\n\n") +
+    "\n\n每人一条，仅此一轮。工具授权另行确认。";
+  // Bind the decision to the payload shown before the native confirmation
+  // dialog opened. A change to any one recipient invalidates the entire round.
+  const shown = turns.map((turn) => ({ turn, snapshot: JSON.stringify(turn) }));
   if (
-    !window.confirm(
-      (turns.length === 2
-        ? "确认整份计划，一次发送给 Antigravity 和 Codex？\n"
-        : "确认发送给所选助手？\n") +
-        workspace +
-        "\n\n" +
-        captions.join("\n\n") +
-        "\n\n每位助手各收一条。仅此一轮，工具授权另行确认。",
+    !window.confirm(prompt) ||
+    document.visibilityState !== "visible" ||
+    turns.length !== shown.length ||
+    shown.some(
+      ({ turn, snapshot }, i) =>
+        turn !== turns[i] ||
+        JSON.stringify(turn) !== snapshot ||
+        permits.has(turn) ||
+        protectedThread?.(environmentId, turn.threadId),
     )
   )
     return false;
   const until = performance.now() + 30_000;
-  for (const turn of turns) {
-    permits.set(turn, { environmentId, snapshot: JSON.stringify(turn), until, used: false });
+  for (const { turn, snapshot } of shown) {
+    permits.set(turn, { environmentId, snapshot, until, used: false });
   }
   return true;
 }
@@ -92,7 +134,7 @@ export function consumeDeskConsent(
   environmentId: string,
 ): boolean | undefined {
   const grant = permits.get(turn);
-  if (!grant) return undefined;
+  if (!grant) return protectedThread?.(environmentId, turn.threadId) ? false : undefined;
   if (grant.used) return false;
   grant.used = true;
   return (

@@ -1,3 +1,4 @@
+import { isDeskWindow } from "../../divano/window";
 import { useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -992,7 +993,12 @@ export function ProviderSettingsForm({
   environmentId,
 }: ProviderSettingsFormProps) {
   const resolve = useMessages();
-  const fields = deriveProviderSettingsFields(definition, value ?? {}, resolve);
+  const configured = deriveProviderSettingsFields(definition, value ?? {}, resolve);
+  // The local launcher owns the Google subscription login type and binary.
+  const fields =
+    isDeskWindow() && definition.driverKind === "antigravity"
+      ? configured.filter((field) => field.key !== "authMethod")
+      : configured;
   const isLocalAcp =
     definition.driverKind === "acpRegistry" &&
     readProviderConfigString(value, "source") === "local";

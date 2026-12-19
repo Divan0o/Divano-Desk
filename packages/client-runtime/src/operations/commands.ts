@@ -1,5 +1,5 @@
 import { consumeDeskConsent, isDivanoDesk } from "./deskConsent.ts";
-export { confirmDeskRound, isDivanoDesk } from "./deskConsent.ts";
+export { confirmDeskRound, isDivanoDesk, guardDeskThreads } from "./deskConsent.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
@@ -893,6 +893,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       product === "antigravity" ? "Antigravity" : product === "codex" ? "Codex" : "当前开发会话";
     if (
       document.visibilityState !== "visible" ||
+      (product !== undefined && product !== "codex" && product !== "antigravity") ||
       consent === false ||
       (consent === undefined &&
         !window.confirm(
@@ -922,7 +923,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
   const resend = !desk && (input.resendAfterSocketLoss ?? true);
   const titleSeed = desk ? undefined : input.titleSeed;
-  const maxResends = input.resendUntilAnswered ? Infinity : undefined;
+  const maxResends = !desk && input.resendUntilAnswered ? Infinity : undefined;
   const bootstrap = input.bootstrap?.createThread;
   const existingThread = input.bootstrap?.existingThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;

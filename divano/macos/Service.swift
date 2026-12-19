@@ -10,29 +10,12 @@ enum DeskPaths {
     .appendingPathComponent("Library/Application Support/Divano Desk T3", isDirectory: true)
   static let resources = Bundle.main.resourceURL!
   static let local = URL(string: "http://127.0.0.1:\(port)/")!
-  static let gemini = URL(string: "https://gemini.google.com/app")!
-
   static func isLocal(_ url: URL?) -> Bool {
     guard let url else { return false }
     return url.scheme == "http" && url.host == "127.0.0.1" && url.port == port
       && url.user == nil && url.password == nil
   }
 
-  static func isSite(_ url: URL?) -> Bool {
-    guard let url, url.scheme == "https", url.user == nil, url.password == nil,
-      url.port == nil || url.port == 443
-    else { return false }
-    return url.host == "gemini.google.com" || url.host == "accounts.google.com"
-  }
-
-  static func chat(_ url: URL?) -> URL? {
-    guard let url, isSite(url), url.host == "gemini.google.com",
-      url.path.range(
-        of: #"^/(?:u/\d+/)?(?:app|gem)(?:/[\w-]+){0,3}/?$"#,
-        options: .regularExpression) != nil
-    else { return nil }
-    return URL(string: "https://gemini.google.com" + url.path)
-  }
 }
 
 @MainActor

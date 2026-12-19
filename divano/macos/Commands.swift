@@ -31,10 +31,10 @@ extension Workbench {
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新建群聊", #selector(newRoom), "n"), ("任务看板", #selector(board), "1"),
-      ("协作群聊", #selector(team), "2"), ("Gemini 主聊", #selector(gemini), "3"),
-      ("并排查看 Gemini", #selector(toggleSplit), "4"), ("团队与流程…", #selector(teams), "5"),
-      ("带回选中文字", #selector(selection), "j"),
+      ("新对话", #selector(newRoom), "n"), ("任务看板", #selector(board), "1"),
+      ("最近对话", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
+      ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
+      ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
     work.addItem(.separator())
     let library = work.addItem(
@@ -58,7 +58,7 @@ extension Workbench {
     windows.addItem(
       withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
     windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-    windows.addItem(withTitle: "显示工作台", action: #selector(reveal), keyEquivalent: "0").target = self
+    windows.addItem(withTitle: "显示工作台", action: #selector(reveal), keyEquivalent: "").target = self
     NSApp.windowsMenu = windows
     let helpMenu = menu("帮助")
     helpMenu.addItem(withTitle: "协作指南", action: #selector(help), keyEquivalent: "?").target = self
@@ -68,17 +68,11 @@ extension Workbench {
   }
 
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [
-      .flexibleSpace, .init("tabs"), .init("new"), .init("knowledge"), .init("health"),
-      .init("guide"),
-    ]
+    toolbarDefaultItemIdentifiers(toolbar)
   }
 
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [
-      .flexibleSpace, .init("tabs"), .flexibleSpace, .init("new"), .init("knowledge"),
-      .init("health"), .init("guide"),
-    ]
+    [.flexibleSpace, .init("connection"), .init("knowledge"), .init("health")]
   }
 
   func toolbar(
@@ -87,16 +81,9 @@ extension Workbench {
   ) -> NSToolbarItem? {
     let item = NSToolbarItem(itemIdentifier: id)
     switch id.rawValue {
-    case "tabs":
-      tabs.segmentStyle = .rounded
-      tabs.selectedSegment = 1
-      for index in 0..<3 { tabs.setWidth([78, 98, 116][index], forSegment: index) }
-      item.view = tabs
-      item.label = "工作台导航"
-    case "new":
-      item.label = "新建群聊"
-      item.view = iconButton("新群聊", symbol: "plus", target: self, action: #selector(newRoom))
-      item.toolTip = "新建协作群聊  ⌘N"
+    case "connection":
+      item.label = "本机连接"
+      item.view = connection
     case "knowledge":
       item.label = "本地知识库"
       item.view = iconButton(
@@ -106,9 +93,6 @@ extension Workbench {
       item.label = "应用体检与升级"
       item.view = diagnostics
       item.toolTip = "查看版本、运行体检或接入维护助手  ⇧⌘U"
-    case "guide":
-      item.label = "协作指南"
-      item.view = guide
     default: return nil
     }
     return item
@@ -126,68 +110,46 @@ extension Workbench {
   }
   @objc func help() {
     tell(
-      "协作指南",
+      "选择助手，按轮确认",
       """
-      1　新建群聊
-      按 ⌘5 选择团队或保存常用流程，再填写本次目标。试用可选临时工作区。
+      底部选择 Codex、Antigravity 或「两位」。「我的助手」可以为同一个账号保存多位助手。勾选本轮收件人，按需「分开写」。
 
-      2　请 Gemini 分工
-      按 ⇧⌘K 可查阅本地笔记。准备提示后，复制并打开官网，亲自粘贴和发送。
+      右上角可随时更换主持和模型。主持只在你点击时提供拆分或汇总建议。分给谁由你决定。
 
-      3　确认整份计划
-      选中分工带回，或直接粘贴到群聊。确认导入后分别核对两个任务框，再决定是否发送。
+      核对内容与目录，确认后才发送。点回复下方的「转问」或「请人评审」选择对象。
 
-      4　核对结果
-      可按团队设置选择互评、单人评审或直接汇总。新的轮次要再次确认。
-
-      5　汇总结果
-      点「汇报给 Gemini」查看摘要，选择要带回官网的内容。
-
-      关闭窗口可保留任务。遇到登录限制，可用 Chrome 打开 Gemini，再复制回复回到应用。
+      ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
+      ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
       """)
   }
 
-  @objc func switchTab() {
-    switch tabs.selectedSegment {
-    case 0: board()
-    case 1: team()
-    case 2: gemini()
-    default: break
-    }
+  private func scale(_ value: CGFloat) {
+    guard let desk else { return }
+    desk.pageZoom = min(1.5, max(1, value))
+    UserDefaults.standard.set(desk.pageZoom, forKey: "deskTextScale")
   }
+
+  @objc func magnify() { scale((desk?.pageZoom ?? 1) + 0.1) }
+  @objc func reduce() { scale((desk?.pageZoom ?? 1) - 0.1) }
+  @objc func resetScale() { scale(1) }
 
   func go(_ id: String) {
     guard paired else { return }
     reveal()
-    if !group.panel.isEmpty && id != "gemini" && !(id == "team" && group.isGroup) {
-      tell("请先处理当前预览", "返回原窗口核对内容，或取消预览后再切换。")
-      updateGuide()
+    if !group.panel.isEmpty || window.attachedSheet != nil {
+      if window.attachedSheet == nil { tell("请先关闭当前面板", "保存或取消后即可切换。") }
       return
     }
-    let current = group.isGroup
-    displayDesk()
-    if id != "team" || !current || group.stage == "new" {
-      publish(["type": "go", "id": id])
-    }
+    window.makeFirstResponder(desk)
+    publish(["type": "go", "id": id])
   }
   @objc func newRoom() { go("team-new") }
   @objc func settings() { go("settings") }
   @objc func board() { go("board") }
   @objc func team() { go("team") }
   @objc func teams() { go("team-library") }
-  @objc func gemini() {
-    reveal()
-    guard paired else { return }
-    if site != nil && (!group.isRoom || group.host == siteID) {
-      displaySite()
-    } else {
-      publish(["type": "go", "id": "gemini"])
-    }
-  }
   @objc func refresh() {
-    if showingSite {
-      site?.reload()
-    } else if paired && confirm("刷新工作台？", "未保存的输入可能丢失。已发出的任务不会重发。", choice: "刷新") {
+    if paired && confirm("刷新工作台？", "未保存的输入可能丢失。已发送的任务不会重发。", choice: "刷新") {
       desk.reload()
     } else if !paired {
       reconnect()

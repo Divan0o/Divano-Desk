@@ -1,32 +1,33 @@
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
 import { templateCopy, type Playbook } from "./playbooks";
+import { recordId, teamRecords } from "./migration";
 
 export type SavedTeam = { id: string; revision: string; updated: number; book: Playbook };
-const prefix = "divano:playbook:v1:";
 const change = "divano:playbooks-changed";
-const uid = /^[a-f0-9-]{36}$/u;
 function read(id: string): SavedTeam | undefined {
-  if (!uid.test(id)) return undefined;
+  if (!recordId(id)) return undefined;
   try {
-    const raw: SavedTeam = JSON.parse(localStorage.getItem(prefix + id) ?? "null");
-    if (
-      raw?.id !== id ||
-      typeof raw.revision !== "string" ||
-      !uid.test(raw.revision) ||
-      !Number.isSafeInteger(raw.updated)
-    )
+    const item = teamRecords.read(localStorage, id);
+    if (!item) return undefined;
+    const raw = item.value as SavedTeam;
+    if (raw?.id !== id || !recordId(raw.revision) || !Number.isSafeInteger(raw.updated))
       return undefined;
-    return { id, revision: raw.revision, updated: raw.updated, book: templateCopy(raw.book) };
+    return {
+      id,
+      revision: raw.revision,
+      updated: raw.updated,
+      book: templateCopy(raw.book, item.legacy),
+    };
   } catch {
     return undefined;
   }
 }
 let memo: SavedTeam[] | undefined;
 function snapshot() {
-  return (memo ??= Object.keys(localStorage)
-    .filter((k) => k.startsWith(prefix))
-    .flatMap((k) => read(k.slice(prefix.length)) ?? [])
+  return (memo ??= teamRecords
+    .ids(localStorage)
+    .flatMap((id) => read(id) ?? [])
     .sort((a, b) => b.updated - a.updated));
 }
 function notify() {
@@ -34,7 +35,7 @@ function notify() {
   window.dispatchEvent(new Event(change));
 }
 window.addEventListener("storage", (event) => {
-  if (event.key === null || event.key.startsWith(prefix)) notify();
+  if (event.key === null || teamRecords.matches(event.key)) notify();
 });
 function subscribe(cb: () => void) {
   window.addEventListener(change, cb);
@@ -58,7 +59,7 @@ export function savePlaybook(draft: Playbook, previous?: SavedTeam) {
     throw new Error("已保存同名团队，请改名或编辑原团队。");
   const record = { id, revision: randomUUID(), updated: Date.now(), book };
   try {
-    localStorage.setItem(prefix + id, JSON.stringify(record));
+    teamRecords.save(localStorage, id, record);
   } catch {
     throw new Error("本机存储空间不足，团队未保存。");
   }
@@ -67,6 +68,10 @@ export function savePlaybook(draft: Playbook, previous?: SavedTeam) {
 }
 export function removePlaybook(previous: SavedTeam) {
   assertRevision(previous);
-  localStorage.removeItem(prefix + previous.id);
+  try {
+    teamRecords.remove(localStorage, previous.id);
+  } catch {
+    throw new Error("无法更新本机存储，团队未删除。");
+  }
   notify();
 }
