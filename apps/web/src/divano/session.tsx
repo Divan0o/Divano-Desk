@@ -257,7 +257,8 @@ export function DeskBridge() {
     sync();
     let attempts = 0;
     const timer = setInterval(() => {
-      if (snapshot.connected || ++attempts > 8) clearInterval(timer);
+      attempts += 1;
+      if (snapshot.connected || attempts > 8) clearInterval(timer);
       else sync();
     }, 800);
     window.addEventListener("storage", syncBookmarks);

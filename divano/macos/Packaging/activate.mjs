@@ -23,7 +23,13 @@ const run = (name, args) =>
   }).trim();
 const appName = "Divano Desk.app";
 const recovery = "恢复旧版.command";
-const controls = [".vite/manifest.json", "third-party-licenses.json", "index.html"];
+// Both HTML entry points refer to fingerprinted chunks. Publish the main window last.
+const controls = [
+  ".vite/manifest.json",
+  "third-party-licenses.json",
+  "epub-preview.html",
+  "index.html",
+];
 const hash = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const readJson = (path) => JSON.parse(read(path, "utf8"));
 const need = (value, message) => {
@@ -261,6 +267,10 @@ export async function activate({ source, target, repo, data, port, restore = fal
       for (const file of controls) {
         publish(join(to.web, file), join(client, file));
         published.push(file);
+        need(
+          hash(read(join(client, file))) === hash(read(join(to.web, file))),
+          "界面入口文件核对失败，恢复上一版。",
+        );
       }
     need(describe(target).id === to.id && describe(next).id === from.id, "切换后签名校验失败。");
     if (active) need(await sameVersion(port, to.index), "切换过程中旧服务离线。");

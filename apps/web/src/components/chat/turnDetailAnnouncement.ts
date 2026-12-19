@@ -1,3 +1,4 @@
+import { isDivanoDesk } from "@t3tools/client-runtime/operations";
 import type { RunId, ScreenReaderAnnouncements } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { workEntryFileAction } from "@t3tools/client-runtime/work-log/presentation";
@@ -201,7 +202,7 @@ export interface TurnDetailMemory {
 }
 
 /** The heading every agent message has in the timeline. */
-const MESSAGE_AUTHOR = "Divano Desk";
+const MESSAGE_AUTHOR = isDivanoDesk() ? "Divano Desk" : "T3 Code";
 
 /**
  * Decides which of the turn's messages and steps a screen reader hears next.

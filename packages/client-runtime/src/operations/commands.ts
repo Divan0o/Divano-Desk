@@ -1,5 +1,5 @@
-import { consumeDeskConsent } from "./deskConsent.ts";
-export { confirmDeskRound } from "./deskConsent.ts";
+import { consumeDeskConsent, isDivanoDesk } from "./deskConsent.ts";
+export { confirmDeskRound, isDivanoDesk } from "./deskConsent.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
@@ -883,7 +883,8 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   input: StartThreadTurnInput,
 ) {
   // A personal desktop turn needs a visible, per-message confirmation. Never resume a submission silently.
-  if (typeof window !== "undefined" && window.location.hostname === "127.0.0.1") {
+  const desk = isDivanoDesk();
+  if (desk) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const consent = consumeDeskConsent(input, supervisor.target.environmentId);
     const product =
@@ -904,7 +905,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     ) {
       return yield* new EnvironmentRpcUnavailableError({
         environmentId: supervisor.target.environmentId,
-        ...translatableMessage(msg("已取消本次发送。")),
+        ...translatableMessage(msg("Not sent")),
       });
     }
   }
@@ -919,7 +920,8 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     input.message.attachments,
     attachments,
   );
-  const resend = false;
+  const resend = !desk && (input.resendAfterSocketLoss ?? true);
+  const titleSeed = desk ? undefined : input.titleSeed;
   const maxResends = input.resendUntilAnswered ? Infinity : undefined;
   const bootstrap = input.bootstrap?.createThread;
   const existingThread = input.bootstrap?.existingThread;
@@ -967,7 +969,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
       projectId: thread.projectId,
       title: input.titleSeed ?? thread.title,
-      generateTitle: false,
+      generateTitle: titleSeed !== undefined,
       modelSelection: input.modelSelection ?? thread.modelSelection,
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
@@ -1007,6 +1009,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
           ? {}
           : { idleCompaction: input.message.idleCompaction }),
         attachments,
+        ...(titleSeed === undefined ? {} : { titleSeed }),
         ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
         ...(input.sourceProposedPlan === undefined
           ? {}
@@ -1037,6 +1040,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ? {}
         : { idleCompaction: input.message.idleCompaction }),
       attachments,
+      ...(titleSeed === undefined ? {} : { titleSeed }),
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.sourceProposedPlan === undefined
         ? {}

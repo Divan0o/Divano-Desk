@@ -4,7 +4,7 @@ export const manualOnly = "只允许从工作台手动发送。请在对应产�
 
 // This synchronous grant check runs outside the Effect clock and must include machine sleep.
 // oxlint-disable-next-line effecttsgo/global-date -- local wall time, shared across the HTTP and worker runtimes
-export function makeTurnLedger(clock: () => number = () => Date.now()) {
+function makeTurnLedger(clock: () => number = () => Date.now()) {
   const grants = new Map<string, { thread: string; instance?: string; until: number }>();
   return {
     allow(thread: string, message: string, instance?: string) {

@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Personal fork. Keep the desk in Simplified Chinese regardless of the upstream UI locale. */
+import { withBusy } from "./withBusy";
 import { useState } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
@@ -118,28 +119,27 @@ export function Desk() {
         search: { instanceId, ...(env ? { environmentId: env } : {}) },
       });
     }
-    setOpening(true);
     try {
-      if (!env) throw new Error("本机服务还在连接，请稍后重试。");
-      const project = target
-        ? projects.find((p) => p.id === target)
-        : await scratch.openScratchProject(env);
-      if (!project) throw new Error("无法打开目录，请重新选择项目。");
-      const draft = await start(scopeProjectRef(env, project.id), {
-        divanoSelection: { instanceId, model },
+      await withBusy(setOpening, async () => {
+        if (!env) throw new Error("本机服务还在连接，请稍后重试。");
+        const project = target
+          ? projects.find((p) => p.id === target)
+          : await scratch.openScratchProject(env);
+        if (!project) throw new Error("无法打开目录，请重新选择项目。");
+        const draft = await start(scopeProjectRef(env, project.id), {
+          divanoSelection: { instanceId, model },
+        });
+        if (!draft) throw new Error("无法新建会话，请检查连接。");
+        useComposerDraftStore
+          .getState()
+          .setModelSelection(
+            draft.draftId,
+            { instanceId, model },
+            { explicit: true, replaceOptions: true },
+          );
       });
-      if (!draft) throw new Error("无法新建会话，请检查连接。");
-      useComposerDraftStore
-        .getState()
-        .setModelSelection(
-          draft.draftId,
-          { instanceId, model },
-          { explicit: true, replaceOptions: true },
-        );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "未能打开项目。");
-    } finally {
-      setOpening(false);
     }
   }
   if (hash.startsWith("team-"))

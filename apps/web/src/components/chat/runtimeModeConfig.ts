@@ -1,3 +1,4 @@
+import { isDivanoDesk } from "@t3tools/client-runtime/operations";
 import {
   managedRuntimeModeDenial,
   providerRuntimeModeLimitMessage,
@@ -44,7 +45,9 @@ export const runtimeModeConfig: Record<
   },
 };
 
-export const runtimeModeOptions: RuntimeMode[] = ["approval-required"];
+export const runtimeModeOptions: RuntimeMode[] = isDivanoDesk()
+  ? ["approval-required"]
+  : (Object.keys(runtimeModeConfig) as RuntimeMode[]);
 
 /** The modes a provider supports (all when it reports none) and the mode a thread really runs in. */
 export function resolveCompatibleRuntimeMode(
@@ -55,7 +58,12 @@ export function resolveCompatibleRuntimeMode(
     supportedRuntimeModes && supportedRuntimeModes.length > 0
       ? runtimeModeOptions.filter((mode) => supportedRuntimeModes.includes(mode))
       : runtimeModeOptions;
-  return { modes, mode: modes.includes(runtimeMode) ? runtimeMode : (modes[0] ?? runtimeMode) };
+  return {
+    modes,
+    mode: modes.includes(runtimeMode)
+      ? runtimeMode
+      : (modes[0] ?? (isDivanoDesk() ? "approval-required" : runtimeMode)),
+  };
 }
 
 /**

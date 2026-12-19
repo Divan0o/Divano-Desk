@@ -29,6 +29,7 @@ import { restoreHost, useDesk } from "./session";
 import { exportRoom, importRoom, transferLimit } from "./transfer";
 import { roomTitle, type Room } from "./team";
 import { TeamChat } from "./TeamChat";
+import { withBusy } from "./withBusy";
 
 export function TeamPage({
   selected,
@@ -154,6 +155,19 @@ export function TeamPage({
   );
 }
 
+function openImportedRoom(
+  room: Room,
+  url: string | null | undefined,
+  go: ReturnType<typeof useDesk>["go"],
+) {
+  saveRoom(room);
+  try {
+    if (url) restoreHost(room.hostId, "主聊 · " + roomTitle(room), url);
+  } finally {
+    go("team-" + room.id);
+  }
+}
+
 function CreateRoom({
   target,
   onTarget,
@@ -178,69 +192,62 @@ function CreateRoom({
   const [error, setError] = useState("");
   async function restore(file: File) {
     if (!env || busy) return;
-    setBusy(true);
     try {
-      if (file.size > transferLimit) throw new Error("请选择小于 4 MB 的群聊文件。");
-      const { room, url } = importRoom(await file.text(), env, rooms);
-      const project = allProjects.find((p) => p.environmentId === env && p.id === room.projectId);
-      if (
-        !project ||
-        project.archivedAt ||
-        project.workspaceRoot !== room.workspace ||
-        (project.isScratch === true) !== room.scratch
-      )
-        throw new Error("找不到原来的开发目录，请先检查项目和当前连接。");
-      if (rows.some((r) => r.id === room.hostId))
-        throw new Error("这份文件的 Gemini 会话已在本机使用，未覆盖。");
-      if (
-        !window.confirm(
-          "导入群聊「" +
-            roomTitle(room) +
-            "」？\n" +
-            room.workspace +
-            "\n只从你自己的工作台导入。不会发送消息。导入后请在这里继续，两个窗口的群聊记录不会同步。",
+      await withBusy(setBusy, async () => {
+        if (file.size > transferLimit) throw new Error("请选择小于 4 MB 的群聊文件。");
+        const { room, url } = importRoom(await file.text(), env, rooms);
+        const project = allProjects.find((p) => p.environmentId === env && p.id === room.projectId);
+        if (
+          !project ||
+          project.archivedAt ||
+          project.workspaceRoot !== room.workspace ||
+          (project.isScratch === true) !== room.scratch
         )
-      )
-        return;
-      saveRoom(room);
-      try {
-        if (url) restoreHost(room.hostId, "主聊 · " + roomTitle(room), url);
-      } finally {
-        go("team-" + room.id);
-      }
+          throw new Error("找不到原来的开发目录，请先检查项目和当前连接。");
+        if (rows.some((r) => r.id === room.hostId))
+          throw new Error("这份文件的 Gemini 会话已在本机使用，未覆盖。");
+        if (
+          !window.confirm(
+            "导入群聊「" +
+              roomTitle(room) +
+              "」？\n" +
+              room.workspace +
+              "\n只从你自己的工作台导入。不会发送消息。导入后请在这里继续，两个窗口的群聊记录不会同步。",
+          )
+        )
+          return;
+        openImportedRoom(room, url, go);
+      });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法读取群聊文件。");
-    } finally {
-      setBusy(false);
     }
   }
   async function create() {
     if (busy || !env || !goal.trim()) return;
-    setBusy(true);
     try {
-      const project = target
-        ? projects.find((p) => p.id === target)
-        : await scratch.openScratchProject(env);
-      if (!project) throw new Error("未找到开发目录，请重新选择项目。");
-      const room = saveRoom({
-        id: randomUUID(),
-        revision: "",
-        created: new Date().getTime(),
-        goal: goal.trim(),
-        environmentId: env,
-        projectId: project.id,
-        projectName: target ? project.title : "临时工作区",
-        workspace: project.workspaceRoot,
-        scratch: project.isScratch === true,
-        hostId: randomUUID(),
-        archived: false,
-        entries: [],
+      await withBusy(setBusy, async () => {
+        const project = target
+          ? projects.find((p) => p.id === target)
+          : await scratch.openScratchProject(env);
+        if (!project) throw new Error("未找到开发目录，请重新选择项目。");
+        const room = saveRoom({
+          id: randomUUID(),
+          revision: "",
+          created: new Date().getTime(),
+          goal: goal.trim(),
+          environmentId: env,
+          projectId: project.id,
+          projectName: target ? project.title : "临时工作区",
+          workspace: project.workspaceRoot,
+          scratch: project.isScratch === true,
+          hostId: randomUUID(),
+          archived: false,
+          entries: [],
+        });
+        go("team-" + room.id);
       });
-      go("team-" + room.id);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "群聊创建失败，请稍后重试。");
-    } finally {
-      setBusy(false);
     }
   }
   return (

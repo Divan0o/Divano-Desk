@@ -1,5 +1,15 @@
 import type { StartThreadTurnInput } from "./commands.ts";
 
+// The app marks its shell before the client loads. The loopback check covers older shells.
+export function isDivanoDesk() {
+  return (
+    typeof window !== "undefined" &&
+    (window.location?.hostname === "127.0.0.1" ||
+      (typeof document !== "undefined" &&
+        document.documentElement.hasAttribute("data-divano-desk")))
+  );
+}
+
 // A room round is one local decision over one or two concrete messages. Never serialize
 // the grant, put it on a thread or enable a "skip confirmation" flag for other callers.
 const permits = new WeakMap<

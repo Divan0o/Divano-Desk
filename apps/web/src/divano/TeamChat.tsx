@@ -165,8 +165,8 @@ export function TeamChat({ room }: { room: Room }) {
       setError("草稿只在当前页面保留。");
     }
   }
-  function propose(value: Proposal, revision = room.revision) {
-    show({ op: "confirm", value, revision });
+  function propose(value: Proposal, revision?: string) {
+    show({ op: "confirm", value, revision: revision ?? room.revision });
   }
   function review() {
     propose({
@@ -179,7 +179,7 @@ export function TeamChat({ room }: { room: Room }) {
       })),
     });
   }
-  function plan(text: string, revision = room.revision) {
+  function plan(text: string, revision?: string) {
     const parsed = parsePlan(text);
     propose(
       {

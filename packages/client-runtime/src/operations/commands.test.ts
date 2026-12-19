@@ -22,6 +22,7 @@ import {
   type ProjectMutation,
 } from "@t3tools/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -479,6 +480,67 @@ describe("V2 environment commands", () => {
       ]);
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect(
+    "Divano Desk requires visible confirmation, then never replays a lost turn or requests a title",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        const lostClient = {
+          ...session.client,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.gen(function* () {
+              commands.push(command);
+              yield* SubscriptionRef.set(supervisor.session, Option.some(session));
+              return yield* new RpcClientError.RpcClientError({
+                reason: new RpcClientError.RpcClientDefect({
+                  message: "socket closed",
+                  cause: new Error("socket closed"),
+                }),
+              });
+            }),
+        } as unknown as WsRpcProtocolClient;
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some({ ...session, client: lostClient }),
+        );
+        const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+        vi.stubGlobal("window", { location: { hostname: "127.0.0.1" }, confirm });
+        const page = { visibilityState: "hidden" };
+        vi.stubGlobal("document", page);
+        const submit = startThreadTurn({
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("desk-once"),
+            role: "user",
+            text: "Review an example",
+            attachments: [],
+          },
+          titleSeed: "never generate a title",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          resendAfterSocketLoss: true,
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.exit,
+        );
+        assert(Exit.isFailure(yield* submit));
+        expect(confirm).not.toHaveBeenCalled();
+        page.visibilityState = "visible";
+        assert(Exit.isFailure(yield* submit));
+        expect(commands).toHaveLength(0);
+        assert(Exit.isFailure(yield* submit));
+        expect(confirm).toHaveBeenCalledTimes(2);
+        expect(commands).toHaveLength(1);
+        expect(commands[0]).toMatchObject({ type: "message.dispatch", messageId: "desk-once" });
+        expect(commands[0]).not.toHaveProperty("titleSeed");
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals())),
+        Effect.provide(layerTestRandom),
+      ),
   );
 
   it.effect("stops resending a message whose dispatch keeps losing the socket", () =>

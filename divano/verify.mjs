@@ -16,7 +16,9 @@ const { chromium } = await import(
     homedir() +
       "/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs"
 );
-const work = mkdtempSync(join(base, "verify-")),
+// A profile under Application Support also leaves a separate Chromium cache on macOS.
+// Under the system temporary directory all disposable browser data stays with this run.
+const work = mkdtempSync(join(NodeFS.realpathSync(NodeOS.tmpdir()), "divano-verify-")),
   port = 42873;
 const ext = join(work, "extension");
 cpSync(join(root, "divano/extension"), ext, { recursive: true });
@@ -447,11 +449,14 @@ try {
   );
   process.exitCode = 1;
 } finally {
-  await ctx?.close();
-  if (server && server.exitCode === null) {
-    const done = once(server, "exit");
-    server.kill("SIGTERM");
-    await done;
+  try {
+    await ctx?.close();
+  } finally {
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const done = once(server, "exit");
+      server.kill("SIGTERM");
+      await done;
+    }
+    rmSync(work, { recursive: true, force: true });
   }
-  rmSync(work, { recursive: true, force: true });
 }
