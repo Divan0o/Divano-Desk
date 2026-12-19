@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodeAssert from "node:assert/strict";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 const { join } = NodePath;
 // Disposable signed copies and a synthetic task database. Never point this test at live userdata.
 const [TARGET, CANDIDATE] = process.argv.slice(2);
@@ -49,6 +50,37 @@ try {
   NodeAssert.throws(() => requireIdle(data, target), /仍有任务/);
   sql("UPDATE workflow_runs SET status='completed'");
   requireIdle(data, target);
+  // Exercise the macOS file-open semantics before and after a real WAL checkpoint.
+  const writer = new NodeSqlite.DatabaseSync(db);
+  try {
+    writer.exec(
+      "PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;UPDATE orchestration_v2_projection_runtime_requests SET status='pending'",
+    );
+    NodeAssert.ok(NodeFS.existsSync(db + "-wal"));
+    NodeAssert.throws(() => requireIdle(data, target), /仍有任务/);
+  } finally {
+    writer.close();
+  }
+  NodeAssert.ok(!NodeFS.existsSync(db + "-wal") && !NodeFS.existsSync(db + "-shm"));
+  NodeAssert.throws(() => requireIdle(data, target), /仍有任务/);
+  // macOS' standalone sqlite3 can leave a persistent WAL. Reopen and
+  // checkpoint through the same Node SQLite runtime as the app server.
+  const finishing = new NodeSqlite.DatabaseSync(db);
+  try {
+    finishing.exec(
+      "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved';PRAGMA wal_checkpoint(TRUNCATE)",
+    );
+  } finally {
+    finishing.close();
+  }
+  NodeAssert.ok(!NodeFS.existsSync(db + "-wal") && !NodeFS.existsSync(db + "-shm"));
+  const checkpoint = NodeFS.readFileSync(db);
+  requireIdle(data, target);
+  NodeAssert.deepEqual(NodeFS.readFileSync(db), checkpoint);
+  NodeAssert.ok(!NodeFS.existsSync(db + "-wal") && !NodeFS.existsSync(db + "-shm"));
+  console.log(
+    "PASS live WAL and checkpointed pending approvals both block, clean idle WAL remains byte-identical with no sidecars",
+  );
   console.log(
     "PASS five busy run states, pending confirmation and paused workflow block activation",
   );

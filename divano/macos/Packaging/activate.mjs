@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
 
 const { join, dirname, basename, resolve } = NodePath;
 const { existsSync: exists, readFileSync: read, renameSync: move, lstatSync: stat } = NodeFS;
@@ -69,14 +70,29 @@ export function requireIdle(data, target) {
   const db = join(data, "userdata/statev2.sqlite");
   if (!exists(db)) return;
   real(db);
+  // A clean exit checkpoints WAL and removes its sidecars. macOS sqlite3
+  // otherwise tries to create them even for -readonly and returns SQLITE_CANTOPEN.
+  // Only inspect the standalone file as immutable while its identity and state
+  // stay unchanged. Live journals must always be read using normal SQLite locks.
+  const standalone = () => !["-wal", "-shm", "-journal"].some((suffix) => exists(db + suffix));
+  const fingerprint = () => {
+    const s = stat(db, { bigint: true });
+    return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join("/");
+  };
+  const before = standalone() ? fingerprint() : null;
+  const source = before === null ? db : NodeURL.pathToFileURL(db).href + "?mode=ro&immutable=1";
   // Aggregate flags only. Never access message bodies, account data or keys.
   const count = run("/usr/bin/sqlite3", [
     "-readonly",
-    db,
+    source,
     "SELECT (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed','interrupted','failed','cancelled','rolled_back')) + " +
       "(SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests WHERE status='pending') + " +
       "(SELECT COUNT(*) FROM workflow_runs WHERE status IN ('running','waiting','paused'));",
   ]);
+  need(
+    before === null || (standalone() && fingerprint() === before),
+    "任务数据库正在变化，请保持工作台空闲后重试。",
+  );
   need(count === "0", "仍有任务在执行、等待审批或暂停。请处理完后再切换版本。");
 }
 
