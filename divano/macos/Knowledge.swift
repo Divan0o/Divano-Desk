@@ -53,6 +53,7 @@ private struct KnowledgeReader: View {
   @ReaderState private var store: KnowledgeStore?
   @ReaderState private var request = LibraryRequest()
   @ReaderState private var connecting = true
+  @ReaderState private var waitingForFolder: UUID?
   @ReaderState private var unavailable = false
   @ReaderState private var query = ""
   @ReaderState private var offset = 0
@@ -391,11 +392,28 @@ private struct KnowledgeReader: View {
       Divider()
       if connecting {
         VStack(spacing: 14) {
-          ProgressView().controlSize(.small)
-          Text("正在检查笔记目录").font(.title3.weight(.semibold))
-          Text("首次读取可能需要在系统弹窗中确认文件夹权限。\n等待时可以点「完成」返回工作台。")
-            .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(4)
+          if waitingForFolder == request.id {
+            Image(systemName: "folder.badge.questionmark").font(.system(size: 35)).foregroundStyle(
+              tint)
+            Text("还在等待文件夹访问").font(.title2.weight(.semibold))
+            Text("请查看 Mac 上的权限提示，或手动选择笔记文件夹。\n取消选择会保留原来的知识库。")
+              .font(.body).multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(
+                5)
+            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(.borderedProminent)
+              .controlSize(.large)
+          } else {
+            ProgressView().controlSize(.small)
+            Text("正在检查笔记目录").font(.title3.weight(.semibold))
+          }
+          Text("等待时可以点「完成」返回工作台。").foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
+          // Leave the original request alive. A late system decision can still succeed.
+          // Changing the folder invalidates it through the existing request identity check.
+          .task(id: request.id) { [id = request.id] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard !Task.isCancelled, connecting, id == request.id else { return }
+            waitingForFolder = id
+          }
       } else if store == nil {
         VStack(spacing: 14) {
           Image(systemName: "folder.badge.plus").font(.system(size: 38)).foregroundStyle(tint)
