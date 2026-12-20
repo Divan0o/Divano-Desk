@@ -1,0 +1,151 @@
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeCrypto from "node:crypto";
+import { withComputerFixture, mockCodexQuota, mockAgyQuota } from "./verify-adapters.mjs";
+import { root } from "./start.mjs";
+
+export function providerFixtures(work, team = false) {
+  const { join } = NodePath;
+  const { readFileSync, writeFileSync, chmodSync, mkdirSync } = NodeFS;
+  const computerLog = join(work, "computer.log");
+  const calls = join(work, "calls.log");
+  const fake = join(work, "codex");
+  const testAgy = join(work, "agy");
+  const trace = join(work, "acp.log");
+  {
+    const peers = join(root, "apps/server/src/provider/testFixtures");
+    const wire = JSON.parse(readFileSync(join(peers, "codexMultiAgentWire.json"), "utf8"));
+    const id = wire.rootThreadId;
+    const script = join(work, "replay.json");
+    writeFileSync(
+      script,
+      JSON.stringify({
+        rootThreadId: id,
+        turnIds: [
+          wire.responses.turnStart.turn.id,
+          ...Array.from({ length: 32 }, () => crypto.randomUUID()),
+        ],
+        account: { type: "chatgpt", planType: "plus", email: "local@example.invalid" },
+        notifications: [
+          {
+            method: "item/completed",
+            params: {
+              completedAtMs: Date.now(),
+              threadId: id,
+              turnId: wire.responses.turnStart.turn.id,
+              item: {
+                type: "agentMessage",
+                id: "example",
+                text: "隔离回放已完成",
+                phase: "final_answer",
+              },
+            },
+          },
+        ],
+      }),
+    );
+    writeFileSync(join(work, "codexMultiAgentWire.json"), JSON.stringify(wire));
+    const outline = "## 任务 1\n整理交互清单，交付文本。\n## 任务 2\n核对异常路径，交付表格。";
+    const peer = readFileSync(join(peers, "codexCollabMockPeer.mjs"), "utf8")
+      .replace(
+        'if (method === "thread/start") {',
+        'if (method === "thread/start") {script.rootThreadId = crypto.randomUUID();fixture.responses.threadStart.thread.id = script.rootThreadId;fixture.responses.threadStart.thread.sessionId = script.rootThreadId;',
+      )
+      .replace(
+        'if (method === "thread/resume") {',
+        'if (method === "thread/resume") {script.rootThreadId = message.params.threadId; fixture.responses.threadStart.thread.id=script.rootThreadId; fixture.responses.threadStart.thread.sessionId=script.rootThreadId;',
+      )
+      // Count turns across peer restarts when the UI resumes a stored conversation.
+      .replace(
+        "const turnId = script.turnIds",
+        "turnStartCount=NodeFS.readFileSync(" +
+          JSON.stringify(calls) +
+          ',"utf8").split("turn/start").length-2;const turnId = script.turnIds',
+      )
+      .replaceAll(
+        "params: notification.params",
+        'params: {...notification.params,threadId:script.rootThreadId,completedAtMs:Date.now(),turnId:activeTurn.id,item:{...notification.params.item,id:activeTurn.id+"-reply",text:JSON.stringify(message.params.input).includes("尚未分配的任务建议")?' +
+          JSON.stringify(outline) +
+          ':turnStartCount===1?"隔离回放已完成":"第二轮回放已完成"}}',
+      )
+      .replace("t3-collab-mock/0.0.0", "codex-cli/0.179.0")
+      .replace("requiresOpenaiAuth: false", "requiresOpenaiAuth: true")
+      .replace(
+        'if (method === "skills/list" || method === "model/list")',
+        'if (method === "model/list") { write({ id, result: {data: [{id:"gpt-test",model:"gpt-test",displayName:"Local test",description:"fixture",isDefault:true,hidden:false,supportedReasoningEfforts:["low","medium","high"].map(reasoningEffort=>({reasoningEffort,description:reasoningEffort})),defaultReasoningEffort:"medium",inputModalities:["text"],supportsPersonality:false}],nextCursor:null} }); return; } if (method === "skills/list")',
+      )
+      .replace(
+        "const { id, method } = message;",
+        "const { id, method } = message; NodeFS.appendFileSync(" +
+          JSON.stringify(calls) +
+          ',String(method)+"\\n");if(method==="turn/start")NodeFS.appendFileSync(' +
+          JSON.stringify(calls + ".inputs") +
+          ',JSON.stringify(message.params.input)+"\\n");',
+      );
+    const instrumented = peer
+      .replace(
+        'if (method === "account/rateLimits/read" && script.failRateLimitsRead) {',
+        mockCodexQuota + " if (false) {",
+      )
+      .replace(
+        'if (method === "turn/start") {',
+        'if (method === "turn/start") {NodeFS.appendFileSync(' +
+          JSON.stringify(calls + ".effort") +
+          ',String(message.params.effort)+"\\n");',
+      );
+    writeFileSync(
+      join(work, "peer.mjs"),
+      team ? withComputerFixture(instrumented, computerLog, "codex") : instrumented,
+    );
+    writeFileSync(
+      fake,
+      '#!/bin/zsh\nif [[ "$1" == "--version" ]]; then echo "codex-cli 0.179.0";exit;fi\nexport T3_CODEX_COLLAB_SCRIPT="' +
+        script +
+        '"\nexec "' +
+        process.execPath +
+        '" "' +
+        work +
+        '/peer.mjs"\n',
+    );
+    chmodSync(fake, 0o700);
+    const mocks = join(root, "apps/server/scripts");
+    NodeFS.symlinkSync(join(root, "apps/server/node_modules"), join(work, "node_modules"), "dir");
+    NodeFS.copyFileSync(
+      join(mocks, "acpMockCancellationState.ts"),
+      join(work, "acpMockCancellationState.ts"),
+    );
+    const acp = readFileSync(join(mocks, "acp-mock-agent.ts"), "utf8").replace(
+      'const sessionId = "mock-session-1";',
+      "const sessionId = crypto.randomUUID();",
+    );
+    writeFileSync(
+      join(work, "acp-mock-agent.ts"),
+      team ? withComputerFixture(acp, computerLog, "antigravity") : acp,
+    );
+    const profile = join(
+      work,
+      "userdata/providers/antigravity",
+      NodeCrypto.createHash("sha256").update("antigravity").digest("hex"),
+      "antigravity-acp",
+    );
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "antigravity-oauth-token"), "fake-fixture");
+    writeFileSync(
+      testAgy,
+      [
+        "#!/bin/zsh",
+        mockAgyQuota(),
+        "export T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL=1 T3_ACP_MCP_HTTP=1",
+        'if [[ "$1" == "--version" ]]; then echo "1.6.1";exit;fi',
+        'if [[ "$2" == "--help" ]]; then exit 0;fi',
+        'if [[ "$*" == *"--login"* ]]; then exit 0;fi',
+        "export T3_ACP_AGENT_VERSION=1.6.1 T3_ACP_ANTIGRAVITY=1 T3_ACP_EMIT_TOOL_CALLS=" +
+          (team ? "0" : "1"),
+        'export T3_ACP_REQUEST_LOG_PATH="' + trace + '"',
+        'exec "' + process.execPath + '" "' + work + '/acp-mock-agent.ts" "$@"',
+      ].join("\n") + "\n",
+    );
+    chmodSync(testAgy, 0o700);
+  }
+  return { calls, fake, testAgy, trace };
+}

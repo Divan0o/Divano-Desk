@@ -103,9 +103,10 @@ export const packetOf = (room: Room, id: string) =>
 export function conversationFor(room: Room, message: Pick<Packet, "to" | "agentId" | "chatModel">) {
   if (!room.direct) return packetOf(room, targetId(message));
   return room.entries
-    .flatMap((entry) => entry.packets)
+    .flatMap((entry) => (isChairAction(entry.kind) ? [] : entry.packets))
     .findLast(
       (packet) =>
+        packet.chairModel === undefined &&
         packet.state !== "failed" &&
         packet.agentId === message.agentId &&
         packet.to === message.to &&
@@ -295,7 +296,8 @@ export function completedWorkerReplies(room: Room, projections: Projections) {
     for (const packet of entry.packets) {
       if (packet.chairModel !== undefined || packet.state === "failed") continue;
       const id = targetId(packet);
-      const response = responseFor(packet, projections[id]);
+      // A native conversation can retain several provider/model threads per assistant.
+      const response = responseFor(packet, projections[packet.threadId] ?? projections[id]);
       if (response?.status !== "completed" || !response.text) continue;
       const label =
         workerName(room, id) +

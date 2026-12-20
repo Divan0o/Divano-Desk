@@ -1,75 +1,38 @@
 import AppKit
-import WebKit
 
-extension Workbench: WKScriptMessageHandlerWithReply {
-  func userContentController(
-    _ controller: WKUserContentController, didReceive message: WKScriptMessage,
-    replyHandler: @escaping (Any?, String?) -> Void
-  ) {
-    let source = message.frameInfo.securityOrigin
-    guard message.webView === desk, message.frameInfo.isMainFrame, DeskPaths.isLocal(desk.url),
-      source.protocol == "http", source.host == "127.0.0.1", source.port == DeskPaths.port,
-      message.name == "deskIntegrations", let body = message.body as? DeskObject,
-      let action = body["action"] as? String, let input = body["payload"] as? DeskObject
-    else {
-      replyHandler(nil, "无效的工作台请求。")
+extension Workbench {
+  func changeAPI(_ action: String, _ fields: DeskObject) {
+    guard paired, session.online, !editingConnection, ["add", "rotate", "remove"].contains(action)
+    else { return }
+    editingConnection = true
+    Task { @MainActor in
+      defer { editingConnection = false }
+      do {
+        let result = try await editConnection(action, fields)
+        if result["cancelled"] as? Bool != true {
+          session.loadProfiles()
+          session.show("connections")
+        }
+      } catch { session.note(error.localizedDescription) }
+    }
+  }
+  func runAPI(_ id: String, ticket: String, completion: @escaping (Bool, String) -> Void) {
+    guard paired, session.online, apiTasks[id] == nil else {
+      completion(false, "连接或本次授权已经失效。")
       return
     }
-    Task { @MainActor [weak self] in
-      guard let self else {
-        replyHandler(nil, "连接已断开。")
-        return
-      }
-      do {
-        let result = try await self.integration(action, input)
-        replyHandler(result, nil)
-      } catch let issue as DeskIssue { replyHandler(["error": issue.message], nil) } catch {
-        replyHandler(["error": "请求已中断，请检查本机连接。"], nil)
-      }
-    }
-  }
-
-  private func integration(_ action: String, _ fields: DeskObject) async throws -> DeskObject {
-    switch action {
-    case "list": return ["profiles": try deskPublic(APIConnections.load())]
-    case "computerSettings":
-      guard window.isKeyWindow, window.attachedSheet == nil else { throw DeskIssue.expired }
-      showComputer()
-      return [:]
-    case "prepare":
-      guard window.isKeyWindow, window.attachedSheet == nil, paired else { throw DeskIssue.expired }
-      let turns = try deskDecode([APITurn].self, fields["turns"] as Any)
-      return ["ticket": try tickets.stage(turns, profiles: APIConnections.load())]
-    case "run":
-      guard let id = fields["id"] as? String, let token = fields["ticket"] as? String,
-        apiTasks[id] == nil
-      else { throw DeskIssue.expired }
-      let job = try tickets.consume(token, id: id, profiles: APIConnections.load())
+    do {
+      let job = try tickets.consume(ticket, id: id, profiles: APIConnections.load())
       let task = Task { @MainActor in try await self.complete(job) }
       apiTasks[id] = task
-      defer { apiTasks[id] = nil }
-      do { return ["reply": try await task.value] } catch let issue as DeskIssue {
-        throw issue
-      } catch {
-        throw DeskIssue(task.isCancelled ? "请求已停止，服务商可能已计费。" : "API 连接中断或超时，请核对地址和服务商记录。未自动重发。")
+      Task { @MainActor in
+        defer { self.apiTasks[id] = nil }
+        do { completion(true, try await task.value) } catch let issue as DeskIssue {
+          completion(false, issue.message)
+        } catch { completion(false, task.isCancelled ? "请求已停止，服务商可能已计费。" : "API 连接中断或超时。没有自动重发。") }
       }
-    case "cancel":
-      if let id = fields["id"] as? String {
-        apiTasks[id]?.cancel()
-        computer.cancelRun(id)
-      }
-      return [:]
-    case "add", "remove", "rotate":
-      guard window.isKeyWindow, window.attachedSheet == nil, paired, !editingConnection else {
-        throw DeskIssue.expired
-      }
-      editingConnection = true
-      defer { editingConnection = false }
-      return try await editConnection(action, fields)
-    default: throw DeskIssue.invalid
-    }
+    } catch { completion(false, error.localizedDescription) }
   }
-
   private func editConnection(_ action: String, _ fields: DeskObject) async throws -> DeskObject {
     var profiles = try APIConnections.load()
     let profile: APIProfile
@@ -101,8 +64,8 @@ extension Workbench: WKScriptMessageHandlerWithReply {
     }
     dialog.addButton(withTitle: "取消")
     dialog.addButton(withTitle: removing ? "移除" : "保存到钥匙串")
-    let result = await dialog.beginSheetModal(for: window)
-    guard result == .alertSecondButtonReturn, paired, DeskPaths.isLocal(desk.url) else {
+    let result = dialog.runModal()
+    guard result == .alertSecondButtonReturn, paired, session.online else {
       secure.stringValue = ""
       return ["cancelled": true]
     }

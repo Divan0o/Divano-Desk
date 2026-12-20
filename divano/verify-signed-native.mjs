@@ -1,0 +1,122 @@
+// Exercise the production bootstrap and private pipe with isolated HOME and offline peers.
+// No application launch, production pairing, live token or installed provider access.
+import * as NodeChildProcess from "node:child_process";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
+import * as NodeReadline from "node:readline";
+import * as NodeNet from "node:net";
+import * as NodeEvents from "node:events";
+import * as NodeAssert from "node:assert";
+import { providerFixtures } from "./verify-providers.mjs";
+
+const { strict: assert } = NodeAssert;
+const app = process.argv[2];
+assert(app && NodePath.isAbsolute(app) && app.endsWith(".app"));
+NodeChildProcess.execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+const dir = NodePath.join(app, "Contents/Resources");
+const runtime = NodePath.join(app, "Contents/MacOS/node");
+const output = NodeChildProcess.execFileSync(
+  "/usr/bin/otool",
+  ["-L", NodePath.join(app, "Contents/MacOS/DivanoDesk")],
+  { encoding: "utf8" },
+);
+assert(!output.includes("WebKit.framework"));
+const assets = NodePath.join(dir, "apps/web/dist");
+assert(
+  !NodeFS.readdirSync(assets, { recursive: true }).some(
+    (file) => file.endsWith(".js") || file.endsWith(".mjs"),
+  ),
+);
+assert(!NodeFS.existsSync(NodePath.join(dir, "divano/macos/bridge.js")));
+const marker = NodeFS.readFileSync(NodePath.join(assets, "index.html"), "utf8");
+assert(marker.includes("sine-native") && !marker.includes("<script"));
+console.log("PASS signed native client without WebKit linkage or web renderer assets");
+const reservation = NodeNet.createServer();
+reservation.listen(0, "127.0.0.1");
+await NodeEvents.once(reservation, "listening");
+const port = reservation.address().port;
+const home = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-pipe-"));
+const { fake, testAgy, calls } = providerFixtures(home);
+let child, end;
+try {
+  reservation.close();
+  await NodeEvents.once(reservation, "close");
+  const boot =
+    'import {serveDesktop} from "./divano/macos/host.mjs"; await serveDesktop(process.env.HOME,' +
+    port +
+    "," +
+    JSON.stringify({ codex: fake, agy: testAgy }) +
+    ");";
+  child = NodeChildProcess.spawn(runtime, ["--input-type=module", "-e", boot], {
+    cwd: dir,
+    env: { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "en_US.UTF-8" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  end = NodeEvents.once(child, "exit");
+  child.stderr.on("data", (d) => process.stderr.write(String(d).slice(0, 390)));
+  const input = NodeReadline.createInterface({ input: child.stdout });
+  let state,
+    ready = false,
+    nonce = crypto.randomUUID(),
+    started = false,
+    finished = false;
+  const post = (action) => child.stdin.write(JSON.stringify({ type: "native", action }) + "\n");
+  const timeout = setTimeout(() => child.stdin.end(), 45_000);
+  timeout.unref();
+  for await (const line of input) {
+    const packet = JSON.parse(line);
+    assert(!line.includes("/pair#token=") && !line.includes("wsTicket="));
+    if (packet.type === "error" || packet.event === "issue")
+      throw Error(packet.reason || packet.data.text);
+    if (packet.type === "open") {
+      assert(packet.owned);
+      ready = true;
+      post({ op: "hello", profiles: [], archive: { enabled: false } });
+    }
+    if (packet.event === "state") {
+      state = packet.data;
+      if (ready && !started && state.models.some((m) => m.model === "gpt-test")) {
+        started = true;
+        const html = await (await fetch("http://127.0.0.1:" + port + "/")).text();
+        assert.equal(html, marker);
+        post({
+          op: "begin",
+          id: "",
+          nonce,
+          text: "离线模拟",
+          project: state.scratch,
+          mode: "direct",
+          route: { member: "codex", model: "gpt-test" },
+        });
+      }
+      if (started && state.rows.at(-1)?.state === "completed") {
+        assert.equal(state.rows.length, 2);
+        assert.match(state.rows[1].body, /隔离回放已完成/u);
+        finished = true;
+        break;
+      }
+    }
+    if (packet.event === "prepared") {
+      assert.equal(packet.data.nonce, nonce);
+      post({ op: "dispatch", nonce, token: packet.data.token });
+    }
+  }
+  clearTimeout(timeout);
+  assert(finished, "No signed round trip");
+  assert.equal(NodeFS.readFileSync(calls, "utf8").split("turn/start").length, 2);
+  console.log(
+    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + exactly one dispatch",
+  );
+} finally {
+  if (child?.exitCode === null) {
+    child.stdin.end();
+    const timer = setTimeout(() => {
+      if (child.exitCode === null) child.kill("SIGTERM");
+    }, 8000);
+    timer.unref();
+    await end;
+    clearTimeout(timer);
+  }
+  NodeFS.rmSync(home, { recursive: true, force: true });
+}

@@ -187,7 +187,7 @@ export async function inspect() {
   if (!bundled && !canRun(command))
     checks.push(result("agent", "Agent 入口", "warn", "已安装版本尚未提供本机维护命令。"));
   const runtimeText = {
-    ok: "T3 " + identity.serverVersion + " · 界面入口及资源与本版一致",
+    ok: "T3 " + identity.serverVersion + " · 本机服务与本版一致",
     client: "当前服务加载了另一版界面。请先保存工作，再退出旧启动器并重开应用。",
     server: "本机服务版本不符。请先确认没有进行中的任务，再退出旧启动器。",
     unavailable: "本机服务未就绪。打开工作台或重新连接后再检查。",

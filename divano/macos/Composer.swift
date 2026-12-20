@@ -1,0 +1,135 @@
+import SwiftUI
+
+struct Composer: View {
+  @ObservedObject var model: SineSession
+  let compact: Bool
+  @SineState private var height: CGFloat = 48
+  private var font: CGFloat { 17 * model.scale }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if !model.state.id.isEmpty && !model.projectInfo.flag("scratch") {
+        Label(model.projectInfo["name"].or("项目不可用"), systemImage: "folder")
+          .font(.system(size: 14)).foregroundStyle(Ink.sub).help(model.projectInfo["workspaceRoot"])
+      }
+      ZStack(alignment: .topLeading) {
+        if model.draft.isEmpty {
+          Text(model.state.flag("group") ? "写下本轮任务…" : "给\(model.person["name"])发消息…")
+            .font(.system(size: font)).foregroundStyle(Ink.sub.opacity(0.78)).padding(.top, 3)
+            .allowsHitTesting(false)
+        }
+        SineEditor(model: model, height: $height, fontSize: font)
+      }.frame(height: height)
+      HStack(spacing: compact ? 8 : 13) {
+        actionMenu
+        if model.state.flag("group") {
+          Button {
+            model.round("both")
+          } label: {
+            Label("选助手与分工", systemImage: "person.2")
+          }
+          .buttonStyle(QuietButton(hot: true))
+        } else {
+          ModelPicker(
+            models: model.models,
+            selected: Binding(get: { model.modelID }, set: { model.chooseModel($0) }),
+            effort: $model.effort, compact: compact
+          )
+          .onChange(of: model.effort) { _, _ in if !model.draft.isEmpty { model.saveDraft() } }
+        }
+        Spacer(minLength: 0)
+        if model.state.id.isEmpty {
+          Menu {
+            ForEach(model.state.items("projects")) { p in
+              Button {
+                model.project = p.id
+                model.saveDraft()
+              } label: {
+                if p.id == model.project {
+                  Label(p["name"], systemImage: "checkmark")
+                } else {
+                  Text(p["name"])
+                }
+              }
+            }
+            Divider()
+            Button("选择项目文件夹…") { model.selectProject() }
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "folder")
+              if !compact || !model.projectInfo.flag("scratch") {
+                Text(model.projectInfo["name"].or("选择项目")).lineLimit(1).truncationMode(.middle)
+              }
+            }.font(.system(size: 14)).foregroundStyle(Ink.sub).frame(
+              maxWidth: 138, alignment: .trailing)
+          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(
+            horizontal: true, vertical: true
+          )
+          .help(model.projectInfo.flag("scratch") ? "临时工作区" : model.projectInfo["workspaceRoot"])
+          .accessibilityLabel("选择项目")
+        }
+        Button {
+          model.sendMessage()
+        } label: {
+          Image(systemName: model.state.flag("group") ? "person.2.fill" : "arrow.up").font(
+            .system(size: 18, weight: .semibold)
+          )
+          .frame(width: 36, height: 36).foregroundStyle(Color.white)
+          .background(model.canSend ? Ink.onGreen : Ink.onGreen.opacity(0.42), in: Circle())
+        }.buttonStyle(.plain).disabled(!model.canSend)
+          .help(model.state.flag("group") ? "核对本轮分工" : "发送  ↩︎").accessibilityLabel(
+            model.state.flag("group") ? "核对本轮分工" : "发送")
+      }
+    }.padding(.horizontal, 18).padding(.top, 17).padding(.bottom, 13)
+      .background(Ink.page, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Ink.border, lineWidth: 1)
+      )
+      .shadow(color: Color.black.opacity(0.045), radius: 10, x: 0, y: 3)
+  }
+  private var actionMenu: some View {
+    Menu {
+      if model.state.id.isEmpty {
+        Menu("和谁聊") {
+          ForEach(model.people) { p in
+            Button {
+              model.choosePerson(p)
+            } label: {
+              if model.assistant == p.id {
+                Label(p["name"], systemImage: "checkmark")
+              } else {
+                Text(p["name"])
+              }
+            }
+          }
+        }
+        Button("选择项目文件夹…") { model.selectProject() }
+      }
+      if !model.state.flag("group") {
+        Menu("内置安装检查") {
+          Button("Antigravity") { model.inspect("antigravity") }
+          Button("Codex CLI") { model.inspect("codex") }
+        }
+        Button("预览消息与记忆") { model.sendMessage(preview: true) }.disabled(!model.canSend)
+        Button("助手记忆…") { model.saveMemory(model.assistant) }
+      }
+      Divider()
+      Button("选择多人或分开写…") { model.round("both") }
+      Button("请主持拆分…") { model.round("outline") }
+      if !model.rows.isEmpty {
+        Button("请主持汇总…") { model.round("digest") }
+        Button("交叉评审…") { model.round("review") }
+      }
+      Button("团队与流程…") { model.show("teams") }
+      Button("管理助手…") { model.show("people") }
+      Divider()
+      Button("本地知识库…") { model.app.showKnowledge() }
+      Button("安全表单…") { model.app.showPrivateForm() }
+      Button("电脑操作与权限…") { model.app.showComputer() }
+      Button("应用体检与升级…") { model.app.showMaintenance() }
+    } label: {
+      Image(systemName: "plus").font(.system(size: 19, weight: .medium)).foregroundStyle(Ink.text)
+        .frame(width: 32, height: 32).background(Ink.chip, in: Circle())
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("助手、协作和工具")
+      .accessibilityLabel("添加与工具").disabled(!model.online || !model.nonce.isEmpty)
+  }
+}

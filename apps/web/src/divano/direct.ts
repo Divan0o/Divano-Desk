@@ -17,7 +17,9 @@ export function primaryBot(choice: Chair): Assistant {
 }
 
 export function chatChoice(person: Assistant, room?: Room): Chair {
-  const packet = room?.entries.findLast((e) => e.kind === "follow")?.packets[0];
+  const packet = room?.entries.findLast(
+    (e) => e.kind === "follow" && e.packets[0]?.chatModel !== undefined,
+  )?.packets[0];
   return packet?.chatModel
     ? { member: packet.to, model: packet.chatModel, ...copyThinking(packet) }
     : { member: person.member, model: person.model, ...copyThinking(person) };

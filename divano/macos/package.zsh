@@ -33,7 +33,7 @@ plutil -lint "$app/Contents/Info.plist"
 swift "$native/Packaging/Icon.swift" "$native/Packaging/sine-v3.png" "$working/Desk.iconset"
 iconutil --convert icns "$working/Desk.iconset" -o "$app/Contents/Resources/Desk.icns"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework WebKit "$native"/*.swift -o "$app/Contents/MacOS/DivanoDesk"
+  -framework AppKit "$native"/*.swift -o "$app/Contents/MacOS/DivanoDesk"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   "$native/KnowledgeStore.swift" "$native/Packaging/NoteQuery.swift" -o "$app/Contents/MacOS/DeskNotes"
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
@@ -41,8 +41,11 @@ swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   -o "$working/CheckSelection"
 "$working/CheckSelection"
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
-  -framework AppKit -framework WebKit "$native"/*.swift "$native/Packaging/CheckIntegrations.swift" -o "$working/CheckIntegrations"
+  -framework AppKit "$native"/*.swift "$native/Packaging/CheckIntegrations.swift" "$native/Packaging/CheckArchive.swift" -o "$working/CheckIntegrations"
 node divano/verify-integrations.mjs "$working/CheckIntegrations"
+swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
+  -framework AppKit "$native"/*.swift "$native/Packaging/CheckNative.swift" -o "$working/CheckNative"
+"$working/CheckNative"
 node "$native/Packaging/stage.mjs" "$app/Contents/Resources" "${DIVANO_CLIENT_BUILD:-$PWD/apps/web/dist}"
 node "$native/Packaging/signing.mjs" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

@@ -8,6 +8,7 @@ import * as NodeChildProcess from "node:child_process";
 import { buildIdentity, digest } from "../runtime.mjs";
 import { recoveryScript } from "./activate.mjs";
 import { bundleAgent } from "./bundle-agent.mjs";
+import { bundleNative } from "./bundle-native.mjs";
 
 const resources = process.argv[2];
 const web = process.argv[3] || NodePath.join(root, "apps/web/dist");
@@ -83,12 +84,43 @@ copy(
   NodePath.join(resources, "apps/server/dist"),
   (p) => p === "client",
 );
-copy(web, NodePath.join(resources, "apps/web/dist"));
+// Keep the public health marker and the exact rollback control names. Never
+// distribute the former router, renderer, HTML bootstrap, or script chunks.
+const descriptor = NodePath.join(resources, "apps/web/dist");
+for (const file of [
+  "desk.svg",
+  "manifest.webmanifest",
+  "apple-touch-icon.png",
+  "favicon-16x16.png",
+  "favicon-32x32.png",
+  "favicon.ico",
+  "icon-192x192.png",
+  "icon-512x512.png",
+  "third-party-licenses.json",
+]) {
+  copy(NodePath.join(web, file), NodePath.join(descriptor, file));
+}
+NodeFS.mkdirSync(NodePath.join(descriptor, ".vite"));
+NodeFS.writeFileSync(NodePath.join(descriptor, ".vite/manifest.json"), "{}\n");
+const build = digest(NodeFS.readFileSync(NodePath.join(resources, "../MacOS/DivanoDesk")));
+const marker =
+  '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+  '<meta name="sine-native" content="' +
+  build +
+  '"><title>Sine</title>' +
+  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'"></head>' +
+  "<body>请在 Mac 应用 Sine 中打开对话。</body></html>\n";
+for (const file of ["index.html", "epub-preview.html"])
+  NodeFS.writeFileSync(NodePath.join(descriptor, file), marker);
+const native = "divano/macos/native";
+copy(NodePath.join(root, native), NodePath.join(resources, native), (name) => name === "rpc.mjs");
+await bundleNative(root, NodePath.join(resources, native, "rpc.mjs"));
 for (const file of [
   "LICENSE",
   "使用说明.md",
   "divano/start.mjs",
-  "divano/macos/bridge.js",
+  "apps/web/src/divano/apiHistory.ts",
+  "apps/web/src/divano/presets.ts",
   "divano/macos/host.mjs",
   "apps/server/src/mcp/deskComputer.schema.json",
   "divano/macos/maintenance.mjs",
@@ -139,4 +171,4 @@ const links = NodeFS.readdirSync(resources, { withFileTypes: true, recursive: tr
   d.isSymbolicLink(),
 );
 if (links.length) throw new Error("Unexpected linked resources: " + links[0].name);
-console.log("Bundled T3 server, client, Node and " + packages.size + " packages.");
+console.log("Bundled native Sine transport, T3 server, Node and " + packages.size + " packages.");

@@ -9,12 +9,6 @@ enum DeskPaths {
   static let base = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Divano Desk T3", isDirectory: true)
   static let resources = Bundle.main.resourceURL!
-  static let local = URL(string: "http://127.0.0.1:\(port)/")!
-  static func isLocal(_ url: URL?) -> Bool {
-    guard let url else { return false }
-    return url.scheme == "http" && url.host == "127.0.0.1" && url.port == port
-      && url.user == nil && url.password == nil
-  }
 
 }
 
@@ -41,7 +35,20 @@ final class DeskService {
     let data = bytes
     sendQueue.async { try? pipe.write(contentsOf: data) }
   }
-  var onStart: ((URL) -> Void)?
+  var onStart: (() -> Void)?
+  var onDesktop: ((String, DeskObject) -> Void)?
+  @discardableResult func send(_ action: DeskObject) -> Bool {
+    guard !done, let pipe = input?.fileHandleForWriting,
+      JSONSerialization.isValidJSONObject(action),
+      var data = try? JSONSerialization.data(
+        withJSONObject: ["type": "native", "action": action], options: [.withoutEscapingSlashes]),
+      data.count < 15_900_000
+    else { return false }
+    data.append(10)
+    let packet = data
+    sendQueue.async { try? pipe.write(contentsOf: packet) }
+    return true
+  }
   var onFailure: ((String) -> Void)?
   var onConnection: ((Bool) -> Void)?
 
@@ -49,7 +56,9 @@ final class DeskService {
     done = true
     let old = process
     process = nil
-    try? input?.fileHandleForWriting.close()
+    if let pipe = input?.fileHandleForWriting {
+      sendQueue.async { try? pipe.close() }
+    }
     input = nil
     if let output = old?.standardOutput as? Pipe {
       output.fileHandleForReading.readabilityHandler = nil
@@ -106,7 +115,7 @@ final class DeskService {
 
   private func receive(_ data: Data) {
     buffer.append(data)
-    if buffer.count > 131072 {
+    if buffer.count > 48_000_000 {
       stop()
       onFailure?("收到无法识别的服务响应，已断开连接。")
       return
@@ -121,16 +130,11 @@ final class DeskService {
       switch message["type"] as? String {
       case "computer":
         if ownsServer { onComputer?(message) }
-      case "open":
-        guard let raw = message["link"] as? String, let url = URL(string: raw),
-          DeskPaths.isLocal(url), url.path == "/pair", url.query == nil,
-          url.fragment?.hasPrefix("token=") == true
-        else {
-          stop()
-          onFailure?("不能验证本机工作台地址，已停止连接。")
-          return
+      case "desktop":
+        if let data = message["data"] as? DeskObject, let event = message["event"] as? String {
+          onDesktop?(event, data)
         }
-        onStart?(url)
+      case "open": onStart?()
       case "lost": onConnection?(false)
       case "restored": onConnection?(true)
       case "error":

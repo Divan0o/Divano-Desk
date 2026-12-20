@@ -1,5 +1,5 @@
 import AppKit
-import WebKit
+import SwiftUI
 
 #if !SINE_CHECKS
   @main
@@ -17,7 +17,7 @@ struct Launcher {
 }
 
 @MainActor
-final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let service = DeskService()
   let tickets = APITickets()
   var apiTasks: [String: Task<String, Error>] = [:]
@@ -26,69 +26,58 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   lazy var computer = ComputerController(owner: self)
   lazy var computerStrip = ComputerStrip(self)
   var window: NSWindow!
-  var desk: WKWebView!
+  lazy var session = SineSession(self)
+  var desk: NSHostingView<SineHome>!
   var busy = 0
   var paired = false
   var waitingForView = false
-  var group = DeskContext()
   var online = true
   var startupCheck: DispatchWorkItem?
-  var downloads: [ObjectIdentifier: URL] = [:]
   let body = NSView()
   let overlay = NSView()
   let spinner = NSProgressIndicator()
   let loading = label("正在连接本机工作台…", size: 15, weight: .medium)
-  let connection = label("正在连接", size: 14, weight: .medium, color: .secondaryLabelColor)
   lazy var retry = iconButton(
     "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(reconnect))
-  lazy var computerButton = iconButton(
-    "电脑", symbol: "cursorarrow.motionlines", target: self, action: #selector(showComputer))
-  lazy var diagnostics = iconButton(
-    "体检", symbol: "waveform.path.ecg", target: self, action: #selector(showMaintenance))
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
     let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let rect = NSRect(
-      x: 0, y: 0, width: min(screen.width - 48, 1450), height: min(screen.height - 85, 920))
+      x: 0, y: 0, width: min(screen.width - 48, 1280), height: min(screen.height - 85, 860))
     window = WorkbenchWindow(
       contentRect: rect, styleMask: [.titled, .resizable, .closable, .miniaturizable],
       backing: .buffered, defer: false)
     window.title = "Sine"
-    window.titleVisibility = .visible
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
     window.isReleasedWhenClosed = false
     window.isRestorable = false
     window.delegate = self
-    window.minSize = NSSize(width: 920, height: 610)
+    window.minSize = NSSize(width: 854, height: 594)
     window.tabbingMode = .disallowed
-    window.toolbarStyle = .unified
-    let toolbar = NSToolbar(identifier: "DivanoDesk")
-    toolbar.displayMode = .iconOnly
-    toolbar.delegate = self
-    window.toolbar = toolbar
     updateComputerButton()
     window.contentView = body
     window.center()
     window.setFrameAutosaveName("DeskMain")
-    guard let page = makeDesk() else {
-      let alert = NSAlert()
-      alert.messageText = "找不到应用内的工作台组件，请重新安装。"
-      alert.runModal()
-      NSApp.terminate(nil)
-      return
-    }
-    desk = page
-    let scale = UserDefaults.standard.double(forKey: "deskTextScale")
-    if (1.0...1.5).contains(scale) { desk.pageZoom = scale }
+    desk = NSHostingView(rootView: SineHome(model: session))
+    desk.sizingOptions = []
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     layout()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     service.onComputer = { [weak self] request in self?.computer.receive(request) }
-    service.onStart = { [weak self] address in self?.openLocal(address) }
+    service.onStart = { [weak self] in self?.openLocal() }
+    service.onDesktop = { [weak self] event, data in self?.session.receive(event, data) }
     service.onFailure = { [weak self] message in self?.failed(message) }
     service.onConnection = { [weak self] value in
       guard let self else { return }
       self.online = value
-      if !value { self.computer.reset(keepingDenials: true) }
+      if !value {
+        self.session.disconnect()
+        self.computer.reset(keepingDenials: true)
+      }
       self.updateGuide()
     }
     reconnect()
@@ -140,13 +129,16 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     overlay.isHidden = false
     paired = false
     online = true
+    session.disconnect()
     service.launch()
   }
 
-  func openLocal(_ address: URL) {
+  @objc func wake() { if paired { service.send(["op": "wake"]) } }
+
+  func openLocal() {
     loading.stringValue = "正在载入工作台和助手状态…"
     waitingForView = true
-    desk.load(URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData))
+    session.hello()
     startupCheck?.cancel()
     let check = DispatchWorkItem { [weak self] in
       if self?.waitingForView == true { self?.failed("工作台尚未就绪。请重新连接，已有会话会保留。") }
@@ -180,11 +172,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func updateGuide() {
-    connection.textColor = online ? .secondaryLabelColor : .systemOrange
-    let status = !online ? "连接中断" : busy > 0 ? "\(busy) 个进行中" : "本机已连接"
-    connection.stringValue = status
-    connection.toolTip = !online ? "请在工作台菜单中重新连接" : "只在本机运行"
-    connection.sizeToFit()
+    session.online = online && paired
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -206,6 +194,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    session.saveDraft()
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
     releaseIntegrations()
     service.stop()
   }

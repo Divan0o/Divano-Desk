@@ -4,6 +4,8 @@ import * as NodeReadline from "node:readline";
 import * as NodeNet from "node:net";
 import { base, live, localPort, origin, root, session, start } from "../start.mjs";
 import { identityFor, probeRuntime } from "./runtime.mjs";
+import { Workspace } from "./native/workspace.mjs";
+import { safeIssue } from "./native/store.mjs";
 
 function inUse(port) {
   return new Promise((resolve) => {
@@ -21,6 +23,7 @@ function inUse(port) {
 export async function serveDesktop(home = base, port = localPort, binaries = {}) {
   if (process.stdout.isTTY || process.stdin.isTTY) throw new Error("请从应用启动。");
   let owned,
+    desktop,
     closing = false,
     starting = false,
     failures = 0,
@@ -30,15 +33,17 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
   };
   const finish = () => {
     closing = true;
+    void desktop?.close();
     process.stdin.destroy();
     if (owned?.exitCode === null && owned.signalCode === null) owned.kill("SIGTERM");
   };
   const inbox = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   inbox.on("line", (line) => {
-    if (!owned?.connected || closing || line.length > 5_000_000) return;
+    if (closing || line.length > 16_000_000) return;
     try {
       const reply = JSON.parse(line);
-      if (reply?.type === "computerReply") owned.send(reply, () => undefined);
+      if (reply?.type === "computerReply" && owned?.connected) owned.send(reply, () => undefined);
+      if (reply?.type === "native" && desktop?.loaded) void desktop.receive(reply.action);
     } catch {
       /* A closed desktop never grants a pending request. */
     }
@@ -47,6 +52,13 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
   process.stdin.once("end", finish);
   process.stdin.once("error", finish);
   process.stdout.once("error", finish);
+  function lost() {
+    if (closing || !desktop || desktop.closed) return;
+    void desktop.close();
+    ready = false;
+    failures = 1;
+    out({ type: "lost" });
+  }
   async function connect() {
     if (closing || starting) return;
     starting = true;
@@ -65,7 +77,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
             ? "服务未就绪"
             : "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
         );
-      if (!ready) {
+      if (!ready || !desktop || desktop.closed) {
         let link;
         for (let i = 0; i < 5 && !link && !closing; i++) {
           try {
@@ -76,7 +88,19 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
         }
         if (!link || !link.startsWith(origin(port) + "/pair#token="))
           throw new Error("无法连接本机工作台，请重试。");
-        out({ type: "open", link, owned: !!owned });
+        const { connect: pair, quotaSummary } = await import("./native/rpc.mjs");
+        const rpc = await pair(link, port, lost);
+        if (closing) return rpc.close();
+        desktop = new Workspace({
+          home,
+          rpc,
+          summary: quotaSummary,
+          lost,
+          emit: (event, data) => out({ type: "desktop", event, data }),
+        });
+        await desktop.open();
+        if (closing) return finish();
+        out({ type: "open", owned: !!owned?.connected });
         ready = true;
       } else {
         out({ type: "restored", owned: !!owned });
@@ -90,7 +114,9 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
           ? "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。"
           : message.startsWith("本机端口") || message.startsWith("本机版本不符")
             ? message
-            : "本机服务没有响应。请检查工作台安装后重试。",
+            : message.startsWith("本机服务没有")
+              ? message
+              : safeIssue(e),
       });
       finish();
     } finally {
@@ -103,8 +129,8 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
   const watch = setInterval(async () => {
     if (closing || starting) return;
     if (await live(port)) {
-      if (failures) await connect();
-    } else if (++failures === 1) out({ type: "lost" });
+      if (failures || !ready) await connect();
+    } else if (++failures === 1) lost();
     else if (failures >= 2) await connect();
   }, 5500);
   watch.unref();

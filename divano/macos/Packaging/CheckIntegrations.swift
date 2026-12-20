@@ -95,6 +95,7 @@ import Foundation
     )
   }
   static func main() async throws {
+    try CheckArchive.run()
     typealias Shortcut = WorkbenchWindow.PanelCommand
     precondition(Shortcut.match("F", flags: [.command, .shift]) == .form)
     precondition(Shortcut.match("f", flags: [.command, .shift, .capsLock]) == .form)

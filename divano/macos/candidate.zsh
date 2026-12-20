@@ -29,17 +29,20 @@ function runDeskCheck() {
 }
 function buildDeskServer() { (cd apps/server && vp pack) }
 function buildDeskClient() { (cd apps/web && NODE_OPTIONS=--max-old-space-size=7200 vp build) }
-runDeskCheck 规则 node --test divano/team.test.mjs
+runDeskCheck 规则 node --test divano/team.test.mjs divano/native-*.test.mjs
 if [[ "${2:-}" == "--reuse-server" ]]; then
   # Use only for desktop/client changes. Both paths must already exist.
   cmp apps/server/dist/bin.mjs "$current/Contents/Resources/apps/server/dist/bin.mjs"
 else
   runDeskCheck 本机服务 buildDeskServer
 fi
-runDeskCheck 界面 buildDeskClient
+runDeskCheck 原生会话 node divano/verify-native.mjs
+# Retest the prior release's shared domain logic before rehearsing rollback.
+runDeskCheck 兼容资源 buildDeskClient
 runDeskCheck 临时工作区 env FIXTURE=yes TEAM=yes node divano/verify.mjs
 runDeskCheck 共用项目 env FIXTURE=yes TEAM=yes TEAM_PROJECT=yes node divano/verify.mjs
 runDeskCheck 单助手 env FIXTURE=yes REGRESSION=yes node divano/verify.mjs
 runDeskCheck 打包与接入 ./divano/macos/package.zsh "$out/Sine.app"
+runDeskCheck 原生签名 node divano/verify-signed-native.mjs "$out/Sine.app"
 runDeskCheck 回退演练 node divano/verify-activation.mjs "$current" "$out/Sine.app"
 print "已通过隔离验收。候选版位于 $out/Sine.app，正式应用未替换。"

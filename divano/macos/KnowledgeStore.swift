@@ -134,7 +134,7 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
     return (fd, info)
   }
 
-  private func openRoot() throws -> Int32 {
+  func openRoot() throws -> Int32 {
     let (fd, info) = try Self.directory(root)
     guard String(info.st_dev) == device && String(info.st_ino) == inode else {
       close(fd)

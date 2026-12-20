@@ -94,7 +94,7 @@ struct ComputerActivity {
 
 enum ProtectedComputerStep: Error { case requiresOwner }
 
-// A compact native strip above the web view stays separate from chat content.
+// A compact native strip above the conversation stays separate from chat content.
 // A temporary menu bar item keeps the stop control reachable in the other app.
 @MainActor final class ComputerStrip: NSView {
   private let dot = NSImageView(

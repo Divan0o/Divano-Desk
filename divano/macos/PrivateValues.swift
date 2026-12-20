@@ -1,7 +1,7 @@
 import Foundation
 
 // Native, temporary, single-use only. Never stored in Keychain, a pasteboard, an
-// agent message or the WebKit process. Field contents are not Codable.
+// agent message or the model transport. Field contents are not Codable.
 enum PrivateKind: String, CaseIterable {
   case phone = "手机号"
   case code = "验证码"

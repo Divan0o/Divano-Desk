@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from "react";
 import { nativeRequest } from "./connections";
 import { readRoom, saveRoom } from "./rooms";
-import type { Packet, Room } from "./team";
+import type { Packet } from "./team";
 
 const ongoing = new Map<string, { room: string; thread: string; at: number }>();
 let snapshot: ReadonlyArray<{ room: string; thread: string; at: number; id: string }> = [];
@@ -21,25 +21,7 @@ const revision = () => snapshot;
 export function useActiveApi() {
   return useSyncExternalStore(subscribe, revision);
 }
-export function apiHistory(room: Room, threadId: string) {
-  const history: { user: string; assistant: string }[] = [];
-  let budget = 56000;
-  for (const item of room.entries.flatMap((entry) => entry.packets).reverse()) {
-    if (
-      item.to !== "api" ||
-      item.threadId !== threadId ||
-      item.state !== "sent" ||
-      !item.apiReply ||
-      item.chairModel ||
-      item.historical
-    )
-      continue;
-    budget -= item.body.length + item.apiReply.length;
-    if (budget < 0 || history.length >= 12) break;
-    history.unshift({ user: item.body, assistant: item.apiReply });
-  }
-  return history;
-}
+export { apiHistory } from "./apiHistory.ts";
 
 export function finishApi(
   roomId: string,

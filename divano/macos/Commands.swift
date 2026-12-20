@@ -1,8 +1,6 @@
 import AppKit
-import WebKit
 
-// WebKit handles project search before the app menu. Reserve only the local
-// panel shortcuts in this window. Ordinary editing and search go to WebKit.
+// Reserve only native panel shortcuts. Text editing stays with the first responder.
 @MainActor final class WorkbenchWindow: NSWindow {
   enum PanelCommand: String {
     case form = "f"
@@ -49,7 +47,7 @@ extension Workbench {
     info.addItem(withTitle: "关于 Sine", action: #selector(about), keyEquivalent: "").target =
       self
     info.addItem(.separator())
-    info.addItem(withTitle: "连接设置…", action: #selector(settings), keyEquivalent: ",").target = self
+    info.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: ",").target = self
     info.addItem(.separator())
     info.addItem(
       withTitle: "隐藏 Sine", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -66,7 +64,7 @@ extension Workbench {
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新对话", #selector(newRoom), "n"), ("任务看板", #selector(board), "1"),
+      ("新对话", #selector(newRoom), "n"), ("进行中", #selector(board), "1"),
       ("最近对话", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
       ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
       ("还原字号", #selector(resetScale), "0"),
@@ -92,7 +90,7 @@ extension Workbench {
       withTitle: "应用体检与升级…", action: #selector(showMaintenance), keyEquivalent: "u")
     health.keyEquivalentModifierMask = [.command, .shift]
     health.target = self
-    work.addItem(withTitle: "刷新当前页面", action: #selector(refresh), keyEquivalent: "r").target = self
+    work.addItem(withTitle: "刷新当前对话", action: #selector(refresh), keyEquivalent: "r").target = self
     work.addItem(withTitle: "重新连接…", action: #selector(restart), keyEquivalent: "").target = self
     work.addItem(
       withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -114,54 +112,11 @@ extension Workbench {
     NSApp.mainMenu = main
   }
 
-  func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    toolbarDefaultItemIdentifiers(toolbar)
-  }
-
-  func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [
-      .flexibleSpace, .init("connection"), .init("computer"), .init("privateForm"),
-      .init("knowledge"), .init("health"),
-    ]
-  }
-
-  func toolbar(
-    _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-    willBeInsertedIntoToolbar flag: Bool
-  ) -> NSToolbarItem? {
-    let item = NSToolbarItem(itemIdentifier: id)
-    switch id.rawValue {
-    case "connection":
-      item.label = "本机连接"
-      item.view = connection
-    case "privateForm":
-      item.label = "安全表单"
-      item.view = iconButton(
-        "安全表单", symbol: "lock.shield", target: self, action: #selector(showPrivateForm))
-      item.toolTip = "安全表单  ⇧⌘F"
-    case "computer":
-      item.label = "电脑操作与权限"
-      item.view = computerButton
-      item.toolTip = "电脑操作与权限  ⇧⌘C"
-    case "knowledge":
-      item.label = "本地知识库"
-      item.view = iconButton(
-        "知识库", symbol: "books.vertical", target: self, action: #selector(showKnowledge))
-      item.toolTip = "在本机搜索和预览笔记  ⇧⌘K"
-    case "health":
-      item.label = "应用体检与升级"
-      item.view = diagnostics
-      item.toolTip = "查看版本、运行体检或接入维护助手  ⇧⌘U"
-    default: return nil
-    }
-    return item
-  }
-
   @objc func reveal() { window.makeKeyAndOrderFront(nil) }
   @objc func about() {
     NSApp.orderFrontStandardAboutPanel(options: [
       .applicationName: "Sine",
-      .credits: NSAttributedString(string: "个人协作工作台\n基于 T3 Code 的独立个人版本\n点名识别来自 OpenMausBot"),
+      .credits: NSAttributedString(string: "原生 Mac 对话工作台\n使用 T3 Code 的会话与工具组件\n点名识别来自 OpenMausBot"),
     ])
   }
   @objc func manual() {
@@ -169,13 +124,13 @@ extension Workbench {
   }
   @objc func help() {
     tell(
-      "选择助手，按轮确认",
+      "在对话里工作",
       """
-      底部选择 Codex、Antigravity 或「两位」。「我的助手」可设置思考强度、添加同账号助手或第三方 API。勾选本轮收件人，按需「分开写」。
+      选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
 
-      右上角可随时更换主持和模型。主持只在你点击时提供拆分或汇总建议。分给谁由你决定。
+      点「＋」选择多人分工、主持建议、内置安装检查或工具。点回复下方的「…」请其他助手评审。每次由你选收件人。
 
-      核对内容与目录，确认后才发送。点回复下方的「转问」或「请人评审」选择对象。
+      左下角的圆环显示剩余额度。点设置可管理项目授权与七天归档。
 
       ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
       ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
@@ -184,43 +139,39 @@ extension Workbench {
   }
 
   private func scale(_ value: CGFloat) {
-    guard let desk else { return }
-    desk.pageZoom = min(1.5, max(1, value))
-    UserDefaults.standard.set(desk.pageZoom, forKey: "deskTextScale")
+    session.scale = min(1.5, max(1, value))
+    UserDefaults.standard.set(session.scale, forKey: "deskTextScale")
   }
-
-  @objc func magnify() { scale((desk?.pageZoom ?? 1) + 0.1) }
-  @objc func reduce() { scale((desk?.pageZoom ?? 1) - 0.1) }
+  @objc func magnify() { scale(session.scale + 0.1) }
+  @objc func reduce() { scale(session.scale - 0.1) }
   @objc func resetScale() { scale(1) }
-
-  func go(_ id: String) {
-    guard paired else { return }
+  @objc func newRoom() {
     reveal()
-    if !group.panel.isEmpty || window.attachedSheet != nil {
-      if window.attachedSheet == nil { tell("请先关闭当前面板", "保存或取消后即可切换。") }
-      return
-    }
-    window.makeFirstResponder(desk)
-    publish(["type": "go", "id": id])
+    session.newRoom()
   }
-  @objc func newRoom() { go("team-new") }
-  @objc func settings() { go("settings") }
-  @objc func board() { go("board") }
-  @objc func team() { go("team") }
-  @objc func teams() { go("team-library") }
-  @objc func refresh() {
-    if paired && confirm("刷新工作台？", "未保存的输入可能丢失。已发送的任务不会重发。", choice: "刷新") {
-      desk.reload()
-    } else if !paired {
-      reconnect()
-    }
+  @objc func settings() {
+    reveal()
+    session.show("settings")
   }
+  @objc func board() {
+    reveal()
+    session.show("running")
+  }
+  @objc func team() {
+    reveal()
+    session.show("recent")
+  }
+  @objc func teams() {
+    reveal()
+    session.show("teams")
+  }
+  @objc func refresh() { if paired { service.send(["op": "refresh"]) } else { reconnect() } }
   @objc func restart() {
     if service.ownsServer && busy > 0 {
       tell("任务仍在进行", "请先查看和处理原会话，避免中断正在执行的任务。")
       return
     }
-    if confirm("重新连接工作台？", "会重新载入本机页面。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
+    if confirm("重新连接工作台？", "会重新连接本机服务。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
   }
 
   func tell(_ title: String, _ text: String) {

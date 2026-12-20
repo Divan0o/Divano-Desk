@@ -1,10 +1,5 @@
 import AppKit
 
-struct DeskContext {
-  var stage = "other"
-  var panel = ""
-}
-
 @MainActor
 func label(
   _ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,

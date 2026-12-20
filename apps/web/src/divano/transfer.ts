@@ -18,6 +18,7 @@ import { copyAssistants, validModelId } from "./profiles.ts";
 export const transferLimit = 4 * 1024 * 1024;
 const format = "divano-desk/room/2";
 const directFormat = "sine/direct/1";
+const timelineFormat = "sine/timeline/1";
 const kinds: readonly Entry["kind"][] = [
   "plan",
   "ask",
@@ -39,6 +40,7 @@ function cleanPacket(
   local: boolean,
   roster: ReadonlyMap<string, string>,
   direct: boolean,
+  priorSpeakers?: ReadonlySet<string>,
 ): Packet {
   const chair = isChairAction(kind);
   if (
@@ -58,7 +60,9 @@ function cleanPacket(
         p.fromAgentId !== undefined ||
         p.historical !== undefined
       : p.chatModel !== undefined || (p.agentId !== undefined && roster.get(p.agentId) !== p.to)) ||
-    (p.fromAgentId !== undefined && roster.get(p.fromAgentId) !== p.from) ||
+    (p.fromAgentId !== undefined &&
+      roster.get(p.fromAgentId) !== p.from &&
+      !priorSpeakers?.has(JSON.stringify([p.fromAgentId, p.from]))) ||
     (p.fromAgentId ?? p.from) === targetId(p) ||
     (kind !== "retry" && (chair || kind === "plan" || kind === "follow") !== (p.from === "me")) ||
     (chair
@@ -96,7 +100,7 @@ function cleanPacket(
 
 // The local store and portable files use the same allow-list. Only local
 // state can contain unconfirmed deliveries or diagnostic messages.
-function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room {
+function cleanRoom(value: unknown, { local = false, legacy = false, timeline = false } = {}): Room {
   const r = legacy ? migrateRoom(value) : (value as Room);
   if (
     !r ||
@@ -120,12 +124,18 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
   const direct = r.direct === true;
   if (
     r.direct !== undefined &&
-    (!direct || legacy || r.historyOnly || r.playbook || r.chair || agents?.length !== 1)
+    (!direct ||
+      legacy ||
+      r.historyOnly ||
+      r.playbook ||
+      (timeline ? !agents?.length : !!r.chair || agents?.length !== 1))
   )
     throw invalid();
   const roster = new Map(agents?.map((a) => [a.id, a.member]));
   const ids = new Set<string>();
   const owners = new Map<string, string>();
+  if (timeline && !direct) throw invalid();
+  const speakers = timeline ? new Set<string>() : undefined;
   const entries = r.entries.map((e): Entry => {
     if (
       !e ||
@@ -136,15 +146,31 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
       !text(e.text, transferLimit) ||
       !Array.isArray(e.packets) ||
       e.packets.length === 0 ||
-      (direct && (e.packets.length !== 1 || (e.kind !== "follow" && e.kind !== "retry"))) ||
+      (direct &&
+        !timeline &&
+        (e.packets.length !== 1 || (e.kind !== "follow" && e.kind !== "retry"))) ||
       e.packets.length > members.length + roster.size ||
       ((isChairAction(e.kind) || e.kind === "retry") && e.packets.length !== 1)
     )
       throw invalid();
     ids.add(e.id);
-    const packets = e.packets.map((packet) => cleanPacket(packet, e.kind, local, roster, direct));
+    // Native conversations may contain direct, host and explicitly delegated turns.
+    // Retain the strict single-owner rule for every direct turn and legacy file.
+    const chat = direct && (!timeline || e.packets[0]?.chatModel !== undefined);
+    if (
+      timeline &&
+      chat &&
+      (e.packets.length !== 1 ||
+        (e.kind !== "follow" && e.kind !== "retry") ||
+        e.packets[0]?.agentId !== agents?.[0]?.id)
+    )
+      throw invalid();
+    const packets = e.packets.map((packet) =>
+      cleanPacket(packet, e.kind, local, roster, chat, speakers),
+    );
     if (new Set(packets.map(targetId)).size !== packets.length) throw invalid();
     for (const p of packets) {
+      if (p.agentId) speakers?.add(JSON.stringify([p.agentId, p.to]));
       const previous = owners.get(p.threadId);
       const owner = direct ? JSON.stringify([targetId(p), p.to, p.chatModel]) : targetId(p);
       // Each chair request has a dedicated thread, even when that same
@@ -202,17 +228,29 @@ export function storedRoom(value: unknown, legacy = false) {
   return cleanRoom(value, { local: true, legacy });
 }
 
-export function exportRoom(room: Room) {
+export function exportRoom(room: Room, native = false) {
+  const timeline = Boolean(
+    native &&
+    room.direct &&
+    (room.chair ||
+      (room.agents?.length ?? 0) > 1 ||
+      room.entries.some((e) => e.packets.some((p) => !p.chatModel))),
+  );
   const file = JSON.stringify({
-    format: room.direct ? directFormat : format,
-    room: cleanRoom(room),
+    format: timeline ? timelineFormat : room.direct ? directFormat : format,
+    room: cleanRoom(room, { timeline }),
   });
   if (new TextEncoder().encode(file).length > transferLimit)
     throw new Error("这个群聊超过 4 MB，请留在原窗口查看。");
   return file;
 }
 
-export function importRoom(file: string, environmentId: string, existing: readonly Room[]) {
+export function importRoom(
+  file: string,
+  environmentId: string,
+  existing: readonly Room[],
+  native = false,
+) {
   if (!file || new TextEncoder().encode(file).length > transferLimit) throw invalid();
   let obj: { format: string; room: Room };
   try {
@@ -221,9 +259,11 @@ export function importRoom(file: string, environmentId: string, existing: readon
     throw invalid();
   }
   const legacy = obj?.format === "divano-desk/room/1";
-  if (!legacy && obj?.format !== format && obj?.format !== directFormat) throw invalid();
-  if ((obj.format === directFormat) !== (obj?.room?.direct === true)) throw invalid();
-  const room = cleanRoom(obj.room, { legacy });
+  const timeline = native && obj?.format === timelineFormat;
+  if (!legacy && !timeline && obj?.format !== format && obj?.format !== directFormat)
+    throw invalid();
+  if ((timeline || obj.format === directFormat) !== (obj?.room?.direct === true)) throw invalid();
+  const room = cleanRoom(obj.room, { legacy, timeline });
   if (room.environmentId !== environmentId)
     throw new Error("此群聊来自另一个工作台，请连接原来的本机服务。");
   if (existing.some((item) => item.id === room.id))

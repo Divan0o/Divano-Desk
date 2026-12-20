@@ -1,0 +1,226 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// A real AppKit hosting surface with synthetic values. No live data or service launches.
+@main @MainActor struct CheckNative {
+  static func main() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let host = Workbench()
+    let client = host.session
+    let now = Date(timeIntervalSince1970: 1_792_000_000.123)
+    let checked = (now.timeIntervalSince1970 * 1000).rounded()
+    func cycle(_ period: String, _ value: Double) -> DeskObject {
+      [
+        "id": period, "period": period, "remaining": value, "value": "\(Int(value))%",
+        "reset": checked + 10_800_000,
+      ]
+    }
+    let week = cycle("每周", 74)
+    let hour = cycle("5 小时", 48)
+    let primary: DeskObject = [
+      "id": "codex", "name": "Codex", "enabled": true, "checkedAt": checked,
+      "groups": [["name": "", "windows": [week, hour]]],
+    ]
+    let secondary: DeskObject = [
+      "id": "antigravity", "name": "Antigravity", "enabled": true, "checkedAt": checked,
+      "groups": [
+        ["name": "Gemini", "windows": [cycle("每周", 63)]],
+        ["name": "Claude / GPT", "windows": [cycle("每周", 0)]],
+      ],
+    ]
+    let two = QuotaReading(SineItem(primary), model: "", now: now)
+    precondition(two.fraction(two.weekly) == 0.74 && two.fraction(two.hours) == 0.48)
+    let before = QuotaReading(SineItem(primary), model: "", now: now.addingTimeInterval(899.999))
+    precondition(!before.stale)
+    let stale = QuotaReading(SineItem(primary), model: "", now: now.addingTimeInterval(900))
+    precondition(stale.stale && stale.fraction(stale.hours) == nil)
+    let one = QuotaReading(SineItem(secondary), model: "gemini-example", now: now)
+    precondition(one.hours == nil && one.fraction(one.weekly) == 0.63)
+    let empty = QuotaReading(SineItem(secondary), model: "claude-example", now: now)
+    precondition(empty.fraction(empty.weekly) == 0 && empty.hours == nil)
+    let unknown = QuotaReading(SineItem(secondary), model: "x", now: now)
+    precondition(unknown.fraction(unknown.weekly) == nil && unknown.hours == nil)
+    print("PASS double, single, exhausted, unknown, expired and model-specific quota rings")
+    let actual = Date().timeIntervalSince1970 * 1000
+    var sampleA = primary
+    var sampleB = secondary
+    sampleA["checkedAt"] = actual
+    sampleB["checkedAt"] = actual
+    sampleA["groups"] = [
+      [
+        "name": "",
+        "windows": [
+          week.merging(["reset": actual + 10_800_000]) { _, b in b },
+          hour.merging(["reset": actual + 10_800_000]) { _, b in b },
+        ],
+      ]
+    ]
+    sampleB["groups"] = [
+      [
+        "name": "Gemini",
+        "windows": [cycle("每周", 63).merging(["reset": actual + 10_800_000]) { _, b in b }],
+      ]
+    ]
+    let id = UUID().uuidString.lowercased()
+    let assistant = client.primary
+    let route: DeskObject = ["member": "antigravity", "model": "gemini-test"]
+    let check: DeskObject = [
+      "token": "demo", "label": "Antigravity", "project": "当前项目", "scope": "fixed",
+      "member": "antigravity",
+    ]
+    let people: DeskObject = [
+      "id": assistant, "name": "小弦", "face": "fern", "wave": "sine", "member": "antigravity",
+      "model": "gemini-test",
+    ]
+    let models: [DeskObject] = [
+      [
+        "id": "codex:demo", "member": "codex", "model": "demo", "name": "Codex", "service": "Codex",
+        "levels": [["id": "high", "name": "高"]],
+      ],
+      [
+        "id": "antigravity:gemini-test", "member": "antigravity", "model": "gemini-test",
+        "name": "Antigravity", "service": "Antigravity", "levels": [["id": "high", "name": "高"]],
+      ],
+    ]
+    let rooms: [DeskObject] = [
+      [
+        "id": id, "title": "检查开发环境", "project": "当前项目", "state": "waiting", "pending": 1,
+        "assistant": assistant,
+      ],
+      ["id": "other", "title": "整理发布清单", "state": "idle", "assistant": assistant],
+      ["id": "another", "title": "采样库命名规则", "state": "idle", "assistant": assistant],
+    ]
+    let question: DeskObject = ["id": "a", "role": "user", "body": "帮我检查一下 Antigravity 的安装状态。"]
+    var response: DeskObject = [
+      "id": "b", "role": "assistant", "name": "小弦", "face": "fern", "wave": "sine",
+      "state": "waiting",
+      "localOnly": true, "localCheck": check, "body": "我会核对版本和签名，不会运行目标程序或修改文件。",
+    ]
+    var state: DeskObject = [
+      "id": id, "primary": assistant, "ready": true, "models": models, "rooms": rooms,
+      "quotas": [sampleA, sampleB],
+      "rows": [question, response], "route": route, "person": people, "assistant": assistant,
+      "title": "检查开发环境", "project": "scratch",
+      "projects": [["id": "scratch", "name": "临时工作区", "scratch": true]], "activity": "waiting",
+    ]
+    var sent = [DeskObject]()
+    client.post = {
+      sent.append($0)
+      return true
+    }
+    client.online = true
+    client.setState(SineItem(state))
+    precondition(client.modelID == "antigravity:gemini-test")
+    client.refreshDraft("测试一次发送")
+    client.sendMessage()
+    let nonce = client.nonce
+    client.sendMessage()
+    precondition(!nonce.isEmpty && sent.filter { $0["op"] as? String == "begin" }.count == 1)
+    client.receive("prepared", ["origin": id, "nonce": nonce, "token": "one", "turns": []])
+    client.receive("sent", ["id": id, "nonce": nonce, "text": "测试一次发送"])
+    precondition(
+      sent.filter { $0["op"] as? String == "dispatch" }.count == 1 && client.draft.isEmpty)
+    client.receive("prepared", ["origin": id, "nonce": nonce, "token": "one", "turns": []])
+    precondition(sent.filter { $0["op"] as? String == "dispatch" }.count == 1)
+    client.roundDraft = SineRoundDraft(
+      room: id, mode: "split", goal: "核对", template: "", chair: "", thinking: "",
+      selected: ["codex"], tasks: ["codex": "任务"], sources: [:], routes: [:], efforts: [:])
+    client.begin(["mode": "split", "text": "核对"])
+    let reviewNonce = client.nonce
+    client.receive("preview", ["id": id, "nonce": reviewNonce, "token": "split"])
+    precondition(client.canEditRound)
+    client.editRound()
+    precondition(
+      client.nonce.isEmpty && client.panel?.id == "round"
+        && client.roundDraft?.tasks["codex"] == "任务")
+    client.receive("prepared", ["origin": id, "nonce": reviewNonce, "token": "split", "turns": []])
+    precondition(sent.filter { $0["op"] as? String == "dispatch" }.count == 1)
+    client.closePanel()
+    client.saveMemory(client.primary, text: "样例", route: "codex:old-model")
+    precondition(client.memoryRoute == "codex:old-model" && client.memoryRoute != client.modelID)
+    client.closePanel()
+    client.message = ""
+    print("PASS preserved split edits, stale send rejection and original model memory binding")
+    print(
+      "PASS composer selection, one send, stale approval refused, draft cleared on durable acknowledgement"
+    )
+    guard CommandLine.arguments.count == 2 else { return }
+    let output = URL(fileURLWithPath: CommandLine.arguments[1])
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1160, height: 770), styleMask: [.borderless],
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    host.window = window
+    let view = NSHostingView(rootView: SineHome(model: client))
+    view.sizingOptions = []
+    window.contentView = view
+    func draw(_ file: String, _ width: Int = 1160, _ height: Int = 770, dark: Bool = false) throws {
+      window.setContentSize(NSSize(width: width, height: height))
+      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      let limit = Date().addingTimeInterval(0.3)
+      while Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      let area = view.bounds
+      guard let bitmap = view.bitmapImageRepForCachingDisplay(in: area) else {
+        throw DeskIssue.invalid
+      }
+      view.cacheDisplay(in: area, to: bitmap)
+      guard let image = bitmap.representation(using: .png, properties: [:]) else {
+        throw DeskIssue.invalid
+      }
+      try image.write(to: output.appendingPathComponent(file + ".png"))
+      print("PASS native render", file, width, height)
+    }
+    try draw("light")
+    try draw("dark", 1030, 680, dark: true)
+    client.scale = 1.4
+    try draw("narrow", 854, 575)
+    client.scale = 1
+    response["localOnly"] = false
+    response.removeValue(forKey: "localCheck")
+    response["requests"] =
+      [
+        [
+          "id": "request", "token": "r", "title": "命令审批", "available": true,
+          "text": "cat server/package.json",
+          "options": [
+            ["id": "accept", "label": "允许一次"],
+            [
+              "id": "acceptForSession", "label": "记住此选择", "scope": "Allow for this project",
+              "warning": "请核对当前目录。",
+            ], ["id": "decline", "label": "拒绝"],
+          ],
+        ]
+      ] as [DeskObject]
+    state["rows"] = [question, response]
+    client.setState(SineItem(state))
+    try draw("approval", 920, 640)
+    state["id"] = ""
+    state["rows"] = []
+    state["title"] = ""
+    state["activity"] = "idle"
+    client.setState(SineItem(state))
+    try draw("empty")
+    let panels = NSHostingView(rootView: SinePanels(model: client))
+    panels.sizingOptions = []
+    window.contentView = panels
+    window.setContentSize(NSSize(width: 670, height: 650))
+    for key in ["assistant", "settings", "round", "connections"] {
+      client.panel = SinePanel(id: key)
+      let end = Date().addingTimeInterval(0.12)
+      while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+      window.layoutIfNeeded()
+      let area = panels.bounds
+      guard let bitmap = panels.bitmapImageRepForCachingDisplay(in: area) else {
+        throw DeskIssue.invalid
+      }
+      panels.cacheDisplay(in: area, to: bitmap)
+      try bitmap.representation(using: .png, properties: [:])?.write(
+        to: output.appendingPathComponent(key + ".png"))
+    }
+    window.close()
+  }
+}

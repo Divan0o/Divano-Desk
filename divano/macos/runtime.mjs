@@ -15,7 +15,12 @@ export function buildIdentity(root, serverVersion) {
     .matchAll(/(?:src|href)="\/?(assets\/[\w.-]+\.(?:js|css))"/gu)) {
     assets[name] = digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/dist", name)));
   }
-  if (!Object.keys(assets).some((x) => x.endsWith(".js"))) throw new Error("工作台入口资源不完整");
+  if (/<meta name="sine-native" content="[a-f0-9]{64}">/u.test(index.toString())) {
+    if (/<script\b|<iframe\b|<object\b|<link\b/iu.test(index.toString()))
+      throw new Error("发现意外的网页入口");
+    assets["desk.svg"] = digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/dist/desk.svg")));
+  } else if (!Object.keys(assets).some((x) => x.endsWith(".js")))
+    throw new Error("工作台入口资源不完整");
   return { serverVersion, serverEntry: digest(bin), index: digest(index), assets };
 }
 
@@ -53,7 +58,7 @@ export async function probeRuntime(port, expected, deep = false) {
     if (digest(index) !== expected.index) return "client";
     if (deep) {
       for (const [name, hash] of Object.entries(expected.assets)) {
-        if (!/^assets\/[\w.-]+\.(?:js|css)$/u.test(name)) return "client";
+        if (name !== "desk.svg" && !/^assets\/[\w.-]+\.(?:js|css)$/u.test(name)) return "client";
         if (digest(await publicFile(port, "/" + name, 32 * 1024 * 1024)) !== hash) return "client";
       }
     }

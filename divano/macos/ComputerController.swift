@@ -1,5 +1,4 @@
 import AppKit
-import WebKit
 
 @MainActor final class ComputerController {
   private struct Operation {
@@ -201,7 +200,7 @@ import WebKit
     -> ComputerResult
   {
     guard let owner, owner.privateForm == nil, owner.online, owner.paired, owner.window.isVisible,
-      !owner.window.isMiniaturized, DeskPaths.isLocal(owner.desk.url),
+      !owner.window.isMiniaturized, owner.session.online,
       !disabled, !denied.contains(run), !Task.isCancelled
     else { return .denied("电脑操作已暂停、被拒绝或工作台不可见。请停止。") }
     if let item = active, Date().timeIntervalSince(item.reviewed) > 8 && inFlight == nil {
@@ -358,7 +357,7 @@ import WebKit
   private func authorized(_ item: Operation) -> Bool {
     guard let owner, owner.privateForm == nil, owner.window.attachedSheet == nil,
       !owner.window.isMiniaturized, owner.window.isVisible, owner.online, owner.paired,
-      DeskPaths.isLocal(owner.desk.url), !Task.isCancelled
+      owner.session.online, !Task.isCancelled
     else { return false }
     if item.action.action == .apps {
       if continuous && MacControlAccess.current == .unavailable { return false }
@@ -484,15 +483,16 @@ import WebKit
 
 extension Workbench {
   func updateComputerButton(pending: Bool = false) {
-    computerButton.title =
+    session.computer =
       pending ? "待确认" : computer.paused ? "已暂停" : computer.continuous ? "电脑 · 完整" : "电脑"
-    computerButton.contentTintColor =
-      pending ? .systemOrange : computer.continuous ? .systemIndigo : nil
-    computerButton.toolTip =
-      computer.continuous
-      ? "完整电脑操作已开启。点此改回逐次询问，或在 Sine 按 ⌥⌘. 暂停。"
-      : "电脑操作与权限  ⇧⌘C"
-    computerButton.sizeToFit()
+  }
+
+  func computerDidAct(thread: String) {
+    guard privateForm == nil, paired, online, UUID(uuidString: thread) != nil else { return }
+    session.computerBeat = thread
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+      if self?.session.computerBeat == thread { self?.session.computerBeat = "" }
+    }
   }
 
   @objc func stopComputer() { computer.pause() }
