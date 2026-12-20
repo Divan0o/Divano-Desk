@@ -256,6 +256,7 @@ interface AntigravityProviderOptions {
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
   readonly probeUsage?: Effect.Effect<AntigravityUsageResult>;
+  readonly retainUsageOnFailure?: boolean;
   /** Whether the user lets `probeUsage` read the sign-in. Absent means not allowed. */
   readonly usageAccess?: Effect.Effect<boolean>;
   readonly clearUsage?: Effect.Effect<void>;
@@ -418,12 +419,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               draft: {
                 ...draft,
                 auth: cliRead ? { ...draft.auth, email: cliEmail } : draft.auth,
-                usageLimits: cliRead
-                  ? probed
-                  : resolveUsageLimitsAfterProbe({
-                      published: draft.usageLimits,
-                      probed,
-                    }),
+                usageLimits:
+                  cliRead || (options.retainUsageOnFailure === false && probed.unavailable)
+                    ? probed
+                    : resolveUsageLimitsAfterProbe({
+                        published: draft.usageLimits,
+                        probed,
+                      }),
               },
             };
           }),
@@ -582,6 +584,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     streamSettings: Stream.empty,
     haveSettingsChanged: () => false,
     initialSnapshot: () => getSnapshot,
+    retainUsageOnFailure: options.retainUsageOnFailure ?? true,
     checkProvider: checkProvider(),
     enrichSnapshot: ({ getSnapshot: getPublished, publishSnapshot }) =>
       Stream.merge(

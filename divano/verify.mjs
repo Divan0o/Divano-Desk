@@ -4,6 +4,9 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
 import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
+import { withComputerFixture, mockCodexQuota, mockAgyQuota } from "./verify-adapters.mjs";
+import { mockNativeConnections } from "./verify-connections.mjs";
 import { verifyTeam } from "./verify-team.mjs";
 import { root, base, live, start, session } from "./start.mjs";
 
@@ -31,6 +34,34 @@ const shots = join(
 );
 mkdirSync(shots, { recursive: true });
 let ctx, server, p;
+const computerLog = join(work, "computer.log");
+const attempts = new Map();
+const fakeDesktop = (msg) => {
+  if (msg.phase === "cancel") {
+    attempts.delete(msg.id);
+    return;
+  }
+  if (msg.phase === "review") {
+    NodeAssert.ok(["codex", "antigravity"].includes(msg.provider));
+    if (msg.payload.action === "apps") attempts.set(msg.id, msg.run);
+    server.send({
+      type: "computerReply",
+      id: msg.id,
+      phase: msg.phase,
+      ok: attempts.has(msg.id),
+      text: "fixture-decline",
+    });
+  } else if (msg.phase === "execute") {
+    NodeAssert.ok(attempts.delete(msg.id), "No execution without a matching approval");
+    server.send({
+      type: "computerReply",
+      id: msg.id,
+      phase: msg.phase,
+      ok: true,
+      text: "fixture-only",
+    });
+  }
+};
 const screenshot = async (title, page = p) =>
   page.screenshot({ path: join(shots, title + ".png") });
 const errors = [];
@@ -101,9 +132,10 @@ try {
           ':turnStartCount===1?"隔离回放已完成":"第二轮回放已完成"}}',
       )
       .replace("t3-collab-mock/0.0.0", "codex-cli/0.179.0")
+      .replace("requiresOpenaiAuth: false", "requiresOpenaiAuth: true")
       .replace(
         'if (method === "skills/list" || method === "model/list")',
-        'if (method === "model/list") { write({ id, result: {data: [{id:"gpt-test",model:"gpt-test",displayName:"Local test",description:"fixture",isDefault:true,hidden:false,supportedReasoningEfforts:[],defaultReasoningEffort:"medium",inputModalities:["text"],supportsPersonality:false}],nextCursor:null} }); return; } if (method === "skills/list")',
+        'if (method === "model/list") { write({ id, result: {data: [{id:"gpt-test",model:"gpt-test",displayName:"Local test",description:"fixture",isDefault:true,hidden:false,supportedReasoningEfforts:["low","medium","high"].map(reasoningEffort=>({reasoningEffort,description:reasoningEffort})),defaultReasoningEffort:"medium",inputModalities:["text"],supportsPersonality:false}],nextCursor:null} }); return; } if (method === "skills/list")',
       )
       .replace(
         "const { id, method } = message;",
@@ -113,7 +145,21 @@ try {
           JSON.stringify(calls + ".inputs") +
           ',JSON.stringify(message.params.input)+"\\n");',
       );
-    writeFileSync(join(work, "peer.mjs"), peer);
+    const instrumented = peer
+      .replace(
+        'if (method === "account/rateLimits/read" && script.failRateLimitsRead) {',
+        mockCodexQuota + " if (false) {",
+      )
+      .replace(
+        'if (method === "turn/start") {',
+        'if (method === "turn/start") {NodeFS.appendFileSync(' +
+          JSON.stringify(calls + ".effort") +
+          ',String(message.params.effort)+"\\n");',
+      );
+    writeFileSync(
+      join(work, "peer.mjs"),
+      team ? withComputerFixture(instrumented, computerLog, "codex") : instrumented,
+    );
     writeFileSync(
       fake,
       '#!/bin/zsh\nif [[ "$1" == "--version" ]]; then echo "codex-cli 0.179.0";exit;fi\nexport T3_CODEX_COLLAB_SCRIPT="' +
@@ -131,17 +177,28 @@ try {
       join(mocks, "acpMockCancellationState.ts"),
       join(work, "acpMockCancellationState.ts"),
     );
+    const acp = readFileSync(join(mocks, "acp-mock-agent.ts"), "utf8").replace(
+      'const sessionId = "mock-session-1";',
+      "const sessionId = crypto.randomUUID();",
+    );
     writeFileSync(
       join(work, "acp-mock-agent.ts"),
-      readFileSync(join(mocks, "acp-mock-agent.ts"), "utf8").replace(
-        'const sessionId = "mock-session-1";',
-        "const sessionId = crypto.randomUUID();",
-      ),
+      team ? withComputerFixture(acp, computerLog, "antigravity") : acp,
     );
+    const profile = join(
+      work,
+      "userdata/providers/antigravity",
+      NodeCrypto.createHash("sha256").update("antigravity").digest("hex"),
+      "antigravity-acp",
+    );
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "antigravity-oauth-token"), "fake-fixture");
     writeFileSync(
       testAgy,
       [
         "#!/bin/zsh",
+        mockAgyQuota(),
+        "export T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL=1 T3_ACP_MCP_HTTP=1",
         'if [[ "$1" == "--version" ]]; then echo "1.6.1";exit;fi',
         'if [[ "$2" == "--help" ]]; then exit 0;fi',
         'if [[ "$*" == *"--login"* ]]; then exit 0;fi',
@@ -154,7 +211,7 @@ try {
     chmodSync(testAgy, 0o700);
     process.env.HOME = work;
   }
-  server = await start(work, port, { codex: fake, agy: testAgy });
+  server = await start(work, port, { codex: fake, agy: testAgy }, team ? fakeDesktop : undefined);
   const chrome = join(
     base,
     "runtime/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
@@ -169,6 +226,7 @@ try {
   await ctx.route("**/*", (r) =>
     new URL(r.request().url()).origin === "http://127.0.0.1:" + port ? r.continue() : r.abort(),
   );
+  if (team) await ctx.addInitScript(mockNativeConnections);
   p = ctx.pages()[0];
   p.setDefaultTimeout(30000);
   p.on("pageerror", (e) => {
@@ -202,7 +260,8 @@ try {
     await p.locator("[data-desk-board]").waitFor();
   };
   await home.waitFor({ timeout: 40000 });
-  console.log("New chat loaded");
+  NodeAssert.equal(await p.title(), "Sine", "The loaded workspace must retain the public name");
+  console.log("New chat loaded · Sine");
   const measure = async () => {
     await p.evaluate(() => document.fonts.ready);
     await p.waitForTimeout(350);
@@ -398,9 +457,18 @@ try {
     NodeAssert.ok(!readFileSync(calls, "utf8").includes("thread/sample"));
     console.log("PASS server reboot + re-pair, stored replies intact, no resends");
   }
+  if (team) {
+    const markers = readFileSync(computerLog, "utf8").trim().split("\n");
+    for (const name of ["codex", "antigravity"])
+      for (const step of ["listed", "refused", "executed"])
+        NodeAssert.ok(markers.includes(name + " " + step), name + " " + step);
+    console.log("PASS both real MCP paths with mock peers: list, approve once, execute, refuse");
+  }
   NodeAssert.equal(errors.length, 0);
 } catch (e) {
   if (process.env.FIXTURE === "yes") {
+    if (NodeFS.existsSync(computerLog))
+      console.log("Computer fixture", readFileSync(computerLog, "utf8").slice(0, 530));
     try {
       console.log(
         "Fixture calls",

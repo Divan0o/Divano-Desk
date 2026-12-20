@@ -23,6 +23,7 @@ import { useAssistants } from "./assistantStore";
 import { names } from "./team";
 import { iconFor } from "./products";
 import styles from "./team.module.css";
+import { displayModel } from "./connections";
 import { Mark } from "./products";
 import {
   baseTeam,
@@ -168,7 +169,7 @@ export function TeamEditor({
                             }}
                           />
                           <Mark kind={iconFor(agent.member)} bare />
-                          {agent.name} · {agent.model}
+                          {agent.name} · {displayModel(agent.model)}
                         </label>
                         {included && (
                           <Textarea
@@ -274,7 +275,7 @@ export function TeamSpec({ book, hideSteps = false }: { book: Playbook; hideStep
         <div key={agent.id} className="flex items-start gap-2.5">
           <Mark small kind={iconFor(agent.member)} />
           <div className="min-w-0 wrap-anywhere">
-            <b>{agent.name}</b> · {names[agent.member]} · {agent.model}
+            <b>{agent.name}</b> · {names[agent.member]} · {displayModel(agent.model)}
             <p className="mt-1 text-muted-foreground">{agent.duty}</p>
           </div>
         </div>

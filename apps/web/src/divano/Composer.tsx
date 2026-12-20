@@ -26,7 +26,7 @@ function readDraft(key: string, initial: Writing) {
     const stored: Writing = JSON.parse(sessionStorage.getItem(draftId(key)) ?? "null");
     if (
       stored &&
-      modes.includes(stored.mode) &&
+      (stored.mode === "api" ? !!stored.selected?.length : modes.includes(stored.mode)) &&
       (!stored.selected ||
         (Array.isArray(stored.selected) &&
           stored.selected.every((id) => typeof id === "string"))) &&

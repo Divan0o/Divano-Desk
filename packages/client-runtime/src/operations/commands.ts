@@ -1,5 +1,10 @@
 import { consumeDeskConsent, isDivanoDesk } from "./deskConsent.ts";
-export { confirmDeskRound, isDivanoDesk, guardDeskThreads } from "./deskConsent.ts";
+export {
+  consumeDeskConsent,
+  confirmDeskRound,
+  isDivanoDesk,
+  guardDeskThreads,
+} from "./deskConsent.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";

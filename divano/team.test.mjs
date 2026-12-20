@@ -25,6 +25,7 @@ import {
 } from "../packages/client-runtime/src/operations/deskConsent.ts";
 
 import { digestFor, outlineFor, tasksFromOutline } from "../apps/web/src/divano/chair.ts";
+import { effortControl } from "../apps/web/src/divano/effort.ts";
 import { copyAssistants } from "../apps/web/src/divano/profiles.ts";
 import { draftTitle, emptyDraft, proposalFor, splitText } from "../apps/web/src/divano/compose.ts";
 import { progressFor, receiptFor, retryIndex } from "../apps/web/src/divano/progress.ts";
@@ -94,7 +95,7 @@ test("reusable teams contain only reviewed fields and no previous permissions or
 test("saved workflow applies duties to only their intended recipients and never schedules a message", () => {
   const book = examples[1];
   NodeAssert.deepEqual(members, ["antigravity", "codex"]);
-  NodeAssert.deepEqual(Object.keys(names).sort(), ["antigravity", "codex", "me"]);
+  NodeAssert.deepEqual(Object.keys(names).sort(), ["antigravity", "api", "codex", "me"]);
   NodeAssert.throws(() => other("unknown"));
   NodeAssert.throws(() => workerBrief(book, "__proto__"));
   NodeAssert.throws(() => assignment("目标", "工作", "unknown", book));
@@ -674,7 +675,7 @@ test("v1 room keeps four worker receipts and user messages but cannot replay old
   );
 });
 
-test("v2 updates shadow v1 records, old bytes survive archive, edit and deletion", () => {
+test("v3 updates shadow v1 records, old bytes survive archive, edit and deletion", () => {
   const storage = {
     getItem(key) {
       return this[key] ?? null;
@@ -698,7 +699,7 @@ test("v2 updates shadow v1 records, old bytes survive archive, edit and deletion
   const loaded = storedRoom(found.value, found.legacy);
   NodeAssert.equal(loaded.historyOnly, true);
   NodeAssert.equal(importRoom(exportRoom(loaded), "local", []).room.historyOnly, true);
-  NodeAssert.equal(storage.getItem("divano:rooms:v2:" + old.id), null);
+  NodeAssert.equal(storage.getItem("divano:rooms:v3:" + old.id), null);
   roomRecords.save(storage, old.id, { ...loaded, archived: true, revision: uuid() });
   NodeAssert.deepEqual(roomRecords.ids(storage), [old.id]);
   NodeAssert.equal(roomRecords.read(storage, old.id).value.archived, true);
@@ -710,7 +711,7 @@ test("v2 updates shadow v1 records, old bytes survive archive, edit and deletion
   teamRecords.remove(storage, oldTeam.id);
   NodeAssert.equal(teamRecords.read(storage, oldTeam.id).value, null);
   for (const [key, bytes] of Object.entries(backups)) NodeAssert.equal(storage.getItem(key), bytes);
-  storage.setItem("divano:rooms:v2:" + old.id, "broken");
+  storage.setItem("divano:rooms:v3:" + old.id, "broken");
   NodeAssert.throws(() => roomRecords.read(storage, old.id));
 });
 
@@ -1136,4 +1137,131 @@ test("uncertain delivery, interrupted work and empty responses never count as co
   NodeAssert.equal(receiptFor({ state: "sent" }, "running", true, false, false), "pending");
   NodeAssert.equal(receiptFor({ state: "unknown" }, "completed", true, false, false), "done");
   NodeAssert.equal(progressFor([dual], () => "approval", true).stage, "archive");
+});
+
+test("effort follows the selected catalog descriptor and drops stale or malformed choices", () => {
+  const options = [
+    { id: "low", label: "Low", isDefault: true },
+    { id: "high", label: "High" },
+  ];
+  for (const id of ["thought_level", "reasoningEffort", "thinking_level", "custom"]) {
+    const model = {
+      capabilities: {
+        optionDescriptors: [
+          { id: "mode", type: "select", role: "mode", options },
+          { id, role: "reasoning", type: "select", options },
+        ],
+      },
+    };
+    const value = effortControl(model, "high");
+    NodeAssert.deepEqual(value.options, [{ id, value: "high" }]);
+    NodeAssert.equal(value.available, true);
+    NodeAssert.equal(effortControl(model, "ultra").available, false);
+    NodeAssert.equal(effortControl(model).options, undefined);
+    NodeAssert.equal(effortControl(undefined, "high").available, false);
+  }
+  const a = { ...assistant("模型一"), effort: "low", extra: "forbidden" };
+  NodeAssert.equal(copyAssistants([a])[0].effort, "low");
+  NodeAssert.equal(copyAssistants([a])[0].extra, undefined);
+  for (const effort of ["", "high\ncmd", "x".repeat(81), false, null, 1])
+    NodeAssert.throws(() => copyAssistants([{ ...a, effort }]));
+});
+
+test("API worker and chair keep separate local replies, reject foreign owners and drop replies from exports", () => {
+  const a = { ...assistant("核对", "api"), model: uuid() + "/model", effort: "high" };
+  const reply = { ...at(a), apiReply: "private-answer", effort: "high" };
+  const head = { ...packet("api"), chairModel: a.model, apiReply: "private-suggestion" };
+  const room = {
+    ...makeRoom(entry("follow", reply), entry("outline", head)),
+    agents: [a],
+    chair: { member: "api", model: a.model },
+  };
+  const loaded = storedRoom(room);
+  NodeAssert.equal(loaded.entries[0].packets[0].apiReply, "private-answer");
+  NodeAssert.equal(loaded.entries[0].packets[0].effort, "high");
+  NodeAssert.equal(responseFor(reply, undefined).text, "private-answer");
+  NodeAssert.doesNotMatch(exportRoom(loaded), /private-answer|private-suggestion/u);
+  NodeAssert.throws(() =>
+    storedRoom({ ...room, entries: [entry("follow", { ...packet(), apiReply: "fake" })] }),
+  );
+  NodeAssert.throws(() =>
+    storedRoom({ ...room, entries: [entry("follow", { ...packet("api") })] }),
+  );
+  NodeAssert.throws(() =>
+    storedRoom({
+      ...room,
+      entries: [entry("outline", { ...head, threadId: reply.threadId }), entry("follow", reply)],
+    }),
+  );
+  NodeAssert.throws(() =>
+    storedRoom({ ...room, entries: [entry("follow", { ...reply, state: "pending" })] }),
+  );
+  NodeAssert.throws(() => copyAssistants([{ ...a, model: "sk-fake" }]));
+});
+
+test("v3 leaves the 0.6.0 record available for rollback even after a delete", () => {
+  const r = makeRoom(entry("follow", packet()));
+  const key = "divano:rooms:v2:" + r.id;
+  const raw = JSON.stringify(r);
+  const storage = {
+    [key]: raw,
+    getItem(k) {
+      return this[k] ?? null;
+    },
+    setItem(k, v) {
+      this[k] = v;
+    },
+    removeItem(k) {
+      delete this[k];
+    },
+  };
+  NodeAssert.equal(roomRecords.read(storage, r.id).legacy, false);
+  roomRecords.save(storage, r.id, { ...r, archived: true });
+  NodeAssert.equal(roomRecords.read(storage, r.id).value.archived, true);
+  roomRecords.remove(storage, r.id);
+  NodeAssert.equal(roomRecords.read(storage, r.id).value, null);
+  NodeAssert.equal(storage.getItem(key), raw);
+});
+
+test("native API grants require a foreground decision, ticket and exact recipient", () => {
+  const id = uuid();
+  const fresh = () => ({
+    threadId: uuid(),
+    modelSelection: { instanceId: "api", model: id + "/mock" },
+    message: { text: "test", messageId: uuid(), attachments: [] },
+    runtimeMode: "approval-required",
+    dispatchMode: "start",
+    creationSource: "web",
+  });
+  const people = [{ member: "api", id: uuid(), name: "API tester" }];
+  let agree = false;
+  let clicks = 0;
+  globalThis.window = {
+    location: { hostname: "127.0.0.1" },
+    confirm: (text) => {
+      clicks++;
+      NodeAssert.match(text, /desk-ticket:/u);
+      return agree;
+    },
+  };
+  globalThis.document = { visibilityState: "visible" };
+  try {
+    const turn = fresh();
+    NodeAssert.equal(confirmDeskRound("local", "/test", [turn], people), false);
+    NodeAssert.equal(confirmDeskRound("local", "/test", [turn], people, "invalid"), false);
+    NodeAssert.equal(
+      confirmDeskRound("local", "/test", [turn], [{ ...people[0], member: "codex" }], uuid()),
+      false,
+    );
+    NodeAssert.equal(clicks, 0);
+    NodeAssert.equal(confirmDeskRound("local", "/test", [turn], people, uuid()), false);
+    NodeAssert.equal(consumeDeskConsent(turn, "local"), undefined);
+    agree = true;
+    NodeAssert.equal(confirmDeskRound("local", "/test", [turn], people, uuid()), true);
+    NodeAssert.equal(consumeDeskConsent(turn, "local"), true);
+    NodeAssert.equal(consumeDeskConsent(turn, "local"), false);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
 });

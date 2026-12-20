@@ -1,7 +1,8 @@
 import { recordId } from "./migration.ts";
 import type { Member } from "./team.ts";
+import { copyThinking, type Thinking } from "./effort.ts";
 
-export type Assistant = {
+export type Assistant = Thinking & {
   id: string;
   member: Member;
   name: string;
@@ -25,8 +26,11 @@ export function copyAssistants(value: unknown): Assistant[] {
       !assistant ||
       !recordId(assistant.id) ||
       ids.has(assistant.id) ||
-      (assistant.member !== "antigravity" && assistant.member !== "codex") ||
-      !validModelId(assistant.model)
+      (assistant.member !== "antigravity" &&
+        assistant.member !== "codex" &&
+        assistant.member !== "api") ||
+      !validModelId(assistant.model) ||
+      (assistant.member === "api" && !recordId(assistant.model.split("/")[0]))
     )
       throw new Error("请核对助手的编号、产品和模型。");
     const { id, member, name, model, duty } = assistant;
@@ -43,7 +47,14 @@ export function copyAssistants(value: unknown): Assistant[] {
       throw new Error("助手职责最多 4,000 字。");
     ids.add(id);
     names.add(key);
-    assistants.push({ id, member, name: name.trim(), model, duty: duty.trim() });
+    assistants.push({
+      id,
+      member,
+      name: name.trim(),
+      model,
+      ...copyThinking(assistant),
+      duty: duty.trim(),
+    });
   }
   return assistants;
 }

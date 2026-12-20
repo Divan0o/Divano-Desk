@@ -12,6 +12,7 @@ extension Workbench: WKScriptMessageHandler {
     #endif
     let controller = WKUserContentController()
     controller.add(self, name: "workbench")
+    controller.addScriptMessageHandler(self, contentWorld: .page, name: "deskIntegrations")
     controller.addUserScript(
       WKUserScript(
         source: text, injectionTime: .atDocumentStart,

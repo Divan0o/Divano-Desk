@@ -1,6 +1,41 @@
 import AppKit
 import WebKit
 
+// WebKit handles project search before the app menu. Reserve only the local
+// panel shortcuts in this window. Ordinary editing and search go to WebKit.
+@MainActor final class WorkbenchWindow: NSWindow {
+  enum PanelCommand: String {
+    case form = "f"
+    case computer = "c"
+    case notes = "k"
+    case maintenance = "u"
+    case pause = "."
+    static func match(_ text: String?, flags: NSEvent.ModifierFlags) -> Self? {
+      let mods = flags.intersection([.command, .option, .control, .shift, .function])
+      guard let key = text?.lowercased(), let command = Self(rawValue: key) else { return nil }
+      let expected: NSEvent.ModifierFlags =
+        command == .pause ? [.command, .option] : [.command, .shift]
+      return mods == expected ? command : nil
+    }
+  }
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    guard event.type == .keyDown, let desk = delegate as? Workbench,
+      let command = PanelCommand.match(
+        event.charactersIgnoringModifiers, flags: event.modifierFlags),
+      attachedSheet == nil || command == .pause
+    else { return super.performKeyEquivalent(with: event) }
+    if event.isARepeat { return true }
+    switch command {
+    case .form: desk.showPrivateForm()
+    case .computer: desk.showComputer()
+    case .notes: desk.showKnowledge()
+    case .maintenance: desk.showMaintenance()
+    case .pause: desk.stopComputer()
+    }
+    return true
+  }
+}
+
 extension Workbench {
   func installMenu() {
     let main = NSMenu()
@@ -10,14 +45,14 @@ extension Workbench {
       item.submenu = sub
       return sub
     }
-    let info = menu("Divano Desk")
-    info.addItem(withTitle: "关于 Divano Desk", action: #selector(about), keyEquivalent: "").target =
+    let info = menu("Sine")
+    info.addItem(withTitle: "关于 Sine", action: #selector(about), keyEquivalent: "").target =
       self
     info.addItem(.separator())
     info.addItem(withTitle: "连接设置…", action: #selector(settings), keyEquivalent: ",").target = self
     info.addItem(.separator())
     info.addItem(
-      withTitle: "隐藏 Divano Desk", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+      withTitle: "隐藏 Sine", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     info.addItem(
       withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)),
       keyEquivalent: "h"
@@ -27,7 +62,7 @@ extension Workbench {
       keyEquivalent: "")
     info.addItem(.separator())
     info.addItem(
-      withTitle: "退出 Divano Desk", action: #selector(NSApplication.terminate(_:)),
+      withTitle: "退出 Sine", action: #selector(NSApplication.terminate(_:)),
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
@@ -37,6 +72,18 @@ extension Workbench {
       ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
     work.addItem(.separator())
+    let form = work.addItem(
+      withTitle: "安全表单…", action: #selector(showPrivateForm), keyEquivalent: "f")
+    form.keyEquivalentModifierMask = [.command, .shift]
+    form.target = self
+    let cpu = work.addItem(
+      withTitle: "电脑操作与权限…", action: #selector(showComputer), keyEquivalent: "c")
+    cpu.keyEquivalentModifierMask = [.command, .shift]
+    cpu.target = self
+    let stop = work.addItem(
+      withTitle: "暂停所有电脑操作", action: #selector(stopComputer), keyEquivalent: ".")
+    stop.keyEquivalentModifierMask = [.command, .option]
+    stop.target = self
     let library = work.addItem(
       withTitle: "本地知识库…", action: #selector(showKnowledge), keyEquivalent: "k")
     library.keyEquivalentModifierMask = [.command, .shift]
@@ -72,7 +119,10 @@ extension Workbench {
   }
 
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, .init("connection"), .init("knowledge"), .init("health")]
+    [
+      .flexibleSpace, .init("connection"), .init("computer"), .init("privateForm"),
+      .init("knowledge"), .init("health"),
+    ]
   }
 
   func toolbar(
@@ -84,6 +134,15 @@ extension Workbench {
     case "connection":
       item.label = "本机连接"
       item.view = connection
+    case "privateForm":
+      item.label = "安全表单"
+      item.view = iconButton(
+        "安全表单", symbol: "lock.shield", target: self, action: #selector(showPrivateForm))
+      item.toolTip = "安全表单  ⇧⌘F"
+    case "computer":
+      item.label = "电脑操作与权限"
+      item.view = computerButton
+      item.toolTip = "电脑操作与权限  ⇧⌘C"
     case "knowledge":
       item.label = "本地知识库"
       item.view = iconButton(
@@ -101,7 +160,7 @@ extension Workbench {
   @objc func reveal() { window.makeKeyAndOrderFront(nil) }
   @objc func about() {
     NSApp.orderFrontStandardAboutPanel(options: [
-      .applicationName: "Divano Desk",
+      .applicationName: "Sine",
       .credits: NSAttributedString(string: "个人协作工作台\n基于 T3 Code 的独立个人版本\n点名识别来自 OpenMausBot"),
     ])
   }
@@ -112,12 +171,13 @@ extension Workbench {
     tell(
       "选择助手，按轮确认",
       """
-      底部选择 Codex、Antigravity 或「两位」。「我的助手」可以为同一个账号保存多位助手。勾选本轮收件人，按需「分开写」。
+      底部选择 Codex、Antigravity 或「两位」。「我的助手」可设置思考强度、添加同账号助手或第三方 API。勾选本轮收件人，按需「分开写」。
 
       右上角可随时更换主持和模型。主持只在你点击时提供拆分或汇总建议。分给谁由你决定。
 
       核对内容与目录，确认后才发送。点回复下方的「转问」或「请人评审」选择对象。
 
+      ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
       ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
       ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
       """)

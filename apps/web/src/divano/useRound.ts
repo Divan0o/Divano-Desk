@@ -10,7 +10,11 @@ import {
   isAtomCommandOutcomeUnknown,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { confirmDeskRound, type StartThreadTurnInput } from "@t3tools/client-runtime/operations";
+import {
+  consumeDeskConsent,
+  confirmDeskRound,
+  type StartThreadTurnInput,
+} from "@t3tools/client-runtime/operations";
 import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { newMessageId, newThreadId, randomUUID } from "../lib/utils";
 import { usePrimaryEnvironmentId } from "../state/environments";
@@ -41,6 +45,9 @@ import { addEntry, saveRoom, readRoom } from "./rooms";
 import { useDesk } from "./session";
 import { people } from "./compose";
 
+import { apiEntry, useApiProfiles, useDefaults, nativeRequest, type ApiTurn } from "./connections";
+import { apiHistory, runApi, useActiveApi } from "./apiRuns";
+import { effortControl } from "./effort";
 import { retryIndex } from "./progress";
 import { withBusy } from "./withBusy";
 
@@ -75,12 +82,17 @@ const roomThreads = Atom.family((key: string) => {
 export function useRoomState(room: Room) {
   const env = usePrimaryEnvironmentId();
   const { providers } = useDesk();
+  const defaults = useDefaults();
+  const apiModels = useApiProfiles().map(apiEntry);
+  const activeApi = useActiveApi();
   const ids =
     env === room.environmentId
       ? [
           ...new Set(
             room.entries.flatMap((e) =>
-              e.packets.filter((p) => p.state !== "failed").map((p) => p.threadId),
+              e.packets
+                .filter((p) => p.state !== "failed" && p.to !== "api")
+                .map((p) => p.threadId),
             ),
           ),
         ]
@@ -98,72 +110,102 @@ export function useRoomState(room: Room) {
     const shell = data?.shell ?? null;
     const projection = data?.projection ?? null;
     const provider = providers.find((p) => p.instanceId === id);
+    const setting = id !== "api" && !message.agentId && !chair ? defaults[id] : undefined;
     const model =
       message.chairModel ??
       person?.model ??
       shell?.modelSelection.model ??
+      setting?.model ??
       getDefaultProviderInstanceModel(providers, ProviderInstanceId.make(id));
-    const modelReady =
-      !!model && provider?.models.some((value) => !value.isCustom && value.slug === model);
+    const api = id === "api" ? apiModels.find((value) => value.slug === model) : undefined;
+    const currentModel =
+      api ?? provider?.models.find((value) => !value.isCustom && value.slug === model);
+    const modelReady = !!model && !!currentModel;
+    const effort = existing
+      ? existing.effort
+      : chair
+        ? room.chair?.effort
+        : (person?.effort ?? (setting?.model === model ? setting?.effort : undefined));
+    const control = effortControl(currentModel, effort);
     const account =
-      !!provider?.enabled &&
-      provider.installed &&
-      provider.status !== "error" &&
-      provider.auth.status === "authenticated" &&
-      (id !== "codex" || provider.auth.type === "chatgpt");
-    const ready = !!(account && modelReady && person?.member === id);
+      id === "api"
+        ? !!api
+        : !!provider?.enabled &&
+          provider.installed &&
+          provider.status !== "error" &&
+          provider.auth.status === "authenticated" &&
+          (id !== "codex" || provider.auth.type === "chatgpt");
+    const ready = !!(
+      account &&
+      modelReady &&
+      control.available &&
+      (chair || person?.member === id)
+    );
     const phase = shell?.runtime?.status ?? shell?.latestRun?.status ?? "idle";
     const waiting = shell?.hasPendingApprovals || shell?.hasPendingUserInput || phase === "waiting";
     const sending = ["starting", "preparing", "queued", "running"].includes(phase);
     const unconfirmed =
+      id !== "api" &&
       previous &&
       (previous.state === "unknown" || previous.state === "pending") &&
       !projection?.runs.some(
         (r) => r.userMessageId === previous.messageId && r.providerInstanceId === id,
       );
-    const busy = !!unconfirmed || sending;
-    const mismatch = !previous
-      ? ""
-      : !shell
-        ? "正在核对会话"
-        : shell.providerInstanceId !== id
-          ? "助手已切换"
-          : person?.model && shell.modelSelection.model !== person.model && !chair
-            ? "模型已更换，请核对原会话"
-            : shell.projectId !== room.projectId
-              ? "项目已移动"
-              : !matchesWorkspace(room, shell.worktreePath)
-                ? "会话目录已改变"
-                : shell.runtimeMode !== "approval-required"
-                  ? "请恢复审批模式"
-                  : shell.archivedAt !== null
-                    ? "请恢复会话"
-                    : "";
+    const busy =
+      !!unconfirmed ||
+      sending ||
+      (!!previous && activeApi.some((item) => item.thread === previous.threadId));
+    const mismatch =
+      !previous || id === "api"
+        ? ""
+        : !shell
+          ? "正在核对会话"
+          : shell.providerInstanceId !== id
+            ? "助手已切换"
+            : person?.model && shell.modelSelection.model !== person.model && !chair
+              ? "模型已更换，请核对原会话"
+              : shell.projectId !== room.projectId
+                ? "项目已移动"
+                : !matchesWorkspace(room, shell.worktreePath)
+                  ? "会话目录已改变"
+                  : shell.runtimeMode !== "approval-required"
+                    ? "请恢复审批模式"
+                    : shell.archivedAt !== null
+                      ? "请恢复会话"
+                      : "";
     const status =
-      account && !modelReady
-        ? "此模型当前不可用"
-        : !ready
-          ? id === "codex"
-            ? "连接 ChatGPT"
-            : "登录 Google"
-          : mismatch
-            ? mismatch
-            : waiting
-              ? "待你审批"
-              : unconfirmed
-                ? "请核对送达情况"
-                : busy
-                  ? "工作中"
-                  : phase === "completed"
-                    ? "已回复"
-                    : phase === "failed"
-                      ? "执行失败"
-                      : "已就绪";
+      id === "api" && !api
+        ? "请检查 API 连接"
+        : modelReady && !control.available
+          ? "思考档位不可用"
+          : account && !modelReady
+            ? "此模型当前不可用"
+            : !ready
+              ? id === "codex"
+                ? "连接 ChatGPT"
+                : "登录 Google"
+              : mismatch
+                ? mismatch
+                : waiting
+                  ? "待你审批"
+                  : unconfirmed
+                    ? "请核对送达情况"
+                    : busy
+                      ? "工作中"
+                      : phase === "completed"
+                        ? "已回复"
+                        : phase === "failed"
+                          ? "执行失败"
+                          : "已就绪";
     return {
       shell,
       projection: mismatch ? null : projection,
       ready,
       model,
+      effort,
+      api,
+      options: control.options,
+      detail: (api?.name ?? model ?? "未连接") + (effort ? " · " + control.label : ""),
       waiting,
       busy,
       status,
@@ -247,6 +289,7 @@ export function useRound(room: Room) {
               const modelSelection = {
                 instanceId: ProviderInstanceId.make(to),
                 model: member.model,
+                ...(member.options ? { options: member.options } : {}),
               };
               const title =
                 "协作 · " +
@@ -254,7 +297,11 @@ export function useRound(room: Room) {
                 " · " +
                 (room.entries.length && !member.shell ? room.projectName : roomTitle(room));
               return {
-                threadId: member.shell?.id ?? newThreadId(),
+                threadId:
+                  member.shell?.id ??
+                  (to === "api" && !item.chairModel && packetOf(room, targetId(item))
+                    ? ThreadId.make(packetOf(room, targetId(item))!.threadId)
+                    : newThreadId()),
                 message: {
                   messageId: newMessageId(),
                   role: "user",
@@ -286,6 +333,27 @@ export function useRound(room: Room) {
                   : {}),
               };
             });
+            const external: ApiTurn[] = [];
+            for (const [index, turn] of turns.entries()) {
+              const item = proposal.messages[index]!;
+              if (item.to !== "api") continue;
+              const member = lookup(item);
+              if (!member.api) throw new Error("API 连接已变化，请重新选择。");
+              external.push({
+                id: turn.message.messageId,
+                threadId: turn.threadId,
+                profile: member.api.profile.id,
+                body: turn.message.text,
+                effort: member.effort,
+                history: item.chairModel ? [] : apiHistory(room, turn.threadId),
+                chair: !!item.chairModel,
+              });
+            }
+            const ticket = external.length
+              ? (await nativeRequest("prepare", { turns: external })).ticket
+              : undefined;
+            if ((readRoom(room.id)?.revision ?? "") !== room.revision)
+              throw new Error("对话已更新，请重新预览。");
             if (
               !confirmDeskRound(
                 env,
@@ -295,7 +363,9 @@ export function useRound(room: Room) {
                   id: targetId(item),
                   member: item.to,
                   name: lookup(item).name,
+                  detail: lookup(item).detail,
                 })),
+                ticket,
               )
             )
               return false;
@@ -310,6 +380,9 @@ export function useRound(room: Room) {
                 threadId: turn.threadId,
                 body: turn.message.text,
                 messageId: turn.message.messageId,
+                ...(lookup(proposal.messages[i]!).effort
+                  ? { effort: lookup(proposal.messages[i]!).effort! }
+                  : {}),
                 state: "pending",
               })),
             };
@@ -318,6 +391,12 @@ export function useRound(room: Room) {
               turns.map(async (input, i): Promise<Packet> => {
                 const packet = entry.packets[i]!;
                 try {
+                  if (packet.to === "api") {
+                    if (!ticket || consumeDeskConsent(input, env) !== true)
+                      return { ...packet, state: "failed", error: "本轮授权已失效。" };
+                    void runApi(room.id, packet, ticket);
+                    return packet;
+                  }
                   const result = await start({ environmentId: env, input });
                   if (result._tag === "Success") return { ...packet, state: "sent" };
                   const unknown =
@@ -344,7 +423,16 @@ export function useRound(room: Room) {
             saveRoom({
               ...latest,
               entries: latest.entries.map((e) =>
-                e.id === entry.id ? { ...e, packets: outcomes } : e,
+                e.id === entry.id
+                  ? {
+                      ...e,
+                      packets: outcomes.map((outcome, i) =>
+                        outcome.to === "api" && outcome.state === "pending"
+                          ? e.packets[i]!
+                          : outcome,
+                      ),
+                    }
+                  : e,
               ),
             });
             return true;

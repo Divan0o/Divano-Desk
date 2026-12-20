@@ -2,6 +2,9 @@
 import { useState } from "react";
 import {
   Check,
+  Cable,
+  ChevronRight,
+  MonitorCog,
   ChevronDown,
   Crown,
   Pencil,
@@ -15,61 +18,125 @@ import { useAssistants, writeAssistants, createAssistant } from "./assistantStor
 import { type Assistant, copyAssistants, validModelId } from "./profiles";
 import { iconFor, Mark } from "./products";
 import { useDesk } from "./session";
-import { members, names, type Member, type Chair } from "./team";
+import {
+  apiEntry,
+  displayModel,
+  nativeRequest,
+  setDefault,
+  useApiProfiles,
+  useDefaults,
+} from "./connections";
+import { Connections } from "./ApiConnections";
+import { levelName, effortControl } from "./effort";
+import { channels, members, names, type Builtin, type Member, type Chair } from "./team";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 
 function useCatalog() {
   const { providers } = useDesk();
+  const api = useApiProfiles();
   return (member: Member) => {
     const provider = providers.find((p) => p.instanceId === member);
-    const entries = provider?.models.filter((m) => !m.isCustom && validModelId(m.slug)) ?? [];
+    const entries =
+      member === "api"
+        ? api.map(apiEntry)
+        : (provider?.models.filter((m) => !m.isCustom && validModelId(m.slug)) ?? []);
     const first = entries.find((m) => m.isDefault) ?? entries[0];
     return { entries, first: first?.slug ?? "" };
   };
 }
 
-function ModelForm({ value, change }: { value: Chair; change: (choice: Chair) => void }) {
+function ModelForm({
+  value,
+  change,
+  fixed = false,
+}: {
+  value: Chair;
+  change: (choice: Chair) => void;
+  fixed?: boolean;
+}) {
   const catalog = useCatalog();
   const { entries } = catalog(value.member);
-  const known = entries.some((item) => item.slug === value.model);
+  const model = entries.find((item) => item.slug === value.model);
+  const known = !!model;
+  const { choices, available, defaultLabel } = effortControl(model, value.effort);
   return (
     <>
-      <div className={styles.providerPick} role="group" aria-label="选择账号">
-        {members.map((id) => (
-          <button
-            key={id}
-            aria-pressed={value.member === id}
-            onClick={() => {
-              if (value.member !== id) change({ member: id, model: catalog(id).first });
-            }}
-          >
-            <Mark kind={iconFor(id)} bare />
-            {names[id]}
-          </button>
-        ))}
-      </div>
-      <label className={styles.field}>
-        模型
-        <select
-          aria-label="模型"
-          value={value.model}
-          onChange={(e) => change({ member: value.member, model: e.target.value })}
-        >
-          {!known && (
-            <option value={value.model} disabled>
-              {value.model ? "已不可用 · " + value.model : "请选择可用模型"}
-            </option>
-          )}
-          {entries.map((model) => (
-            <option key={model.slug} value={model.slug}>
-              {model.name}
-            </option>
+      {!fixed && (
+        <div className={styles.providerPick} role="group" aria-label="选择账号">
+          {channels.map((id) => (
+            <button
+              key={id}
+              aria-pressed={value.member === id}
+              onClick={() => {
+                if (value.member !== id) change({ member: id, model: catalog(id).first });
+              }}
+            >
+              <Mark kind={iconFor(id)} bare />
+              {names[id]}
+            </button>
           ))}
-        </select>
-      </label>
+        </div>
+      )}
+      <div className={styles.modelFields}>
+        <label className={styles.field}>
+          模型
+          <select
+            aria-label="模型"
+            value={value.model}
+            onChange={(e) => change({ member: value.member, model: e.target.value })}
+          >
+            {!known && (
+              <option value={value.model} disabled>
+                {value.model ? "已不可用 · " + displayModel(value.model) : "请选择可用模型"}
+              </option>
+            )}
+            {entries.map((model) => (
+              <option key={model.slug} value={model.slug}>
+                {model.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className={styles.field}>
+          思考强度
+          <select
+            aria-label="思考强度"
+            value={value.effort ?? ""}
+            disabled={!choices.length && available}
+            onChange={(e) =>
+              change({
+                member: value.member,
+                model: value.model,
+                ...(e.target.value ? { effort: e.target.value } : {}),
+              })
+            }
+          >
+            <option value="">{choices.length ? defaultLabel : "跟随模型"}</option>
+            {!available && (
+              <option value={value.effort} disabled>
+                请重新选择
+              </option>
+            )}
+            {choices.map((c) => (
+              <option key={c.id} value={c.id}>
+                {levelName(c.id, c.label)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {!available && (
+        <p role="alert" className={styles.warning}>
+          这个模型已不提供原来的档位，请重新选择。
+        </p>
+      )}
       {entries.length === 0 && (
-        <p className={styles.warning}>没有读到模型，请在连接设置中检查 {names[value.member]}。</p>
+        <p className={styles.warning}>
+          {value.member === "api"
+            ? "在「我的助手 → API 连接」中添加模型。"
+            : "请在连接设置中检查 " + names[value.member] + "。"}
+        </p>
       )}
     </>
   );
@@ -93,7 +160,13 @@ export function ChairPicker({
       <HintButton
         disabled={disabled}
         className={styles.plain}
-        hint={choice ? "主持模型 · " + choice.model : "可选主持"}
+        hint={
+          choice
+            ? "主持模型 · " +
+              displayModel(choice.model) +
+              (choice.effort ? " · " + levelName(choice.effort) : "")
+            : "可选主持"
+        }
         data-chair-picker
         onClick={() => {
           setDraft(choice);
@@ -140,7 +213,10 @@ export function ChairPicker({
                   <button
                     className={styles.primary}
                     disabled={
-                      !!draft && !catalog(draft.member).entries.some((m) => m.slug === draft.model)
+                      !!draft &&
+                      !catalog(draft.member).entries.some(
+                        (m) => m.slug === draft.model && effortControl(m, draft.effort).available,
+                      )
                     }
                     onClick={() => {
                       save(draft);
@@ -175,6 +251,14 @@ export function AssistantLibrary({
   const [error, setError] = useState("");
   const [term, setTerm] = useState("");
   const catalog = useCatalog();
+  const defaults = useDefaults();
+  const [subpage, setSubpage] = useState<Builtin | "api" | "tools" | null>(null);
+  const [preference, prefer] = useState<Chair | undefined>();
+  function back() {
+    setSubpage(null);
+    prefer(undefined);
+    setError("");
+  }
   const existing = edit && items.some((item) => item.id === edit.agent.id);
   function begin(agent?: Assistant) {
     const initial = agent ?? { ...createAssistant(), model: catalog("antigravity").first };
@@ -182,6 +266,7 @@ export function AssistantLibrary({
     setError("");
   }
   function cancel() {
+    if (subpage) return back();
     if (!edit) return close();
     if (edit.agent !== edit.initial && !window.confirm("放弃未保存的助手修改？")) return;
     setEdit(null);
@@ -229,7 +314,9 @@ export function AssistantLibrary({
   const valid =
     edit &&
     !!edit.agent.name.trim() &&
-    catalog(edit.agent.member).entries.some((m) => m.slug === edit.agent.model);
+    catalog(edit.agent.member).entries.some(
+      (m) => m.slug === edit.agent.model && effortControl(m, edit.agent.effort).available,
+    );
   return (
     <Dialog
       open
@@ -240,146 +327,273 @@ export function AssistantLibrary({
       <DialogPopup className="max-w-xl">
         <div className={styles.panel}>
           <div data-team-panel="assistants" className={styles.formPanel}>
-            <DialogTitle>{edit ? (existing ? "编辑助手" : "新建助手") : "我的助手"}</DialogTitle>
-            {edit ? (
+            <DialogTitle>
+              {subpage === "api"
+                ? "API 连接"
+                : subpage === "tools"
+                  ? "电脑与工具"
+                  : subpage
+                    ? names[subpage] + " 默认助手"
+                    : edit
+                      ? existing
+                        ? "编辑助手"
+                        : "新建助手"
+                      : "我的助手"}
+            </DialogTitle>
+            {subpage === "api" ? (
+              <Connections back={back} />
+            ) : subpage === "tools" ? (
+              <Tools back={back} />
+            ) : subpage && preference ? (
               <>
-                <label className={styles.field}>
-                  助手名称
-                  <input
-                    maxLength={30}
-                    aria-label="助手名称"
-                    value={edit.agent.name}
-                    placeholder="例如，前端开发"
-                    onChange={(e) =>
-                      setEdit({ ...edit, agent: { ...edit.agent, name: e.target.value } })
-                    }
-                  />
-                </label>
-                <ModelForm
-                  value={edit.agent}
-                  change={(value) => setEdit({ ...edit, agent: { ...edit.agent, ...value } })}
-                />
-                <label className={styles.field}>
-                  职责
-                  <textarea
-                    rows={3}
-                    aria-label="助手职责"
-                    value={edit.agent.duty}
-                    placeholder="写下这位助手的工作范围和交付要求"
-                    maxLength={4000}
-                    onChange={(e) =>
-                      setEdit({ ...edit, agent: { ...edit.agent, duty: e.target.value } })
-                    }
-                  />
-                </label>
-                <p>
-                  {existing
-                    ? "修改用于之后加入的对话。现有会话和团队保持原分工。"
-                    : "同一账号可创建多位助手，各自使用独立会话。"}
-                </p>
-              </>
-            ) : (
-              <>
-                <p>助手可共用账号。加入后，勾选本轮要发给谁。</p>
-                {invalid ? (
-                  <p role="alert" className={styles.error}>
-                    本机助手记录不可读，已停止写入。
-                  </p>
-                ) : (
-                  <>
-                    {items.length > 3 && (
-                      <input
-                        aria-label="搜索助手"
-                        value={term}
-                        placeholder="搜索名字或模型"
-                        onChange={(e) => setTerm(e.target.value)}
-                      />
-                    )}
-                    <div className={styles.profileList}>
-                      {shown.map((agent) => {
-                        const added = agents.some((a) => a.id === agent.id);
-                        return (
-                          <div key={agent.id}>
-                            <Mark kind={iconFor(agent.member)} small />
-                            <span>
-                              <strong>{agent.name}</strong>
-                              <span>
-                                {names[agent.member]} · {agent.model}
-                              </span>
-                              {agent.duty && (
-                                <span aria-description={agent.duty}>{agent.duty}</span>
-                              )}
-                            </span>
-                            <HintButton
-                              hint="编辑"
-                              aria-label={"编辑 " + agent.name}
-                              onClick={() => begin(agent)}
-                            >
-                              <Pencil size={16} />
-                            </HintButton>
-                            <HintButton
-                              hint="删除"
-                              aria-label={"删除 " + agent.name}
-                              onClick={() => remove(agent)}
-                            >
-                              <Trash2 size={16} />
-                            </HintButton>
-                            <button
-                              disabled={added}
-                              className={styles.pill}
-                              onClick={() => attach(agent)}
-                              aria-label={(added ? "已加入 " : "加入 ") + agent.name}
-                            >
-                              {added ? "已加入" : "加入"}
-                            </button>
-                          </div>
-                        );
-                      })}
-                      {!shown.length && (
-                        <div className={styles.empty}>
-                          <UserRoundPlus size={30} />
-                          {term ? "没有找到这位助手" : "新建一位常用助手"}
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
-              </>
-            )}
-            {error && (
-              <p role="alert" className={styles.error}>
-                {error}
-              </p>
-            )}
-            <div className={styles.modalFooter}>
-              <button className={styles.plain} onClick={cancel}>
-                {edit ? "取消" : "完成"}
-              </button>
-              {edit ? (
-                <>
+                <ModelForm fixed value={preference} change={prefer} />
+                <p>新对话使用所选模型。进行中的对话保留原模型，同一模型下的新消息使用所选强度。</p>
+                <div className={styles.modalFooter}>
+                  <button className={styles.plain} onClick={back}>
+                    取消
+                  </button>
                   <button
-                    className={existing ? styles.primary : styles.plain}
-                    disabled={!valid}
-                    onClick={() => save(false)}
+                    className={styles.plain}
+                    onClick={() => {
+                      setDefault(subpage);
+                      back();
+                    }}
+                  >
+                    恢复默认
+                  </button>
+                  <button
+                    className={styles.primary}
+                    disabled={
+                      !catalog(subpage).entries.some(
+                        (m) =>
+                          m.slug === preference.model &&
+                          effortControl(m, preference.effort).available,
+                      )
+                    }
+                    onClick={() => {
+                      setDefault(subpage, preference);
+                      back();
+                    }}
                   >
                     保存
                   </button>
-                  {!existing && (
-                    <button className={styles.primary} disabled={!valid} onClick={() => save(true)}>
-                      保存并加入
+                </div>
+              </>
+            ) : (
+              <>
+                {edit ? (
+                  <>
+                    <label className={styles.field}>
+                      助手名称
+                      <input
+                        maxLength={30}
+                        aria-label="助手名称"
+                        value={edit.agent.name}
+                        placeholder="例如，前端开发"
+                        onChange={(e) =>
+                          setEdit({ ...edit, agent: { ...edit.agent, name: e.target.value } })
+                        }
+                      />
+                    </label>
+                    <ModelForm
+                      value={edit.agent}
+                      change={(value) =>
+                        setEdit({ ...edit, agent: { ...edit.agent, effort: undefined, ...value } })
+                      }
+                    />
+                    <label className={styles.field}>
+                      职责
+                      <textarea
+                        rows={3}
+                        aria-label="助手职责"
+                        value={edit.agent.duty}
+                        placeholder="写下这位助手的工作范围和交付要求"
+                        maxLength={4000}
+                        onChange={(e) =>
+                          setEdit({ ...edit, agent: { ...edit.agent, duty: e.target.value } })
+                        }
+                      />
+                    </label>
+                    <p>
+                      {existing
+                        ? "修改用于之后加入的对话。现有会话和团队保持原分工。"
+                        : "同一账号可创建多位助手，各自使用独立会话。"}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className={styles.connections}>
+                      {members.map((id) => (
+                        <button
+                          key={id}
+                          aria-label={"设置 " + names[id]}
+                          onClick={() => {
+                            setSubpage(id);
+                            prefer(defaults[id] ?? { member: id, model: catalog(id).first });
+                          }}
+                        >
+                          <Mark kind={iconFor(id)} bare />
+                          <span>
+                            <b>{names[id]}</b>
+                            <span>
+                              {defaults[id]?.model || "默认模型"}
+                              {defaults[id]?.effort ? " · " + levelName(defaults[id]!.effort!) : ""}
+                            </span>
+                          </span>
+                          <ChevronRight size={16} />
+                        </button>
+                      ))}
+                      <button onClick={() => setSubpage("api")}>
+                        <Cable size={19} />
+                        <span>
+                          <b>API 连接</b>
+                        </span>
+                        <ChevronRight size={16} />
+                      </button>
+                      <button onClick={() => setSubpage("tools")}>
+                        <MonitorCog size={19} />
+                        <span>
+                          <b>电脑与工具</b>
+                        </span>
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                    <div className={styles.assistantHeading}>常用助手</div>
+                    {invalid ? (
+                      <p role="alert" className={styles.error}>
+                        本机助手记录不可读，已停止写入。
+                      </p>
+                    ) : (
+                      <>
+                        {items.length > 3 && (
+                          <input
+                            aria-label="搜索助手"
+                            value={term}
+                            placeholder="搜索名字或模型"
+                            onChange={(e) => setTerm(e.target.value)}
+                          />
+                        )}
+                        <div className={styles.profileList}>
+                          {shown.map((agent) => {
+                            const added = agents.some((a) => a.id === agent.id);
+                            return (
+                              <div key={agent.id}>
+                                <Mark kind={iconFor(agent.member)} small />
+                                <span>
+                                  <strong>{agent.name}</strong>
+                                  <span>
+                                    {names[agent.member]} · {displayModel(agent.model)}
+                                    {agent.effort && " · " + levelName(agent.effort)}
+                                  </span>
+                                  {agent.duty && (
+                                    <span aria-description={agent.duty}>{agent.duty}</span>
+                                  )}
+                                </span>
+                                <HintButton
+                                  hint="编辑"
+                                  aria-label={"编辑 " + agent.name}
+                                  onClick={() => begin(agent)}
+                                >
+                                  <Pencil size={16} />
+                                </HintButton>
+                                <HintButton
+                                  hint="删除"
+                                  aria-label={"删除 " + agent.name}
+                                  onClick={() => remove(agent)}
+                                >
+                                  <Trash2 size={16} />
+                                </HintButton>
+                                <button
+                                  disabled={added}
+                                  className={styles.pill}
+                                  onClick={() => attach(agent)}
+                                  aria-label={(added ? "已加入 " : "加入 ") + agent.name}
+                                >
+                                  {added ? "已加入" : "加入"}
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {!shown.length && (
+                            <div className={styles.empty}>
+                              <UserRoundPlus size={30} />
+                              {term ? "没有找到这位助手" : "新建一位常用助手"}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+                {error && (
+                  <p role="alert" className={styles.error}>
+                    {error}
+                  </p>
+                )}
+                <div className={styles.modalFooter}>
+                  <button className={styles.plain} onClick={cancel}>
+                    {edit ? "取消" : "完成"}
+                  </button>
+                  {edit ? (
+                    <>
+                      <button
+                        className={existing ? styles.primary : styles.plain}
+                        disabled={!valid}
+                        onClick={() => save(false)}
+                      >
+                        保存
+                      </button>
+                      {!existing && (
+                        <button
+                          className={styles.primary}
+                          disabled={!valid}
+                          onClick={() => save(true)}
+                        >
+                          保存并加入
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <button className={styles.primary} disabled={invalid} onClick={() => begin()}>
+                      <Plus size={17} />
+                      新建助手
                     </button>
                   )}
-                </>
-              ) : (
-                <button className={styles.primary} disabled={invalid} onClick={() => begin()}>
-                  <Plus size={17} />
-                  新建助手
-                </button>
-              )}
-            </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+function Tools({ back }: { back: () => void }) {
+  const [error, setError] = useState("");
+  return (
+    <>
+      <p>所有助手均可申请使用电脑。操作前，你能看到助手、应用和操作内容。可以拒绝或停止。</p>
+      <button
+        className={styles.manual}
+        onClick={() => {
+          void nativeRequest("computerSettings").catch(() =>
+            setError("请从 Mac 应用内打开电脑设置。"),
+          );
+        }}
+      >
+        <MonitorCog size={20} />
+        电脑操作与权限
+        <ChevronRight size={18} />
+      </button>
+      {error && <p className={styles.error}>{error}</p>}
+      <p>第三方模型需要支持工具调用。读取应用内容或截图前，请确认你信任这家服务商。</p>
+      <p>手机号和验证码请用顶部「安全表单」⇧⌘F。由你核对并直接填入，助手拿不到表单原文。</p>
+      <div className={styles.modalFooter}>
+        <button className={styles.plain} onClick={back}>
+          返回
+        </button>
+      </div>
+    </>
   );
 }

@@ -36,7 +36,8 @@ export function confirmDeskRound(
   environmentId: string,
   workspace: string,
   turns: readonly StartThreadTurnInput[],
-  recipients?: readonly { id: string; name: string; member: string }[],
+  recipients?: readonly { id: string; name: string; member: string; detail?: string }[],
+  apiTicket?: string,
 ) {
   if (
     typeof window === "undefined" ||
@@ -45,7 +46,14 @@ export function confirmDeskRound(
     !turns.length
   )
     return false;
-  const people =
+  const hasApi = turns.some((t) => t.modelSelection?.instanceId === "api");
+  if (
+    hasApi
+      ? !apiTicket || !/^[a-f0-9-]{36}$/u.test(apiTicket) || !recipients
+      : apiTicket !== undefined
+  )
+    return false;
+  const people: readonly { id: string; name: string; member: string; detail?: string }[] =
     recipients ??
     turns.map((t) => {
       const id = t.modelSelection?.instanceId ?? "";
@@ -59,12 +67,15 @@ export function confirmDeskRound(
         !p.id ||
         !p.name.trim() ||
         /[\r\n\0]/u.test(p.name) ||
+        (p.detail !== undefined && /[\r\n\0]/u.test(p.detail)) ||
         p.member !== turns[i]?.modelSelection?.instanceId,
     ) ||
     turns.some((turn) => protectedThread?.(environmentId, turn.threadId)) ||
     turns.some(
       (t) =>
-        t.modelSelection?.instanceId !== "antigravity" && t.modelSelection?.instanceId !== "codex",
+        t.modelSelection?.instanceId !== "antigravity" &&
+        t.modelSelection?.instanceId !== "codex" &&
+        t.modelSelection?.instanceId !== "api",
     ) ||
     new Set(turns.map((t) => t.threadId)).size !== turns.length ||
     new Set(turns.map((t) => t.message.messageId)).size !== turns.length ||
@@ -84,12 +95,13 @@ export function confirmDeskRound(
     return false;
   const captions = turns.map((t, i) => {
     const person = people[i]!;
-    const product = person.member === "codex" ? "Codex" : "Antigravity";
+    const product =
+      person.member === "codex" ? "Codex" : person.member === "api" ? "第三方 API" : "Antigravity";
     const name = person.name === product ? product : person.name + "（" + product + "）";
     return (
       name +
       " · " +
-      t.modelSelection?.model +
+      (person.detail ?? t.modelSelection?.model) +
       (turns.length > 4
         ? ""
         : "\n" + t.message.text.slice(0, 160) + (t.message.text.length > 160 ? "…" : ""))
@@ -103,7 +115,8 @@ export function confirmDeskRound(
     workspace +
     "\n\n" +
     captions.join(turns.length > 4 ? "\n" : "\n\n") +
-    "\n\n每人一条，仅此一轮。工具授权另行确认。";
+    "\n\n每人一条，仅此一轮。工具授权另行确认。" +
+    (apiTicket ? "\n[desk-ticket:" + apiTicket + "]" : "");
   // Bind the decision to the payload shown before the native confirmation
   // dialog opened. A change to any one recipient invalidates the entire round.
   const shown = turns.map((turn) => ({ turn, snapshot: JSON.stringify(turn) }));

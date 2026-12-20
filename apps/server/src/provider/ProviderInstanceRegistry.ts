@@ -13,6 +13,7 @@ import {
   type SettingsSecretSlot,
   withSettingsSecrets,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -78,6 +79,7 @@ const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
   usageAccess: _usageAccess,
+  quotaAccess: _quotaAccess,
   ...runtime
 }: ProviderInstanceConfig) => runtime;
 
@@ -97,6 +99,7 @@ function catalogOnly(a: ProviderInstanceConfig, b: ProviderInstanceConfig): bool
   };
   return (
     a.usageAccess === b.usageAccess &&
+    a.quotaAccess === b.quotaAccess &&
     runtimeEqual({ ...a, config: omitModels(a.config) }, { ...b, config: omitModels(b.config) })
   );
 }
@@ -107,6 +110,7 @@ const withLivePresentation = (
   instance: ProviderInstance,
   created: ProviderInstanceConfig,
   defaultSnapshotDisplayName: string | undefined,
+  deskQuota: boolean,
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
@@ -114,6 +118,14 @@ const withLivePresentation = (
       ...snapshot,
       investigatesCheckout: instance.investigatesCheckout === true,
     };
+    if (deskQuota) {
+      // Drivers still compare logins internally, but no address belongs in the Desk client.
+      const { email: _email, ...auth } = next.auth;
+      next.auth = auth;
+      if (!current.quotaAccess || current.driver !== String(snapshot.instanceId)) {
+        delete next.usageLimits;
+      }
+    }
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];
       if (value === created[key]) continue;
@@ -401,6 +413,10 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
 
   const childScope = yield* Scope.fork(parentScope);
   let usageAccess = entry.usageAccess === "allowed";
+  const deskQuota =
+    (yield* HostProcess.Environment).DIVANO_DESK === "local" &&
+    (entry.driver === "codex" || entry.driver === "antigravity");
+  let quotaAccess = entry.quotaAccess === true && rawInstanceId === entry.driver;
 
   const createResult = yield* driver
     .create({
@@ -410,6 +426,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       environment: secrets.environment,
       enabled,
       usageAccess: Effect.sync(() => usageAccess),
+      ...(deskQuota ? { quotaAccess: Effect.sync(() => quotaAccess) } : {}),
       config:
         secrets.config.length === 0
           ? typedConfig
@@ -482,10 +499,12 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     },
     entry,
     driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
+    deskQuota,
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);
     usageAccess = next.usageAccess === "allowed";
+    quotaAccess = next.quotaAccess === true && rawInstanceId === next.driver;
   };
   return {
     kind: "live" as const,
@@ -615,7 +634,10 @@ const makeReconcile = <R>(input: {
             existing.setPresentation(entry);
             builtEntries.set(instanceId, { ...existing, entry });
             presentationChanged = true;
-            if (existing.entry.usageAccess !== entry.usageAccess) {
+            if (
+              existing.entry.usageAccess !== entry.usageAccess ||
+              existing.entry.quotaAccess !== entry.quotaAccess
+            ) {
               const { snapshot } = existing.instance;
               // The user changed access, so read now instead of waiting out a provider's interval.
               yield* (snapshot.refreshUsage?.({ fresh: true }) ?? snapshot.refresh).pipe(

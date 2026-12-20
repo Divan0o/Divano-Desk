@@ -25,7 +25,7 @@ export async function verifyPlaybooks({
   const notes = () =>
     p.evaluate(() =>
       Object.keys(localStorage)
-        .filter((k) => k.startsWith("divano:playbook:v2:"))
+        .filter((k) => k.startsWith("divano:playbook:v3:"))
         .map((k) => JSON.parse(localStorage.getItem(k)))
         .filter(Boolean),
     );

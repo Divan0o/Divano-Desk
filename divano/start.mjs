@@ -85,6 +85,7 @@ export function configure(home, binaries = {}) {
         driver: "codex",
         enabled: true,
         usageAccess: "denied",
+        quotaAccess: cfg.providerInstances?.codex?.quotaAccess !== false,
         config: {
           enabled: true,
           binaryPath: codex,
@@ -95,6 +96,7 @@ export function configure(home, binaries = {}) {
         driver: "antigravity",
         enabled: true,
         usageAccess: "denied",
+        quotaAccess: cfg.providerInstances?.antigravity?.quotaAccess !== false,
         config: { enabled: true, binaryPath: agy, authMethod: "oauth-personal" },
       },
       claudeAgent: { driver: "claudeAgent", enabled: false, config: { enabled: false } },
@@ -107,12 +109,12 @@ export async function live(port) {
   const res = await fetch(origin(port) + "/desk.svg", { signal: AbortSignal.timeout(1500) }).catch(
     () => undefined,
   );
-  return res?.ok && (await res.text()).includes("#006047");
+  return res?.ok && /#(?:bbf576|006047)/iu.test(await res.text());
 }
 export async function session(home, port) {
   const { stdout } = await exec(
     process.execPath,
-    [cli, "pair", "--base-dir", home, "--ttl", "2m", "--label", "Divano Desk"],
+    [cli, "pair", "--base-dir", home, "--ttl", "2m", "--label", "Sine"],
     {
       cwd: join(home, "Workspace"),
       env: envFor(home),
@@ -124,7 +126,7 @@ export async function session(home, port) {
     throw new Error("没有获取到本机工作台的一次性地址");
   return address;
 }
-export async function start(home, port, binaries = {}) {
+export async function start(home, port, binaries = {}, computer) {
   configure(home, binaries);
   const child = spawn(
     process.execPath,
@@ -132,9 +134,13 @@ export async function start(home, port, binaries = {}) {
     {
       cwd: join(home, "Workspace"),
       env: envFor(home),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: computer ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     },
   );
+  if (computer)
+    child.on("message", (event) => {
+      if (event?.type === "computer") computer(event);
+    });
   let exit;
   child.once("exit", (code) => {
     exit = code;
@@ -164,9 +170,10 @@ export async function start(home, port, binaries = {}) {
 }
 // The standalone launcher opens only the installed Mac application.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const app = join(homedir(), "Applications/Divano Desk.app");
+  const current = join(homedir(), "Applications/Sine.app");
+  const app = existsSync(current) ? current : join(homedir(), "Applications/Divano Desk.app");
   if (!existsSync(app)) {
-    console.error("请先安装 Divano Desk 应用。");
+    console.error("请先安装 Sine。");
     process.exitCode = 1;
   } else {
     await exec("/usr/bin/open", [app]);

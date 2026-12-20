@@ -22,10 +22,31 @@ const run = (name, args) =>
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 4 * 1024 * 1024,
   }).trim();
-const appName = "Divano Desk.app";
+const appNames = ["Sine.app", "Divano Desk.app"];
+function workingApp(dir) {
+  const matches = appNames.map((name) => join(dir, name)).filter(exists);
+  need(matches.length === 1, "未找到唯一的工作台，已停止切换。");
+  return matches[0];
+}
+function renameExclusive(source, destination) {
+  run("/usr/bin/swift", [
+    "-e",
+    "import Darwin; let args=CommandLine.arguments; guard args.count==3, renamex_np(args[1],args[2],UInt32(RENAME_EXCL)) == 0 else { exit(1) }",
+    source,
+    destination,
+  ]);
+}
 const recovery = "恢复旧版.command";
 // Both HTML entry points refer to fingerprinted chunks. Publish the main window last.
 const controls = [
+  "desk.svg",
+  "manifest.webmanifest",
+  "apple-touch-icon.png",
+  "favicon-16x16.png",
+  "favicon-32x32.png",
+  "favicon.ico",
+  "icon-192x192.png",
+  "icon-512x512.png",
   ".vite/manifest.json",
   "third-party-licenses.json",
   "epub-preview.html",
@@ -41,13 +62,15 @@ function real(path) {
 }
 function describe(app) {
   real(app);
-  need(basename(app) === appName && stat(app).isDirectory(), "请选择 Divano Desk 应用包。");
+  need(appNames.includes(basename(app)) && stat(app).isDirectory(), "请选择 Sine 或原版工作台。");
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
   const contents = join(app, "Contents");
   const info = JSON.parse(
     run("/usr/bin/plutil", ["-convert", "json", "-o", "-", join(contents, "Info.plist")]),
   );
   const version = info.CFBundleShortVersionString;
+  const name = info.CFBundleDisplayName + ".app";
+  need(appNames.includes(name), "无法识别此版本的应用名称。");
   need(
     info.CFBundleIdentifier === "com.divano.desk.mac" &&
       info.CFBundleExecutable === "DivanoDesk" &&
@@ -58,14 +81,14 @@ function describe(app) {
   const web = join(res, "apps/web/dist");
   const id = hash(read(join(contents, "MacOS/DivanoDesk")));
   const entry = hash(read(join(res, "apps/server/dist/bin.mjs")));
-  return { app, res, web, id, entry, version, index: hash(read(join(web, "index.html"))) };
+  return { app, name, res, web, id, entry, version, index: hash(read(join(web, "index.html"))) };
 }
 
 export function requireIdle(data, target) {
   const programs = run("/bin/ps", ["-ww", "-axo", "comm="]);
   need(
     !programs.split("\n").some((p) => p.trim() === join(target, "Contents/MacOS/DivanoDesk")),
-    "请先保存工作并用 ⌘Q 退出 Divano Desk。不会自动关闭应用。",
+    "请先保存工作并用 ⌘Q 退出工作台。不会自动关闭应用。",
   );
   const db = join(data, "userdata/statev2.sqlite");
   if (!exists(db)) return;
@@ -191,8 +214,9 @@ export const recoveryScript = `#!/bin/zsh -f
 set -eu
 umask 077
 here="\${0:A:h}"
-app="$here/Divano Desk.app"
-print '将恢复此目录中已验证的 Divano Desk，当前版本也会保留。'
+app="$here/Sine.app"
+[[ -d "$app" ]] || app="$here/Divano Desk.app"
+print '将恢复此目录中已验证的工作台，当前版本也会保留。'
 print '先保存草稿，确认没有进行中的任务，按 ⌘Q 退出应用。'
 read 'answer?确认恢复请输入 YES，直接回车取消  '
 [[ "$answer" == YES ]] || exit 0
@@ -205,13 +229,20 @@ export async function activate({ source, target, repo, data, port, restore = fal
   requireIdle(data, target);
   const from = describe(target);
   const to = describe(source);
+  const installed = join(dirname(target), to.name);
+  need(
+    target === workingApp(dirname(target)) &&
+      basename(target) === from.name &&
+      basename(source) === to.name,
+    "应用名称不匹配，停止切换。",
+  );
   need(from.version !== to.version, "当前版本与目标版本相同，无需切换。");
   const backup = join(data, "版本备份");
   const record = join(backup, from.version);
   NodeFS.mkdirSync(backup, { recursive: true });
   real(backup);
   if (restore) {
-    need(source === join(backup, to.version, appName), "请使用原备份目录中的恢复工具。");
+    need(source === join(backup, to.version, to.name), "请使用原备份目录中的恢复工具。");
     const receipt = readJson(join(dirname(source), "record.json"));
     need(
       receipt.previous === to.id && receipt.activated === from.id,
@@ -248,7 +279,7 @@ export async function activate({ source, target, repo, data, port, restore = fal
     );
   if (exists(client)) real(client);
   if (exists(record)) {
-    const preserved = describe(join(record, appName));
+    const preserved = describe(join(record, from.name));
     const receipt = readJson(join(record, "record.json"));
     need(
       preserved.id === from.id && receipt.previous === from.id && receipt.activated === to.id,
@@ -256,7 +287,8 @@ export async function activate({ source, target, repo, data, port, restore = fal
     );
   }
   const staging = NodeFS.mkdtempSync(join(backup, ".switch-"));
-  const next = join(staging, appName);
+  const next = join(staging, from.name);
+  let renamed = false;
   let switched = false;
   const published = [];
   try {
@@ -279,6 +311,10 @@ export async function activate({ source, target, repo, data, port, restore = fal
     need(describe(target).id === from.id, "当前应用已变化，请重新检查。");
     swap(target, next);
     switched = true;
+    if (target !== installed) {
+      renameExclusive(target, installed);
+      renamed = true;
+    }
     if (exists(client))
       for (const file of controls) {
         publish(join(to.web, file), join(client, file));
@@ -288,16 +324,17 @@ export async function activate({ source, target, repo, data, port, restore = fal
           "界面入口文件核对失败，恢复上一版。",
         );
       }
-    need(describe(target).id === to.id && describe(next).id === from.id, "切换后签名校验失败。");
+    need(describe(installed).id === to.id && describe(next).id === from.id, "切换后签名校验失败。");
     if (active) need(await sameVersion(port, to.index), "切换过程中旧服务离线。");
     if (!exists(record)) move(staging, record);
     else {
-      need(describe(join(record, appName)).id === from.id, "旧版备份被修改，停止切换。");
+      need(describe(join(record, from.name)).id === from.id, "旧版备份被修改，停止切换。");
       NodeFS.rmSync(staging, { recursive: true });
     }
     console.log("PASS", from.version, "→", to.version, "· 已核验应用、静态资源和回退版本。");
   } catch (error) {
     if (switched) {
+      if (renamed) renameExclusive(installed, target);
       const original = join(next, "Contents/Resources/apps/web/dist");
       for (const file of published.reverse()) publish(join(original, file), join(client, file));
       swap(target, next);
@@ -313,13 +350,13 @@ if (import.meta.main) {
     const [action, bundle, ...other] = process.argv.slice(2);
     const home = NodeOS.homedir();
     const restore = action === "--restore";
-    const target = join(home, "Applications", appName);
+    const target = workingApp(join(home, "Applications"));
     need(
       !other.length &&
         (restore ? !bundle : action === "--install" && bundle && NodePath.isAbsolute(bundle)),
       "请指定已验证的独立候选版本。",
     );
-    const source = restore ? join(import.meta.dirname, appName) : bundle;
+    const source = restore ? workingApp(import.meta.dirname) : bundle;
     await activate({
       source,
       target,
@@ -328,7 +365,7 @@ if (import.meta.main) {
       data: join(home, "Library/Application Support/Divano Desk T3"),
       port: 41873,
     });
-    if (restore) run("/usr/bin/open", [target]);
+    if (restore) run("/usr/bin/open", [workingApp(dirname(target))]);
   } catch (error) {
     console.error(
       error.code || error.stderr

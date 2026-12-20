@@ -117,8 +117,13 @@ export function SendPanel({
                       <span data-ready={!!member.available}>{member.status}</span>
                     </label>
                     <span className={styles.model}>
-                      {names[item.to]} · {member.model}
+                      {names[item.to]} · {member.detail}
                     </span>
+                    {member.api && (
+                      <span className={styles.warning}>
+                        {member.api.profile.base} · 发送本条及该助手最近最多 12 轮文字，按 API 计费
+                      </span>
+                    )}
                     <textarea
                       id={"dv-" + id}
                       aria-label={"发给 " + member.name}
@@ -135,7 +140,7 @@ export function SendPanel({
                     {item.body.length > maxBody && (
                       <span className={styles.error}>请缩短至 24,000 字以内。</span>
                     )}
-                    {!member.ready && (
+                    {!member.ready && item.to !== "api" && (
                       <button
                         className={styles.textLink}
                         disabled={pending}

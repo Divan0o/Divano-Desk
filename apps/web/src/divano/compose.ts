@@ -3,6 +3,7 @@ import {
   hasUnknownRecipient,
   maxBody,
   members,
+  channels,
   names,
   parsePlan,
   planInput,
@@ -25,7 +26,14 @@ export type Writing = {
   selected?: string[];
   assignments?: Record<string, string>;
 };
-export type Person = { id: string; member: Member; name: string; model?: string; duty?: string };
+export type Person = {
+  id: string;
+  member: Member;
+  name: string;
+  model?: string;
+  effort?: string | undefined;
+  duty?: string;
+};
 export function people(agents: readonly Assistant[] = []): Person[] {
   return [...members.map((member) => ({ id: member, member, name: names[member] })), ...agents];
 }
@@ -95,7 +103,7 @@ export function proposalFor(
   const roster = new Map(people(extra).map((person) => [person.id, person]));
   const ids = selection(draft);
   const split = draft.mode === "split";
-  if (draft.mode !== "split" && draft.mode !== "both" && !members.includes(draft.mode))
+  if (draft.mode !== "split" && draft.mode !== "both" && !channels.includes(draft.mode))
     throw new Error("请重新选择助手。");
   if (!ids.length || ids.length !== new Set(ids).size || ids.some((id) => !roster.has(id)))
     throw new Error("请从本对话的成员中重新选择收件人。");

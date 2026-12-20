@@ -1,0 +1,192 @@
+import AppKit
+import Foundation
+
+// Offline only. No Mac permissions, Keychain, workspace or provider required.
+@main @MainActor struct CheckIntegrations {
+  static func rejects(_ work: () throws -> Void) {
+    do {
+      try work()
+      fatalError("expected a refusal")
+    } catch {}
+  }
+  static func main() async throws {
+    typealias Shortcut = WorkbenchWindow.PanelCommand
+    precondition(Shortcut.match("F", flags: [.command, .shift]) == .form)
+    precondition(Shortcut.match("f", flags: [.command, .shift, .capsLock]) == .form)
+    precondition(Shortcut.match("f", flags: [.command]) == nil)
+    precondition(Shortcut.match("F", flags: [.command, .shift, .control]) == nil)
+    precondition(Shortcut.match("F", flags: [.shift]) == nil)
+    precondition(Shortcut.match("P", flags: [.command, .shift]) == nil)
+    precondition(Shortcut.match("c", flags: [.command]) == nil)
+    precondition(Shortcut.match("C", flags: [.command, .shift]) == .computer)
+    precondition(Shortcut.match("K", flags: [.command, .shift]) == .notes)
+    precondition(Shortcut.match("U", flags: [.command, .shift]) == .maintenance)
+    precondition(Shortcut.match(".", flags: [.command, .option]) == .pause)
+    print("PASS native panel shortcuts and editing keys remain distinct")
+    let port = Int(CommandLine.arguments[1])!
+    let base = "http://127.0.0.1:\(port)"
+    let schema =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))) as! DeskObject
+    let values =
+      ((schema["properties"] as! DeskObject)["action"] as! DeskObject)["enum"] as! [String]
+    let obs = UUID().uuidString
+    for action in values {
+      let valid: DeskObject = [
+        "action": action, "app": "Demo App", "x": 0, "y": 1000, "toX": 500, "toY": 700,
+        "key": "cmd+f", "text": "测试文字", "observation": obs, "element": 5, "delta": 2,
+      ]
+      _ = try ComputerActionRequest.parse(valid)
+    }
+    for invalid in [
+      ["action": "shell"], ["action": "execute"], ["action": "open", "app": "../Fake"],
+      ["action": "private_form"], ["action": "apps", "password": "invalid"],
+      ["action": "type", "text": "x\n", "observation": obs],
+      ["action": "key", "key": "cmd+v", "observation": obs],
+      ["action": "click", "x": 345, "y": 9999, "observation": obs],
+      ["action": "scroll", "x": 1, "y": 2, "delta": 0, "observation": obs],
+      ["action": "click", "x": 1, "y": 2], ["action": "press", "element": -1, "observation": obs],
+    ] as [DeskObject] { rejects { _ = try ComputerActionRequest.parse(invalid) } }
+    precondition(!ComputerController.permitted("com.divano.desk.mac"))
+    precondition(!ComputerController.permitted("com.apple.systempreferences"))
+    precondition(!ComputerController.permitted("com.apple.keychainaccess"))
+    precondition(!ComputerController.permitted("com.apple.Terminal"))
+    print(
+      "PASS \(values.count) computer operations, malformed input, protected apps and no private-form tool"
+    )
+
+    let fixed = Date(timeIntervalSinceReferenceDate: 3000)
+    for (kind, value) in [
+      (PrivateKind.phone, "+1 202 555 0100"), (.mail, "test@example.invalid"), (.code, "A1234"),
+      (.name, "测试员"), (.address, "示例地址"),
+    ] {
+      let fill = try SingleFill(value, kind: kind, at: fixed, uptime: 1)
+      let alias = fill
+      let used = try fill.take(at: fixed.addingTimeInterval(5), uptime: 6)
+      precondition(used == value)
+      rejects { _ = try alias.take(at: fixed, uptime: 2) }
+      let expired = try SingleFill(value, kind: kind, at: fixed, uptime: 1)
+      rejects { _ = try expired.take(at: fixed.addingTimeInterval(300), uptime: 5) }
+      rejects { _ = try expired.take(at: fixed, uptime: 2) }
+      let clock = try SingleFill(value, kind: kind, at: fixed, uptime: 1)
+      rejects { _ = try clock.take(at: fixed.addingTimeInterval(6), uptime: 302) }
+      let closed = try SingleFill(value, kind: kind)
+      closed.discard()
+      rejects { _ = try closed.take() }
+    }
+    for invalid in ["123", "1234\n", "text1234\u{200E}"] {
+      rejects { _ = try SingleFill(invalid, kind: .code) }
+    }
+    for url in [
+      "https://x@invalid.example", "http://example.com", "file:///etc", "https://xn--xyz.test",
+    ] {
+      rejects { _ = try PrivateDestination.origin(URL(string: url)!) }
+    }
+    let shown = try PrivateDestination.origin(
+      URL(string: "https://example.invalid:8443/secret?private=123")!)
+    precondition(shown == "https://example.invalid:8443")
+    print(
+      "PASS all private values consumed once, cancellation, expiry, invalid input and host-only preview"
+    )
+    func focus(_ pid: pid_t = 23, _ path: String = "fill") -> PrivateFieldContext {
+      PrivateFieldContext(
+        pid: pid, bundle: "com.example.qa", bounds: .zero, title: "mock", label: "test",
+        rect: .zero, document: URL(string: "https://example.invalid/" + path))
+    }
+    let selected = focus()
+    try selected.validate(focus(), sameWindow: true, sameField: true, samePage: true)
+    for flags in [(false, true, true), (true, false, true), (true, true, false)] {
+      rejects {
+        try selected.validate(focus(), sameWindow: flags.0, sameField: flags.1, samePage: flags.2)
+      }
+    }
+    for changed in [focus(24), focus(23, "changed")] {
+      rejects { try selected.validate(changed, sameWindow: true, sameField: true, samePage: true) }
+    }
+    print("PASS changes to the application, field, window or web document invalidate the selection")
+    let schemaData = try JSONSerialization.data(withJSONObject: schema)
+    precondition(!String(decoding: schemaData, as: UTF8.self).contains("private_form"))
+
+    func profile(_ wire: String, _ url: String, _ tools: Bool = true, _ think: String = "default")
+      throws -> APIProfile
+    {
+      try APIProfile.new([
+        "protocol": wire, "base": url, "name": "Synthetic", "model": "mock-only", "thinking": think,
+        "tools": tools, "vision": false,
+      ])
+    }
+    func turn(_ p: APIProfile, effort: String? = nil, chair: Bool = false) -> APITurn {
+      APITurn(
+        id: UUID().uuidString, threadId: UUID().uuidString, profile: p.id, effort: effort,
+        body: "mock request", history: chair ? [] : [.init(user: "user", assistant: "answer")],
+        chair: chair)
+    }
+    for invalid in [
+      "http://example.invalid", "http://localhost.invalid", "https://a:b@x.invalid",
+      "https://x.invalid?key=y", "https://x.invalid/v1/messages", "https://x.invalid/%2e",
+      "https://x.invalid/../y", "https://x.invalid/#secret", base + "@outside.invalid",
+    ] {
+      rejects { _ = try profile("chat", invalid) }
+    }
+    let p = try profile("chat", base)
+    let t = turn(p)
+    let tickets = APITickets()
+    var clock = 1.0
+    tickets.now = { clock }
+    let token = try tickets.stage([t], profiles: [p])
+    rejects { _ = try tickets.consume(token, id: t.id, profiles: [p]) }
+    precondition(!tickets.decide(token, allow: false))
+    rejects { _ = try tickets.consume(token, id: t.id, profiles: [p]) }
+    let again = try tickets.stage([t], profiles: [p])
+    precondition(tickets.decide(again, allow: true))
+    _ = try tickets.consume(again, id: t.id, profiles: [p])
+    rejects { _ = try tickets.consume(again, id: t.id, profiles: [p]) }
+    let expired = try tickets.stage([t], profiles: [p])
+    precondition(tickets.decide(expired, allow: true))
+    clock += 36
+    rejects { _ = try tickets.consume(expired, id: t.id, profiles: [p]) }
+    let stale = try tickets.stage([t], profiles: [p])
+    precondition(tickets.decide(stale, allow: true))
+    rejects { _ = try tickets.consume(stale, id: t.id, profiles: [try profile("chat", base)]) }
+    rejects { _ = try tickets.stage([t, t], profiles: [p]) }
+    rejects { _ = try tickets.stage([turn(p, effort: "invalid")], profiles: [p]) }
+    let head = try APIExchange(ConfirmedAPI(profile: p, turn: turn(p, chair: true)), schema: schema)
+    precondition(head.body()["tools"] == nil)
+    for (wire, thinking, effort) in [
+      ("chat", "qwen", "enabled"), ("chat", "deepseek", "high"), ("responses", "openai", "high"),
+      ("messages", "anthropic", "medium"),
+    ] {
+      let model = try profile(wire, base, true, thinking)
+      let job = ConfirmedAPI(profile: model, turn: turn(model, effort: effort))
+      var chat = try APIExchange(job, schema: schema)
+      let result = try await APITransport.send(
+        APITransport.request(model, key: "fixture", body: chat.body()))
+      guard case .calls(let calls) = try chat.read(result), calls.count == 1,
+        calls.first?.input["action"] as? String == "apps"
+      else { fatalError("tool response") }
+      var duplicate = chat
+      rejects { _ = try duplicate.read(result) }
+      rejects { try duplicate.results([(calls[0], ComputerResult.denied("denied"))]) }
+      try chat.results([(calls[0], ComputerResult(text: "fixture-success"))])
+      let answer = try await APITransport.send(
+        APITransport.request(model, key: "fixture", body: chat.body()))
+      guard case .answer(let reply) = try chat.read(answer), reply == "qa" else {
+        fatalError("bad answer")
+      }
+      print("PASS \(wire) \(thinking) effort, turn history, tool round-trip and duplicate guard")
+    }
+    for (name, fragment) in [("redirect", "重定向"), ("unauthorized", "拒绝认证"), ("ratelimit", "限流")] {
+      let model = try profile("chat", base + "/" + name)
+      do {
+        _ = try await APITransport.send(
+          APITransport.request(model, key: "fixture", body: ["model": "mock"]))
+        fatalError("unsafe reply accepted")
+      } catch let issue as DeskIssue {
+        precondition(issue.message.contains(fragment) && !issue.message.contains("fixture"))
+      }
+    }
+    print(
+      "PASS cancellation, stale/expired ticket, validation, 307 refusal, 401/429 redaction and no retry"
+    )
+  }
+}

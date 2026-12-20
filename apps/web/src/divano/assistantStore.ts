@@ -2,7 +2,8 @@ import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
 import { copyAssistants, type Assistant } from "./profiles";
 
-const key = "divano:assistants:v1";
+const key = "divano:assistants:v2";
+const fallback = "divano:assistants:v1";
 const changed = "divano:assistants-change";
 const listeners = new Set<() => void>();
 function publish() {
@@ -15,12 +16,12 @@ function listen(notify: () => void) {
   };
 }
 window.addEventListener("storage", (event) => {
-  if (event.key === null || event.key === key) publish();
+  if (event.key === null || event.key === key || event.key === fallback) publish();
 });
 window.addEventListener(changed, publish);
 function read() {
   try {
-    return localStorage.getItem(key) ?? "[]";
+    return localStorage.getItem(key) ?? localStorage.getItem(fallback) ?? "[]";
   } catch {
     return "";
   }

@@ -133,6 +133,8 @@ function antigravityUsageOutputToLimits(
 
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
   readonly profileDirectory: string;
+  /** Give only the official CLI access to the selected ACP sign-in. */
+  readonly quotaAccess?: Effect.Effect<boolean>;
   readonly authMethod: AntigravitySettings["authMethod"];
   readonly environment: NodeJS.ProcessEnv;
   /** The executable sessions use, held for the duration of the read. */
@@ -148,6 +150,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.environment);
+  const quotaOnly = input.quotaAccess !== undefined;
   const profile = path.join(input.profileDirectory, "antigravity-acp");
   const legacy = "antigravity-oauth-token";
   const unified = `${legacy}-unified`;
@@ -159,6 +162,23 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const activeToken = Effect.gen(function* () {
     if (allowUnified && (yield* fs.exists(path.join(profile, marker)))) return unified;
     return (yield* fs.exists(path.join(profile, legacy))) ? legacy : undefined;
+  });
+  // agy usage resolves its own HOME. A Desk probe must never copy or parse the ACP
+  // sign-in, follow a redirected profile, or use an unrelated terminal account.
+  const quotaIdentity = Effect.fn("AntigravityUsage.quotaIdentity")(function* (token: string) {
+    if (token !== legacy && token !== unified) return undefined;
+    if ((yield* fs.lstat(input.profileDirectory)).type !== "Directory") return undefined;
+    if ((yield* fs.lstat(profile)).type !== "Directory") return undefined;
+    if (token === unified && (yield* fs.lstat(path.join(profile, marker))).type !== "File")
+      return undefined;
+    const info = yield* fs.lstat(path.join(profile, token));
+    if (info.type !== "File" || Option.getOrNull(info.nlink) !== 1n || info.size === 0n)
+      return undefined;
+    const mtime = Option.getOrNull(info.mtime)?.getTime();
+    return {
+      fingerprint: `${info.dev}:${Option.getOrNull(info.ino)}:${mtime}:${info.size}`,
+      email: undefined,
+    };
   });
   const tokenIdentity = Effect.fn("AntigravityUsage.tokenIdentity")(function* (file: string) {
     const text = yield* fs.readFileString(file);
@@ -187,11 +207,16 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
 
   const read = Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    // An account change can retry a read. Recheck the live setting on every attempt.
+    if (input.quotaAccess && !(yield* input.quotaAccess)) {
+      const denied: ServerProviderUsageLimits = { checkedAt, windows: [], needsUsageAccess: true };
+      return denied;
+    }
     // API-key and Agent Platform sign-ins have no account quota.
     if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
       return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
     }
-    yield* removeOldCopy;
+    if (!quotaOnly) yield* removeOldCopy;
     const token = yield* activeToken;
     // Sessions force profile-local file token storage, so a missing profile token must not fall
     // through to the host Keychain or a terminal login.
@@ -215,14 +240,24 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       });
     }
     const usageHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-" });
-    const logFile = path.join(usageHome, "usage.log");
+    const logFile = quotaOnly ? "/dev/null" : path.join(usageHome, "usage.log");
     const dir = path.join(usageHome, ".gemini", "antigravity-cli");
     yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
-    const copy = path.join(dir, token);
-    yield* fs.copyFile(path.join(profile, token), copy);
-    yield* fs.chmod(copy, 0o600);
+    const source = path.join(profile, token);
+    const target = path.join(dir, token);
+    if (!quotaOnly) {
+      yield* fs.copyFile(source, target);
+      yield* fs.chmod(target, 0o600);
+    }
+    const stored = yield* quotaOnly ? quotaIdentity(token) : tokenIdentity(target);
+    if (!stored)
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: FAILED_MESSAGE,
+      });
+    if (quotaOnly) yield* fs.symlink(source, target);
     if (token === unified) yield* fs.writeFileString(path.join(dir, marker), "");
-    const stored = yield* tokenIdentity(copy);
     const env = antigravityUsageEnvironment(platform, input.environment, usageHome, caBundlePath);
     const args = ["--log-file", logFile, "usage", "--json"];
     const resolved = yield* resolveSpawnCommand(executable.executablePath, args, { env });
@@ -244,18 +279,18 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       { concurrency: "unbounded" },
     );
 
-    // The CLI used a private copy. A session may have replaced the original while it ran,
-    // even when neither credential carries an email.
+    // A session may have replaced the sign-in during the CLI read.
     if (
       (yield* activeToken) !== token ||
-      (yield* tokenIdentity(path.join(profile, token))).fingerprint !== stored.fingerprint
+      (yield* quotaOnly ? quotaIdentity(token) : tokenIdentity(source))?.fingerprint !==
+        stored.fingerprint
     ) {
       lastRead = undefined;
       return yield* Effect.fail("credentialChanged" as const);
     }
     if (Number(exitCode) === 0) {
       const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt);
-      if (!limits.windows.length) return limits;
+      if (quotaOnly || !limits.windows.length) return limits;
 
       // The JSON omits identity; prefer this invocation's auth log over a token file without an email.
       const log = yield* collectUint8StreamText({
@@ -310,6 +345,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     ),
     // A health check can detect a profile switch before the next quota read.
     accountEmail: Effect.gen(function* () {
+      if (quotaOnly) return undefined;
       if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business")
         return undefined;
       const token = yield* activeToken;
@@ -320,7 +356,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }).pipe(Effect.orElseSucceed(() => undefined)),
     clear: Effect.gen(function* () {
       lastRead = undefined;
-      yield* removeOldCopy;
+      if (!quotaOnly) yield* removeOldCopy;
     }),
   };
 });

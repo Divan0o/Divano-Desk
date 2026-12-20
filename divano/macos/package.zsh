@@ -7,7 +7,7 @@ export PATH="$resourceRoot/tools/node-v26.14.0-darwin-arm64/bin:$PATH"
 if [[ $# -gt 0 ]]; then
   destination="$1"
 else
-  destination="$HOME/Applications/Divano Desk.app"
+  destination="$HOME/Applications/Sine.app"
 fi
 if [[ -e "$destination" || -L "$destination" || "$destination" != /*.app ]]; then
   print -u2 '请指定尚不存在的绝对 .app 路径，以免覆盖已有安装。'
@@ -25,12 +25,12 @@ function cleanDesktopStage() {
   fi
 }
 trap cleanDesktopStage EXIT
-app="$working/Divano Desk.app"
+app="$working/Sine.app"
 native=divano/macos
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$working/Desk.iconset"
 cp "$native/Info.plist" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
-swift "$native/Packaging/Icon.swift" "$working/Desk.iconset"
+swift "$native/Packaging/Icon.swift" "$native/Packaging/sine-v3.png" "$working/Desk.iconset"
 iconutil --convert icns "$working/Desk.iconset" -o "$app/Contents/Resources/Desk.icns"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   -framework AppKit -framework WebKit "$native"/*.swift -o "$app/Contents/MacOS/DivanoDesk"
@@ -41,6 +41,9 @@ swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   "$native/KnowledgeStore.swift" "$native/KnowledgeSelection.swift" "$native/Packaging/CheckSelection.swift" \
   -o "$working/CheckSelection"
 "$working/CheckSelection"
+swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
+  -framework AppKit -framework WebKit "$native"/*.swift "$native/Packaging/CheckIntegrations.swift" -o "$working/CheckIntegrations"
+node divano/verify-integrations.mjs "$working/CheckIntegrations"
 node "$native/Packaging/stage.mjs" "$app/Contents/Resources" "${DIVANO_CLIENT_BUILD:-$PWD/apps/web/dist}"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

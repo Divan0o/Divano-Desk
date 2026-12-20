@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 cd "${0:A:h}/../.."
 home="$HOME/Library/Application Support/Divano Desk T3"
-current="$HOME/Applications/Divano Desk.app"
+current="$HOME/Applications/Sine.app"
+[[ -d "$current" ]] || current="$HOME/Applications/Divano Desk.app"
 out="${1:-}"
 if [[ "$PWD" == "$HOME/Documents/ChatGPT/Divano-Desk" || "$out" != /* || -e "$out" || -L "$out" || ! -x node_modules/.bin/vp ]]; then
   print -u2 '请在安装好依赖的独立工作副本内运行，参数为新的绝对输出目录。'
@@ -39,6 +40,6 @@ runDeskCheck 界面 buildDeskClient
 runDeskCheck 临时工作区 env FIXTURE=yes TEAM=yes node divano/verify.mjs
 runDeskCheck 共用项目 env FIXTURE=yes TEAM=yes TEAM_PROJECT=yes node divano/verify.mjs
 runDeskCheck 单助手 env FIXTURE=yes REGRESSION=yes node divano/verify.mjs
-runDeskCheck 打包与接入 ./divano/macos/package.zsh "$out/Divano Desk.app"
-runDeskCheck 回退演练 node divano/verify-activation.mjs "$current" "$out/Divano Desk.app"
-print "已通过隔离验收。候选版位于 $out/Divano Desk.app，正式应用未替换。"
+runDeskCheck 打包与接入 ./divano/macos/package.zsh "$out/Sine.app"
+runDeskCheck 回退演练 node divano/verify-activation.mjs "$current" "$out/Sine.app"
+print "已通过隔离验收。候选版位于 $out/Sine.app，正式应用未替换。"

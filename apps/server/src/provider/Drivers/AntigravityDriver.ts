@@ -402,6 +402,7 @@ export const AntigravityDriver: ProviderDriver<
     environment,
     enabled,
     usageAccess = Effect.succeed(false),
+    quotaAccess,
     config,
   }) {
     const digest = yield* Digest.Digest;
@@ -1108,6 +1109,7 @@ export const AntigravityDriver: ProviderDriver<
     });
 
     const usage = yield* makeAntigravityUsageProbe({
+      ...(quotaAccess ? { quotaAccess } : {}),
       profileDirectory,
       authMethod: auth.authMethod,
       environment: processEnvironment,
@@ -1153,7 +1155,8 @@ export const AntigravityDriver: ProviderDriver<
       ),
       probe,
       probeUsage: usage.probe,
-      usageAccess,
+      usageAccess: quotaAccess ?? usageAccess,
+      retainUsageOnFailure: quotaAccess === undefined,
       clearUsage: usage.clear,
       readAccountEmail: usage.accountEmail,
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },

@@ -12,6 +12,8 @@ import { SidebarInset, useSidebarVisibility } from "../components/ui/sidebar";
 import { cn } from "../lib/utils";
 import { Mark, products, type Product } from "./products";
 import { useRooms } from "./rooms";
+import { useDefaults } from "./connections";
+import { effortControl } from "./effort";
 import { labels, useDesk } from "./session";
 import { roomTitle } from "./team";
 import { TeamPage } from "./TeamPage";
@@ -68,6 +70,7 @@ function Board() {
       room.entries.flatMap((entry) => entry.packets.map((p) => ["t:" + p.threadId, room] as const)),
     ),
   );
+  const defaults = useDefaults();
   function connection(kind: Product) {
     const p = providers.find((provider) => provider.instanceId === products[kind].member);
     if (!p) return providers.length ? "配置连接" : "检查连接中";
@@ -79,7 +82,17 @@ function Board() {
   async function begin(kind: Product) {
     setError("");
     const instanceId = ProviderInstanceId.make(products[kind].member);
-    const model = getDefaultProviderInstanceModel(providers, instanceId);
+    const preference = kind === "api" ? undefined : defaults[kind === "agy" ? "antigravity" : kind];
+    const model = preference?.model ?? getDefaultProviderInstanceModel(providers, instanceId);
+    const entry = providers
+      .find((p) => p.instanceId === instanceId)
+      ?.models.find((m) => m.slug === model && !m.isCustom);
+    const thinking = effortControl(entry, preference?.effort);
+    if (preference && (!entry || !thinking.available)) {
+      setError("默认模型或思考档位已变化，请在我的助手中重新设置。");
+      return;
+    }
+    const selected = thinking.options ? { options: thinking.options } : {};
     if (!model || connection(kind) !== "已连接") {
       return void navigate({
         to: "/settings/providers",
@@ -91,14 +104,14 @@ function Board() {
         if (!env) throw new Error("本机服务还在连接，请稍后重试。");
         const project = await workspace.resolve();
         const draft = await start(scopeProjectRef(env, project.id), {
-          divanoSelection: { instanceId, model },
+          divanoSelection: { instanceId, model, ...selected },
         });
         if (!draft) throw new Error("无法新建会话，请检查连接。");
         useComposerDraftStore
           .getState()
           .setModelSelection(
             draft.draftId,
-            { instanceId, model },
+            { instanceId, model, ...selected },
             { explicit: true, replaceOptions: true },
           );
       });

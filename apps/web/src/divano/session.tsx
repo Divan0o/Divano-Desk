@@ -2,6 +2,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useEffectEvent } from "react";
+import { useActiveApi } from "./apiRuns";
+import { hasNativeBridge, manageProfiles } from "./connections";
 import { guardDeskThreads } from "@t3tools/client-runtime/operations";
 import { lastRoom, visitRoom, useRooms } from "./rooms";
 import { useVisibleThreadShells } from "../state/entities";
@@ -101,6 +103,10 @@ export type DeskTask = ReturnType<typeof useDesk>["tasks"][number];
 export function DeskBridge() {
   const { go, tasks } = useDesk();
   const rooms = useRooms();
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- read the native, key-free connection catalogue on launch
+  useEffect(() => {
+    if (hasNativeBridge()) void manageProfiles().catch(() => undefined);
+  }, []);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep protected rooms read-only through all T3 turn entry points
   useEffect(() => {
     const blocked = new Map<string, Set<string>>();
@@ -116,7 +122,9 @@ export function DeskBridge() {
     return guardDeskThreads((env, id) => blocked.get(env)?.has(id) ?? false);
   }, [rooms]);
   const navigate = useEffectEvent(go);
-  const busy = tasks.filter((t) => t.status === "running" || t.status === "waiting").length;
+  const activeApi = useActiveApi();
+  const busy =
+    activeApi.length + tasks.filter((t) => t.status === "running" || t.status === "waiting").length;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribe to the native application menu
   useEffect(() => {
     function receive(event: Event) {

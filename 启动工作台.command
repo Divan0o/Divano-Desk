@@ -1,3 +1,5 @@
 #!/bin/zsh -f
 set -eu
-exec /usr/bin/open "$HOME/Applications/Divano Desk.app"
+app="$HOME/Applications/Sine.app"
+[[ -d "$app" ]] || app="$HOME/Applications/Divano Desk.app"
+exec /usr/bin/open "$app"

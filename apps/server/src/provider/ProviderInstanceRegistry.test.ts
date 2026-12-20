@@ -442,6 +442,62 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "Desk can revoke account limits live without granting history or disclosing email",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("codex");
+        const entry = {
+          driver: CodexDriver.driverKind,
+          enabled: false,
+          usageAccess: "denied",
+          quotaAccess: true,
+          config: makeCodexConfig({
+            homePath: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
+          }),
+        } as const;
+        const driver: typeof CodexDriver = {
+          ...CodexDriver,
+          create: Effect.fn("ProviderInstanceRegistry.test.desk")(function* (
+            input: Parameters<typeof CodexDriver.create>[0],
+          ) {
+            const instance = yield* CodexDriver.create(input);
+            const getSnapshot = Effect.gen(function* () {
+              expect(yield* input.usageAccess!).toBe(false);
+              const snapshot = yield* instance.snapshot.getSnapshot;
+              return {
+                ...snapshot,
+                auth: { ...snapshot.auth, email: "private@example.invalid" },
+                usageLimits: { checkedAt: snapshot.checkedAt, windows: [] },
+                displayName: (yield* input.quotaAccess!) ? "reading" : "stopped",
+              };
+            });
+            return { ...instance, snapshot: { ...instance.snapshot, getSnapshot } };
+          }),
+        };
+        const { registry, mutator } = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: { [instanceId]: entry },
+        });
+        const instance = (yield* registry.getInstance(instanceId))!;
+        const before = yield* instance.snapshot.getSnapshot;
+        expect(before.auth.email).toBeUndefined();
+        expect(before.displayName).toBe("reading");
+        expect(before.usageLimits).toBeDefined();
+        yield* mutator.reconcile({ [instanceId]: { ...entry, quotaAccess: false } });
+        expect(yield* registry.getInstance(instanceId)).toBe(instance);
+        const after = yield* instance.snapshot.getSnapshot;
+        expect(after.auth.email).toBeUndefined();
+        expect(after.usageLimits).toBeUndefined();
+        expect(after.displayName).toBe("stopped");
+        yield* mutator.reconcile({ [instanceId]: entry });
+        expect((yield* instance.snapshot.getSnapshot).displayName).toBe("reading");
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, { DIVANO_DESK: "local" }),
+        Effect.provide(layerTest),
+      ),
+  );
+
   it.effect("retires the adapter only when a runtime setting changes", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("account-a");

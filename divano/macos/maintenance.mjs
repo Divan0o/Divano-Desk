@@ -12,7 +12,11 @@ const { join, resolve, basename } = NodePath;
 const bundled = basename(root) === "Resources" && basename(resolve(root, "..")) === "Contents";
 const application = bundled
   ? resolve(root, "../..")
-  : join(NodeOS.homedir(), "Applications/Divano Desk.app");
+  : join(NodeOS.homedir(), "Applications/Sine.app");
+function backupApp(dir) {
+  const renamed = join(dir, "Sine.app");
+  return NodeFS.existsSync(renamed) ? renamed : join(dir, "Divano Desk.app");
+}
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", NODE_DISABLE_COMPILE_CACHE: "1" };
 const run = (file, args, timeout = 12000) =>
@@ -121,7 +125,7 @@ export function recoveryMatches(path, active, release) {
       canRun(command) &&
       receipt.from === release.previous &&
       receipt.to === release.version &&
-      receipt.previous === checksum(join(path, "Divano Desk.app/Contents/MacOS/DivanoDesk")) &&
+      receipt.previous === checksum(join(backupApp(path), "Contents/MacOS/DivanoDesk")) &&
       receipt.activated === checksum(join(active, "Contents/MacOS/DivanoDesk")) &&
       checksum(command) === release.recovery.command &&
       checksum(join(path, "activate.mjs")) === release.recovery.helper
@@ -162,7 +166,7 @@ export async function inspect() {
     signedBundle(application),
     probeRuntime(localPort, identity, true),
     verify(),
-    oldPath ? signedBundle(join(oldPath, "Divano Desk.app")) : null,
+    oldPath ? signedBundle(backupApp(oldPath)) : null,
   ]);
   const valid =
     version === report.version &&
@@ -176,7 +180,7 @@ export async function inspect() {
       "应用完整性",
       valid ? "ok" : "error",
       valid
-        ? "Divano Desk " + version + " · 本机签名验证通过"
+        ? "Sine " + version + " · 本机签名验证通过"
         : "签名或版本不匹配，请保留当前数据并恢复已验证的应用。",
     ),
   );
@@ -271,7 +275,7 @@ export async function main(argv) {
   else if (op === "verify")
     console.log("离线回放", report.passed, "/", report.tests, report.status);
   else {
-    console.log("Divano Desk", report.version, report.checkedAt);
+    console.log("Sine", report.version, report.checkedAt);
     for (const check of report.checks)
       console.log("[" + check.status + "]", check.title, check.detail);
   }

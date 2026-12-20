@@ -4,24 +4,27 @@ import type { Entry, Packet, Room } from "./team.ts";
 export const recordId = (value: unknown): value is string =>
   typeof value === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u.test(value);
 
-// A v2 record, including a deletion marker, always takes precedence. Reading
-// or updating an old record must leave the v1 bytes available for rollback.
-function collection(current: string, previous: string) {
-  const matches = (key: string) => key.startsWith(current) || key.startsWith(previous);
+// Prefer v3 (including tombstones), then v2 and finally older host-led records.
+// New API-backed records must not break a v2 reader after an application rollback.
+function collection(prefix: string) {
+  const [current, previous, legacy] = [prefix + "v3:", prefix + "v2:", prefix + "v1:"] as const;
+  const keys = [current, previous, legacy];
+  const matches = (key: string) => keys.some((source) => key.startsWith(source));
   return {
     matches,
     ids(storage: Storage) {
       const ids = new Set<string>();
       for (const key of Object.keys(storage)) {
-        if (!matches(key)) continue;
-        const id = key.slice(key.startsWith(current) ? current.length : previous.length);
+        const source = keys.find((base) => key.startsWith(base));
+        if (!source) continue;
+        const id = key.slice(source.length);
         if (recordId(id)) ids.add(id);
       }
       return [...ids];
     },
     read(storage: Storage, id: string) {
-      const latest = storage.getItem(current + id);
-      const raw = latest ?? storage.getItem(previous + id);
+      const latest = storage.getItem(current + id) ?? storage.getItem(previous + id);
+      const raw = latest ?? storage.getItem(legacy + id);
       return raw === null
         ? undefined
         : { legacy: latest === null, value: JSON.parse(raw) as unknown };
@@ -30,14 +33,15 @@ function collection(current: string, previous: string) {
       storage.setItem(current + id, JSON.stringify(value));
     },
     remove(storage: Storage, id: string) {
-      if (storage.getItem(previous + id) !== null) storage.setItem(current + id, "null");
+      if (storage.getItem(previous + id) !== null || storage.getItem(legacy + id) !== null)
+        storage.setItem(current + id, "null");
       else storage.removeItem(current + id);
     },
   };
 }
 
-export const roomRecords = collection("divano:rooms:v2:", "divano:rooms:v1:");
-export const teamRecords = collection("divano:playbook:v2:", "divano:playbook:v1:");
+export const roomRecords = collection("divano:rooms:");
+export const teamRecords = collection("divano:playbook:");
 
 function oldInstruction(text: string) {
   return /gemini|主持人|主持职责/iu.test(text);

@@ -155,6 +155,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly retainUsageOnFailure?: boolean;
     readonly readAccountEmail?: Effect.Effect<string | undefined>;
     readonly usageAccess?: Effect.Effect<boolean>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
@@ -176,6 +177,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
       ...(options.readAccountEmail ? { readAccountEmail: options.readAccountEmail } : {}),
       usageAccess: options.usageAccess ?? Effect.succeed(true),
+      retainUsageOnFailure: options.retainUsageOnFailure ?? true,
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -889,6 +891,32 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* harness.provider.snapshot.refresh;
         expect((yield* unsupported)?.usageLimits?.windows).toEqual([]);
       }),
+  );
+
+  it.effect("clears Desk limits when a refresh cannot confirm the current account", () =>
+    Effect.gen(function* () {
+      const usage = yield* Ref.make<ServerProviderUsageLimits>({
+        checkedAt: "2026-10-09T12:00:00.000Z",
+        windows: [{ id: "3p-weekly", kind: "weekly", label: "Weekly", usedPercent: 75 }],
+      });
+      const harness = yield* makeHarness({
+        probeUsage: Ref.get(usage),
+        retainUsageOnFailure: false,
+      });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      expect((yield* published)?.usageLimits?.windows).toHaveLength(1);
+      yield* Ref.set(usage, {
+        checkedAt: "2026-10-09T12:01:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      });
+      const failed = yield* harness.nextPublish(
+        (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
+      );
+      yield* harness.provider.snapshot.refreshUsage!({ fresh: true });
+      expect((yield* failed)?.usageLimits?.windows).toEqual([]);
+    }),
   );
 
   it.effect("never publishes the previous account's limits under a new session email", () =>

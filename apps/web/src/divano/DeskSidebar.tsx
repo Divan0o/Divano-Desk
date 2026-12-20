@@ -5,7 +5,6 @@ import {
   Archive,
   ArrowLeft,
   Columns3,
-  Layers3,
   MessageSquare,
   MessagesSquare,
   Search,
@@ -17,12 +16,14 @@ import {
 } from "lucide-react";
 import { SidebarTrigger, useSidebarMobile } from "../components/ui/sidebar";
 import { usePrimaryEnvironmentId } from "../state/environments";
+import { useActiveApi } from "./apiRuns";
 import { useRooms } from "./rooms";
 import { roomTitle } from "./team";
 import { labels, useDesk, type DeskTask } from "./session";
 import { Mark } from "./products";
 import { isDeskWindow } from "./window";
 import { HintButton } from "./HintButton";
+import { QuotaPanel } from "./QuotaPanel";
 import styles from "./team.module.css";
 
 export function DeskLinks() {
@@ -71,6 +72,7 @@ export function DeskSidebar() {
   const { go, tasks } = useDesk();
   const env = usePrimaryEnvironmentId();
   const rooms = useRooms();
+  const pending = useActiveApi();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const hash = useLocation({ select: (state) => state.hash.replace(/^#/u, "") });
   const [archived, setArchived] = useState(false);
@@ -97,7 +99,9 @@ export function DeskSidebar() {
           room.entries.at(-1)?.time ?? room.created,
           ...related.map((t) => t.updated),
         ),
-        status: related.find((t) => t.status === active)?.status,
+        status:
+          related.find((t) => t.status === active)?.status ??
+          (pending.some((item) => item.room === room.id) ? ("running" as const) : undefined),
       };
     });
   conversations.push(...tasks.filter((t) => !bound.has(t.id)));
@@ -123,7 +127,7 @@ export function DeskSidebar() {
     <section className={styles.side} data-desk-sidebar lang="zh-CN">
       <div className={styles.brand}>
         {isMobile ? <SidebarTrigger aria-label="收起会话列表" /> : null}
-        <Layers3 size={22} strokeWidth={2.2} /> <strong>Divano Desk</strong>
+        <img src="/desk.svg" alt="" width={34} height={34} /> <strong>Sine</strong>
       </div>
       <div className={styles.sideMenu}>
         <button className={styles.newButton} onClick={() => open("team-new")}>
@@ -204,6 +208,7 @@ export function DeskSidebar() {
           </button>
         )}
       </div>
+      {env && <QuotaPanel key={env} environmentId={env} />}
       <div className={styles.sideBottom}>
         <button
           aria-pressed={archived}

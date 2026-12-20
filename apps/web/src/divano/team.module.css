@@ -102,14 +102,14 @@
   padding-left: 38px;
   margin-bottom: 16px;
   flex-shrink: 0;
-  font-size: 18px;
+  font-size: 21px;
   letter-spacing: -0.55px;
 }
-.brand > svg {
-  color: var(--accent);
+.brand > img {
+  flex: none;
 }
 .brand strong {
-  font-weight: 620;
+  font-weight: 640;
   white-space: nowrap;
 }
 .sideMenu,
@@ -1603,4 +1603,107 @@
   padding: 10px;
   flex-shrink: 0;
   gap: 7px;
+}
+.modelFields,
+.connections {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.connections {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.connections > button {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  padding: 15px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--rail);
+  color: var(--ink);
+  min-width: 0;
+}
+.connections button:hover {
+  background: var(--accentBg);
+  border-color: var(--edge);
+}
+.connections button > span:not(.mark) {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  flex: 1;
+}
+.connections b {
+  font-weight: 540;
+}
+.connections button > span > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--secondary);
+  font-size: 14px;
+}
+.connections button > svg:first-child,
+.fine svg {
+  color: var(--accent);
+}
+.connections button > svg:last-child {
+  color: var(--muted);
+}
+.assistantHeading {
+  font-size: 17px;
+  font-weight: 560;
+  margin-top: 6px;
+}
+.fine,
+.apiChecks,
+.apiChecks label {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.apiChecks {
+  gap: 14px 24px;
+  flex-wrap: wrap;
+}
+.apiChecks input {
+  accent-color: var(--accent);
+  width: 17px;
+  height: 17px;
+}
+.modelFields .field {
+  min-width: 0;
+}
+.modelFields select {
+  min-height: 46px;
+}
+.providerPick button {
+  padding: 10px 8px;
+  gap: 7px;
+  white-space: nowrap;
+}
+@media (max-width: 550px) {
+  .modelFields {
+    grid-template-columns: 1fr;
+  }
+  .connections > button {
+    padding: 12px 10px;
+    gap: 7px;
+  }
+  .connections button > svg:last-child {
+    display: none;
+  }
+  .connections b {
+    font-size: 15px;
+  }
+  .providerPick {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .providerPick button {
+    min-width: fit-content;
+  }
 }

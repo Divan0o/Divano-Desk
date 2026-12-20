@@ -4,6 +4,7 @@ import { ArrowRight, Bookmark, ChevronDown, FolderInput, Layers3, X } from "luci
 import { randomUUID, cn } from "../lib/utils";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useSidebarVisibility } from "../components/ui/sidebar";
+import { copyThinking } from "./effort";
 import { Composer, useWriting } from "./Composer";
 import { emptyDraft, draftTitle, hasWriting, proposalFor, fromDuties } from "./compose";
 import { PlaybookLibrary, TeamEditor, TeamSpec } from "./PlaybookLibrary";
@@ -36,7 +37,13 @@ function readContext(key: string, source?: Playbook): DraftContext {
           target: parsed.target,
           ...(parsed.book ? { book: templateCopy(parsed.book) } : {}),
           ...(parsed.chair
-            ? { chair: { member: parsed.chair.member, model: parsed.chair.model } }
+            ? {
+                chair: {
+                  member: parsed.chair.member,
+                  model: parsed.chair.model,
+                  ...copyThinking(parsed.chair),
+                },
+              }
             : {}),
         };
       }

@@ -1,25 +1,33 @@
 import { workerBrief, type Playbook } from "./playbooks.ts";
+import { validEffort, type Thinking } from "./effort.ts";
 import { validModelId, type Assistant } from "./profiles.ts";
 import { isMentionBoundary, isMentionNameContinuation } from "./openmausbot/mention-boundary.ts";
 import { resolveMentions } from "./openmausbot/room-mentions.ts";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 
 export const members = ["antigravity", "codex"] as const;
-export type Member = (typeof members)[number];
-export const names = { codex: "Codex", antigravity: "Antigravity", me: "我" };
-export function other(id: Member): Member {
+export type Builtin = (typeof members)[number];
+export const channels = [...members, "api"] as const;
+export type Member = (typeof channels)[number];
+export const names = { codex: "Codex", antigravity: "Antigravity", api: "第三方 API", me: "我" };
+export function other(id: Member): Builtin {
   if (id === "codex") return "antigravity";
   if (id === "antigravity") return "codex";
   throw new Error("请选择 Antigravity 或 Codex。");
 }
-export type Chair = { member: Member; model: string };
+export type Chair = Thinking & { member: Member; model: string };
 export type ChairAction = "outline" | "digest";
 export type Action = "plan" | "review" | "ask" | "follow" | "answer" | "retry" | ChairAction;
 export const isChairAction = (kind: Action): kind is ChairAction =>
   kind === "outline" || kind === "digest";
 export function isChair(value: unknown): value is Chair {
   const chair = value as Chair;
-  return !!chair && members.includes(chair.member) && validModelId(chair.model);
+  return (
+    !!chair &&
+    channels.includes(chair.member) &&
+    validModelId(chair.model) &&
+    (chair.effort === undefined || validEffort(chair.effort))
+  );
 }
 
 export type Packet = {
@@ -32,6 +40,8 @@ export type Packet = {
   // A retry supersedes one failed attempt, never every message to the same recipient.
   retryOf?: string;
   chairModel?: string;
+  effort?: string;
+  apiReply?: string;
   historical?: true;
   body: string;
   state: "pending" | "sent" | "failed" | "unknown";
@@ -75,7 +85,7 @@ export const maxBody = 24000;
 export const targetId = (packet: Pick<Packet, "to" | "agentId">): string =>
   packet.agentId ?? packet.to;
 export function workerName(room: Room, id: string) {
-  if (id === "codex" || id === "antigravity") return names[id];
+  if (id === "codex" || id === "antigravity" || id === "api") return names[id];
   const agent = room.agents?.find((item) => item.id === id);
   if (!agent) throw new Error("找不到这位助手，请核对本轮成员。");
   return agent.name;
@@ -88,9 +98,9 @@ export const packetOf = (room: Room, id: string) =>
 // A split draft needs exactly one heading per recipient. Prose, quotes and
 // code inside a task must never turn into additional recipients.
 export function parsePlan(source: string) {
-  const fields: Record<Member, string[]> = { antigravity: [], codex: [] };
-  const seen = new Set<Member>();
-  let current: Member | undefined;
+  const fields: Record<Builtin, string[]> = { antigravity: [], codex: [] };
+  const seen = new Set<Builtin>();
+  let current: Builtin | undefined;
   let fence = "";
   const lines = source.replaceAll("\r\n", "\n").trim().split("\n");
   if (lines.length > 2 && /^~~~/u.test(lines[0]!) && /^~~~\s*$/u.test(lines.at(-1)!)) {
@@ -119,7 +129,7 @@ export function parsePlan(source: string) {
           /^(?:[-*]\s*)?(?:[@＠](Antigravity|Codex)|【(Antigravity|Codex)】)(?:\s*[：:]\s*(.*))?$/iu,
         );
     if (heading) {
-      current = (heading[1] ?? heading[2])!.toLowerCase() as Member;
+      current = (heading[1] ?? heading[2])!.toLowerCase() as Builtin;
       if (seen.has(current)) return null;
       seen.add(current);
       if (heading[3]) fields[current].push(heading[3]);
@@ -193,7 +203,7 @@ export function relay(
   book?: Playbook,
   displayName?: string,
 ) {
-  if (!members.includes(speaker) || !["ask", "review", "answer"].includes(kind))
+  if (!channels.includes(speaker) || !["ask", "review", "answer"].includes(kind))
     throw new Error("请核对转发对象和用途。");
   const name = displayName ?? names[speaker];
   const intro =
@@ -215,8 +225,12 @@ export function relay(
 // Only the response to this exact room message can be quoted. Never export
 // incidental one-on-one turns, tool output, streamed reasoning or other nodes.
 export function responseFor(packet: Packet, projection?: OrchestrationV2ThreadProjection | null) {
+  if (packet.to === "api")
+    return packet.state === "sent" && packet.apiReply
+      ? { status: "completed" as const, text: packet.apiReply }
+      : null;
   if (
-    !members.includes(packet.to) ||
+    !channels.includes(packet.to) ||
     !projection ||
     projection.thread.id !== packet.threadId ||
     projection.thread.providerInstanceId !== packet.to

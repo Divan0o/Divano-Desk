@@ -112,7 +112,7 @@ private struct MaintenanceView: View {
     let command = "'" + DeskHealth.tool.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     copy(
       """
-      请按 Divano Desk 已确认的维护方向，先运行 \(command) inspect --json 和 \(command) verify --json。
+      请按 Sine 已确认的维护方向，先运行 \(command) inspect --json 和 \(command) verify --json。
       源码位于 ~/Documents/ChatGPT/Divano-Desk。仅根据本轮授权在隔离副本中复现、修复、测试并构建候选版。对照改前和改后结果，核对运行中的版本。安装时保留可回退的旧版，任务进行中不要切换。
       不读取聊天正文和凭证，不代发消息，不自动派单。未获安装授权时只报告候选版和检查结果。
       """, "已复制维护指令，粘贴给本机助手即可")
@@ -130,7 +130,7 @@ private struct MaintenanceView: View {
   private func copyResults(_ report: DeskHealth) {
     let lines = report.checks.map { "[\($0.status)] \($0.title) · \($0.detail)" }
     copy(
-      (["Divano Desk \(report.version) · \(report.build)", report.checkedAt] + lines).joined(
+      (["Sine \(report.version) · \(report.build)", report.checkedAt] + lines).joined(
         separator: "\n"), "已复制体检结果，仅含状态和版本")
   }
   private func reveal(_ version: String) {
@@ -147,7 +147,7 @@ private struct MaintenanceView: View {
           mint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
       VStack(alignment: .leading, spacing: 5) {
         Text("应用体检与升级").font(.system(size: 20, weight: .semibold))
-        Text("Divano Desk \(version)   ·   \(checked)").font(.system(size: 12)).foregroundStyle(
+        Text("Sine \(version)   ·   \(checked)").font(.system(size: 12)).foregroundStyle(
           .secondary
         ).monospacedDigit()
       }

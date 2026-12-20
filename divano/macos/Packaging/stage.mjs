@@ -13,6 +13,20 @@ const resources = process.argv[2];
 const web = process.argv[3] || NodePath.join(root, "apps/web/dist");
 if (!resources || !resources.endsWith(".app/Contents/Resources"))
   throw new Error("Expected a fresh app staging directory");
+const displayName = "Sine";
+const page = NodeFS.readFileSync(NodePath.join(web, "index.html"), "utf8");
+const appManifest = JSON.parse(
+  NodeFS.readFileSync(NodePath.join(web, "manifest.webmanifest"), "utf8"),
+);
+if (
+  !page.includes(`<title>${displayName}</title>`) ||
+  appManifest.name !== displayName ||
+  appManifest.short_name !== displayName ||
+  !NodeFS.readFileSync(NodePath.join(web, "desk.svg")).equals(
+    NodeFS.readFileSync(NodePath.join(root, "apps/web/public/desk.svg")),
+  )
+)
+  throw new Error("Unexpected workspace branding after bundling");
 const copy = (src, dest, skip = () => false) => {
   NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true });
   NodeFS.cpSync(src, dest, {
@@ -76,6 +90,7 @@ for (const file of [
   "divano/start.mjs",
   "divano/macos/bridge.js",
   "divano/macos/host.mjs",
+  "apps/server/src/mcp/deskComputer.schema.json",
   "divano/macos/maintenance.mjs",
   "divano/macos/runtime.mjs",
   "divano/team.test.mjs",
@@ -83,6 +98,7 @@ for (const file of [
   "apps/web/src/divano/compose.ts",
   "apps/web/src/divano/chair.ts",
   "apps/web/src/divano/profiles.ts",
+  "apps/web/src/divano/effort.ts",
   "apps/web/src/divano/playbooks.ts",
   "apps/web/src/divano/migration.ts",
   "apps/web/src/divano/transfer.ts",

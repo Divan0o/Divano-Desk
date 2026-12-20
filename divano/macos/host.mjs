@@ -1,5 +1,6 @@
 // This zero-dependency bootstrap is launched via a private pipe by the Mac app.
 import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeReadline from "node:readline";
 import * as NodeNet from "node:net";
 import { base, live, localPort, origin, root, session, start } from "../start.mjs";
 import { identityFor, probeRuntime } from "./runtime.mjs";
@@ -32,7 +33,16 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     process.stdin.destroy();
     if (owned?.exitCode === null && owned.signalCode === null) owned.kill("SIGTERM");
   };
-  process.stdin.resume();
+  const inbox = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  inbox.on("line", (line) => {
+    if (!owned?.connected || closing || line.length > 5_000_000) return;
+    try {
+      const reply = JSON.parse(line);
+      if (reply?.type === "computerReply") owned.send(reply, () => undefined);
+    } catch {
+      /* A closed desktop never grants a pending request. */
+    }
+  });
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(signal, finish);
   process.stdin.once("end", finish);
   process.stdin.once("error", finish);
@@ -44,7 +54,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
       if (!(await live(port))) {
         if (await inUse(port)) throw new Error("本机端口正被使用。请核对已打开的工作台。");
         if (closing) return;
-        owned = await start(home, port, binaries);
+        owned = await start(home, port, binaries, out);
         if (closing) return finish();
       }
       // A browser launcher can own this port. Never pair on the icon alone.

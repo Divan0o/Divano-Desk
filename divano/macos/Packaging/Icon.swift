@@ -1,60 +1,55 @@
-import AppKit
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
-let output = URL(fileURLWithPath: CommandLine.arguments[1])
+// Only resample the supplied artwork for the system's icon formats. At full size
+// the iconset receives the approved PNG verbatim, including its original alpha.
+let source = URL(fileURLWithPath: CommandLine.arguments[1])
+let output = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
+  let original = CGImageSourceCreateImageAtIndex(image, 0, nil),
+  original.width == 1024, original.height == 1024
+else { fatalError("需要定稿的 1024 × 1024 PNG。") }
+
+func icon(_ side: Int) throws -> Data {
+  if side == 1024 { return try Data(contentsOf: source) }
+  let settings =
+    [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceThumbnailMaxPixelSize: side,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+    ] as CFDictionary
+  let data = NSMutableData()
+  guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(image, 0, settings),
+    thumbnail.width == side, thumbnail.height == side,
+    let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+  else { fatalError("图标尺寸转换失败。") }
+  CGImageDestinationAddImage(dest, thumbnail, nil)
+  guard CGImageDestinationFinalize(dest) else { fatalError("图标写入失败。") }
+  return data as Data
+}
+
 for base in [16, 32, 128, 256, 512] {
   for scale in [1, 2] {
-    let size = base * scale
-    let bitmap = NSBitmapImageRep(
-      bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
-      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-    NSGraphicsContext.saveGraphicsState()
-    let ctx = NSGraphicsContext(bitmapImageRep: bitmap)!
-    NSGraphicsContext.current = ctx
-    let unit = CGFloat(size) / 1024
-    ctx.cgContext.scaleBy(x: unit, y: unit)
-    let background = NSBezierPath(
-      roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824), xRadius: 188, yRadius: 188)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowBlurRadius = 24 * unit
-    shadow.shadowOffset = NSSize(width: 0, height: -14 * unit)
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
-    shadow.set()
-    NSColor(srgbRed: 0, green: 0.23, blue: 0.17, alpha: 1).setFill()
-    background.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    NSGradient(colors: [
-      NSColor(srgbRed: 0.0, green: 0.24, blue: 0.2, alpha: 1),
-      NSColor(srgbRed: 0.0, green: 0.41, blue: 0.32, alpha: 1),
-      NSColor(srgbRed: 0.11, green: 0.59, blue: 0.46, alpha: 1),
-    ])!.draw(in: background, angle: 75)
-    background.lineWidth = 6
-    NSColor.white.withAlphaComponent(0.22).setStroke()
-    background.stroke()
-    let width: CGFloat = base == 16 ? 64 : 52
-    func layer(_ y: CGFloat, _ closed: Bool, _ color: NSColor) {
-      let p = NSBezierPath()
-      p.move(to: NSPoint(x: 247, y: y))
-      p.line(to: NSPoint(x: 512, y: y - 140))
-      p.line(to: NSPoint(x: 777, y: y))
-      if closed {
-        p.line(to: NSPoint(x: 512, y: y + 140))
-        p.close()
-      }
-      p.lineJoinStyle = .round
-      p.lineCapStyle = .round
-      p.lineWidth = width
-      color.setStroke()
-      p.stroke()
-    }
-    layer(379, false, NSColor(srgbRed: 0.59, green: 0.91, blue: 0.82, alpha: 1))
-    layer(514, false, NSColor(srgbRed: 0.85, green: 0.99, blue: 0.94, alpha: 1))
-    layer(649, true, .white)
-    ctx.flushGraphics()
-    NSGraphicsContext.restoreGraphicsState()
     let name = "icon_\(base)x\(base)" + (scale == 2 ? "@2x" : "") + ".png"
-    try bitmap.representation(using: .png, properties: [:])!.write(
-      to: output.appendingPathComponent(name))
+    try icon(base * scale).write(to: output.appendingPathComponent(name))
   }
+}
+
+// Developers may regenerate the public fallbacks when replacing the approved art.
+if CommandLine.arguments.count == 4 {
+  let web = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+  for (size, name) in [
+    (16, "favicon-16x16"), (32, "favicon-32x32"), (180, "apple-touch-icon"),
+    (192, "icon-192x192"), (512, "icon-512x512"),
+  ] {
+    try icon(size).write(to: web.appendingPathComponent(name + ".png"))
+  }
+  // ICO directory entry containing a single PNG.
+  let png = try icon(32)
+  var ico = Data([0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0])
+  withUnsafeBytes(of: UInt32(png.count).littleEndian) { ico.append(contentsOf: $0) }
+  ico.append(contentsOf: [22, 0, 0, 0])
+  ico.append(png)
+  try ico.write(to: web.appendingPathComponent("favicon.ico"))
 }

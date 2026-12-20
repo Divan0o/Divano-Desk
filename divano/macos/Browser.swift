@@ -77,6 +77,7 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     if webView === desk {
+      releaseIntegrations()
       paired = false
       failed("工作台页面已停止。重新连接将恢复已保存的对话，不会重发任务。")
     }
@@ -94,14 +95,40 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     }
     let sending = web === desk && (message.hasPrefix("确认发送") || message.hasPrefix("发送给 "))
     let dialog = NSAlert()
-    let parts = message.split(separator: "\n", maxSplits: 1)
+    var shown = message
+    var ticket: String?
+    if sending, let suffix = message.components(separatedBy: "\n").last,
+      suffix.hasPrefix("[desk-ticket:"), suffix.hasSuffix("]")
+    {
+      let id = String(suffix.dropFirst("[desk-ticket:".count).dropLast())
+      guard let summary = try? tickets.summary(id) else {
+        completionHandler(false)
+        return
+      }
+      ticket = id
+      shown = String(message.dropLast(suffix.count + 1))
+      let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 428, height: 150))
+      let text = NSTextView(frame: scroll.bounds)
+      text.isEditable = false
+      text.font = .systemFont(ofSize: 14)
+      text.string = "第三方 API · 单独计费\n" + summary
+      scroll.hasVerticalScroller = true
+      scroll.documentView = text
+      dialog.accessoryView = scroll
+    }
+    let parts = shown.split(separator: "\n", maxSplits: 1)
     dialog.messageText = String((parts.first ?? "").prefix(150))
     dialog.informativeText = parts.count > 1 ? String(parts[1].prefix(2000)) : ""
     dialog.addButton(withTitle: "取消")
     dialog.addButton(withTitle: sending ? "确认本轮发送" : "确认")
     dialog.beginSheetModal(for: window) { [weak self] result in
       let correct = self?.desk === web && DeskPaths.isLocal(web.url)
-      completionHandler(correct && result == .alertSecondButtonReturn)
+      let allowed = correct && result == .alertSecondButtonReturn
+      if let ticket {
+        completionHandler(self?.tickets.decide(ticket, allow: allowed) == true)
+      } else {
+        completionHandler(allowed)
+      }
     }
   }
 
@@ -114,7 +141,7 @@ extension Workbench: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
       return
     }
     let alert = NSAlert()
-    alert.messageText = "Divano Desk"
+    alert.messageText = "Sine"
     alert.informativeText = String(message.prefix(1600))
     alert.beginSheetModal(for: window) { _ in completionHandler() }
   }

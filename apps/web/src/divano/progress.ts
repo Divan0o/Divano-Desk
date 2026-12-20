@@ -1,4 +1,4 @@
-import { isChairAction, members, targetId, type Entry, type Packet } from "./team.ts";
+import { isChairAction, channels, targetId, type Entry, type Packet } from "./team.ts";
 import { validModelId } from "./profiles.ts";
 
 export type Receipt = "done" | "approval" | "check" | "pending";
@@ -33,8 +33,8 @@ export function retryIndex(entries: readonly Entry[]) {
     if ((chair || entry.kind === "retry") && entry.packets.length !== 1) invalid = true;
     for (const packet of entry.packets) {
       if (
-        !members.includes(packet.to) ||
-        (packet.from !== "me" && !members.includes(packet.from)) ||
+        !channels.includes(packet.to) ||
+        (packet.from !== "me" && !channels.includes(packet.from)) ||
         (packet.fromAgentId ?? packet.from) === targetId(packet) ||
         (packet.from === "me" && packet.fromAgentId !== undefined) ||
         (chair

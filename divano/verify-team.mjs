@@ -1,6 +1,7 @@
 // Tests only use disposable profiles and the two bundled upstream fixtures.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import { verifyConnections, verifyQuota } from "./verify-connections.mjs";
 import { verifyPlaybooks } from "./verify-playbooks.mjs";
 
 export async function verifyTeam({
@@ -50,7 +51,7 @@ export async function verifyTeam({
     NodeAssert.match(dialogs.at(-1), /^确认发送给/);
   };
   const current = () =>
-    p.evaluate(() => JSON.parse(localStorage.getItem("divano:rooms:v2:" + location.hash.slice(6))));
+    p.evaluate(() => JSON.parse(localStorage.getItem("divano:rooms:v3:" + location.hash.slice(6))));
   const ready = async (kind, total, round = 0) => {
     const entry = p.locator('[data-round="' + kind + '"]').nth(round);
     await entry
@@ -127,6 +128,7 @@ export async function verifyTeam({
   await p.waitForFunction(() =>
     document.querySelector('[data-product="agy"]')?.innerText.includes("已连接"),
   );
+  await verifyQuota({ p, btn, screenshot });
   await screenshot("任务看板");
   NodeAssert.deepEqual(counts(), [0, 0]);
   await p.keyboard.press("Meta+n");
@@ -182,11 +184,16 @@ export async function verifyTeam({
     "PASS two destinations, wrong mention blocked, old bridge inert, synthetic click and cancelled prompt send nothing",
   );
   await btn("添加助手").click();
+  await btn("设置 Codex").click();
+  await field("思考强度").selectOption("high");
+  await screenshot("Codex 思考强度");
+  await btn("保存", p.locator("[role=dialog]").last()).click();
   await btn("新建助手").click();
   await field("助手名称").fill("异常验收");
   await field("助手职责").fill("专门复核边界情况");
   const model = await field("模型").inputValue();
   NodeAssert.ok(model);
+  await field("思考强度").selectOption("low");
   await screenshot("新建同账号助手");
   await btn("保存并加入").click();
   const chips = p.locator("[data-worker]");
@@ -229,6 +236,19 @@ export async function verifyTeam({
   const room = await current();
   NodeAssert.equal(room.agents[0].model, model);
   NodeAssert.equal(room.agents[0].id, extra);
+  NodeAssert.equal(room.agents[0].effort, "low");
+  NodeAssert.equal(log(calls + ".effort").trim(), "high");
+  NodeAssert.ok(
+    log(trace)
+      .split("\n")
+      .some(
+        (s) =>
+          s.includes("thought_level") &&
+          s.includes('"low"') &&
+          s.includes("session/set_config_option"),
+      ),
+  );
+  console.log("PASS Codex high and Antigravity low reach their respective mock runtimes");
   const turns = room.entries[0].packets;
   NodeAssert.equal(new Set(turns.map((x) => x.threadId)).size, 3);
   NodeAssert.equal(new Set(agy().map((line) => JSON.parse(line).params.sessionId)).size, 2);
@@ -363,7 +383,7 @@ export async function verifyTeam({
   await other.goto(p.url(), { waitUntil: "domcontentloaded" });
   const editId = room.id;
   await other.evaluate((id) => {
-    const key = "divano:rooms:v2:" + id;
+    const key = "divano:rooms:v3:" + id;
     const old = JSON.parse(localStorage.getItem(key));
     old.revision = crypto.randomUUID();
     localStorage.setItem(key, JSON.stringify(old));
@@ -385,7 +405,7 @@ export async function verifyTeam({
   NodeAssert.deepEqual(counts(), before);
   // A failed packet with no server receipt permits only one identical, explicitly reviewed retry.
   const failed = await p.evaluate((id) => {
-    const key = "divano:rooms:v2:" + id;
+    const key = "divano:rooms:v3:" + id;
     const rec = JSON.parse(localStorage.getItem(key));
     const t = rec.entries.find((e) => e.kind === "plan").packets.find((p) => p.to === "codex");
     const failed = {
@@ -446,7 +466,7 @@ export async function verifyTeam({
     .getByText(/已在本机，未覆盖/)
     .first()
     .waitFor();
-  await p.evaluate((id) => localStorage.removeItem("divano:rooms:v2:" + id), editId);
+  await p.evaluate((id) => localStorage.removeItem("divano:rooms:v3:" + id), editId);
   await p.reload();
   await input.waitFor();
   await importFile();
@@ -457,7 +477,7 @@ export async function verifyTeam({
   );
   // The original stored record remains byte-identical through the v1 read-only migration.
   const old = await p.evaluate((id) => {
-    const r = JSON.parse(localStorage.getItem("divano:rooms:v2:" + id));
+    const r = JSON.parse(localStorage.getItem("divano:rooms:v3:" + id));
     const uuid = () => crypto.randomUUID();
     const legacy = {
       ...r,
@@ -557,6 +577,22 @@ export async function verifyTeam({
   console.log(
     "PASS first-turn chair, reload with no recipients, one manually assigned developer and separate thread",
   );
+  await verifyConnections({
+    p,
+    btn,
+    field,
+    fresh,
+    chooseProject,
+    counts,
+    input,
+    preview,
+    confirm,
+    check,
+    ready,
+    current,
+    chooseHost,
+    screenshot,
+  });
   NodeAssert.equal(ctx.pages().length, 1);
   NodeAssert.ok(!log(calls).includes("thread/sample"));
 }

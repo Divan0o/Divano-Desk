@@ -1,3 +1,4 @@
+import * as DeskComputer from "./deskComputer.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -1818,6 +1819,97 @@ const withoutUndeclaredToolSummary = (
  * Runs a deferred T3 MCP tool by name for ACP harnesses that freeze their tool list
  * per turn. Registered directly on `McpServer` so image results pass through intact.
  */
+const registerDeskComputer = Effect.fn("DeskComputer.register")(function* () {
+  if (!DeskComputer.available) return;
+  const server = yield* McpServer.McpServer;
+  const store = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+  );
+  const random = Option.getOrUndefined(yield* Effect.serviceOption(SecureRandom.SecureRandom));
+  if (!store || !random) return;
+  yield* server.addTool({
+    tool: new McpSchema.Tool({
+      name: "computer_use",
+      description: DeskComputer.description,
+      inputSchema: { ...DeskComputer.inputSchema, type: "object" },
+      annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: true },
+    }),
+    annotations: Context.make(
+      McpSchema.EnabledWhen,
+      () =>
+        McpInvocationContext.hiddenFromOutsideClients() &&
+        McpInvocationContext.hiddenFromSubagents(),
+    ),
+    handle: Effect.fn("DeskComputer.call")(function* (payload: unknown) {
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      const caller = scope?.thread;
+      if (
+        !caller ||
+        caller.subagent ||
+        scope?.client ||
+        !["codex", "antigravity"].includes(caller.providerInstanceId)
+      )
+        return DeskComputer.refusal("Only a local active assistant can use this tool.");
+      if (!payload || typeof payload !== "object" || encodeJsonText(payload).length > 6000)
+        return DeskComputer.refusal("Invalid computer action.");
+      const current = store.getThreadShell(caller.threadId).pipe(Effect.orElseSucceed(() => null));
+      const active = yield* current;
+      if (
+        !active?.activeRunId ||
+        active.latestRunStopRequested ||
+        active.archivedAt ||
+        active.delegatedFrom ||
+        active.workflowRun ||
+        active.latestRunBackgroundWake ||
+        active.providerInstanceId !== caller.providerInstanceId ||
+        active.runtimeMode !== "approval-required"
+      )
+        return DeskComputer.refusal("No active, manually confirmed desktop turn.");
+      const id = yield* random.uuidV4();
+      const request = Effect.gen(function* () {
+        const reviewed = yield* DeskComputer.exchange(id, "review", {
+          thread: caller.threadId,
+          run: active.activeRunId,
+          provider: caller.providerInstanceId,
+          title: active.title.slice(0, 90),
+          payload,
+        });
+        if (!reviewed.ok) return DeskComputer.refusal(reviewed.text);
+        const latest = yield* current;
+        if (
+          !latest ||
+          latest.activeRunId !== active.activeRunId ||
+          latest.latestRunStopRequested ||
+          latest.archivedAt ||
+          latest.providerInstanceId !== caller.providerInstanceId ||
+          latest.runtimeMode !== "approval-required"
+        )
+          return DeskComputer.refusal("The original turn ended before approval.");
+        const result = yield* DeskComputer.exchange(id, "execute", {});
+        if (!result.ok) return DeskComputer.refusal(result.text);
+        return new McpSchema.CallToolResult({
+          isError: false,
+          content: [
+            { type: "text", text: result.text },
+            ...(result.image
+              ? [
+                  {
+                    type: "image" as const,
+                    mimeType: "image/jpeg",
+                    data: Buffer.from(result.image, "base64"),
+                  },
+                ]
+              : []),
+          ],
+        });
+      });
+      return yield* request.pipe(Effect.ensuring(Effect.sync(() => DeskComputer.abandon(id))));
+    }),
+  });
+});
+
 const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* () {
   const server = yield* McpServer.McpServer;
   const annotations = Context.make(
@@ -1968,7 +2060,7 @@ const layerDeferredListing = McpServer.visibility(
       if (mode === undefined || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
-      return exposure.isListed(providerSessionId, target, mode);
+      return target === "computer_use" || exposure.isListed(providerSessionId, target, mode);
     });
   }),
   { global: true },
@@ -1978,6 +2070,7 @@ const layerDeferredListing = McpServer.visibility(
 export const layerToolSearch = Layer.mergeAll(
   servedToolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
   Layer.effectDiscard(registerToolCall()),
+  Layer.effectDiscard(registerDeskComputer()),
   layerDeferredListing,
 ).pipe(Layer.provide(layerToolExposure));
 

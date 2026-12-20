@@ -3,6 +3,7 @@ import {
   isChairAction,
   maxBody,
   members,
+  channels,
   targetId,
   type Entry,
   type Packet,
@@ -10,6 +11,7 @@ import {
 } from "./team.ts";
 import { templateCopy, isPlaybook, validChecks } from "./playbooks.ts";
 import { migrateRoom, recordId } from "./migration.ts";
+import { copyThinking } from "./effort.ts";
 import { retryIndex } from "./progress.ts";
 import { copyAssistants, validModelId } from "./profiles.ts";
 
@@ -39,8 +41,12 @@ function cleanPacket(
   const chair = isChairAction(kind);
   if (
     !p ||
-    !members.includes(p.to) ||
-    (p.from !== "me" && !members.includes(p.from)) ||
+    !channels.includes(p.to) ||
+    (p.to === "api" && !chair && !p.agentId) ||
+    (p.from === "api" && !p.fromAgentId) ||
+    (p.apiReply !== undefined &&
+      (p.to !== "api" || p.state !== "sent" || !text(p.apiReply, 200000))) ||
+    (p.from !== "me" && !channels.includes(p.from)) ||
     (p.agentId !== undefined && roster.get(p.agentId) !== p.to) ||
     (p.fromAgentId !== undefined && roster.get(p.fromAgentId) !== p.from) ||
     (p.fromAgentId ?? p.from) === targetId(p) ||
@@ -65,6 +71,8 @@ function cleanPacket(
     ...(p.agentId === undefined ? {} : { agentId: p.agentId }),
     ...(p.fromAgentId === undefined ? {} : { fromAgentId: p.fromAgentId }),
     messageId: p.messageId,
+    ...copyThinking(p),
+    ...(local && p.to === "api" && p.apiReply ? { apiReply: p.apiReply } : {}),
     ...(p.retryOf === undefined ? {} : { retryOf: p.retryOf }),
     ...(p.chairModel === undefined ? {} : { chairModel: p.chairModel }),
     ...(p.historical ? { historical: true } : {}),
@@ -163,7 +171,9 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
     entries,
     ...(historyOnly ? { historyOnly: true } : {}),
     ...(agents ? { agents } : {}),
-    ...(chair ? { chair: { member: chair.member, model: chair.model } } : {}),
+    ...(chair
+      ? { chair: { member: chair.member, model: chair.model, ...copyThinking(chair) } }
+      : {}),
     ...(r.playbook
       ? { playbook: templateCopy(r.playbook, legacy), checked: [...(r.checked ?? [])] }
       : {}),

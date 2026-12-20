@@ -16,6 +16,9 @@ import {
   SendHorizontal,
 } from "lucide-react";
 import { cn } from "../lib/utils";
+import { displayModel, nativeRequest } from "./connections";
+import { levelName } from "./effort";
+import { finishApi, useActiveApi } from "./apiRuns";
 import { observeResize } from "../lib/observeResize";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { useSidebarVisibility } from "../components/ui/sidebar";
@@ -124,6 +127,7 @@ function CopyText({ value, label = "复制" }: { value: string; label?: string }
 export function TeamChat({ room }: { room: Room }) {
   const { go } = useDesk();
   const sidebar = useSidebarVisibility();
+  const activeApi = useActiveApi();
   const { lookup, projections } = useRoomState(room);
   const [managing, setManaging] = useState(false);
   const [sharing, setSharing] = useState<Sharing | null>(null);
@@ -152,7 +156,7 @@ export function TeamChat({ room }: { room: Room }) {
       result?.status,
       !!result?.text,
       currentPacket(p) && !!lookup(p, p).waiting,
-      !!preview,
+      !!preview || activeApi.some((item) => item.id === p.messageId),
     );
   }
   const progress = progressFor(room.entries, receipt, room.archived, retries);
@@ -265,7 +269,7 @@ export function TeamChat({ room }: { room: Room }) {
       const url = URL.createObjectURL(new Blob([contents], { type: "application/octet-stream" }));
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = "Divano-" + room.id.slice(0, 8) + ".divanodesk";
+      anchor.download = "Sine-" + room.id.slice(0, 8) + ".divanodesk";
       anchor.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 30000);
       clear();
@@ -293,13 +297,15 @@ export function TeamChat({ room }: { room: Room }) {
             : "这一轮没有文字回复"
           : result?.status === "failed"
             ? "执行失败"
-            : p.state === "failed"
-              ? "未能送达"
-              : check
-                ? "请先核对原会话，工作台不会自动重发。"
-                : current
-                  ? member.status
-                  : "正在读取回复…";
+            : p.to === "api" && p.state === "sent" && !p.apiReply
+              ? "原 API 回复未随文件导入"
+              : p.state === "failed"
+                ? "未能送达"
+                : check
+                  ? "请先核对原会话，工作台不会自动重发。"
+                  : current
+                    ? member.status
+                    : "正在读取回复…";
     const source = roster.find((person) => person.id === id)!;
     return (
       <section
@@ -315,7 +321,35 @@ export function TeamChat({ room }: { room: Room }) {
         <div className={styles.response}>
           <div className={styles.byline}>
             <strong>{member.name}</strong>
-            {p.chairModel && <span className={styles.model}>{p.chairModel}</span>}
+            {p.chairModel && <span className={styles.model}>{displayModel(p.chairModel)}</span>}
+            {p.effort && <span className={styles.model}>思考 · {levelName(p.effort)}</span>}
+            {p.to === "api" &&
+              p.state === "pending" &&
+              (activeApi.some((item) => item.id === p.messageId) ? (
+                <button
+                  className={styles.textLink}
+                  onClick={() =>
+                    void nativeRequest("cancel", { id: p.messageId }).catch(() =>
+                      setProblem("停止请求失败，请先核对该连接。"),
+                    )
+                  }
+                >
+                  停止请求
+                </button>
+              ) : (
+                <button
+                  className={styles.textLink}
+                  onClick={() => {
+                    if (window.confirm("标记为中断？\n请先核对服务商记录。此操作不会重新发送。"))
+                      finishApi(room.id, p.messageId, {
+                        state: "failed",
+                        error: "请求已中断，请先核对服务商记录。",
+                      });
+                  }}
+                >
+                  标记中断
+                </button>
+              ))}
             {member.shell && (!room.historyOnly || waiting) && (
               <button
                 className={cn(styles.textLink, waiting && styles.attention)}

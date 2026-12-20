@@ -1,10 +1,13 @@
 import AppKit
 import WebKit
 
-@main
+#if !SINE_CHECKS
+  @main
+#endif
 @MainActor
 struct Launcher {
   static func main() {
+    signal(SIGPIPE, SIG_IGN)
     let app = NSApplication.shared
     let delegate = Workbench()
     app.setActivationPolicy(.regular)
@@ -16,6 +19,11 @@ struct Launcher {
 @MainActor
 final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
   let service = DeskService()
+  let tickets = APITickets()
+  var apiTasks: [String: Task<String, Error>] = [:]
+  var editingConnection = false
+  var privateForm: FormSession?
+  lazy var computer = ComputerController(owner: self)
   var window: NSWindow!
   var desk: WKWebView!
   var busy = 0
@@ -32,6 +40,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   let connection = label("正在连接", size: 14, weight: .medium, color: .secondaryLabelColor)
   lazy var retry = iconButton(
     "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(reconnect))
+  lazy var computerButton = iconButton(
+    "电脑", symbol: "cursorarrow.motionlines", target: self, action: #selector(showComputer))
   lazy var diagnostics = iconButton(
     "体检", symbol: "waveform.path.ecg", target: self, action: #selector(showMaintenance))
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,10 +49,10 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let rect = NSRect(
       x: 0, y: 0, width: min(screen.width - 48, 1450), height: min(screen.height - 85, 920))
-    window = NSWindow(
+    window = WorkbenchWindow(
       contentRect: rect, styleMask: [.titled, .resizable, .closable, .miniaturizable],
       backing: .buffered, defer: false)
-    window.title = "Divano Desk"
+    window.title = "Sine"
     window.titleVisibility = .visible
     window.isReleasedWhenClosed = false
     window.isRestorable = false
@@ -54,6 +64,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     toolbar.displayMode = .iconOnly
     toolbar.delegate = self
     window.toolbar = toolbar
+    updateComputerButton()
     window.contentView = body
     window.center()
     window.setFrameAutosaveName("DeskMain")
@@ -70,6 +81,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     layout()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+    service.onComputer = { [weak self] request in self?.computer.receive(request) }
     service.onStart = { [weak self] address in self?.openLocal(address) }
     service.onFailure = { [weak self] message in self?.failed(message) }
     service.onConnection = { [weak self] value in
@@ -93,7 +105,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
     let stack = NSStackView(views: [
-      logo, label("Divano Desk", size: 23, weight: .bold), loading, spinner, retry,
+      logo, label("Sine", size: 23, weight: .bold), loading, spinner, retry,
     ])
     stack.orientation = .vertical
     stack.alignment = .centerX
@@ -107,6 +119,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   @objc func reconnect() {
+    releaseIntegrations()
     startupCheck?.cancel()
     loading.stringValue = "正在连接本机工作台…"
     retry.isHidden = true
@@ -130,6 +143,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func failed(_ message: String) {
+    releaseIntegrations()
     startupCheck?.cancel()
     waitingForView = false
     online = false
@@ -167,7 +181,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if busy > 0 && service.ownsServer {
+    if (busy > 0 && service.ownsServer) || !apiTasks.isEmpty {
       let dialog = NSAlert()
       dialog.messageText = "还有任务在执行或等待审批"
       dialog.informativeText = "退出会关闭应用启动的本机服务，可能中断未完成的任务。关闭窗口可以让工作台继续运行。"
@@ -179,6 +193,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    releaseIntegrations()
     service.stop()
   }
 }

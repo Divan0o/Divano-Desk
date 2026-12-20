@@ -25,6 +25,22 @@ final class DeskService {
   private var buffer = Data()
   private(set) var ownsServer = false
   private var done = false
+  private let sendQueue = DispatchQueue(label: "com.divano.desk.reply")
+  var onComputer: ((DeskObject) -> Void)?
+  func computerReply(id: String, phase: String, result: ComputerResult) {
+    guard !done, let pipe = input?.fileHandleForWriting else { return }
+    var obj: DeskObject = [
+      "type": "computerReply", "id": id, "phase": phase, "ok": result.ok, "text": result.text,
+    ]
+    if let image = result.image { obj["image"] = image }
+    guard
+      var bytes = try? JSONSerialization.data(
+        withJSONObject: obj, options: [.withoutEscapingSlashes]), bytes.count <= 4_900_000
+    else { return }
+    bytes.append(10)
+    let data = bytes
+    sendQueue.async { try? pipe.write(contentsOf: data) }
+  }
   var onStart: ((URL) -> Void)?
   var onFailure: ((String) -> Void)?
   var onConnection: ((Bool) -> Void)?
@@ -90,7 +106,7 @@ final class DeskService {
 
   private func receive(_ data: Data) {
     buffer.append(data)
-    if buffer.count > 16384 {
+    if buffer.count > 131072 {
       stop()
       onFailure?("收到无法识别的服务响应，已断开连接。")
       return
@@ -103,6 +119,8 @@ final class DeskService {
       }
       if let owns = message["owned"] as? Bool { ownsServer = owns }
       switch message["type"] as? String {
+      case "computer":
+        if ownsServer { onComputer?(message) }
       case "open":
         guard let raw = message["link"] as? String, let url = URL(string: raw),
           DeskPaths.isLocal(url), url.path == "/pair", url.query == nil,
