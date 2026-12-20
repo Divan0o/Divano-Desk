@@ -36,7 +36,6 @@ swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   -framework AppKit -framework WebKit "$native"/*.swift -o "$app/Contents/MacOS/DivanoDesk"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   "$native/KnowledgeStore.swift" "$native/Packaging/NoteQuery.swift" -o "$app/Contents/MacOS/DeskNotes"
-codesign --force --sign - "$app/Contents/MacOS/DeskNotes"
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   "$native/KnowledgeStore.swift" "$native/KnowledgeSelection.swift" "$native/Packaging/CheckSelection.swift" \
   -o "$working/CheckSelection"
@@ -45,7 +44,7 @@ swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE
   -framework AppKit -framework WebKit "$native"/*.swift "$native/Packaging/CheckIntegrations.swift" -o "$working/CheckIntegrations"
 node divano/verify-integrations.mjs "$working/CheckIntegrations"
 node "$native/Packaging/stage.mjs" "$app/Contents/Resources" "${DIVANO_CLIENT_BUILD:-$PWD/apps/web/dist}"
-codesign --force --sign - "$app"
+node "$native/Packaging/signing.mjs" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 # Run from the signed bundle, without falling back to repository dependencies.
 "$app/Contents/Resources/deskctl" verify --json

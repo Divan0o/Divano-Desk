@@ -99,7 +99,7 @@ struct PrivateDestination {
     guard !app.isTerminated, app.isActive, let bundle = app.bundleIdentifier, allowed(bundle),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     else { throw changed }
-    let (root, panel, bounds) = try AXWindow.focused(pid)
+    let (root, panel, bounds) = try AXWindow.focused(pid, bundle: bundle)
     guard let item = AXWindow.element(root, kAXFocusedUIElementAttribute),
       !AXWindow.secured(item),
       AXWindow.text(item, kAXRoleAttribute) == kAXTextFieldRole,

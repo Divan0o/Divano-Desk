@@ -84,6 +84,35 @@ function describe(app) {
   return { app, name, res, web, id, entry, version, index: hash(read(join(web, "index.html"))) };
 }
 
+// The archived recovery helper must work without the original source checkout.
+// A local ad-hoc build has only a hash-based identity. Once an owner has adopted
+// an Apple signature, require both builds to recognize each other on every update.
+export function applicationRequirement(app) {
+  const printed = run("/usr/bin/codesign", ["--display", "-r-", app]);
+  if (/^# designated => cdhash H"[a-f0-9]+"$/iu.test(printed)) return null;
+  const expr = /^designated => (.+)$/u.exec(printed)?.[1];
+  need(expr && !/\bcdhash\b/iu.test(expr), "无法识别应用签名身份，已停止。");
+  return expr;
+}
+
+export function requireCompatibleUpdate(current, next) {
+  const previous = applicationRequirement(current);
+  if (previous === null) return;
+  const candidate = applicationRequirement(next);
+  const mismatch = "新旧签名身份不兼容。请沿用本机签名，或通过原回退包恢复。";
+  need(candidate !== null, mismatch);
+  try {
+    for (const [app, requirement] of [
+      [next, previous],
+      [current, candidate],
+    ]) {
+      run("/usr/bin/codesign", ["--verify", "--strict", "-R=" + requirement, app]);
+    }
+  } catch {
+    throw new Error(mismatch);
+  }
+}
+
 export function requireIdle(data, target) {
   const programs = run("/bin/ps", ["-ww", "-axo", "comm="]);
   need(
@@ -249,6 +278,7 @@ export async function activate({ source, target, repo, data, port, restore = fal
       "备份不对应当前版本，已停止切换。",
     );
   } else {
+    requireCompatibleUpdate(from.app, to.app);
     const release = readJson(join(to.res, "divano/release.json"));
     need(
       release.previous === from.version &&

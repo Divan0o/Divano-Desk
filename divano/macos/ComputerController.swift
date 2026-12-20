@@ -102,7 +102,8 @@ import WebKit
   }
   fileprivate func enableContinuous(revision: UUID) {
     guard let owner, owner.privateForm == nil, owner.window.isVisible,
-      owner.window.attachedSheet == nil, NSApp.isActive, availableForForm, AXIsProcessTrusted(),
+      owner.window.attachedSheet == nil, NSApp.isActive, availableForForm,
+      MacControlAccess.current != .unavailable,
       permission.enable(confirmed: true, revision: revision)
     else { return }
     observations.removeAll()
@@ -195,6 +196,9 @@ import WebKit
       else { return .denied("观察编号已失效或不属于此助手。请重新观察。") }
       view = found
       app = match
+      guard MacControlAccess.permits(found.bundleId) else {
+        return .denied("系统未允许操作此应用，请本人在 Sine 的「电脑」中检查控制设置。")
+      }
       if action.action == .press, let i = action.element {
         guard found.elements.indices.contains(i) else { return .denied("控件已失效。") }
         details += " · " + AXWindow.text(found.elements[i], kAXTitleAttribute)
@@ -208,8 +212,17 @@ import WebKit
     }
     if let app { target = (app.localizedName ?? "应用") + " · " + (app.bundleIdentifier ?? "") }
     if let launch { target = launch.path }
-    if continuous || ![.apps, .open].contains(action.action) {
-      guard AXIsProcessTrusted() else { return .denied("请本人在 Sine 的「电脑」中检查辅助功能权限。") }
+    if action.action == .apps {
+      if continuous && MacControlAccess.current == .unavailable {
+        return .denied("请本人在 Sine 的「电脑」中检查控制设置。")
+      }
+    } else if !action.action.usesObservation && (continuous || action.action != .open) {
+      guard
+        MacControlAccess.permits(
+          app?.bundleIdentifier ?? launch.flatMap { Bundle(url: $0)?.bundleIdentifier })
+      else {
+        return .denied("系统未允许操作此应用，请本人在 Sine 的「电脑」中检查控制设置。")
+      }
     }
     if action.action == .screenshot && !CGPreflightScreenCaptureAccess() {
       return .denied("请本人在 Sine 的「电脑」中检查屏幕录制权限。")
@@ -288,7 +301,13 @@ import WebKit
       !owner.window.isMiniaturized, owner.window.isVisible, owner.online, owner.paired,
       DeskPaths.isLocal(owner.desk.url), !Task.isCancelled
     else { return false }
-    if continuous && !AXIsProcessTrusted() { return false }
+    if item.action.action == .apps {
+      if continuous && MacControlAccess.current == .unavailable { return false }
+    } else if continuous || item.action.action != .open {
+      let bundle =
+        item.app?.bundleIdentifier ?? item.launch.flatMap { Bundle(url: $0)?.bundleIdentifier }
+      guard MacControlAccess.permits(bundle) else { return false }
+    }
     return permission.permitsExecution(
       revision: item.permissionRevision, confirmedOnce: item.confirmedOnce)
   }
@@ -312,7 +331,9 @@ import WebKit
     do {
       switch item.action.action {
       case .apps:
-        let rows = candidates().map {
+        let rows = candidates().filter {
+          !continuous || MacControlAccess.permits($0.bundleIdentifier)
+        }.map {
           ($0.localizedName ?? "") + " · " + ($0.bundleIdentifier ?? "")
         }.sorted()
         return ComputerResult(text: rows.prefix(120).joined(separator: "\n"))
@@ -403,8 +424,6 @@ extension Workbench {
     let paused = computer.paused
     let continuous = computer.continuous
     let revision = computer.permissionRevision
-    let access = AXIsProcessTrusted()
-    let recording = CGPreflightScreenCaptureAccess()
     alert.messageText = paused ? "电脑操作已暂停" : continuous ? "完整电脑操作已开启" : "电脑操作 · 逐次询问"
     let explanation =
       paused
@@ -412,24 +431,11 @@ extension Workbench {
       : continuous
         ? "所有获准使用电脑的助手可持续操作普通应用，窗口文字和截图会发到对应服务商。暂停将撤销完整权限。"
         : "每步操作前，Sine 都会请你核对目标。开启完整电脑操作后，Sine 将不再逐步询问。助手通道仍可能要求批准。"
-    alert.informativeText = """
-      辅助功能　\(access ? "已授权":"待开启")
-      屏幕录制　\(recording ? "已授权":"待开启")
-
-      \(explanation)
-
-      控件操作只需辅助功能，截图还需屏幕录制。可在 Sine 按 ⌥⌘. 暂停。
-      """
+    alert.informativeText = explanation
     alert.addButton(withTitle: "完成")
     alert.addButton(withTitle: paused ? "恢复询问" : "暂停所有操作")
-    if !paused {
-      let toggle = alert.addButton(withTitle: continuous ? "改为逐次询问" : "开启完整电脑操作…")
-      toggle.isEnabled = continuous || access
-    }
-    let firstSetting =
-      NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + alert.buttons.count
-    if !access { alert.addButton(withTitle: "辅助功能设置") }
-    if !recording { alert.addButton(withTitle: "屏幕录制设置") }
+    let toggle = paused ? nil : alert.addButton(withTitle: continuous ? "改为逐次询问" : "开启完整电脑操作…")
+    alert.accessoryView = MacAccessView(enable: continuous ? nil : toggle)
     alert.beginSheetModal(for: window) { [weak self] result in
       guard let self, revision == self.computer.permissionRevision else { return }
       if result == .alertSecondButtonReturn {
@@ -440,12 +446,6 @@ extension Workbench {
         } else {
           self.reviewContinuous(revision)
         }
-      } else if !access && result.rawValue == firstSetting {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        self.openPrivacy("Accessibility")
-      } else if !recording && result.rawValue == firstSetting + (access ? 0 : 1) {
-        _ = CGRequestScreenCaptureAccess()
-        self.openPrivacy("ScreenCapture")
       }
     }
   }
@@ -456,7 +456,7 @@ extension Workbench {
     alert.alertStyle = .warning
     alert.messageText = "允许所有助手持续操作普通应用？"
     alert.informativeText = """
-      从现在起，Codex、Antigravity 和已允许电脑操作的 API 助手都能打开应用、读取窗口、截图、点击和输入。操作可能发送消息或修改文件。窗口内容可发给对应服务商，请先关闭敏感页面。
+      从现在起，Codex、Antigravity 和已允许电脑操作的 API 助手都能在系统授权范围内打开应用、读取窗口、截图、点击和输入。操作可能发送消息或修改文件。窗口内容可发给对应服务商，请先关闭敏感页面。
 
       此选择跨对话和重启生效。系统授权窗口和可识别的密码框仍受保护。普通网页上的隐私内容可能无法识别。各助手自己的审批继续生效。
 
@@ -470,11 +470,4 @@ extension Workbench {
     }
   }
 
-  private func openPrivacy(_ pane: String) {
-    if let url = URL(
-      string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane)
-    {
-      NSWorkspace.shared.open(url)
-    }
-  }
 }

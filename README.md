@@ -2,7 +2,7 @@
 
 在一个窗口里和小弦、你保存的助手对话。输入框里可以切换 Codex、Antigravity 和你接入的 API 模型。进入多人协作后，由你分配任务和选择评审人。
 
-基于 [T3 Code](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c) 开发的中文桌面版。**0.8.0** 面向 Apple 芯片和 macOS 14 及以上版本。首次运行需要本机的官方客户端和相应账号。
+基于 [T3 Code](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c) 开发的中文桌面版。**0.8.1** 面向 Apple 芯片和 macOS 14 及以上版本。首次运行需要本机的官方客户端和相应账号。
 
 [使用说明](./使用说明.md) · [工作台源码](./apps/web/src/divano) · [Mac 客户端](./divano/macos) · [第三方许可](./apps/web/public/divano-credits/NOTICE.txt)
 
@@ -30,9 +30,9 @@
 
 ## 本机构建
 
-源码不含账号、聊天数据库、模型工具、已签名应用或回退包。需要 Xcode 命令行工具、Node.js 和 pnpm。开发使用官方 Apple 芯片版 Node.js 26.14.0 和 pnpm 12.26.0，打包会复制 Node 运行时及许可。
+源码不含账号、聊天数据库、模型工具、已签名应用或回退包。需要带 macOS 27.3 SDK 的 Xcode 命令行工具、Node.js 和 pnpm。开发使用官方 Apple 芯片版 Node.js 26.14.0 和 pnpm 12.26.0，打包会复制 Node 运行时及许可。
 
-在独立源码目录执行以下命令。打包目标是尚不存在的新路径。
+在独立源码目录执行以下命令。打包目标是尚不存在的新路径。若要让本机更新沿用同一签名身份，请先按[签名说明](./使用说明.md#本机签名)选择证书。
 
 ```zsh
 pnpm install --frozen-lockfile

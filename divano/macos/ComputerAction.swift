@@ -134,8 +134,8 @@ enum AXWindow {
     else { throw DeskIssue("无法确认窗口范围，请重新观察。") }
     return CGRect(origin: at, size: size)
   }
-  static func focused(_ pid: pid_t) throws -> (AXUIElement, AXUIElement, CGRect) {
-    guard AXIsProcessTrusted() else { throw DeskIssue("需要在 macOS 中允许 Sine 使用辅助功能。") }
+  static func focused(_ pid: pid_t, bundle: String) throws -> (AXUIElement, AXUIElement, CGRect) {
+    guard MacControlAccess.permits(bundle) else { throw DeskIssue("系统未允许 Sine 操作此应用。") }
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
     guard let panel = element(root, kAXFocusedWindowAttribute), !secured(panel),
@@ -193,7 +193,7 @@ struct ObservedWindow {
   static func current(_ app: NSRunningApplication, run: String) throws -> Self {
     guard !app.isTerminated, let bundle = app.bundleIdentifier else { throw DeskIssue.expired }
     let pid = app.processIdentifier
-    let (root, panel, rect) = try AXWindow.focused(pid)
+    let (root, panel, rect) = try AXWindow.focused(pid, bundle: bundle)
     let focused = AXWindow.element(root, kAXFocusedUIElementAttribute)
     guard focused.map({ !AXWindow.secured($0) }) ?? true else { throw DeskIssue("当前为受保护输入框。") }
     return Self(
@@ -205,7 +205,7 @@ struct ObservedWindow {
     guard !app.isTerminated, app.processIdentifier == pid, app.bundleIdentifier == bundleId,
       Date().timeIntervalSince(date) < 150
     else { throw DeskIssue.expired }
-    let (root, current, rect) = try AXWindow.focused(pid)
+    let (root, current, rect) = try AXWindow.focused(pid, bundle: bundleId)
     guard CFEqual(current, panel), rect.equalTo(bounds),
       AXWindow.text(current, kAXTitleAttribute) == title
     else { throw DeskIssue("窗口已改变，请重新观察。") }

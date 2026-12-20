@@ -147,8 +147,8 @@ extension Workbench {
   }
   func chooseField() {
     guard valid, let app = target, !app.isTerminated else { return }
-    guard AXIsProcessTrusted() else {
-      cancel("请先在「电脑」中检查辅助功能权限。临时资料已清空。")
+    guard MacControlAccess.permits(app.bundleIdentifier) else {
+      cancel("请先在「电脑」中检查目标应用的控制权限。临时资料已清空。")
       return
     }
     perform { [self] in

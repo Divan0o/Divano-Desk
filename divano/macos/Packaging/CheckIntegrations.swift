@@ -98,6 +98,34 @@ import Foundation
       "PASS private permission fixture: default, cancel, explicit opt-in, restart, 13 decisions, pause, stale consent and revoke"
     )
 
+    precondition(MacControlAccess.classify(any: false, all: false) == .unavailable)
+    precondition(MacControlAccess.classify(any: true, all: false) == .limited)
+    precondition(MacControlAccess.classify(any: true, all: true) == .all)
+    precondition(!MacControlAccess.permits(nil) && !MacControlAccess.permits(""))
+    // Exercise the actual owner controls with a simulated system grant, never TCC.
+    _ = NSApplication.shared.setActivationPolicy(.prohibited)
+    let enable = NSButton()
+    var access = MacControlAccess.unavailable
+    var recording = false
+    let panel = MacAccessView(enable: enable, readControl: { access }, readRecording: { recording })
+    func contains(_ text: String) -> Bool {
+      panel.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == text }
+    }
+    precondition(!enable.isEnabled && contains(MacControlAccess.unavailable.label))
+    access = .limited
+    panel.recheck()
+    precondition(enable.isEnabled && contains(MacControlAccess.limited.label))
+    access = .all
+    recording = true
+    panel.recheck()
+    precondition(enable.isEnabled && contains(MacControlAccess.all.label) && contains("已授权"))
+    access = .unavailable
+    panel.recheck()
+    precondition(!enable.isEnabled && contains("已授权"))
+    print(
+      "PASS control panel refresh tracks absent, scoped, all and revoked access independently of capture"
+    )
+
     let fixed = Date(timeIntervalSinceReferenceDate: 3000)
     for (kind, value) in [
       (PrivateKind.phone, "+1 202 555 0100"), (.mail, "test@example.invalid"), (.code, "A1234"),

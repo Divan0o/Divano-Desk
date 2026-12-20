@@ -1,4 +1,11 @@
-import { activate, requireIdle } from "./macos/Packaging/activate.mjs";
+import {
+  activate,
+  requireIdle,
+  applicationRequirement,
+  requireCompatibleUpdate,
+} from "./macos/Packaging/activate.mjs";
+import { developmentIdentities, pickIdentity } from "./macos/Packaging/signing.mjs";
+import { digest } from "./macos/runtime.mjs";
 import { signedBundle, recoveryMatches } from "./macos/maintenance.mjs";
 import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
@@ -23,6 +30,33 @@ NodeAssert.match(old, /^\d+\.\d+\.\d+$/u);
 NodeAssert.match(next, /^\d+\.\d+\.\d+$/u);
 NodeAssert.equal(await signedBundle(TARGET), old);
 NodeAssert.equal(await signedBundle(CANDIDATE), next);
+// Never use a personal keychain for this regression. Exercise the public selection
+// rules with synthetic fingerprints, then check the verified candidate's actual DR.
+const testIdentity = "A".repeat(40);
+const wrongIdentity = "B".repeat(40);
+const sample = (id) => "  1) " + id + ' "Apple Development: Example (TEST)"';
+const choices = developmentIdentities(
+  [
+    sample(testIdentity),
+    sample(testIdentity),
+    sample(wrongIdentity) + " (expired)",
+    sample(wrongIdentity).replace("Development", "Distribution"),
+  ].join("\n"),
+);
+NodeAssert.deepEqual(choices, [testIdentity]);
+NodeAssert.equal(pickIdentity(digest(testIdentity), [wrongIdentity, ...choices]), testIdentity);
+NodeAssert.throws(() => pickIdentity(digest(testIdentity), [wrongIdentity]), /不可用/);
+NodeAssert.throws(() => pickIdentity(digest(testIdentity), []), /不可用/);
+requireCompatibleUpdate(TARGET, CANDIDATE);
+if (applicationRequirement(CANDIDATE)) {
+  requireCompatibleUpdate(CANDIDATE, CANDIDATE);
+  if (applicationRequirement(TARGET) === null) {
+    NodeAssert.throws(() => requireCompatibleUpdate(CANDIDATE, TARGET), /不兼容/);
+  }
+}
+console.log(
+  "PASS local signing selection, missing certificate, identity continuity and no silent downgrade",
+);
 const dir = NodeFS.mkdtempSync(join(STAGE, "lifecycle-"));
 let service;
 try {
@@ -126,9 +160,7 @@ try {
   }
   const cold =
     release.identity.serverEntry !==
-    (await import("./macos/runtime.mjs")).digest(
-      NodeFS.readFileSync(join(repo, "apps/server/dist/bin.mjs")),
-    );
+    digest(NodeFS.readFileSync(join(repo, "apps/server/dist/bin.mjs")));
   if (cold) {
     await NodeAssert.rejects(() => activate(opts), /旧启动器正在使用不同版本/);
     await new Promise((resolve) => service.close(resolve));

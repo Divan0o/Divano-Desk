@@ -18,7 +18,8 @@ enum ComputerInput {
       try Task.checkCancellation()
       guard current(), app.isActive, !app.isTerminated,
         NSWorkspace.shared.frontmostApplication?.processIdentifier == view.pid,
-        AXIsProcessTrusted(), let window = AXWindow.element(root, kAXFocusedWindowAttribute),
+        MacControlAccess.permits(view.bundleId),
+        let window = AXWindow.element(root, kAXFocusedWindowAttribute),
         CFEqual(window, view.panel)
       else { throw DeskIssue("前台窗口或授权已改变，已停止。") }
     }
