@@ -10,7 +10,6 @@ import { usePersistEnvironmentProviderInstanceMutation } from "../hooks/useSetti
 import { useConnectedEnvironmentIds } from "../state/environments";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
-import { Mark } from "./products";
 import {
   quotaMaxAge,
   quotaProviders,
@@ -176,10 +175,7 @@ export function QuotaPanel({ environmentId }: { environmentId: EnvironmentId }) 
         {rows.map(({ id, enabled, instance, groups, checkedAt, status }) => (
           <div key={id} data-quota-provider={id} className={styles.account}>
             <div className={styles.row}>
-              <span>
-                <Mark kind={id === "codex" ? "codex" : "agy"} bare />
-                {names[id]}
-              </span>
+              <span>{names[id]}</span>
               {expanded ? (
                 <div className={styles.status}>
                   <Switch

@@ -55,7 +55,7 @@ export function useDesk() {
     .sort((a, b) => b.updated - a.updated);
 
   function go(id: string) {
-    if (id === "team-new" && document.querySelector("[data-new-team]")) {
+    if (id === "team-new" && document.querySelector("[data-new-team]:not([data-named-bot])")) {
       window.dispatchEvent(new Event("divano:fresh"));
       return;
     }
@@ -75,7 +75,7 @@ export function useDesk() {
     if (
       id === "team-assistants" ||
       id === "team-library" ||
-      /^team-repeat-[a-f0-9-]{36}$/u.test(id)
+      /^team-(?:repeat|bot)-[a-f0-9-]{36}$/u.test(id)
     )
       return void navigate({ to: "/", hash: id });
     if (id === "team" || id.startsWith("team-")) {

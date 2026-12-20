@@ -58,6 +58,8 @@ export function retryIndex(entries: readonly Entry[]) {
           source.to !== packet.to ||
           source.from !== packet.from ||
           source.agentId !== packet.agentId ||
+          source.chatModel !== packet.chatModel ||
+          (source.chatModel !== undefined && source.effort !== packet.effort) ||
           source.fromAgentId !== packet.fromAgentId ||
           source.historical !== packet.historical ||
           source.body !== packet.body

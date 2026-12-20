@@ -9,6 +9,8 @@ import { Mark, iconFor } from "./products";
 import { useDesk } from "./session";
 import { maxBody, names, targetId, type Room } from "./team";
 import { useRound, type Proposal } from "./useRound";
+import { look } from "./Avatar";
+import { validateDirect } from "./direct";
 import { validateAddresses } from "./compose";
 import styles from "./team.module.css";
 
@@ -58,8 +60,10 @@ export function SendPanel({
     try {
       if (proposal.kind === "follow" || proposal.kind === "plan") {
         for (const [i, d] of drafts.entries()) {
-          if (d.body !== proposal.messages[i]?.body)
-            validateAddresses(d.body, [targetId(d)], room.agents ?? []);
+          if (d.body !== proposal.messages[i]?.body) {
+            if (room.direct && room.agents?.[0]) validateDirect(d.body, room.agents[0], d.to);
+            else validateAddresses(d.body, [targetId(d)], room.agents ?? []);
+          }
         }
       }
       const same = drafts.every((p) => p.body.trim() === drafts[0]?.body.trim());
@@ -109,16 +113,30 @@ export function SendPanel({
               {drafts.map((item, i) => {
                 const member = lookup(item);
                 const id = targetId(item);
+                const person = room.agents?.find((a) => a.id === id);
                 return (
                   <div className={styles.previewBody} key={id} data-member={id}>
                     <label htmlFor={"dv-" + id}>
-                      <Mark kind={iconFor(item.to)} small />
+                      <Mark
+                        kind={iconFor(item.to)}
+                        face={person ? look(person) : undefined}
+                        small
+                      />
                       <strong>{member.name}</strong>
                       <span data-ready={!!member.available}>{member.status}</span>
                     </label>
                     <span className={styles.model}>
                       {names[item.to]} · {member.detail}
                     </span>
+                    {room.direct &&
+                      room.entries.length > 0 &&
+                      (room.entries.at(-1)?.packets[0]?.chatModel !== item.chatModel ||
+                        room.entries.at(-1)?.packets[0]?.to !== item.to) && (
+                        <span className={styles.warning}>
+                          各模型保留各自的对话。其他模型的消息不会随这次发送。
+                          {room.scratch ? "临时目录也会分开。" : "不同模型共用当前项目文件。"}
+                        </span>
+                      )}
                     {member.api && (
                       <span className={styles.warning}>
                         {member.api.profile.base} · 发送本条及该助手最近最多 12 轮文字，按 API 计费

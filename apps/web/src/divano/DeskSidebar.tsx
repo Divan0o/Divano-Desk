@@ -20,7 +20,10 @@ import { useActiveApi } from "./apiRuns";
 import { useRooms } from "./rooms";
 import { roomTitle } from "./team";
 import { labels, useDesk, type DeskTask } from "./session";
-import { Mark } from "./products";
+import { Avatar, look } from "./Avatar";
+import { primaryBotId } from "./profiles";
+import { useAssistants } from "./assistantStore";
+import a from "./avatar.module.css";
 import { isDeskWindow } from "./window";
 import { HintButton } from "./HintButton";
 import { QuotaPanel } from "./QuotaPanel";
@@ -66,12 +69,14 @@ type Conversation = {
   kind?: DeskTask["kind"] | undefined;
   archived?: boolean;
   team?: string | undefined;
+  person?: string | undefined;
 };
 
 export function DeskSidebar() {
   const { go, tasks } = useDesk();
   const env = usePrimaryEnvironmentId();
   const rooms = useRooms();
+  const saved = useAssistants();
   const pending = useActiveApi();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const hash = useLocation({ select: (state) => state.hash.replace(/^#/u, "") });
@@ -95,6 +100,7 @@ export function DeskSidebar() {
         title: roomTitle(room),
         archived: room.archived,
         team: room.playbook?.name,
+        person: room.direct ? room.agents?.[0]?.id : undefined,
         updated: Math.max(
           room.entries.at(-1)?.time ?? room.created,
           ...related.map((t) => t.updated),
@@ -147,6 +153,66 @@ export function DeskSidebar() {
           任务看板{active > 0 && <span className={styles.count}>{active}</span>}
         </button>
       </div>
+      <div className={a.roster} role="group" aria-label="和助手对话">
+        {[{ id: primaryBotId, name: "小弦", face: "fern" as const }, ...saved.items].map(
+          (person) => {
+            const recent = conversations
+              .filter((c) => !c.archived && c.person === person.id)
+              .sort((x, y) => y.updated - x.updated);
+            const start = person.id === primaryBotId ? "team-new" : "team-bot-" + person.id;
+            const current =
+              hash === start ||
+              (!hash && start === "team-new") ||
+              recent.some((c) => c.id === hash);
+            const urgent = recent.find((c) => c.status === "waiting");
+            const inProgress = recent.find((c) => c.status === "running");
+            const activity = urgent ?? inProgress;
+            const status = activity?.status ?? recent[0]?.status;
+            const mood =
+              status === "waiting" || status === "running" || status === "error" ? status : "idle";
+            const destination = activity?.id ?? recent[0]?.id ?? start;
+            return (
+              <div key={person.id} className={a.bot} data-bot={person.id}>
+                <button
+                  aria-current={current ? "page" : undefined}
+                  aria-label={"与" + person.name + "对话"}
+                  onClick={() => {
+                    if (
+                      destination === start &&
+                      (hash === start || (!hash && start === "team-new"))
+                    ) {
+                      window.dispatchEvent(new Event("divano:single"));
+                      setOpenMobile(false);
+                    } else if (hash !== destination) open(destination);
+                    else document.querySelector<HTMLTextAreaElement>("[data-desk-input]")?.focus();
+                  }}
+                >
+                  <Avatar face={look(person)} size={35} mood={mood} />
+                  <span>{person.name}</span>
+                  {activity?.status && (
+                    <i
+                      className={styles.dot}
+                      data-state={activity.status}
+                      role="img"
+                      aria-label={labels[activity.status]}
+                    />
+                  )}
+                </button>
+                {recent.length > 0 && (
+                  <HintButton
+                    className={a.start}
+                    aria-label={"新建与" + person.name + "的对话"}
+                    hint="新对话"
+                    onClick={() => open(start)}
+                  >
+                    <SquarePen size={15} />
+                  </HintButton>
+                )}
+              </div>
+            );
+          },
+        )}
+      </div>
       <div className={styles.query}>
         <Search size={17} />
         <input
@@ -178,13 +244,7 @@ export function DeskSidebar() {
             hint={item.title}
             onClick={() => open(item.id)}
           >
-            {item.kind ? (
-              <Mark kind={item.kind} bare />
-            ) : item.team ? (
-              <MessagesSquare size={17} />
-            ) : (
-              <MessageSquare size={17} />
-            )}
+            {item.team ? <MessagesSquare size={17} /> : <MessageSquare size={17} />}
             <span>{item.title}</span>
             {item.status && ["running", "waiting", "error"].includes(item.status) && (
               <i

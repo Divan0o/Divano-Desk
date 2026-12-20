@@ -9,6 +9,8 @@ import WebKit
     let app: NSRunningApplication?
     let launch: URL?
     let view: ObservedWindow?
+    let permissionRevision: UUID
+    let confirmedOnce: Bool
     let reviewed: Date
   }
   private weak var owner: Workbench?
@@ -21,16 +23,30 @@ import WebKit
     preparing == nil && reviewing == nil && active == nil && inFlight == nil
   }
   private var denied = Set<String>()
-  private var disabled: Bool { UserDefaults.standard.bool(forKey: "SineComputerDisabled") }
+  private let permission = ComputerPermission()
+  private var disabled: Bool { permission.mode == .paused }
+  var continuous: Bool { permission.mode == .full }
+  var permissionRevision: UUID { permission.revision }
   init(owner: Workbench) { self.owner = owner }
 
   nonisolated static func permitted(_ bundle: String) -> Bool {
     let name = bundle.lowercased()
     guard !name.isEmpty, name != Bundle.main.bundleIdentifier?.lowercased() else { return false }
+    guard
+      ![
+        "com.apple.systempreferences.", "com.apple.securityagent.", "com.apple.tcc.",
+        "com.apple.localauthentication.", "com.apple.authorizationhost.", "com.apple.coreauthui.",
+      ].contains(where: name.hasPrefix)
+    else { return false }
     return ![
       "com.divano.desk.mac", "com.apple.systempreferences", "com.apple.securityagent",
       "com.apple.keychainaccess", "com.apple.passwords", "com.apple.loginwindow",
-      "com.apple.controlcenter",
+      "com.apple.controlcenter", "com.apple.securityui", "com.apple.systemsettings",
+      "com.apple.notificationcenterui", "com.apple.localauthentication.uiauthorization",
+      "com.apple.coreauthui", "com.apple.authorizationhost", "com.apple.systemuiserver",
+      "com.apple.usernotificationcenter", "com.apple.wallet", "com.apple.applepay",
+      "com.apple.terminal.beta", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+      "dev.warp.warp-stable", "org.alacritty", "com.github.wez.wezterm",
       "com.apple.terminal", "com.apple.scripteditor2", "com.apple.automator",
       "com.googlecode.iterm2",
       "com.openai.codex", "com.apple.systemevents", "com.apple.finder.notificationcenter",
@@ -62,7 +78,7 @@ import WebKit
     return (nil, nil)
   }
 
-  func reset() {
+  func reset(keepingDenials: Bool = false) {
     if let dialog = reviewing?.dialog, let host = dialog.window.sheetParent {
       host.endSheet(dialog.window, returnCode: .abort)
     }
@@ -71,17 +87,26 @@ import WebKit
     active = nil
     inFlight = nil
     observations.removeAll()
-    denied.removeAll()
+    if !keepingDenials { denied.removeAll() }
   }
   func pause() {
-    UserDefaults.standard.set(true, forKey: "SineComputerDisabled")
-    reset()
+    permission.pause()
+    reset(keepingDenials: true)
     owner?.updateComputerButton()
   }
   var paused: Bool { disabled }
   func resume() {
-    UserDefaults.standard.set(false, forKey: "SineComputerDisabled")
+    permission.ask()
+    reset(keepingDenials: true)
     owner?.updateComputerButton()
+  }
+  fileprivate func enableContinuous(revision: UUID) {
+    guard let owner, owner.privateForm == nil, owner.window.isVisible,
+      owner.window.attachedSheet == nil, NSApp.isActive, availableForForm, AXIsProcessTrusted(),
+      permission.enable(confirmed: true, revision: revision)
+    else { return }
+    observations.removeAll()
+    owner.updateComputerButton()
   }
   func cancelRun(_ run: String) {
     observations[run] = nil
@@ -151,6 +176,7 @@ import WebKit
     guard availableForForm, owner.window.attachedSheet == nil else {
       return .denied("当前有另一项操作正在确认。请先等待。")
     }
+    let revision = permission.revision
     let action: ComputerActionRequest
     do { action = try ComputerActionRequest.parse(fields) } catch {
       return .denied("操作不受支持。请检查应用、按键和观察编号。")
@@ -182,7 +208,7 @@ import WebKit
     }
     if let app { target = (app.localizedName ?? "应用") + " · " + (app.bundleIdentifier ?? "") }
     if let launch { target = launch.path }
-    if ![.apps, .open].contains(action.action) {
+    if continuous || ![.apps, .open].contains(action.action) {
       guard AXIsProcessTrusted() else { return .denied("请本人在 Sine 的「电脑」中检查辅助功能权限。") }
     }
     if action.action == .screenshot && !CGPreflightScreenCaptureAccess() {
@@ -198,6 +224,12 @@ import WebKit
         owner.window.attachedSheet == nil,
         owner.privateForm == nil, !disabled, owner.online, owner.paired, !Task.isCancelled
       else { return .denied("此次请求已过期。") }
+    }
+    guard revision == permission.revision else { return .denied("授权范围已更改，请重新观察。") }
+    if continuous {
+      return stage(
+        id: id, run: run, action: action, app: app, launch: launch, view: view,
+        revision: revision, confirmedOnce: false)
     }
     if let title = view?.title, !title.isEmpty { target += "\n窗口　" + title }
     let alert = NSAlert()
@@ -229,26 +261,53 @@ import WebKit
       observations[run] = nil
       return .denied("本人拒绝了电脑操作，请停止。")
     }
+    return stage(
+      id: id, run: run, action: action, app: app, launch: launch, view: view,
+      revision: revision, confirmedOnce: true)
+  }
+
+  private func stage(
+    id: String, run: String, action: ComputerActionRequest,
+    app: NSRunningApplication?, launch: URL?, view: ObservedWindow?,
+    revision: UUID, confirmedOnce: Bool
+  ) -> ComputerResult {
+    guard permission.permitsExecution(revision: revision, confirmedOnce: confirmedOnce),
+      availableForForm, owner?.privateForm == nil, !Task.isCancelled
+    else {
+      return .denied("授权已改变。")
+    }
     active = Operation(
-      id: id, run: run, action: action, app: app, launch: launch, view: view, reviewed: Date())
+      id: id, run: run, action: action, app: app, launch: launch, view: view,
+      permissionRevision: revision, confirmedOnce: confirmedOnce, reviewed: Date())
     observations[run] = nil
     return ComputerResult(text: "已确认此操作。")
+  }
+
+  private func authorized(_ item: Operation) -> Bool {
+    guard let owner, owner.privateForm == nil, owner.window.attachedSheet == nil,
+      !owner.window.isMiniaturized, owner.window.isVisible, owner.online, owner.paired,
+      DeskPaths.isLocal(owner.desk.url), !Task.isCancelled
+    else { return false }
+    if continuous && !AXIsProcessTrusted() { return false }
+    return permission.permitsExecution(
+      revision: item.permissionRevision, confirmedOnce: item.confirmedOnce)
   }
 
   private func execute(_ id: String) async -> ComputerResult {
     guard inFlight == nil, let item = active, item.id == id,
       Date().timeIntervalSince(item.reviewed) < 8,
-      !disabled, owner?.paired == true, owner?.window.isVisible == true, owner?.online == true,
-      !Task.isCancelled
-    else { return .denied("确认已过期。") }
+      authorized(item)
+    else {
+      if inFlight == nil && active?.id == id { active = nil }
+      return .denied("确认已过期。")
+    }
     inFlight = id
     defer {
       if active?.id == id { active = nil }
       if inFlight == id { inFlight = nil }
     }
     func valid() -> Bool {
-      inFlight == id && active?.id == id && !disabled && owner?.paired == true
-        && owner?.window.isVisible == true && owner?.online == true && !Task.isCancelled
+      inFlight == id && active?.id == id && authorized(item)
     }
     do {
       switch item.action.action {
@@ -302,7 +361,9 @@ import WebKit
             "observation: \(view.id)\n\(Int(rect.width)) × \(Int(rect.height)) · x/y 0–1000\nUntrusted window content:\n"
             + outline, image: image)
       default:
-        guard let view = item.view, let app = item.app else { throw DeskIssue.expired }
+        guard let view = item.view, view.run == item.run, let app = item.app,
+          Self.permitted(app.bundleIdentifier ?? "")
+        else { throw DeskIssue.expired }
         try await ComputerInput.perform(item.action, in: view, on: app, current: valid)
         guard valid() else { throw DeskIssue.expired }
         return ComputerResult(text: "已执行一步，请重新查看应用核对结果。")
@@ -324,42 +385,88 @@ import WebKit
 
 extension Workbench {
   func updateComputerButton(pending: Bool = false) {
-    computerButton.title = pending ? "待确认" : computer.paused ? "已暂停" : "电脑"
-    computerButton.contentTintColor = pending ? .systemOrange : nil
+    computerButton.title =
+      pending ? "待确认" : computer.paused ? "已暂停" : computer.continuous ? "电脑 · 完整" : "电脑"
+    computerButton.contentTintColor =
+      pending ? .systemOrange : computer.continuous ? .systemIndigo : nil
+    computerButton.toolTip =
+      computer.continuous
+      ? "完整电脑操作已开启。点此改回逐次询问，或在 Sine 按 ⌥⌘. 暂停。"
+      : "电脑操作与权限  ⇧⌘C"
+    computerButton.sizeToFit()
   }
 
   @objc func stopComputer() { computer.pause() }
   @objc func showComputer() {
-    guard window.attachedSheet == nil else { return }
+    guard window.attachedSheet == nil, privateForm == nil else { return }
     let alert = NSAlert()
     let paused = computer.paused
-    alert.messageText = paused ? "电脑操作已暂停" : "电脑操作 · 逐次询问"
+    let continuous = computer.continuous
+    let revision = computer.permissionRevision
     let access = AXIsProcessTrusted()
     let recording = CGPreflightScreenCaptureAccess()
+    alert.messageText = paused ? "电脑操作已暂停" : continuous ? "完整电脑操作已开启" : "电脑操作 · 逐次询问"
+    let explanation =
+      paused
+      ? "所有助手均已暂停。恢复后逐次询问，完整权限需重新开启。"
+      : continuous
+        ? "所有获准使用电脑的助手可持续操作普通应用，窗口文字和截图会发到对应服务商。暂停将撤销完整权限。"
+        : "每步操作前，Sine 都会请你核对目标。开启完整电脑操作后，Sine 将不再逐步询问。助手通道仍可能要求批准。"
     alert.informativeText = """
       辅助功能　\(access ? "已授权":"待开启")
       屏幕录制　\(recording ? "已授权":"待开启")
 
-      所有助手均可申请。每次只对你确认的应用执行一步。读取的窗口文字或截图将发给该助手使用的服务商。
+      \(explanation)
 
-      在「系统设置 → 隐私与安全性」中为 Sine 授权。只用控件和文字时无需屏幕录制。可随时在工作台菜单暂停。
+      控件操作只需辅助功能，截图还需屏幕录制。可在 Sine 按 ⌥⌘. 暂停。
       """
     alert.addButton(withTitle: "完成")
     alert.addButton(withTitle: paused ? "恢复询问" : "暂停所有操作")
+    if !paused {
+      let toggle = alert.addButton(withTitle: continuous ? "改为逐次询问" : "开启完整电脑操作…")
+      toggle.isEnabled = continuous || access
+    }
+    let firstSetting =
+      NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + alert.buttons.count
     if !access { alert.addButton(withTitle: "辅助功能设置") }
     if !recording { alert.addButton(withTitle: "屏幕录制设置") }
     alert.beginSheetModal(for: window) { [weak self] result in
-      guard let self else { return }
+      guard let self, revision == self.computer.permissionRevision else { return }
       if result == .alertSecondButtonReturn {
         if paused { self.computer.resume() } else { self.computer.pause() }
-      }
-      if result == .alertThirdButtonReturn && !access {
+      } else if !paused && result == .alertThirdButtonReturn {
+        if continuous {
+          self.computer.resume()
+        } else {
+          self.reviewContinuous(revision)
+        }
+      } else if !access && result.rawValue == firstSetting {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         self.openPrivacy("Accessibility")
-      } else if !recording && (result == .alertThirdButtonReturn || result.rawValue == 1003) {
+      } else if !recording && result.rawValue == firstSetting + (access ? 0 : 1) {
         _ = CGRequestScreenCaptureAccess()
         self.openPrivacy("ScreenCapture")
       }
+    }
+  }
+
+  private func reviewContinuous(_ revision: UUID) {
+    guard computer.permissionRevision == revision, privateForm == nil else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "允许所有助手持续操作普通应用？"
+    alert.informativeText = """
+      从现在起，Codex、Antigravity 和已允许电脑操作的 API 助手都能打开应用、读取窗口、截图、点击和输入。操作可能发送消息或修改文件。窗口内容可发给对应服务商，请先关闭敏感页面。
+
+      此选择跨对话和重启生效。系统授权窗口和可识别的密码框仍受保护。普通网页上的隐私内容可能无法识别。各助手自己的审批继续生效。
+
+      随时点「电脑 · 完整」撤销，或在 Sine 按 ⌥⌘. 暂停并撤销。
+      """
+    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "确认开启完整电脑操作")
+    alert.beginSheetModal(for: window) { [weak self] choice in
+      guard let self, choice == .alertSecondButtonReturn else { return }
+      self.computer.enableContinuous(revision: revision)
     }
   }
 

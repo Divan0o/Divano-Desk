@@ -40,6 +40,8 @@ export type Packet = {
   // A retry supersedes one failed attempt, never every message to the same recipient.
   retryOf?: string;
   chairModel?: string;
+  // A direct chat keeps a distinct upstream thread for every provider and model.
+  chatModel?: string;
   effort?: string;
   apiReply?: string;
   historical?: true;
@@ -66,6 +68,7 @@ export type Room = {
   created: number;
   archived: boolean;
   readonly historyOnly?: true;
+  readonly direct?: true;
   chair?: Chair;
   agents?: Assistant[];
   entries: Entry[];
@@ -94,6 +97,19 @@ export const packetOf = (room: Room, id: string) =>
   room.entries
     .flatMap((e) => (isChairAction(e.kind) ? [] : e.packets))
     .findLast((p) => p.chairModel === undefined && targetId(p) === id && p.state !== "failed");
+
+export function conversationFor(room: Room, message: Pick<Packet, "to" | "agentId" | "chatModel">) {
+  if (!room.direct) return packetOf(room, targetId(message));
+  return room.entries
+    .flatMap((entry) => entry.packets)
+    .findLast(
+      (packet) =>
+        packet.state !== "failed" &&
+        packet.agentId === message.agentId &&
+        packet.to === message.to &&
+        packet.chatModel === message.chatModel,
+    );
+}
 
 // A split draft needs exactly one heading per recipient. Prose, quotes and
 // code inside a task must never turn into additional recipients.

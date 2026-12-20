@@ -74,6 +74,35 @@ async function probeComputer(server, path, source) {
   }
 }
 
+// Emit wire events from a disposable Codex peer. The acceptance never reaches a real desktop.
+const codexApproval = `
+if(JSON.stringify(message.params.input).includes("sine-qa-codex-card")){
+  const app="local.sine.actionlab";
+  const tool={type:"mcpToolCall",id:"qa-tool",server:"t3-code",tool:"computer_use",arguments:{action:"inspect",app},status:"inProgress",result:null,error:null,durationMs:null};
+  write({jsonrpc:"2.0",method:"item/started",params:{threadId:rootThreadId,turnId:turn.id,item:tool,startedAtMs:Date.now()}});
+  write({jsonrpc:"2.0",id:9101,method:"mcpServer/elicitation/request",params:{
+    threadId:rootThreadId,turnId:turn.id,serverName:"t3-code",mode:"form",
+    message:'Allow the t3-code MCP server to run tool "computer_use"?',
+    _meta:{app_name:app,persist:["session"]},
+    requestedSchema:{type:"object",properties:{approval:{type:"string",oneOf:[{const:"once",title:"Approve"},{const:"session",title:"Always allow this session"}]}},required:["approval"]}
+  }});
+  return;
+}`;
+const codexDecision = `
+if (message.id===9101 && !message.method && activeTurn) {
+  const threadId=script.rootThreadId,turnId=activeTurn.id;
+  const confirmed=message.result?.action==="accept" && message.result.content?.approval==="once";
+  write({jsonrpc:"2.0",method:"item/completed",params:{threadId,turnId,completedAtMs:Date.now(),item:{
+    id:"qa-tool",type:"mcpToolCall",server:"t3-code",tool:"computer_use",arguments:{action:"inspect",app:"local.sine.actionlab"},
+    status:"completed",result:{content:[{type:"text",text:"fixture"}],structuredContent:null},error:null,durationMs:1
+  }}});
+  write({jsonrpc:"2.0",method:"item/completed",params:{threadId,turnId,completedAtMs:Date.now(),item:{
+    type:"agentMessage",id:"qa-answer",text:confirmed?"模拟单次允许已收到":"模拟审批范围错误",phase:"final_answer"
+  }}});
+  write({jsonrpc:"2.0",method:"turn/completed",params:{threadId,turn:{...activeTurn,status:"completed"}}});
+  return;
+}`;
+
 export function withComputerFixture(source, path, provider) {
   const helper = `let serverForTest; let tested=false;\nconst probe=${probeComputer.toString()};\n`;
   const run = `if(!tested) {tested=true; await probe(serverForTest,${JSON.stringify(path)},${JSON.stringify(provider)});}`;
@@ -81,6 +110,10 @@ export function withComputerFixture(source, path, provider) {
     return (
       helper +
       source
+        .replace(
+          "if (openServerRequests.has(id)) {",
+          codexDecision + "\nif (openServerRequests.has(id)) {",
+        )
         .replace('rl.on("line", (line) => {', 'rl.on("line", async (line) => {')
         .replace(
           "const { id, method } = message;",
@@ -89,7 +122,7 @@ export function withComputerFixture(source, path, provider) {
         )
         .replace(
           "for (const notification of script.notifications)",
-          run + "\nfor (const notification of script.notifications)",
+          run + codexApproval + "\nfor (const notification of script.notifications)",
         )
     );
   }
@@ -104,7 +137,23 @@ export function withComputerFixture(source, path, provider) {
       )
       .replace(
         "beginAcpMockPrompt(cancelledSessions, requestedSessionId);",
-        `yield* Effect.promise(async()=>{${run}}); beginAcpMockPrompt(cancelledSessions, requestedSessionId);`,
+        `yield* Effect.promise(async()=>{${run}}); beginAcpMockPrompt(cancelledSessions, requestedSessionId);
+        if (JSON.stringify(request.prompt).includes("sine-qa-approval")) {
+          const title="Run mcp_t3-code_computer_use";
+          const toolCall={
+            toolCallId:"sine-approval-fixture-"+crypto.randomUUID(),title,kind:"other",
+            status:"pending",rawInput:{action:"inspect",app:"local.sine.actionlab",toolSummary:"操作练习"}
+          };
+          yield* agent.client.sessionUpdate({sessionId:requestedSessionId,update:{sessionUpdate:"tool_call_update",...toolCall}});
+          const decision=yield* agent.client.requestPermission({
+            sessionId:requestedSessionId,title,
+            subject:{type:"tool_call",toolCall},
+            options:[{optionId:"fixture_ok",name:"Allow once",kind:"allow_once"},{optionId:"fixture_no",name:"Reject",kind:"reject_once"}]
+          });
+          yield* agent.client.sessionUpdate({sessionId:requestedSessionId,update:{sessionUpdate:"tool_call_update",...toolCall,status:"completed",rawOutput:"fixture"}});
+          yield* agent.client.sessionUpdate({sessionId:requestedSessionId,update:{sessionUpdate:"agent_message_chunk",messageId:"fixture-answer",content:{type:"text",text:"离线审批结果 "+decision.outcome.optionId}}});
+          return yield* finishPrompt(requestedSessionId,"end_turn");
+        }`,
       )
   );
 }

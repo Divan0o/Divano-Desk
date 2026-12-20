@@ -15,7 +15,9 @@ import {
 } from "lucide-react";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { useAssistants, writeAssistants, createAssistant } from "./assistantStore";
-import { type Assistant, copyAssistants, validModelId } from "./profiles";
+import { Avatar, look, faceNames } from "./Avatar";
+import a from "./avatar.module.css";
+import { type Assistant, copyAssistants, validModelId, faces } from "./profiles";
 import { iconFor, Mark } from "./products";
 import { useDesk } from "./session";
 import {
@@ -32,7 +34,7 @@ import { channels, members, names, type Builtin, type Member, type Chair } from 
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 
-function useCatalog() {
+export function useCatalog() {
   const { providers } = useDesk();
   const api = useApiProfiles();
   return (member: Member) => {
@@ -72,7 +74,6 @@ function ModelForm({
                 if (value.member !== id) change({ member: id, model: catalog(id).first });
               }}
             >
-              <Mark kind={iconFor(id)} bare />
               {names[id]}
             </button>
           ))}
@@ -236,10 +237,12 @@ export function ChairPicker({
 }
 
 export function AssistantLibrary({
+  direct = false,
   agents,
   join,
   close,
 }: {
+  direct?: boolean;
   agents: readonly Assistant[];
   join: (agent: Assistant) => void;
   close: () => void;
@@ -383,6 +386,18 @@ export function AssistantLibrary({
               <>
                 {edit ? (
                   <>
+                    <div role="group" aria-label="选择助手形象" className={a.options}>
+                      {faces.map((face) => (
+                        <button
+                          key={face}
+                          aria-label={faceNames[face]}
+                          aria-pressed={look(edit.agent) === face}
+                          onClick={() => setEdit({ ...edit, agent: { ...edit.agent, face } })}
+                        >
+                          <Avatar face={face} size={41} />
+                        </button>
+                      ))}
+                    </div>
                     <label className={styles.field}>
                       助手名称
                       <input
@@ -478,7 +493,7 @@ export function AssistantLibrary({
                             const added = agents.some((a) => a.id === agent.id);
                             return (
                               <div key={agent.id}>
-                                <Mark kind={iconFor(agent.member)} small />
+                                <Mark kind={iconFor(agent.member)} face={look(agent)} small />
                                 <span>
                                   <strong>{agent.name}</strong>
                                   <span>
@@ -507,9 +522,11 @@ export function AssistantLibrary({
                                   disabled={added}
                                   className={styles.pill}
                                   onClick={() => attach(agent)}
-                                  aria-label={(added ? "已加入 " : "加入 ") + agent.name}
+                                  aria-label={
+                                    (direct ? "单聊 " : added ? "已加入 " : "加入 ") + agent.name
+                                  }
                                 >
-                                  {added ? "已加入" : "加入"}
+                                  {direct ? "单聊" : added ? "已加入" : "加入"}
                                 </button>
                               </div>
                             );
@@ -549,7 +566,7 @@ export function AssistantLibrary({
                           disabled={!valid}
                           onClick={() => save(true)}
                         >
-                          保存并加入
+                          {direct ? "保存并单聊" : "保存并加入"}
                         </button>
                       )}
                     </>
@@ -573,7 +590,9 @@ function Tools({ back }: { back: () => void }) {
   const [error, setError] = useState("");
   return (
     <>
-      <p>所有助手均可申请使用电脑。操作前，你能看到助手、应用和操作内容。可以拒绝或停止。</p>
+      <p>
+        默认逐次询问。你可以在「电脑」开启完整电脑操作，让所有获准的助手连续操作普通应用。助手通道仍可能要求审批。
+      </p>
       <button
         className={styles.manual}
         onClick={() => {
@@ -587,7 +606,10 @@ function Tools({ back }: { back: () => void }) {
         <ChevronRight size={18} />
       </button>
       {error && <p className={styles.error}>{error}</p>}
-      <p>第三方模型需要支持工具调用。读取应用内容或截图前，请确认你信任这家服务商。</p>
+      <p>
+        读取的文字或截图会发给对应服务商。开启前请关闭敏感页面。在 Sine 按 ⌥⌘.
+        可暂停并撤销完整权限。
+      </p>
       <p>手机号和验证码请用顶部「安全表单」⇧⌘F。由你核对并直接填入，助手拿不到表单原文。</p>
       <div className={styles.modalFooter}>
         <button className={styles.plain} onClick={back}>

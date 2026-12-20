@@ -2,7 +2,7 @@
 import { useState, type KeyboardEvent } from "react";
 import { ArrowUp, Check, Columns2, Crown, Save, UserRoundPlus, UsersRound } from "lucide-react";
 import { Mark, iconFor } from "./products";
-import { planInput, maxBody, members, names, type Chair } from "./team";
+import { isChair, planInput, maxBody, members, names, type Chair } from "./team";
 import type { Assistant } from "./profiles";
 import {
   emptyDraft,
@@ -26,6 +26,8 @@ function readDraft(key: string, initial: Writing) {
     const stored: Writing = JSON.parse(sessionStorage.getItem(draftId(key)) ?? "null");
     if (
       stored &&
+      (stored.choice === undefined || isChair(stored.choice)) &&
+      (stored.team === undefined || stored.team === true) &&
       (stored.mode === "api" ? !!stored.selected?.length : modes.includes(stored.mode)) &&
       (!stored.selected ||
         (Array.isArray(stored.selected) &&
@@ -158,10 +160,10 @@ export function Composer({
               onChange={(e) => edit({ common: e.target.value })}
             />
             <div className={styles.twins} data-one={picked.length === 1}>
-              {picked.map(({ id, member, name }) => (
+              {picked.map(({ id, member, name, face }) => (
                 <label key={id}>
                   <span>
-                    <Mark kind={iconFor(member)} bare />
+                    <Mark kind={iconFor(member)} face={face} bare />
                     {name}
                   </span>
                   <textarea
@@ -209,7 +211,7 @@ export function Composer({
         )}
         {custom && (
           <div className={styles.multiSelect} role="group" aria-label="本轮收件人">
-            {roster.map(({ id, name, member, model }) => (
+            {roster.map(({ id, name, member, model, face }) => (
               <HintButton
                 key={id}
                 data-worker={id}
@@ -218,7 +220,7 @@ export function Composer({
                 disabled={disabled}
                 onClick={() => toggle(id)}
               >
-                <Mark kind={iconFor(member)} bare />
+                <Mark kind={iconFor(member)} face={face} bare />
                 <span>{name}</span>
                 {ids.includes(id) && <Check size={15} />}
               </HintButton>

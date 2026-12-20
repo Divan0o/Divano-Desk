@@ -39,6 +39,7 @@ import {
   maxBody,
   roomTitle,
   packetOf,
+  conversationFor,
   matchesWorkspace,
 } from "./team";
 import { addEntry, saveRoom, readRoom } from "./rooms";
@@ -53,7 +54,15 @@ import { withBusy } from "./withBusy";
 
 export type Message = Pick<
   Packet,
-  "to" | "from" | "body" | "retryOf" | "agentId" | "fromAgentId" | "chairModel"
+  | "to"
+  | "from"
+  | "body"
+  | "retryOf"
+  | "agentId"
+  | "fromAgentId"
+  | "chairModel"
+  | "chatModel"
+  | "effort"
 >;
 export type Proposal = { kind: Action; text: string; messages: Message[] };
 
@@ -105,13 +114,15 @@ export function useRoomState(room: Room) {
     const key = targetId(message);
     const person = roster.get(key);
     const chair = message.chairModel !== undefined;
-    const previous = existing ?? (chair ? undefined : packetOf(room, key));
+    const direct = room.direct === true;
+    const previous = existing ?? (chair ? undefined : conversationFor(room, message));
     const data = previous ? threads.get(previous.threadId) : undefined;
     const shell = data?.shell ?? null;
     const projection = data?.projection ?? null;
     const provider = providers.find((p) => p.instanceId === id);
     const setting = id !== "api" && !message.agentId && !chair ? defaults[id] : undefined;
     const model =
+      message.chatModel ??
       message.chairModel ??
       person?.model ??
       shell?.modelSelection.model ??
@@ -123,9 +134,11 @@ export function useRoomState(room: Room) {
     const modelReady = !!model && !!currentModel;
     const effort = existing
       ? existing.effort
-      : chair
-        ? room.chair?.effort
-        : (person?.effort ?? (setting?.model === model ? setting?.effort : undefined));
+      : direct
+        ? message.effort
+        : chair
+          ? room.chair?.effort
+          : (person?.effort ?? (setting?.model === model ? setting?.effort : undefined));
     const control = effortControl(currentModel, effort);
     const account =
       id === "api"
@@ -139,7 +152,14 @@ export function useRoomState(room: Room) {
       account &&
       modelReady &&
       control.available &&
-      (chair || person?.member === id)
+      (direct
+        ? !chair &&
+          !!message.chatModel &&
+          !!message.agentId &&
+          !!person &&
+          room.agents?.[0]?.id === key &&
+          message.from === "me"
+        : message.chatModel === undefined && (chair || person?.member === id))
     );
     const phase = shell?.runtime?.status ?? shell?.latestRun?.status ?? "idle";
     const waiting = shell?.hasPendingApprovals || shell?.hasPendingUserInput || phase === "waiting";
@@ -162,7 +182,7 @@ export function useRoomState(room: Room) {
           ? "正在核对会话"
           : shell.providerInstanceId !== id
             ? "助手已切换"
-            : person?.model && shell.modelSelection.model !== person.model && !chair
+            : (message.chatModel || person?.model) && shell.modelSelection.model !== model && !chair
               ? "模型已更换，请核对原会话"
               : shell.projectId !== room.projectId
                 ? "项目已移动"
@@ -243,6 +263,13 @@ export function useRound(room: Room) {
             if (!lock || (readRoom(room.id)?.revision ?? "") !== room.revision) {
               throw new Error("对话已更新或正在发送，请核对最新内容。");
             }
+            if (
+              room.direct &&
+              (proposal.messages.length !== 1 ||
+                (proposal.kind !== "follow" && proposal.kind !== "retry"))
+            ) {
+              throw new Error("单聊每次只能发给当前助手。");
+            }
             if (proposal.kind === "retry") {
               const item = proposal.messages[0];
               const attempt = item?.retryOf && retryIndex(room.entries).available.get(item.retryOf);
@@ -254,6 +281,8 @@ export function useRound(room: Room) {
                 attempt.agentId !== item.agentId ||
                 attempt.fromAgentId !== item.fromAgentId ||
                 attempt.body !== item.body ||
+                attempt.chatModel !== item.chatModel ||
+                (room.direct && attempt.effort !== item.effort) ||
                 attempt.historical
               )
                 throw new Error("这条消息已重发，或送达状态尚未确认。请先核对原会话。");
@@ -292,16 +321,16 @@ export function useRound(room: Room) {
                 ...(member.options ? { options: member.options } : {}),
               };
               const title =
-                "协作 · " +
+                (room.direct ? "" : "协作 · ") +
                 member.name +
                 " · " +
                 (room.entries.length && !member.shell ? room.projectName : roomTitle(room));
+              const apiThread =
+                to === "api" && !item.chairModel ? conversationFor(room, item) : undefined;
               return {
                 threadId:
                   member.shell?.id ??
-                  (to === "api" && !item.chairModel && packetOf(room, targetId(item))
-                    ? ThreadId.make(packetOf(room, targetId(item))!.threadId)
-                    : newThreadId()),
+                  (apiThread ? ThreadId.make(apiThread.threadId) : newThreadId()),
                 message: {
                   messageId: newMessageId(),
                   role: "user",

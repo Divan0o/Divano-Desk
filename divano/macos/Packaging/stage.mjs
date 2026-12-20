@@ -96,6 +96,8 @@ for (const file of [
   "divano/team.test.mjs",
   "apps/web/src/divano/team.ts",
   "apps/web/src/divano/compose.ts",
+  "apps/web/src/divano/direct.ts",
+  "apps/web/src/divano/computerStep.ts",
   "apps/web/src/divano/chair.ts",
   "apps/web/src/divano/profiles.ts",
   "apps/web/src/divano/effort.ts",

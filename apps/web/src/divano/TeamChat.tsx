@@ -23,6 +23,11 @@ import { observeResize } from "../lib/observeResize";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { useSidebarVisibility } from "../components/ui/sidebar";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
+import { computerStep } from "./computerStep";
+import { ComputerStepPanel } from "./ComputerStepPanel";
+import { DirectComposer } from "./DirectComposer";
+import { chatChoice, directProposal } from "./direct";
+import { look } from "./Avatar";
 import { Composer, useWriting } from "./Composer";
 import {
   emptyDraft,
@@ -43,6 +48,8 @@ import { SendPanel, type Preview } from "./SendPanel";
 import { useDesk } from "./session";
 import {
   packetOf,
+  conversationFor,
+  names,
   recap,
   responseFor,
   roomTitle,
@@ -133,6 +140,8 @@ export function TeamChat({ room }: { room: Room }) {
   const [sharing, setSharing] = useState<Sharing | null>(null);
   const roster = people(room.agents);
   const { writing, change } = useWriting(room.id, preferredDraft(room));
+  const person = room.direct ? room.agents?.[0] : undefined;
+  const choice = person ? (writing.choice ?? chatChoice(person, room)) : undefined;
   const [preview, setPreview] = useState<Preview | null>(null);
   const [editor, setEditor] = useState<Playbook | null>(null);
   const [checklist, setChecklist] = useState(false);
@@ -148,7 +157,8 @@ export function TeamChat({ room }: { room: Room }) {
   const workers = packets.filter((p) => !p.chairModel);
   const active = new Map(roster.map((person) => [person.id, packetOf(room, person.id)]));
   const results = new Map(packets.map((p) => [p, responseFor(p, lookup(p, p).projection)]));
-  const currentPacket = (p: Packet) => !!p.chairModel || active.get(targetId(p)) === p;
+  const currentPacket = (p: Packet) =>
+    !!p.chairModel || (room.direct ? conversationFor(room, p) : active.get(targetId(p))) === p;
   function receipt(p: Packet) {
     const result = results.get(p);
     return receiptFor(
@@ -160,7 +170,7 @@ export function TeamChat({ room }: { room: Room }) {
     );
   }
   const progress = progressFor(room.entries, receipt, room.archived, retries);
-  const hasReport = workers.some((p) => receipt(p) === "done");
+  const hasReport = !room.direct && workers.some((p) => receipt(p) === "done");
   const completed = new Map<string, string>();
   for (const person of roster) {
     const last = workers.findLast((p) => targetId(p) === person.id);
@@ -220,7 +230,11 @@ export function TeamChat({ room }: { room: Room }) {
         );
         return;
       }
-      propose(proposalFor(writing, book, room.agents));
+      propose(
+        person && choice
+          ? directProposal(writing.text, person, choice)
+          : proposalFor(writing, book, room.agents),
+      );
     } catch (e) {
       setProblem(e instanceof Error ? e.message : "请检查发送内容。");
     }
@@ -285,6 +299,7 @@ export function TeamChat({ room }: { room: Room }) {
     const complete = result?.status === "completed" && !!body;
     const current = currentPacket(p);
     const waiting = !!member.waiting && current;
+    const step = !locked && !preview && waiting ? computerStep(member.projection, p) : undefined;
     const retried = retries.replacements.has(p.messageId);
     const check = receipt(p) === "check" && !retried;
     const status = retried
@@ -306,6 +321,7 @@ export function TeamChat({ room }: { room: Room }) {
                   : current
                     ? member.status
                     : "正在读取回复…";
+    const identity = room.agents?.find((a) => a.id === id);
     const source = roster.find((person) => person.id === id)!;
     return (
       <section
@@ -317,10 +333,15 @@ export function TeamChat({ room }: { room: Room }) {
         data-stop={check}
         className={styles.reply}
       >
-        <Mark kind={iconFor(p.to)} small />
+        <Mark kind={iconFor(p.to)} small face={identity ? look(identity) : undefined} />
         <div className={styles.response}>
           <div className={styles.byline}>
             <strong>{member.name}</strong>
+            {p.chatModel && (
+              <span className={styles.model} data-chat-model={p.chatModel}>
+                {names[p.to]} · {displayModel(p.chatModel)}
+              </span>
+            )}
             {p.chairModel && <span className={styles.model}>{displayModel(p.chairModel)}</span>}
             {p.effort && <span className={styles.model}>思考 · {levelName(p.effort)}</span>}
             {p.to === "api" &&
@@ -355,7 +376,7 @@ export function TeamChat({ room }: { room: Room }) {
                 className={cn(styles.textLink, waiting && styles.attention)}
                 onClick={() => go("t:" + p.threadId)}
               >
-                {waiting ? "前往审批" : "原会话"}
+                {waiting && !step ? "前往审批" : "原会话"}
                 <ArrowUpRight size={15} />
               </button>
             )}
@@ -372,7 +393,8 @@ export function TeamChat({ room }: { room: Room }) {
               />
             </div>
           )}
-          {(!complete || waiting) && (
+          {step && <ComputerStepPanel key={step.requestId} step={step} packet={p} />}
+          {!step && (!complete || waiting) && (
             <p className={check ? styles.error : styles.lineStatus} role="status">
               {(!retried && p.error) || status}
             </p>
@@ -380,7 +402,7 @@ export function TeamChat({ room }: { room: Room }) {
           {complete && (
             <div className={styles.actions}>
               <CopyText value={body} />
-              {!locked && !p.chairModel && (
+              {!locked && !p.chairModel && !room.direct && (
                 <>
                   <button onClick={() => setSharing({ kind: "ask", source, body })}>
                     <MessagesSquare size={16} />
@@ -416,6 +438,9 @@ export function TeamChat({ room }: { room: Room }) {
                       from: p.from,
                       body: p.body,
                       retryOf: p.messageId,
+                      ...(p.chatModel
+                        ? { chatModel: p.chatModel, ...(p.effort ? { effort: p.effort } : {}) }
+                        : {}),
                       ...(p.agentId ? { agentId: p.agentId } : {}),
                       ...(p.fromAgentId ? { fromAgentId: p.fromAgentId } : {}),
                     },
@@ -434,6 +459,7 @@ export function TeamChat({ room }: { room: Room }) {
     <section
       className={styles.chat}
       data-team-discussion
+      data-direct-chat={person?.id}
       data-team-stage={room.historyOnly ? "history" : progress.stage}
       data-team-archived={room.archived}
       data-team-complete={progress.complete}
@@ -441,11 +467,23 @@ export function TeamChat({ room }: { room: Room }) {
     >
       <header className={cn(styles.top, !sidebar && styles.inset)}>
         <div className={styles.title}>
-          <h1 aria-description={room.goal}>{roomTitle(room)}</h1>
+          <h1 aria-description={room.goal}>
+            {person ? person.name + " · " + roomTitle(room) : roomTitle(room)}
+          </h1>
           <span aria-description={room.workspace}>{room.projectName}</span>
         </div>
         <div className={styles.tools}>
-          {!locked && <ChairPicker choice={room.chair} save={chair} />}
+          {!locked && person && (
+            <HintButton
+              aria-label="新建多人对话"
+              hint="在新对话中选择团队"
+              onClick={() => go("team-library")}
+            >
+              <MessagesSquare size={18} />
+              <span className={styles.wideText}>团队</span>
+            </HintButton>
+          )}
+          {!locked && !room.direct && <ChairPicker choice={room.chair} save={chair} />}
           {book && (
             <HintButton hint={book.name} aria-label="本轮流程" onClick={() => setChecklist(true)}>
               <ListChecks size={19} />
@@ -530,28 +568,46 @@ export function TeamChat({ room }: { room: Room }) {
                 </button>
               </div>
             )}
-            <Composer
-              value={writing}
-              change={change}
-              disabled={!!preview}
-              preview={() => compose()}
-              saveTeam={(v) => setEditor(fromDuties(v, book, room.agents))}
-              problem={problem}
-              clearProblem={clear}
-              agents={room.agents}
-              manage={() => setManaging(true)}
-              chair={room.chair}
-              outline={() => compose("outline")}
-              digest={hasReport ? () => compose("digest") : undefined}
-            />
+            {person && choice ? (
+              <DirectComposer
+                person={person}
+                choice={choice}
+                value={writing}
+                change={change}
+                disabled={!!preview}
+                preview={() => compose()}
+                problem={problem}
+                clearProblem={clear}
+              />
+            ) : (
+              <Composer
+                value={writing}
+                change={change}
+                disabled={!!preview}
+                preview={() => compose()}
+                saveTeam={(v) => setEditor(fromDuties(v, book, room.agents))}
+                problem={problem}
+                clearProblem={clear}
+                agents={room.agents}
+                manage={() => setManaging(true)}
+                chair={room.chair}
+                outline={() => compose("outline")}
+                digest={hasReport ? () => compose("digest") : undefined}
+              />
+            )}
           </>
         )}
       </div>
       {managing && !locked && (
         <AssistantLibrary
-          agents={room.agents ?? []}
+          agents={room.direct ? [] : (room.agents ?? [])}
+          direct={!!room.direct}
           close={() => setManaging(false)}
           join={(agent) => {
+            if (room.direct) {
+              go("team-bot-" + agent.id);
+              return;
+            }
             saveRoom({ ...room, agents: [...(room.agents ?? []), agent] });
             clear();
             setNotice("已加入 " + agent.name + "，请勾选本轮收件人。");
@@ -580,6 +636,7 @@ export function TeamChat({ room }: { room: Room }) {
                     : "both",
                 ),
                 selected: selection(writing),
+                ...(choice ? { choice } : {}),
               });
             if (preview.proposal.kind === "outline" && writing.mode !== "split")
               change({ ...writing, text: "", mode: "both", selected: [] });

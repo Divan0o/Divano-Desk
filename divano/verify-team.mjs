@@ -51,7 +51,13 @@ export async function verifyTeam({
     NodeAssert.match(dialogs.at(-1), /^确认发送给/);
   };
   const current = () =>
-    p.evaluate(() => JSON.parse(localStorage.getItem("divano:rooms:v3:" + location.hash.slice(6))));
+    p.evaluate(() => {
+      const id = location.hash.slice(6);
+      return JSON.parse(
+        localStorage.getItem("divano:rooms:v4:" + id) ??
+          localStorage.getItem("divano:rooms:v3:" + id),
+      );
+    });
   const ready = async (kind, total, round = 0) => {
     const entry = p.locator('[data-round="' + kind + '"]').nth(round);
     await entry
@@ -143,14 +149,40 @@ export async function verifyTeam({
     "PASS new chat shortcut opens the multi-assistant composer and clears only a confirmed draft",
   );
   await input.fill("");
-  await mode("codex").click();
+  const selector = field("切换模型");
+  const optionFor = async (member) => {
+    const entry = selector.locator('option[value^="' + member + ':"]:not(:disabled)').first();
+    const value = await entry.getAttribute("value");
+    NodeAssert.ok(value);
+    return value;
+  };
+  NodeAssert.equal(await p.locator("[data-new-team] [data-avatar]").count(), 1);
+  const initialModel = await optionFor("codex");
+  NodeAssert.equal(await selector.inputValue(), initialModel);
+  const altModel = await optionFor("antigravity");
+  await input.fill("换模型保留这段草稿");
+  await selector.selectOption(altModel);
+  NodeAssert.equal(await input.inputValue(), "换模型保留这段草稿");
+  await preview.click();
+  NodeAssert.match(await panel("follow").innerText(), /Antigravity/u);
+  await field("发给 小弦").waitFor();
+  await cancel();
+  await selector.selectOption(initialModel);
+  NodeAssert.deepEqual(counts(), [0, 0]);
   NodeAssert.equal(await p.locator("[data-chair-picker]").innerText(), "主持 · 我");
   NodeAssert.equal(
     await p.locator("[data-product=gemini], iframe, [href*='gemini.google.com']").count(),
     0,
   );
   NodeAssert.doesNotMatch(
-    await p.locator("[data-desk-home]").innerText(),
+    await p.locator("[data-desk-home]").evaluate((node) => {
+      // Antigravity advertises its own model names in the native picker.
+      const copy = node.cloneNode(true);
+      copy
+        .querySelectorAll('optgroup[label="Antigravity"] option[value^="antigravity:"]')
+        .forEach((el) => el.remove());
+      return copy.textContent;
+    }),
     /Gemini|官网|网页中转/iu,
   );
   await p.evaluate(() => {
@@ -593,6 +625,89 @@ export async function verifyTeam({
     chooseHost,
     screenshot,
   });
+  await fresh();
+  await chooseProject();
+  const prior = counts();
+  const submitDirect = async (model, text, idx) => {
+    await selector.selectOption(model);
+    await input.fill(text);
+    await preview.click();
+    await panel("follow").waitFor();
+    await confirm();
+    await ready("follow", 1, idx);
+    NodeAssert.equal(await selector.inputValue(), model);
+    const r = await current();
+    NodeAssert.equal(r.direct, true);
+    NodeAssert.equal(r.agents.length, 1);
+    const [item] = r.entries[idx].packets;
+    NodeAssert.equal(item.to + ":" + item.chatModel, model);
+    return item;
+  };
+  const one = await submitDirect(initialModel, "甲模型的单聊草稿", 0);
+  const two = await submitDirect(altModel, "乙模型只收到这段文字", 1);
+  const apiChoice = await optionFor("api");
+  const three = await submitDirect(apiChoice, "第三方收到独立消息", 2);
+  const last = await submitDirect(initialModel, "切回甲模型", 3);
+  NodeAssert.equal((await p.evaluate(() => window.fixtureDispatches)).at(-1).history.length, 0);
+  NodeAssert.equal(new Set([one.threadId, two.threadId, three.threadId]).size, 3);
+  NodeAssert.equal(last.threadId, one.threadId);
+  NodeAssert.deepEqual(counts(), [prior[0] + 1, prior[1] + 2]);
+  NodeAssert.ok(!agy().at(-1).includes("甲模型的单聊草稿"));
+  NodeAssert.ok(!codex().at(-1).includes("乙模型只收到这段文字"));
+  await screenshot("同一助手切换模型");
+  await selector.selectOption(altModel);
+  await input.fill("刷新后仍应停在乙模型");
+  await p.reload();
+  await ready("follow", 1, 3);
+  NodeAssert.equal(await selector.inputValue(), altModel);
+  NodeAssert.equal(await input.inputValue(), "刷新后仍应停在乙模型");
+  NodeAssert.equal(await p.locator('[data-direct-chat] [data-avatar="fern"]').count(), 4);
+  await btn("与异常验收对话").click();
+  await selector.waitFor();
+  NodeAssert.equal(await input.inputValue(), "");
+  NodeAssert.equal(await p.locator("[data-new-team] [data-avatar]").count(), 1);
+  await btn("与小弦对话").click();
+  await ready("follow", 1, 3);
+  NodeAssert.equal(await input.inputValue(), "刷新后仍应停在乙模型");
+  NodeAssert.deepEqual(counts(), [prior[0] + 1, prior[1] + 2]);
+  console.log(
+    "PASS direct assistant chat, independent histories, model selection, reload, cancel and draft retention",
+  );
+  await input.fill("读取本机练习窗口 · sine-qa-approval");
+  await preview.click();
+  await confirm();
+  const step = p.locator("[data-computer-step]");
+  await step.waitFor();
+  NodeAssert.match(await step.innerText(), /读取窗口控件.+local\.sine\.actionlab/u);
+  NodeAssert.equal(await btn("本次 Codex 会话允许", step).count(), 0);
+  await screenshot("聊天内电脑操作");
+  const once = btn("只允许这一步", step);
+  await once.evaluate((b) => b.click());
+  NodeAssert.equal(await once.isDisabled(), false);
+  await btn("拒绝", step).click();
+  const cardReply = await ready("follow", 1, 4);
+  NodeAssert.match(await cardReply.innerText(), /fixture_no/u);
+  await step.waitFor({ state: "hidden" });
+  console.log(
+    "PASS genuine ACP permission protocol with simulated peer; only the visible human decision reached it",
+  );
+  await selector.selectOption(initialModel);
+  await input.fill("读取练习窗口 · sine-qa-codex-card");
+  await preview.click();
+  await confirm();
+  const codexCard = p.locator("[data-computer-step]");
+  await codexCard.waitFor();
+  await btn("本次 Codex 会话允许", codexCard).waitFor();
+  await screenshot("Codex 电脑工具审批");
+  await btn("本次 Codex 会话允许", codexCard).click();
+  NodeAssert.match(dialogs.at(-1), /允许 Codex 在本次会话内/u);
+  await btn("只允许这一步", codexCard).click();
+  const codexReply = await ready("follow", 1, 5);
+  NodeAssert.match(await codexReply.innerText(), /模拟单次允许已收到/u);
+  await codexCard.waitFor({ state: "hidden" });
+  console.log(
+    "PASS simulated Codex permission with session option cancelled and explicit once decision",
+  );
   NodeAssert.equal(ctx.pages().length, 1);
   NodeAssert.ok(!log(calls).includes("thread/sample"));
 }

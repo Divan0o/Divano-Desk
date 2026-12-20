@@ -139,7 +139,7 @@ export function HandOff({
                       );
                     }}
                   >
-                    <Mark kind={iconFor(person.member)} small />
+                    <Mark kind={iconFor(person.member)} face={person.face} small />
                     {person.name}
                     {selected && <Check size={19} />}
                   </button>

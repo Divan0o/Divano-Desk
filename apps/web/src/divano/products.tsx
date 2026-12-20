@@ -1,5 +1,5 @@
-import { Cable } from "lucide-react";
-import { AntigravityIcon, OpenAI } from "../components/Icons";
+import { Avatar } from "./Avatar";
+import type { Face } from "./profiles";
 import type { Member } from "./team";
 import styles from "./team.module.css";
 
@@ -13,22 +13,24 @@ export const iconFor = (id: Member): Product => (id === "antigravity" ? "agy" : 
 
 export function Mark({
   kind,
+  face,
   small = false,
   bare = false,
 }: {
   kind: Product;
+  face?: Face | undefined;
   small?: boolean;
   bare?: boolean;
 }) {
-  const Icon = kind === "agy" ? AntigravityIcon : kind === "api" ? Cable : OpenAI;
+  const identity = face ?? (kind === "agy" ? "tide" : kind === "api" ? "iris" : "fern");
   return (
     <span
       aria-hidden="true"
       className={styles.mark}
       data-size={bare ? "bare" : small ? "small" : "normal"}
-      data-icon={kind}
+      data-character={identity}
     >
-      <Icon className="size-full" />
+      <Avatar face={identity} size={bare ? 22 : small ? 34 : 44} />
     </span>
   );
 }

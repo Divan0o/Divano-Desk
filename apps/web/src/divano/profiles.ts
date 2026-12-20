@@ -2,7 +2,16 @@ import { recordId } from "./migration.ts";
 import type { Member } from "./team.ts";
 import { copyThinking, type Thinking } from "./effort.ts";
 
+export const faces = ["fern", "tide", "ember", "iris", "honey", "berry"] as const;
+export type Face = (typeof faces)[number];
+export function faceFor(id: string): Face {
+  let h = 0;
+  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return faces[1 + (h % (faces.length - 1))]!;
+}
+export const primaryBotId = "051e0000-0000-4000-8000-000000000001";
 export type Assistant = Thinking & {
+  face?: Face;
   id: string;
   member: Member;
   name: string;
@@ -52,6 +61,7 @@ export function copyAssistants(value: unknown): Assistant[] {
       member,
       name: name.trim(),
       model,
+      ...(assistant.face && faces.includes(assistant.face) ? { face: assistant.face } : {}),
       ...copyThinking(assistant),
       duty: duty.trim(),
     });

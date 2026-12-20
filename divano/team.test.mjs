@@ -7,6 +7,7 @@ import {
   names,
   other,
   packetOf,
+  conversationFor,
   targetId,
   workerName,
   matchesWorkspace,
@@ -25,6 +26,8 @@ import {
 } from "../packages/client-runtime/src/operations/deskConsent.ts";
 
 import { digestFor, outlineFor, tasksFromOutline } from "../apps/web/src/divano/chair.ts";
+import { chatChoice, directProposal, primaryBot } from "../apps/web/src/divano/direct.ts";
+import { computerStep } from "../apps/web/src/divano/computerStep.ts";
 import { effortControl } from "../apps/web/src/divano/effort.ts";
 import { copyAssistants } from "../apps/web/src/divano/profiles.ts";
 import { draftTitle, emptyDraft, proposalFor, splitText } from "../apps/web/src/divano/compose.ts";
@@ -1263,5 +1266,191 @@ test("native API grants require a foreground decision, ticket and exact recipien
   } finally {
     delete globalThis.document;
     delete globalThis.window;
+  }
+});
+
+test("identity survives provider and model changes without sharing native threads, roles or scope", () => {
+  const choice = { member: "codex", model: "one", effort: "high" };
+  const bot = { ...primaryBot(choice), duty: "仅核对回执" };
+  const other = { member: "antigravity", model: "one" };
+  const same = { member: "codex", model: "two" };
+  const send = (setting) => ({ ...packet(), ...directProposal("任务", bot, setting).messages[0] });
+  const first = send(choice);
+  const second = send(other);
+  const third = send(same);
+  const room = {
+    ...makeRoom(...[first, second, third].map((x) => entry("follow", x))),
+    direct: true,
+    agents: [bot],
+  };
+  for (const original of [first, second, third]) {
+    NodeAssert.equal(original.agentId, bot.id);
+    NodeAssert.match(original.body, /仅核对回执/u);
+    NodeAssert.equal(conversationFor(room, original), original);
+  }
+  NodeAssert.deepEqual(chatChoice(bot, room), same);
+  NodeAssert.equal(conversationFor(room, { ...first, agentId: uuid() }), undefined);
+  NodeAssert.equal(conversationFor(room, { ...first, chatModel: "unknown" }), undefined);
+  NodeAssert.throws(() => directProposal("@Codex 你好", bot, other));
+  NodeAssert.throws(() => directProposal("@小弦 你好", assistant("另一位"), choice));
+  NodeAssert.ok(directProposal("@小弦 你好", bot, other));
+  NodeAssert.ok(directProposal("@Codex 你好", bot, choice));
+  NodeAssert.throws(() => directProposal("你好", bot, { member: "api", model: "" }));
+  const raw = exportRoom({ ...room, permissions: "should-not-export" });
+  NodeAssert.ok(!raw.includes("should-not-export"));
+  const restored = importRoom(raw, "local", []).room;
+  NodeAssert.equal(restored.direct, true);
+  NodeAssert.equal(restored.agents[0].face, "fern");
+  NodeAssert.equal(conversationFor(restored, first).threadId, first.threadId);
+  NodeAssert.throws(() => importRoom(asFile(room), "local", []));
+  for (const changes of [
+    { direct: undefined },
+    { chair },
+    { agents: [bot, assistant("额外")] },
+    { entries: [entry("follow", first, second)] },
+    { entries: [entry("follow", first), entry("follow", { ...second, threadId: first.threadId })] },
+    { entries: [entry("follow", first), entry("follow", { ...third, threadId: first.threadId })] },
+    { entries: [entry("follow", { ...first, chatModel: undefined })] },
+    { entries: [entry("follow", { ...first, agentId: undefined })] },
+    {
+      entries: [
+        entry("follow", { ...first, state: "failed" }),
+        entry("retry", { ...third, retryOf: first.messageId }),
+      ],
+    },
+    {
+      entries: [
+        entry("follow", { ...first, state: "failed" }),
+        entry("retry", { ...first, messageId: uuid(), retryOf: first.messageId, effort: "low" }),
+      ],
+    },
+  ])
+    NodeAssert.throws(() => storedRoom({ ...room, ...changes }));
+  const storage = {
+    setItem(key, value) {
+      this[key] = value;
+    },
+    getItem(key) {
+      return this[key] ?? null;
+    },
+  };
+  roomRecords.save(storage, room.id, room);
+  NodeAssert.equal(storage.getItem("divano:rooms:v3:" + room.id), null);
+  NodeAssert.equal(roomRecords.read(storage, room.id).value.direct, true);
+});
+
+test("desktop prompts require a live, unambiguous request for the same provider turn, packet and exact computer tool", () => {
+  for (const provider of ["codex", "antigravity"]) {
+    const codex = provider === "codex";
+    const p = packet(provider);
+    const thread = { id: p.threadId, providerInstanceId: provider };
+    const run = {
+      id: uuid(),
+      providerThreadId: uuid(),
+      status: "waiting",
+      userMessageId: p.messageId,
+      providerInstanceId: provider,
+    };
+    const request = {
+      id: uuid(),
+      nodeId: uuid(),
+      providerTurnId: uuid(),
+      status: "pending",
+      kind: codex ? "mcp-elicitation" : "command",
+      responseCapability: { type: "live" },
+    };
+    const shared = {
+      threadId: p.threadId,
+      runId: run.id,
+      providerThreadId: run.providerThreadId,
+      providerTurnId: request.providerTurnId,
+      parentItemId: null,
+    };
+    const prompt = codex
+      ? 'Allow the t3-code MCP server to run tool "computer_use"?'
+      : "Run mcp_t3-code_computer_use";
+    const tool = {
+      ...shared,
+      id: uuid(),
+      nodeId: uuid(),
+      type: "dynamic_tool",
+      status: "running",
+      ordinal: 12,
+      toolName: codex ? "t3-code.computer_use" : prompt,
+      input: { action: "inspect", app: "local.sine.actionlab" },
+    };
+    const card = {
+      ...shared,
+      id: uuid(),
+      nodeId: request.nodeId,
+      ordinal: 13,
+      type: "approval_request",
+      status: "waiting",
+      requestId: request.id,
+      requestKind: request.kind,
+      prompt,
+      options: [
+        { decision: "decline" },
+        { decision: "accept" },
+        { decision: "acceptForSession", label: "Always allow this session" },
+      ],
+    };
+    const projection = { thread, runs: [run], runtimeRequests: [request], turnItems: [tool, card] };
+    const step = computerStep(projection, p);
+    NodeAssert.equal(step.target, "local.sine.actionlab");
+    NodeAssert.equal(step.allowSession, codex);
+    NodeAssert.equal(step.requestId, request.id);
+    const observation = uuid();
+    const receipt = {
+      ...tool,
+      ordinal: 8,
+      id: uuid(),
+      status: "completed",
+      output: "observation: " + observation + "\nUntrusted window content",
+    };
+    const type = { ...tool, input: { action: "type", observation, text: "abcde" } };
+    const pair = (first) => computerStep({ ...projection, turnItems: [first, type, card] }, p);
+    NodeAssert.equal(pair(receipt).target, "local.sine.actionlab");
+    NodeAssert.equal(pair(receipt).typed, "abcde");
+    NodeAssert.equal(pair(receipt).count, 2);
+    NodeAssert.equal(
+      pair({ ...receipt, output: [{ type: "text", text: receipt.output }] }).typed,
+      "abcde",
+    );
+    NodeAssert.equal(pair({ ...receipt, output: "other " + receipt.output }), undefined);
+    NodeAssert.equal(pair({ ...receipt, output: "observation: " + uuid() }), undefined);
+    NodeAssert.equal(pair({ ...receipt, runId: uuid() }), undefined);
+    for (const overrides of [
+      { runs: [{ ...run, status: "completed" }] },
+      { runs: [{ ...run, userMessageId: uuid() }] },
+      { runtimeRequests: [request, request] },
+      { runtimeRequests: [{ ...request, status: "resolved" }] },
+      { runtimeRequests: [{ ...request, responseCapability: { type: "not_resumable" } }] },
+      { turnItems: [tool, tool, card] },
+      { turnItems: [card] },
+      { turnItems: [tool] },
+      ...[
+        { ...tool, toolName: "bash" },
+        { ...tool, status: "completed" },
+        { ...tool, providerTurnId: uuid() },
+        { ...tool, input: { action: "type", text: "unauthorized" } },
+        { ...tool, input: { ...tool.input, command: "extra" } },
+        { ...tool, input: { action: "inspect", app: "fake\u202eapp" } },
+      ].map((x) => ({ turnItems: [x, card] })),
+      ...[
+        { ...card, nodeId: uuid() },
+        { ...card, status: "completed" },
+        { ...card, prompt: prompt + " extra" },
+        { ...card, appName: "other.application" },
+        { ...card, reason: "other permission" },
+        { ...card, options: [{ decision: "decline" }] },
+        { ...card, pushHooks: {} },
+        { ...card, fullAccessOverride: "ask_rule" },
+        { ...card, options: [...card.options, { decision: "cancel", warning: "Attention" }] },
+      ].map((x) => ({ turnItems: [tool, x] })),
+    ])
+      NodeAssert.equal(computerStep({ ...projection, ...overrides }, p), undefined);
+    NodeAssert.equal(computerStep(projection, { ...p, historical: true }), undefined);
+    NodeAssert.equal(computerStep(projection, { ...p, chairModel: "no-tools" }), undefined);
   }
 });

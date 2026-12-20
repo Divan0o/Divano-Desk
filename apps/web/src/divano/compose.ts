@@ -10,15 +10,18 @@ import {
   recipients,
   targetId,
   type Member,
+  type Chair,
   type Room,
 } from "./team.ts";
 import { baseTeam, templateCopy, type Playbook } from "./playbooks.ts";
-import { copyAssistants, type Assistant } from "./profiles.ts";
+import { copyAssistants, faceFor, type Face, type Assistant } from "./profiles.ts";
 import type { Message, Proposal } from "./useRound";
 
 export type Mode = Member | "both" | "split";
 export type Writing = {
   mode: Mode;
+  team?: true;
+  choice?: Chair;
   text: string;
   antigravity: string;
   codex: string;
@@ -30,12 +33,16 @@ export type Person = {
   id: string;
   member: Member;
   name: string;
+  face?: Face;
   model?: string;
   effort?: string | undefined;
   duty?: string;
 };
 export function people(agents: readonly Assistant[] = []): Person[] {
-  return [...members.map((member) => ({ id: member, member, name: names[member] })), ...agents];
+  return [
+    ...members.map((member) => ({ id: member, member, name: names[member] })),
+    ...agents.map((person) => ({ ...person, face: person.face ?? faceFor(person.id) })),
+  ];
 }
 export const emptyDraft = (mode: Mode = "codex"): Writing => ({
   mode,

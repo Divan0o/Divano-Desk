@@ -12,11 +12,16 @@ import { templateCopy, type Playbook } from "./playbooks";
 import { usePlaybooks } from "./playbookStore";
 import { ProjectPicker, useWorkspace } from "./Workspace";
 import { SendPanel, type Preview } from "./SendPanel";
-import { Mark } from "./products";
+import { Avatar, look } from "./Avatar";
+import a from "./avatar.module.css";
+import { useAssistants } from "./assistantStore";
+import { useDefaults } from "./connections";
+import { primaryBot, chatChoice, directProposal } from "./direct";
+import { DirectComposer } from "./DirectComposer";
 import { saveRoom } from "./rooms";
 import { useDesk } from "./session";
 import { outlineFor } from "./chair";
-import { AssistantLibrary, ChairPicker } from "./Roster";
+import { AssistantLibrary, ChairPicker, useCatalog } from "./Roster";
 import { type Assistant, copyAssistants } from "./profiles";
 import { isChair, roomTitle, type Room, type Chair } from "./team";
 import { importRoom, transferLimit } from "./transfer";
@@ -61,7 +66,17 @@ function readContext(key: string, source?: Playbook): DraftContext {
 export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] }) {
   const env = usePrimaryEnvironmentId();
   const repeat = selected.startsWith("repeat-");
-  const draftKey = String(env) + ":new:" + (repeat ? selected : "default");
+  const named = selected.startsWith("bot-");
+  const draftKey = String(env) + ":new:" + (repeat || named ? selected : "default");
+  const defaults = useDefaults();
+  const catalog = useCatalog();
+  const principal = primaryBot(
+    defaults.codex ?? { member: "codex", model: catalog("codex").first },
+  );
+  const savedPeople = useAssistants();
+  const person = named
+    ? savedPeople.items.find((item) => item.id === selected.slice(4))
+    : principal;
   const setupKey = "divano:draftContext:v2:" + draftKey;
   const [initial] = useState(() =>
     readContext(
@@ -90,6 +105,37 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
     initial.book ? { ...emptyDraft("both"), selected: [] } : emptyDraft(),
   );
   const drafting = hasWriting(writing);
+  const direct =
+    !chair &&
+    !book &&
+    !agents.length &&
+    !writing.team &&
+    writing.mode === "codex" &&
+    !writing.selected;
+  const choice = writing.choice ?? chatChoice(person ?? principal);
+  function toDirect() {
+    if (
+      book ||
+      chair ||
+      agents.length ||
+      writing.mode === "split" ||
+      writing.codex ||
+      writing.antigravity ||
+      writing.common ||
+      Object.values(writing.assignments ?? {}).some(Boolean)
+    ) {
+      if (!window.confirm("切回单聊？保留共同消息，清除本轮分工、团队和主持选择。")) return;
+    }
+    clear();
+    setAgents([]);
+    setBook(undefined);
+    setChair(undefined);
+    change({
+      ...emptyDraft(),
+      text: writing.mode === "split" ? writing.common : writing.text,
+      ...(writing.choice ? { choice: writing.choice } : {}),
+    });
+  }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restore each tab's unsent recipients, model, template and folder with its text
   useEffect(() => {
     try {
@@ -128,28 +174,42 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
     workspace.select("");
     document.querySelector<HTMLTextAreaElement>("[data-desk-input]")?.focus();
   });
+  const returnToChat = useEffectEvent(() => {
+    if (busy || preview || editor || library || managing) return;
+    if (!direct) toDirect();
+    else document.querySelector<HTMLTextAreaElement>("[data-desk-input]")?.focus();
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- preserve the current input while opening the library from the native menu
   useEffect(() => {
     const open = () => setLibrary(true);
     const reset = () => fresh();
+    const directChat = () => returnToChat();
     const manage = () => setManaging(true);
     window.addEventListener("divano:open-assistants", manage);
     window.addEventListener("divano:open-teams", open);
     window.addEventListener("divano:fresh", reset);
+    window.addEventListener("divano:single", directChat);
     return () => {
       window.removeEventListener("divano:open-teams", open);
       window.removeEventListener("divano:fresh", reset);
+      window.removeEventListener("divano:single", directChat);
       window.removeEventListener("divano:open-assistants", manage);
     };
   }, []);
   async function prepare(asChair = false) {
     if (!env || busy || preview) return;
     clear();
+    if (direct && !person) {
+      setError("当前助手不存在，请重新选择。");
+      return;
+    }
     try {
       const proposal =
         asChair && chair
           ? outlineFor(writing.mode === "split" ? writing.common : writing.text, chair, book)
-          : proposalFor(writing, book, agents);
+          : direct && person
+            ? directProposal(writing.text, person, choice)
+            : proposalFor(writing, book, agents);
       await withBusy(setBusy, async () => {
         const project = await workspace.resolve();
         const room: Room = {
@@ -159,7 +219,12 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
           goal: draftTitle(writing, book),
           ...(book ? { playbook: templateCopy(book), checked: [] } : {}),
           ...(chair ? { chair } : {}),
-          agents: copyAssistants(agents),
+          ...(direct && person
+            ? {
+                direct: true as const,
+                agents: copyAssistants([person.id === principal.id ? primaryBot(choice) : person]),
+              }
+            : { agents: copyAssistants(agents) }),
           environmentId: env,
           projectId: project.id,
           projectName: project.isScratch ? "临时工作区" : project.title,
@@ -206,7 +271,7 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
     }
   }
   return (
-    <section data-new-team className={styles.newPage}>
+    <section data-new-team data-named-bot={named ? selected : undefined} className={styles.newPage}>
       <header className={cn(styles.top, !sidebar && styles.inset)}>
         <ProjectPicker workspace={workspace} disabled={busy} />
         <div className={styles.tools}>
@@ -237,11 +302,20 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
       </header>
       <div className={styles.newScroll}>
         <div className={styles.welcome} data-split={writing.mode === "split"}>
-          <div className={styles.faces}>
-            <Mark kind="agy" />
-            <Mark kind="codex" />
+          <div className={a.hero} data-small={writing.mode === "split"}>
+            <Avatar face={direct && person ? look(person) : "fern"} size={110} />
           </div>
-          <h1>{book ? "这次想完成什么？" : "今天想做什么？"}</h1>
+          <h1>
+            {direct && named
+              ? person
+                ? "与" + person.name + "对话"
+                : "这位助手已被移除"
+              : book
+                ? "这次想完成什么？"
+                : direct
+                  ? "今天想做什么？"
+                  : "一起做点什么？"}
+          </h1>
           {book && (
             <div className={styles.picked}>
               <details>
@@ -259,20 +333,48 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
               </HintButton>
             </div>
           )}
-          <Composer
-            value={writing}
-            change={change}
-            preview={() => void prepare()}
-            disabled={!env || busy}
-            problem={error}
-            clearProblem={clear}
-            saveTeam={(v) => setEditor(fromDuties(v, book, agents))}
-            agents={agents}
-            manage={() => setManaging(true)}
-            chair={chair}
-            outline={() => void prepare(true)}
-          />
+          {direct ? (
+            person ? (
+              <DirectComposer
+                person={person}
+                choice={choice}
+                value={writing}
+                change={change}
+                preview={() => void prepare()}
+                disabled={!env || busy}
+                problem={error}
+                clearProblem={clear}
+                group={(v) => {
+                  clear();
+                  if (named && v.mode !== "split") {
+                    setAgents([person]);
+                    change({ ...v, mode: person.member, selected: [person.id], team: true });
+                  } else change({ ...v, team: true });
+                }}
+                manage={() => setManaging(true)}
+              />
+            ) : (
+              <button className={styles.plain} onClick={() => go("team-new")}>
+                返回新对话
+              </button>
+            )
+          ) : (
+            <Composer
+              value={writing}
+              change={change}
+              preview={() => void prepare()}
+              disabled={!env || busy}
+              problem={error}
+              clearProblem={clear}
+              saveTeam={(v) => setEditor(fromDuties(v, book, agents))}
+              agents={agents}
+              manage={() => setManaging(true)}
+              chair={chair}
+              outline={() => void prepare(true)}
+            />
+          )}
           <div className={styles.quick}>
+            {!direct && <button onClick={toDirect}>返回单聊</button>}
             <button onClick={() => setLibrary(true)}>
               <Layers3 size={18} />
               {book ? "切换团队" : "使用团队"}

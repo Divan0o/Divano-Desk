@@ -55,6 +55,49 @@ import Foundation
       "PASS \(values.count) computer operations, malformed input, protected apps and no private-form tool"
     )
 
+    let domain = "local.sine.fixture." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    func restored() -> ComputerPermission { ComputerPermission(defaults: defaults, domain: domain) }
+    let permission = restored()
+    let initial = permission.revision
+    precondition(permission.mode == .ask)
+    precondition(!permission.permitsExecution(revision: initial, confirmedOnce: false))
+    precondition(permission.permitsExecution(revision: initial, confirmedOnce: true))
+    precondition(!permission.enable(confirmed: false, revision: initial))
+    precondition(restored().mode == .ask)
+    precondition(permission.enable(confirmed: true, revision: initial))
+    let authorized = permission.revision
+    precondition(!permission.permitsExecution(revision: initial, confirmedOnce: true))
+    precondition(restored().mode == .full)
+    for _ in values {
+      precondition(permission.permitsExecution(revision: authorized, confirmedOnce: false))
+    }
+    permission.pause()
+    precondition(!permission.permitsExecution(revision: authorized, confirmedOnce: true))
+    precondition(!permission.enable(confirmed: true, revision: authorized))
+    let paused = restored()
+    precondition(paused.mode == .paused)
+    precondition(!paused.permitsExecution(revision: paused.revision, confirmedOnce: true))
+    paused.ask()
+    precondition(restored().mode == .ask)
+    let staleRevision = paused.revision
+    paused.pause()
+    paused.ask()
+    precondition(!paused.enable(confirmed: true, revision: staleRevision))
+    precondition(paused.enable(confirmed: true, revision: paused.revision))
+    paused.ask()
+    precondition(!paused.permitsExecution(revision: paused.revision, confirmedOnce: false))
+    precondition(restored().mode == .ask)
+    precondition(ComputerController.permitted("local.sine.actionlab"))
+    precondition(!ComputerController.permitted("com.apple.SecurityAgent"))
+    precondition(!ComputerController.permitted("com.apple.CoreAuthUI"))
+    precondition(!ComputerController.permitted("com.apple.systempreferences.Privacy"))
+    precondition(!ComputerController.permitted("com.apple.Passwords"))
+    print(
+      "PASS private permission fixture: default, cancel, explicit opt-in, restart, 13 decisions, pause, stale consent and revoke"
+    )
+
     let fixed = Date(timeIntervalSinceReferenceDate: 3000)
     for (kind, value) in [
       (PrivateKind.phone, "+1 202 555 0100"), (.mail, "test@example.invalid"), (.code, "A1234"),

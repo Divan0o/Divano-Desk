@@ -17,6 +17,7 @@ import { copyAssistants, validModelId } from "./profiles.ts";
 
 export const transferLimit = 4 * 1024 * 1024;
 const format = "divano-desk/room/2";
+const directFormat = "sine/direct/1";
 const kinds: readonly Entry["kind"][] = [
   "plan",
   "ask",
@@ -37,6 +38,7 @@ function cleanPacket(
   kind: Entry["kind"],
   local: boolean,
   roster: ReadonlyMap<string, string>,
+  direct: boolean,
 ): Packet {
   const chair = isChairAction(kind);
   if (
@@ -47,7 +49,15 @@ function cleanPacket(
     (p.apiReply !== undefined &&
       (p.to !== "api" || p.state !== "sent" || !text(p.apiReply, 200000))) ||
     (p.from !== "me" && !channels.includes(p.from)) ||
-    (p.agentId !== undefined && roster.get(p.agentId) !== p.to) ||
+    (direct
+      ? !p.agentId ||
+        !roster.has(p.agentId) ||
+        !validModelId(p.chatModel) ||
+        (p.to === "api" && !recordId(p.chatModel.split("/")[0])) ||
+        p.from !== "me" ||
+        p.fromAgentId !== undefined ||
+        p.historical !== undefined
+      : p.chatModel !== undefined || (p.agentId !== undefined && roster.get(p.agentId) !== p.to)) ||
     (p.fromAgentId !== undefined && roster.get(p.fromAgentId) !== p.from) ||
     (p.fromAgentId ?? p.from) === targetId(p) ||
     (kind !== "retry" && (chair || kind === "plan" || kind === "follow") !== (p.from === "me")) ||
@@ -70,6 +80,7 @@ function cleanPacket(
     to: p.to,
     ...(p.agentId === undefined ? {} : { agentId: p.agentId }),
     ...(p.fromAgentId === undefined ? {} : { fromAgentId: p.fromAgentId }),
+    ...(p.chatModel ? { chatModel: p.chatModel } : {}),
     messageId: p.messageId,
     ...copyThinking(p),
     ...(local && p.to === "api" && p.apiReply ? { apiReply: p.apiReply } : {}),
@@ -106,6 +117,12 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
   )
     throw invalid();
   const agents = !legacy && r.agents !== undefined ? copyAssistants(r.agents) : undefined;
+  const direct = r.direct === true;
+  if (
+    r.direct !== undefined &&
+    (!direct || legacy || r.historyOnly || r.playbook || r.chair || agents?.length !== 1)
+  )
+    throw invalid();
   const roster = new Map(agents?.map((a) => [a.id, a.member]));
   const ids = new Set<string>();
   const owners = new Map<string, string>();
@@ -119,23 +136,22 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
       !text(e.text, transferLimit) ||
       !Array.isArray(e.packets) ||
       e.packets.length === 0 ||
+      (direct && (e.packets.length !== 1 || (e.kind !== "follow" && e.kind !== "retry"))) ||
       e.packets.length > members.length + roster.size ||
       ((isChairAction(e.kind) || e.kind === "retry") && e.packets.length !== 1)
     )
       throw invalid();
     ids.add(e.id);
-    const packets = e.packets.map((packet) => cleanPacket(packet, e.kind, local, roster));
+    const packets = e.packets.map((packet) => cleanPacket(packet, e.kind, local, roster, direct));
     if (new Set(packets.map(targetId)).size !== packets.length) throw invalid();
     for (const p of packets) {
       const previous = owners.get(p.threadId);
+      const owner = direct ? JSON.stringify([targetId(p), p.to, p.chatModel]) : targetId(p);
       // Each chair request has a dedicated thread, even when that same
       // provider also handles tasks or another chair request in this room.
-      if (
-        ids.has(p.messageId) ||
-        (previous && (p.chairModel !== undefined || previous !== targetId(p)))
-      )
+      if (ids.has(p.messageId) || (previous && (p.chairModel !== undefined || previous !== owner)))
         throw invalid();
-      owners.set(p.threadId, p.chairModel === undefined ? targetId(p) : "chair");
+      owners.set(p.threadId, p.chairModel === undefined ? owner : "chair");
       ids.add(p.messageId);
     }
     return { id: e.id, kind: e.kind, time: e.time, text: e.text, packets };
@@ -170,6 +186,7 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
     archived,
     entries,
     ...(historyOnly ? { historyOnly: true } : {}),
+    ...(direct ? { direct: true } : {}),
     ...(agents ? { agents } : {}),
     ...(chair
       ? { chair: { member: chair.member, model: chair.model, ...copyThinking(chair) } }
@@ -185,7 +202,10 @@ export function storedRoom(value: unknown, legacy = false) {
 }
 
 export function exportRoom(room: Room) {
-  const file = JSON.stringify({ format, room: cleanRoom(room) });
+  const file = JSON.stringify({
+    format: room.direct ? directFormat : format,
+    room: cleanRoom(room),
+  });
   if (new TextEncoder().encode(file).length > transferLimit)
     throw new Error("这个群聊超过 4 MB，请留在原窗口查看。");
   return file;
@@ -200,7 +220,8 @@ export function importRoom(file: string, environmentId: string, existing: readon
     throw invalid();
   }
   const legacy = obj?.format === "divano-desk/room/1";
-  if (!legacy && obj?.format !== format) throw invalid();
+  if (!legacy && obj?.format !== format && obj?.format !== directFormat) throw invalid();
+  if ((obj.format === directFormat) !== (obj?.room?.direct === true)) throw invalid();
   const room = cleanRoom(obj.room, { legacy });
   if (room.environmentId !== environmentId)
     throw new Error("此群聊来自另一个工作台，请连接原来的本机服务。");

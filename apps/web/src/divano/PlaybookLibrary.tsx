@@ -24,6 +24,7 @@ import { names } from "./team";
 import { iconFor } from "./products";
 import styles from "./team.module.css";
 import { displayModel } from "./connections";
+import { look } from "./Avatar";
 import { Mark } from "./products";
 import {
   baseTeam,
@@ -168,7 +169,7 @@ export function TeamEditor({
                               setBook({ ...book, agents: next });
                             }}
                           />
-                          <Mark kind={iconFor(agent.member)} bare />
+                          <Mark kind={iconFor(agent.member)} face={look(agent)} bare />
                           {agent.name} · {displayModel(agent.model)}
                         </label>
                         {included && (
@@ -273,7 +274,7 @@ export function TeamSpec({ book, hideSteps = false }: { book: Playbook; hideStep
       </div>
       {book.agents?.map((agent) => (
         <div key={agent.id} className="flex items-start gap-2.5">
-          <Mark small kind={iconFor(agent.member)} />
+          <Mark small kind={iconFor(agent.member)} face={look(agent)} />
           <div className="min-w-0 wrap-anywhere">
             <b>{agent.name}</b> · {names[agent.member]} · {displayModel(agent.model)}
             <p className="mt-1 text-muted-foreground">{agent.duty}</p>

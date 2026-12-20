@@ -8,7 +8,10 @@ export const recordId = (value: unknown): value is string =>
 // New API-backed records must not break a v2 reader after an application rollback.
 function collection(prefix: string) {
   const [current, previous, legacy] = [prefix + "v3:", prefix + "v2:", prefix + "v1:"] as const;
-  const keys = [current, previous, legacy];
+  // Keep model-switching rooms out of older clients that cannot separate their contexts.
+  const direct = prefix + "v4:";
+  const isRoom = prefix === "divano:rooms:";
+  const keys = isRoom ? [direct, current, previous, legacy] : [current, previous, legacy];
   const matches = (key: string) => keys.some((source) => key.startsWith(source));
   return {
     matches,
@@ -23,16 +26,21 @@ function collection(prefix: string) {
       return [...ids];
     },
     read(storage: Storage, id: string) {
-      const latest = storage.getItem(current + id) ?? storage.getItem(previous + id);
+      const latest =
+        (isRoom ? storage.getItem(direct + id) : null) ??
+        storage.getItem(current + id) ??
+        storage.getItem(previous + id);
       const raw = latest ?? storage.getItem(legacy + id);
       return raw === null
         ? undefined
         : { legacy: latest === null, value: JSON.parse(raw) as unknown };
     },
     save(storage: Storage, id: string, value: unknown) {
-      storage.setItem(current + id, JSON.stringify(value));
+      const dst = isRoom && (value as Room | null)?.direct === true ? direct : current;
+      storage.setItem(dst + id, JSON.stringify(value));
     },
     remove(storage: Storage, id: string) {
+      if (isRoom) storage.removeItem(direct + id);
       if (storage.getItem(previous + id) !== null || storage.getItem(legacy + id) !== null)
         storage.setItem(current + id, "null");
       else storage.removeItem(current + id);

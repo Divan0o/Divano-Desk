@@ -442,7 +442,7 @@
   font-weight: 610;
   letter-spacing: -0.048em;
   text-align: center;
-  margin: 24px 0 32px;
+  margin: 18px 0 32px;
 }
 .mark {
   flex-shrink: 0;
@@ -450,75 +450,20 @@
   place-items: center;
   width: 44px;
   height: 44px;
-  border-radius: 14px;
-  background: var(--soft);
-  color: var(--ink);
-  padding: 9px;
-}
-.mark[data-icon="agy"] {
-  background: #edf1fb;
-  color: #506cbe;
-}
-.mark[data-icon="codex"] {
-  background: var(--accentBg);
-  color: var(--accent);
 }
 .mark[data-size="small"] {
-  width: 32px;
-  height: 32px;
-  padding: 6px;
-  border-radius: 10px;
+  width: 34px;
+  height: 34px;
 }
 .mark[data-size="bare"] {
-  width: 19px;
-  height: 19px;
-  padding: 0;
-  background: none;
-  color: currentColor;
-  border-radius: 0;
-}
-.faces {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0;
-}
-.faces .mark {
-  width: 64px;
-  height: 64px;
-  box-shadow:
-    0 4px 13px #0e291815,
-    0 1px 2px #0e291813;
-  border: 1px solid #1c342815;
-  padding: 13px;
-  border-radius: 21px;
-  transform: rotate(-9deg);
-}
-.faces .mark[data-icon="agy"] {
-  background: #f7faff;
-}
-.faces .mark[data-icon="codex"] {
-  margin-left: -9px;
-  background: #13382e;
-  color: #f4fff9;
-  transform: rotate(9deg);
-  box-shadow: -3px 3px 11px #03261e20;
-}
-:global(.dark) .faces .mark[data-icon="codex"] {
-  background: #255443;
-  box-shadow: 0 3px 14px #0003;
-  border: 1px solid #ffffff24;
+  width: 22px;
+  height: 22px;
 }
 .welcome[data-split="true"] h1 {
   font-size: 32px;
   margin: 17px 0 23px;
 }
-.welcome[data-split="true"] .mark[data-size="normal"] {
-  width: 49px;
-  height: 49px;
-  border-radius: 16px;
-  padding: 10px;
-}
+
 .quick {
   margin-top: 20px;
   justify-content: center;
@@ -1548,12 +1493,6 @@
   .welcome h1 {
     margin: 14px 0 22px;
     font-size: 30px;
-  }
-  .faces .mark {
-    width: 51px;
-    height: 51px;
-    padding: 10px;
-    border-radius: 15px;
   }
   .dock {
     padding-bottom: 9px;
