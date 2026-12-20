@@ -24,6 +24,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   var editingConnection = false
   var privateForm: FormSession?
   lazy var computer = ComputerController(owner: self)
+  lazy var computerStrip = ComputerStrip(self)
   var window: NSWindow!
   var desk: WKWebView!
   var busy = 0
@@ -87,13 +88,25 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     service.onConnection = { [weak self] value in
       guard let self else { return }
       self.online = value
+      if !value { self.computer.reset(keepingDenials: true) }
       self.updateGuide()
     }
     reconnect()
   }
 
   private func layout() {
-    pin(desk, in: body)
+    body.addSubview(computerStrip)
+    desk.translatesAutoresizingMaskIntoConstraints = false
+    body.addSubview(desk)
+    NSLayoutConstraint.activate([
+      computerStrip.topAnchor.constraint(equalTo: body.topAnchor),
+      computerStrip.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+      computerStrip.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+      desk.topAnchor.constraint(equalTo: computerStrip.bottomAnchor),
+      desk.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+      desk.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+      desk.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+    ])
     pin(overlay, in: body)
     overlay.wantsLayer = true
     overlay.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor

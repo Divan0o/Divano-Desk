@@ -100,6 +100,8 @@ for (const file of [
   "apps/web/src/divano/computerStep.ts",
   "apps/web/src/divano/chair.ts",
   "apps/web/src/divano/profiles.ts",
+  "apps/web/src/divano/presence.ts",
+  "apps/web/src/divano/memory.ts",
   "apps/web/src/divano/effort.ts",
   "apps/web/src/divano/playbooks.ts",
   "apps/web/src/divano/migration.ts",

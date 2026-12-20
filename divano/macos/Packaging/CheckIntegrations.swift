@@ -9,6 +9,91 @@ import Foundation
       fatalError("expected a refusal")
     } catch {}
   }
+  static func verifyActivity(permission: ComputerPermission) async throws {
+    let thread = UUID().uuidString
+    var people = ComputerOperators()
+    let row: DeskObject = ["alias": "界面设计", "thread": thread, "product": "codex"]
+    people.replace([row])
+    let actor = people.label(thread: thread, product: "codex")
+    precondition(
+      actor == "界面设计 · Codex"
+        && people.label(thread: thread, product: "antigravity") == "Antigravity")
+    people.replace([row, row])
+    precondition(people.label(thread: thread, product: "codex") == "Codex")
+    people.replace([["alias": "伪造\n标题", "thread": thread, "product": "codex"]])
+    precondition(people.label(thread: thread, product: "codex") == "Codex")
+    let id = UUID().uuidString
+    var state = ComputerActivity(id: id, actor: actor, applicationName: "Sine 操作练习", action: .type)
+    precondition(!state.transition(id: "another", to: .working))
+    precondition(!state.transition(id: id, to: .done))
+    precondition(state.transition(id: id, to: .asking))
+    precondition(state.transition(id: id, to: .ready))
+    precondition(state.transition(id: id, to: .working))
+    precondition(state.text.contains("输入文字") && state.text.contains("Sine 操作练习"))
+    let filtered = ComputerActivity(
+      id: id, actor: "wrong\nname", applicationName: "/Users/example/not-a-name", action: .inspect)
+    precondition(!filtered.text.contains("example") && !filtered.text.contains("wrong"))
+    var blocked = state
+    precondition(blocked.transition(id: id, to: .protected))
+    precondition(!blocked.transition(id: id, to: .done))
+    var last = state
+    precondition(last.transition(id: id, to: .done))
+    precondition(!last.transition(id: id, to: .denied))
+    let desk = Workbench()
+    desk.computer = ComputerController(owner: desk, permission: permission)
+    let strip = ComputerStrip(desk, menuBar: nil)
+    desk.computerStrip = strip
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 44))
+    root.addSubview(strip)
+    NSLayoutConstraint.activate([
+      strip.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+      strip.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+      strip.topAnchor.constraint(equalTo: root.topAnchor),
+    ])
+    strip.show(state)
+    root.layoutSubtreeIfNeeded()
+    let controls = (strip.subviews.first as! NSStackView).arrangedSubviews
+    let takeover = controls.compactMap { $0 as? NSButton }.first { $0.title == "我来接管" }!
+    precondition(!strip.isHidden && !takeover.isHidden && strip.frame.height == 44)
+    precondition(
+      controls.compactMap { $0 as? NSTextField }.contains { $0.stringValue == state.subtitle })
+    if let output = ProcessInfo.processInfo.environment["DIVANO_EVIDENCE_DIR"] {
+      let url = URL(fileURLWithPath: output, isDirectory: true).appendingPathComponent(
+        "电脑操作状态条.png")
+      if let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds) {
+        root.cacheDisplay(in: root.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])?.write(to: url)
+      }
+    }
+    precondition(permission.enable(confirmed: true, revision: permission.revision))
+    let ticket = permission.revision
+    var chunks = 0
+    do {
+      try await ComputerInput.typeChunks(String(repeating: "练习", count: 45)) { _ in
+        guard permission.permitsExecution(revision: ticket, confirmedOnce: false) else {
+          throw DeskIssue.expired
+        }
+        chunks += 1
+        takeover.performClick(nil)
+      }
+      fatalError("a takeover must cancel the next batch")
+    } catch is DeskIssue {}
+    precondition(chunks == 1 && desk.computer.paused)
+    precondition(state.transition(id: id, to: .stopped))
+    precondition(!state.transition(id: id, to: .done))
+    strip.show(state)
+    precondition(takeover.isHidden)
+    desk.computer.resume()
+    precondition(!desk.computer.continuous && strip.isHidden)
+    precondition(!permission.permitsExecution(revision: ticket, confirmedOnce: true))
+    var visible = ""
+    let text = String(repeating: "示例😀", count: 19)
+    try await ComputerInput.typeChunks(text) { visible += String(decoding: $0, as: UTF16.self) }
+    precondition(text == visible)
+    print(
+      "PASS operator alias isolation, protected takeover, late completion, native stop during multi-chunk typing, permission revision and UTF-16 boundaries"
+    )
+  }
   static func main() async throws {
     typealias Shortcut = WorkbenchWindow.PanelCommand
     precondition(Shortcut.match("F", flags: [.command, .shift]) == .form)
@@ -104,6 +189,7 @@ import Foundation
     precondition(!MacControlAccess.permits(nil) && !MacControlAccess.permits(""))
     // Exercise the actual owner controls with a simulated system grant, never TCC.
     _ = NSApplication.shared.setActivationPolicy(.prohibited)
+    try await verifyActivity(permission: restored())
     let enable = NSButton()
     var access = MacControlAccess.unavailable
     var recording = false

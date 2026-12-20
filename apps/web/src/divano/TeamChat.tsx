@@ -6,6 +6,7 @@ import {
   ArrowLeftRight,
   ArrowUpRight,
   Check,
+  Bookmark,
   Copy,
   Download,
   FileText,
@@ -25,6 +26,9 @@ import { useSidebarVisibility } from "../components/ui/sidebar";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { computerStep } from "./computerStep";
 import { ComputerStepPanel } from "./ComputerStepPanel";
+import { MemoryButton, MemoryLibrary, type MemoryFocus } from "./MemoryLibrary";
+import { useAssistants } from "./assistantStore";
+import { memoryOwner } from "./memory";
 import { DirectComposer } from "./DirectComposer";
 import { chatChoice, directProposal } from "./direct";
 import { look } from "./Avatar";
@@ -46,6 +50,7 @@ import { progressFor, receiptFor, retryIndex } from "./progress";
 import { saveRoom } from "./rooms";
 import { SendPanel, type Preview } from "./SendPanel";
 import { useDesk } from "./session";
+import { revealPacket } from "./reveal";
 import {
   packetOf,
   conversationFor,
@@ -132,10 +137,12 @@ function CopyText({ value, label = "复制" }: { value: string; label?: string }
 }
 
 export function TeamChat({ room }: { room: Room }) {
-  const { go } = useDesk();
+  const { go, connected } = useDesk();
   const sidebar = useSidebarVisibility();
   const activeApi = useActiveApi();
   const { lookup, projections } = useRoomState(room);
+  const [memory, setMemory] = useState<MemoryFocus | "library" | null>(null);
+  const savedPeople = useAssistants();
   const [managing, setManaging] = useState(false);
   const [sharing, setSharing] = useState<Sharing | null>(null);
   const roster = people(room.agents);
@@ -207,6 +214,13 @@ export function TeamChat({ room }: { room: Room }) {
   useEffect(() => {
     if (room.entries.length && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
   }, [room.entries.length]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fulfill explicit jumps to a specific assistant reply, including on first mount
+  useEffect(() => {
+    const reveal = () => revealPacket(room.id);
+    reveal();
+    window.addEventListener("sine:reveal", reveal);
+    return () => window.removeEventListener("sine:reveal", reveal);
+  }, [room.id]);
   function clear() {
     setProblem("");
     setNotice("");
@@ -321,11 +335,32 @@ export function TeamChat({ room }: { room: Room }) {
                   : current
                     ? member.status
                     : "正在读取回复…";
+    const owner = memoryOwner(room, p, savedPeople.items);
     const identity = room.agents?.find((a) => a.id === id);
+    const running =
+      current &&
+      (p.to === "api"
+        ? activeApi.some((item) => item.id === p.messageId)
+        : member.busy && !member.mismatch && p.state === "sent");
+    const disconnected = !connected && p.to !== "api" && (running || waiting);
+    const mood = disconnected
+      ? "error"
+      : waiting
+        ? "waiting"
+        : complete
+          ? "done"
+          : check || p.state === "failed"
+            ? "error"
+            : running
+              ? "running"
+              : "idle";
     const source = roster.find((person) => person.id === id)!;
     return (
       <section
         key={p.messageId}
+        id={"sine-reply-" + p.messageId}
+        tabIndex={-1}
+        aria-label={member.name + "的任务"}
         data-recipient={id}
         data-hosting={!!p.chairModel}
         data-complete={complete}
@@ -333,7 +368,14 @@ export function TeamChat({ room }: { room: Room }) {
         data-stop={check}
         className={styles.reply}
       >
-        <Mark kind={iconFor(p.to)} small face={identity ? look(identity) : undefined} />
+        <Mark
+          kind={iconFor(p.to)}
+          small
+          mood={mood}
+          beat={body.length}
+          thread={p.threadId}
+          face={identity ? look(identity) : undefined}
+        />
         <div className={styles.response}>
           <div className={styles.byline}>
             <strong>{member.name}</strong>
@@ -396,12 +438,28 @@ export function TeamChat({ room }: { room: Room }) {
           {step && <ComputerStepPanel key={step.requestId} step={step} packet={p} />}
           {!step && (!complete || waiting) && (
             <p className={check ? styles.error : styles.lineStatus} role="status">
-              {(!retried && p.error) || status}
+              {disconnected ? "连接中断，请核对进度" : (!retried && p.error) || status}
             </p>
           )}
           {complete && (
             <div className={styles.actions}>
               <CopyText value={body} />
+              {owner && !locked && member.model && (
+                <button
+                  aria-label={"存为" + member.name + "的记忆"}
+                  onClick={() => {
+                    if (!member.model) return;
+                    setMemory({
+                      id: owner,
+                      choice: { member: p.to, model: member.model },
+                      draft: { text: body, source: { room: room.id, message: p.messageId } },
+                    });
+                  }}
+                >
+                  <Bookmark size={16} />
+                  存为记忆
+                </button>
+              )}
               {!locked && !p.chairModel && !room.direct && (
                 <>
                   <button onClick={() => setSharing({ kind: "ask", source, body })}>
@@ -465,6 +523,12 @@ export function TeamChat({ room }: { room: Room }) {
       data-team-complete={progress.complete}
       data-team-expected={progress.expected}
     >
+      {memory && (
+        <MemoryLibrary
+          focus={memory === "library" ? undefined : memory}
+          close={() => setMemory(null)}
+        />
+      )}
       <header className={cn(styles.top, !sidebar && styles.inset)}>
         <div className={styles.title}>
           <h1 aria-description={room.goal}>
@@ -473,6 +537,11 @@ export function TeamChat({ room }: { room: Room }) {
           <span aria-description={room.workspace}>{room.projectName}</span>
         </div>
         <div className={styles.tools}>
+          {!locked && !room.imported && (
+            <MemoryButton
+              open={() => setMemory(person && choice ? { id: person.id, choice } : "library")}
+            />
+          )}
           {!locked && person && (
             <HintButton
               aria-label="新建多人对话"

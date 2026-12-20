@@ -138,9 +138,12 @@ enum AXWindow {
     guard MacControlAccess.permits(bundle) else { throw DeskIssue("系统未允许 Sine 操作此应用。") }
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
-    guard let panel = element(root, kAXFocusedWindowAttribute), !secured(panel),
-      text(panel, kAXSubroleAttribute) != "AXSystemDialog"
-    else { throw DeskIssue("未找到可操作的前方窗口，请先打开应用。") }
+    guard let panel = element(root, kAXFocusedWindowAttribute) else {
+      throw DeskIssue("未找到可操作的前方窗口，请先打开应用。")
+    }
+    guard !secured(panel), text(panel, kAXSubroleAttribute) != "AXSystemDialog" else {
+      throw ProtectedComputerStep.requiresOwner
+    }
     return (root, panel, try frame(panel))
   }
   static func outline(_ panel: AXUIElement) throws -> ([AXUIElement], String) {
@@ -195,7 +198,9 @@ struct ObservedWindow {
     let pid = app.processIdentifier
     let (root, panel, rect) = try AXWindow.focused(pid, bundle: bundle)
     let focused = AXWindow.element(root, kAXFocusedUIElementAttribute)
-    guard focused.map({ !AXWindow.secured($0) }) ?? true else { throw DeskIssue("当前为受保护输入框。") }
+    guard focused.map({ !AXWindow.secured($0) }) ?? true else {
+      throw ProtectedComputerStep.requiresOwner
+    }
     return Self(
       run: run, pid: pid, bundleId: bundle, panel: panel, bounds: rect, elements: [],
       focus: focused, title: AXWindow.text(panel, kAXTitleAttribute))
@@ -211,7 +216,7 @@ struct ObservedWindow {
     else { throw DeskIssue("窗口已改变，请重新观察。") }
     guard
       AXWindow.element(root, kAXFocusedUIElementAttribute).map({ !AXWindow.secured($0) }) ?? true
-    else { throw DeskIssue("检测到受保护输入框，操作已停止。") }
+    else { throw ProtectedComputerStep.requiresOwner }
     return root
   }
 
@@ -224,9 +229,10 @@ struct ObservedWindow {
     guard bounds.contains(pt),
       AXUIElementCopyElementAtPosition(
         AXUIElementCreateSystemWide(), Float(pt.x), Float(pt.y), &hit) == .success, let hit,
-      !AXWindow.secured(hit), let window = AXWindow.element(hit, kAXWindowAttribute),
+      let window = AXWindow.element(hit, kAXWindowAttribute),
       CFEqual(window, panel)
     else { throw DeskIssue("指定位置不属于已确认的窗口，已停止。") }
+    guard !AXWindow.secured(hit) else { throw ProtectedComputerStep.requiresOwner }
     return pt
   }
 }

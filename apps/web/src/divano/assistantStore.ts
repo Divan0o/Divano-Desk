@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
-import { copyAssistants, type Assistant } from "./profiles";
+import { copyAssistants, lockedProfiles, look, type Assistant } from "./profiles";
 
+const pinKey = "sine:assistant-pins:v1";
 const key = "divano:assistants:v2";
 const fallback = "divano:assistants:v1";
 const changed = "divano:assistants-change";
@@ -16,7 +17,8 @@ function listen(notify: () => void) {
   };
 }
 window.addEventListener("storage", (event) => {
-  if (event.key === null || event.key === key || event.key === fallback) publish();
+  if (event.key === null || event.key === pinKey || event.key === key || event.key === fallback)
+    publish();
 });
 window.addEventListener(changed, publish);
 function read() {
@@ -24,6 +26,13 @@ function read() {
     return localStorage.getItem(key) ?? localStorage.getItem(fallback) ?? "[]";
   } catch {
     return "";
+  }
+}
+export function currentAssistants() {
+  try {
+    return copyAssistants(JSON.parse(read()));
+  } catch {
+    return [];
   }
 }
 export function useAssistants() {
@@ -36,7 +45,7 @@ export function useAssistants() {
 }
 export function writeAssistants(snapshot: string, next: Assistant[]) {
   if (read() !== snapshot) throw new Error("其他窗口已修改助手，请重新打开。");
-  const clean = copyAssistants(next);
+  const clean = lockedProfiles(copyAssistants(JSON.parse(snapshot)), next);
   try {
     localStorage.setItem(key, JSON.stringify(clean));
   } catch {
@@ -46,5 +55,42 @@ export function writeAssistants(snapshot: string, next: Assistant[]) {
   return clean;
 }
 export function createAssistant(): Assistant {
-  return { id: randomUUID(), member: "antigravity", name: "", model: "", duty: "" };
+  const id = randomUUID();
+  return { id, ...look({ id }), member: "antigravity", name: "", model: "", duty: "" };
+}
+
+function pinSnapshot() {
+  try {
+    return localStorage.getItem(pinKey) ?? "[]";
+  } catch {
+    return "";
+  }
+}
+function pinValues(serialized: string): { ids: string[]; invalid: boolean } {
+  try {
+    const parsed: unknown = JSON.parse(serialized);
+    if (Array.isArray(parsed) && parsed.every((id) => typeof id === "string")) {
+      return { ids: parsed, invalid: false };
+    }
+  } catch {
+    // Keep a malformed or inaccessible pin list intact.
+  }
+  return { ids: [], invalid: true };
+}
+export function usePins() {
+  const serialized = useSyncExternalStore(listen, pinSnapshot);
+  const { ids, invalid } = pinValues(serialized);
+  function toggle(id: string, saved: readonly Assistant[]) {
+    if (invalid || serialized !== pinSnapshot()) throw new Error("置顶记录已变化，请重新打开。");
+    const known = new Set(saved.map((a) => a.id));
+    const pins = ids.filter((pin) => known.has(pin) && pin !== id);
+    if (known.has(id) && !ids.includes(id)) pins.unshift(id);
+    try {
+      localStorage.setItem(pinKey, JSON.stringify(pins));
+    } catch {
+      throw new Error("无法保存置顶，检查本机可用空间。");
+    }
+    window.dispatchEvent(new Event(changed));
+  }
+  return { ids, toggle };
 }

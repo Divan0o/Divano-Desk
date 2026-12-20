@@ -14,7 +14,7 @@ import {
   type Room,
 } from "./team.ts";
 import { baseTeam, templateCopy, type Playbook } from "./playbooks.ts";
-import { copyAssistants, faceFor, type Face, type Assistant } from "./profiles.ts";
+import { copyAssistants, look, type Portrait, type Assistant } from "./profiles.ts";
 import type { Message, Proposal } from "./useRound";
 
 export type Mode = Member | "both" | "split";
@@ -33,7 +33,7 @@ export type Person = {
   id: string;
   member: Member;
   name: string;
-  face?: Face;
+  face?: Portrait;
   model?: string;
   effort?: string | undefined;
   duty?: string;
@@ -41,7 +41,7 @@ export type Person = {
 export function people(agents: readonly Assistant[] = []): Person[] {
   return [
     ...members.map((member) => ({ id: member, member, name: names[member] })),
-    ...agents.map((person) => ({ ...person, face: person.face ?? faceFor(person.id) })),
+    ...agents.map((person) => ({ ...person, face: look(person) })),
   ];
 }
 export const emptyDraft = (mode: Mode = "codex"): Writing => ({

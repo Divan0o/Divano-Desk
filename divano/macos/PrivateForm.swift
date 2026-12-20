@@ -4,6 +4,7 @@ import SwiftUI
 extension Workbench {
   @objc func showPrivateForm() {
     guard window.attachedSheet == nil, privateForm == nil, computer.availableForForm else { return }
+    computer.clearLastStep()
     reveal()
     let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
     panel.title = "安全表单"

@@ -68,6 +68,8 @@ export type Room = {
   created: number;
   archived: boolean;
   readonly historyOnly?: true;
+  // A portable file cannot establish access to personal assistant memories.
+  readonly imported?: true;
   readonly direct?: true;
   chair?: Chair;
   agents?: Assistant[];

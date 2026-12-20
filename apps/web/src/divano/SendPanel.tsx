@@ -10,6 +10,9 @@ import { useDesk } from "./session";
 import { maxBody, names, targetId, type Room } from "./team";
 import { useRound, type Proposal } from "./useRound";
 import { look } from "./Avatar";
+import { planFor } from "./memoryStore";
+import type { MemoryPlan } from "./memory";
+import { MemoryChoices } from "./MemoryChoices";
 import { validateDirect } from "./direct";
 import { validateAddresses } from "./compose";
 import styles from "./team.module.css";
@@ -42,11 +45,26 @@ export function SendPanel({
   const env = usePrimaryEnvironmentId();
   const [drafts, setDrafts] = useState(proposal.messages);
   const [error, setError] = useState("");
-  const dual = drafts.length > 1;
-  const invalid = drafts.some(
-    (d) =>
-      !d.body.trim() || d.body.length > maxBody || d.body.includes("\0") || !lookup(d).available,
+  const [plans, setPlans] = useState(() =>
+    drafts.map((item) => {
+      try {
+        return planFor(room, item, lookup(item).model);
+      } catch {
+        return "记忆无法读取，请重新预览或本次不带。";
+      }
+    }),
   );
+  function setPlan(index: number, value: MemoryPlan | undefined) {
+    setError("");
+    setPlans(plans.map((old, i) => (i === index ? value : old)));
+  }
+  const dual = drafts.length > 1;
+  const invalid =
+    plans.some((p) => typeof p === "string" || p?.confirmed === false) ||
+    drafts.some(
+      (d) =>
+        !d.body.trim() || d.body.length > maxBody || d.body.includes("\0") || !lookup(d).available,
+    );
   function cancel() {
     if (
       !pending &&
@@ -73,7 +91,13 @@ export function SendPanel({
             ? drafts[0]!.body.trim()
             : "分开发送"
           : proposal.text;
-      if (await send({ ...proposal, text, messages: drafts })) done();
+      if (
+        await send(
+          { ...proposal, text, messages: drafts },
+          plans.map((p) => (typeof p === "string" ? undefined : p)),
+        )
+      )
+        done();
     } catch (e) {
       setError(e instanceof Error ? e.message : "发送未完成，请先检查任务看板。");
     }
@@ -112,6 +136,7 @@ export function SendPanel({
             <div className={styles.previewBodies} data-pair={dual}>
               {drafts.map((item, i) => {
                 const member = lookup(item);
+                const plan = plans[i];
                 const id = targetId(item);
                 const person = room.agents?.find((a) => a.id === id);
                 return (
@@ -133,7 +158,7 @@ export function SendPanel({
                       (room.entries.at(-1)?.packets[0]?.chatModel !== item.chatModel ||
                         room.entries.at(-1)?.packets[0]?.to !== item.to) && (
                         <span className={styles.warning}>
-                          各模型保留各自的对话。其他模型的消息不会随这次发送。
+                          本次不附带其他模型的对话记录。
                           {room.scratch ? "临时目录也会分开。" : "不同模型共用当前项目文件。"}
                         </span>
                       )}
@@ -148,13 +173,34 @@ export function SendPanel({
                       disabled={pending}
                       readOnly={proposal.kind === "retry"}
                       value={item.body}
-                      rows={9}
+                      rows={plan ? 5 : 9}
                       onChange={(e) => {
                         const body = e.target.value;
                         setError("");
                         setDrafts(drafts.map((d, index) => (i === index ? { ...d, body } : d)));
                       }}
                     />
+                    {typeof plan === "string" ? (
+                      <div className={styles.warning}>
+                        {plan}
+                        <button
+                          type="button"
+                          className={styles.pill}
+                          onClick={() => setPlan(i, undefined)}
+                        >
+                          这次不带
+                        </button>
+                      </div>
+                    ) : (
+                      plan && (
+                        <MemoryChoices
+                          name={member.name}
+                          plan={plan}
+                          pending={pending}
+                          change={(value) => setPlan(i, value)}
+                        />
+                      )
+                    )}
                     {item.body.length > maxBody && (
                       <span className={styles.error}>请缩短至 24,000 字以内。</span>
                     )}
@@ -196,7 +242,9 @@ export function SendPanel({
             <div className={styles.modalFooter}>
               <span>
                 <LockKeyhole size={15} />
-                仅此一轮，工具另行审批
+                {plans.some((p) => typeof p === "object" && p?.selected.length)
+                  ? "仅附选中记忆，工具另行审批"
+                  : "仅此一轮，工具另行审批"}
               </span>
               <button className={styles.plain} onClick={cancel} disabled={pending}>
                 取消

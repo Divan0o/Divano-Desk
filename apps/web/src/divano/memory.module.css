@@ -1,0 +1,182 @@
+.owner,
+.heading,
+.decisions,
+.noteTop,
+.link {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.owner {
+  padding: 12px 14px;
+  background: var(--rail);
+  border-radius: 16px;
+  gap: 14px;
+}
+.owner > div {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.owner select {
+  padding: 2px 0;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 18px;
+  border: 0;
+  width: 100%;
+  background: transparent;
+}
+.owner select:disabled {
+  opacity: 1;
+}
+.owner span,
+.helper,
+.noteTop {
+  font-size: 14px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.helper {
+  text-align: right;
+  margin-top: -10px;
+}
+.helper[data-limit="true"] {
+  color: var(--error);
+}
+.noteList {
+  display: grid;
+  gap: 12px;
+  max-height: 45dvh;
+  min-height: 123px;
+  overflow: auto;
+}
+.note {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 10px 15px 14px;
+}
+.noteTop > span {
+  color: var(--accent);
+}
+.noteTop > time {
+  margin-right: auto;
+}
+.noteTop button {
+  padding: 6px;
+  border-radius: 8px;
+}
+.noteTop button:hover {
+  background: var(--over);
+}
+.note p,
+.options label span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.note p {
+  font-size: 16px;
+  line-height: 1.6;
+  margin-top: 4px;
+}
+.link {
+  font-size: 14px;
+  color: var(--accent);
+  margin-top: 8px;
+  text-align: left;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.blank {
+  display: grid;
+  min-height: 158px;
+  justify-items: center;
+  align-content: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.blank strong {
+  font-size: 18px;
+  color: var(--ink);
+}
+.choices {
+  padding: 14px 15px;
+  border-radius: 15px;
+  display: grid;
+  gap: 8px;
+  background: var(--rail);
+  font-size: 15px;
+  min-width: 0;
+}
+.choices .heading {
+  color: var(--accent);
+  font-weight: 600;
+}
+.choices p {
+  color: var(--secondary);
+  font-size: 15px;
+}
+.choices[data-approved="false"] .heading,
+.choices[data-approved="false"] p {
+  color: var(--warning);
+}
+.options {
+  display: grid;
+  gap: 6px;
+  max-height: 22dvh;
+  overflow: auto;
+}
+.choices .options label {
+  font-size: 16px;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  line-height: 1.5;
+  cursor: pointer;
+  min-width: 0;
+  padding: 3px 0;
+}
+.choices .options input {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+.decisions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.decisions:empty {
+  display: none;
+}
+.decisions button {
+  font-weight: 550;
+  font-size: 15px;
+  color: var(--secondary);
+  padding: 6px 9px;
+  border-radius: 10px;
+}
+.decisions button:hover {
+  background: var(--over);
+}
+.decisions [data-confirm-memory] {
+  background: var(--accentBg);
+  color: var(--accent);
+}
+@media (max-width: 480px) {
+  .choices {
+    padding: 10px;
+  }
+  .noteTop {
+    gap: 5px;
+  }
+  .owner {
+    gap: 9px;
+  }
+  .noteTop button {
+    padding: 5px;
+  }
+}

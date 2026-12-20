@@ -77,7 +77,7 @@ const subscribe = (callback: () => void) => {
     listeners.delete(callback);
   };
 };
-const readProfiles = () => profiles;
+export const readProfiles = () => profiles;
 export const useApiProfiles = () => useSyncExternalStore(subscribe, readProfiles);
 
 let revision = 0;

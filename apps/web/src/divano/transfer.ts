@@ -186,6 +186,7 @@ function cleanRoom(value: unknown, { local = false, legacy = false } = {}): Room
     archived,
     entries,
     ...(historyOnly ? { historyOnly: true } : {}),
+    ...(local && r.imported === true ? { imported: true as const } : {}),
     ...(direct ? { direct: true } : {}),
     ...(agents ? { agents } : {}),
     ...(chair
@@ -234,5 +235,7 @@ export function importRoom(file: string, environmentId: string, existing: readon
     )
   )
     throw new Error("开发会话已绑定到其他群聊，未导入。");
-  return { room: { ...room, revision: "" } };
+  return {
+    room: { ...room, revision: "", ...(!room.historyOnly ? { imported: true as const } : {}) },
+  };
 }

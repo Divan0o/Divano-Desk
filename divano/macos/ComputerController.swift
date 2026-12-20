@@ -5,6 +5,7 @@ import WebKit
   private struct Operation {
     let id: String
     let run: String
+    let thread: String
     let action: ComputerActionRequest
     let app: NSRunningApplication?
     let launch: URL?
@@ -14,6 +15,21 @@ import WebKit
     let reviewed: Date
   }
   private weak var owner: Workbench?
+  private var operators = ComputerOperators()
+  private(set) var activity: ComputerActivity?
+  func replaceOperators(_ rows: [DeskObject]) { operators.replace(rows) }
+  private func begin(_ id: String, display: String, application: String?, action: ComputerAction) {
+    activity = ComputerActivity(
+      id: id, actor: display, applicationName: application, action: action)
+    owner?.computerStrip.show(activity)
+  }
+  private func show(_ id: String, _ phase: ComputerActivity.Phase) {
+    if activity?.transition(id: id, to: phase) == true { owner?.computerStrip.show(activity) }
+  }
+  func clearLastStep() {
+    activity = nil
+    owner?.computerStrip.show(nil)
+  }
   private var observations: [String: ObservedWindow] = [:]
   private var active: Operation?
   private var reviewing: (id: String, run: String, dialog: NSAlert)?
@@ -23,11 +39,14 @@ import WebKit
     preparing == nil && reviewing == nil && active == nil && inFlight == nil
   }
   private var denied = Set<String>()
-  private let permission = ComputerPermission()
+  private let permission: ComputerPermission
   private var disabled: Bool { permission.mode == .paused }
   var continuous: Bool { permission.mode == .full }
   var permissionRevision: UUID { permission.revision }
-  init(owner: Workbench) { self.owner = owner }
+  init(owner: Workbench, permission: ComputerPermission? = nil) {
+    self.owner = owner
+    self.permission = permission ?? ComputerPermission()
+  }
 
   nonisolated static func permitted(_ bundle: String) -> Bool {
     let name = bundle.lowercased()
@@ -85,13 +104,22 @@ import WebKit
     reviewing = nil
     preparing = nil
     active = nil
-    inFlight = nil
+    // The old execution must unwind before a new step or a private form can start.
     observations.removeAll()
-    if !keepingDenials { denied.removeAll() }
+    if !keepingDenials {
+      denied.removeAll()
+      operators.replace([])
+    }
+    clearLastStep()
   }
-  func pause() {
+  func pause(sensitive: Bool = false) {
+    let previous = activity
     permission.pause()
     reset(keepingDenials: true)
+    if let previous, owner?.privateForm == nil {
+      activity = previous
+      show(previous.id, sensitive ? .protected : .stopped)
+    }
     owner?.updateComputerButton()
   }
   var paused: Bool { disabled }
@@ -111,9 +139,9 @@ import WebKit
   }
   func cancelRun(_ run: String) {
     observations[run] = nil
-    if preparing?.run == run { preparing = nil }
+    if preparing?.run == run, let id = preparing?.id { cancel(id) }
     if reviewing?.run == run, let id = reviewing?.id { cancel(id) }
-    if active?.run == run { active = nil }
+    if active?.run == run, let id = active?.id { cancel(id) }
   }
   private func cancel(_ id: String) {
     if preparing?.id == id { preparing = nil }
@@ -122,7 +150,7 @@ import WebKit
       current.dialog.window.sheetParent?.endSheet(current.dialog.window, returnCode: .abort)
     }
     if active?.id == id { active = nil }
-    if inFlight == id { inFlight = nil }
+    show(id, .denied)
   }
 
   func receive(_ message: DeskObject) {
@@ -138,12 +166,11 @@ import WebKit
       let result: ComputerResult
       if phase == "review", let run = message["run"] as? String, run.count <= 128,
         let product = message["provider"] as? String, ["codex", "antigravity"].contains(product),
-        let args = message["payload"] as? DeskObject, let title = message["title"] as? String
+        let args = message["payload"] as? DeskObject, let thread = message["thread"] as? String
       {
-        let label = product == "codex" ? "Codex" : "Antigravity"
+        let label = self.operators.label(thread: thread, product: product)
         result = await self.review(
-          id: id, run: run, actor: label + " · " + title.replacingOccurrences(of: "\n", with: " "),
-          fields: args)
+          id: id, run: run, thread: thread, display: label, actor: label, fields: args)
       } else if phase == "execute" {
         result = await self.execute(id)
       } else {
@@ -153,9 +180,13 @@ import WebKit
     }
   }
 
-  func request(run: String, actor: String, fields: DeskObject) async -> ComputerResult {
+  func request(run: String, thread: String, actor: String, fields: DeskObject) async
+    -> ComputerResult
+  {
     let id = UUID().uuidString.lowercased()
-    let result = await review(id: id, run: run, actor: actor, fields: fields)
+    let label = operators.label(thread: thread, product: "api")
+    let result = await review(
+      id: id, run: run, thread: thread, display: label, actor: label + "\n" + actor, fields: fields)
     if !result.ok { return result }
     guard !Task.isCancelled else {
       cancel(id)
@@ -164,7 +195,9 @@ import WebKit
     return await execute(id)
   }
 
-  private func review(id: String, run: String, actor: String, fields: DeskObject) async
+  private func review(
+    id: String, run: String, thread: String, display: String, actor: String, fields: DeskObject
+  ) async
     -> ComputerResult
   {
     guard let owner, owner.privateForm == nil, owner.online, owner.paired, owner.window.isVisible,
@@ -173,6 +206,7 @@ import WebKit
     else { return .denied("电脑操作已暂停、被拒绝或工作台不可见。请停止。") }
     if let item = active, Date().timeIntervalSince(item.reviewed) > 8 && inFlight == nil {
       active = nil
+      show(item.id, .denied)
     }
     guard availableForForm, owner.window.attachedSheet == nil else {
       return .denied("当前有另一项操作正在确认。请先等待。")
@@ -182,6 +216,7 @@ import WebKit
     do { action = try ComputerActionRequest.parse(fields) } catch {
       return .denied("操作不受支持。请检查应用、按键和观察编号。")
     }
+    defer { if active?.id != id { show(id, .denied) } }
     var app: NSRunningApplication?
     var launch: URL?
     var view: ObservedWindow?
@@ -205,11 +240,26 @@ import WebKit
       }
     } else if action.action != .apps {
       guard let name = action.app else { return .denied("需指定一个应用。") }
+      // Stop before looking at any protected application's windows.
+      if !Self.permitted(name)
+        || NSWorkspace.shared.runningApplications.contains(where: {
+          ($0.bundleIdentifier == name || $0.localizedName == name)
+            && !Self.permitted($0.bundleIdentifier ?? "")
+        })
+      {
+        begin(id, display: display, application: "受保护的应用", action: action.action)
+        pause(sensitive: true)
+        return .denied("受保护的应用，请本人接管。")
+      }
       (app, launch) = destination(name)
       guard app != nil || (launch != nil && action.action == .open) else {
         return .denied("未找到唯一可用的目标应用，或此应用受保护。")
       }
     }
+    begin(
+      id, display: display,
+      application: app?.localizedName ?? launch?.deletingPathExtension().lastPathComponent,
+      action: action.action)
     if let app { target = (app.localizedName ?? "应用") + " · " + (app.bundleIdentifier ?? "") }
     if let launch { target = launch.path }
     if action.action == .apps {
@@ -232,6 +282,9 @@ import WebKit
       defer { if preparing?.id == id { preparing = nil } }
       do {
         view = try await Task.detached { try ObservedWindow.current(app, run: run) }.value
+      } catch is ProtectedComputerStep {
+        if preparing?.id == id { pause(sensitive: true) }
+        return .denied("受保护的窗口或输入框，请本人接管。")
       } catch { return .denied("请打开普通窗口并离开受保护输入框，再试一次。") }
       guard preparing?.id == id, reviewing == nil, active == nil, inFlight == nil,
         owner.window.attachedSheet == nil,
@@ -241,7 +294,7 @@ import WebKit
     guard revision == permission.revision else { return .denied("授权范围已更改，请重新观察。") }
     if continuous {
       return stage(
-        id: id, run: run, action: action, app: app, launch: launch, view: view,
+        id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
         revision: revision, confirmedOnce: false)
     }
     if let title = view?.title, !title.isEmpty { target += "\n窗口　" + title }
@@ -256,6 +309,7 @@ import WebKit
     alert.addButton(withTitle: "仅允许这次")
     alert.addButton(withTitle: "暂停电脑操作")
     reviewing = (id, run, alert)
+    show(id, .asking)
     owner.updateComputerButton(pending: true)
     if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
     let expiration = Task { @MainActor [weak self] in
@@ -275,12 +329,12 @@ import WebKit
       return .denied("本人拒绝了电脑操作，请停止。")
     }
     return stage(
-      id: id, run: run, action: action, app: app, launch: launch, view: view,
+      id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
       revision: revision, confirmedOnce: true)
   }
 
   private func stage(
-    id: String, run: String, action: ComputerActionRequest,
+    id: String, run: String, thread: String, action: ComputerActionRequest,
     app: NSRunningApplication?, launch: URL?, view: ObservedWindow?,
     revision: UUID, confirmedOnce: Bool
   ) -> ComputerResult {
@@ -290,9 +344,14 @@ import WebKit
       return .denied("授权已改变。")
     }
     active = Operation(
-      id: id, run: run, action: action, app: app, launch: launch, view: view,
+      id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
       permissionRevision: revision, confirmedOnce: confirmedOnce, reviewed: Date())
     observations[run] = nil
+    show(id, .ready)
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 8_000_000_000)
+      if !Task.isCancelled, self?.active?.id == id, self?.inFlight == nil { self?.cancel(id) }
+    }
     return ComputerResult(text: "已确认此操作。")
   }
 
@@ -317,16 +376,30 @@ import WebKit
       Date().timeIntervalSince(item.reviewed) < 8,
       authorized(item)
     else {
-      if inFlight == nil && active?.id == id { active = nil }
+      if inFlight == nil && active?.id == id {
+        active = nil
+        show(id, .denied)
+      }
       return .denied("确认已过期。")
     }
     inFlight = id
+    show(id, .working)
     defer {
       if active?.id == id { active = nil }
       if inFlight == id { inFlight = nil }
     }
+    let result = await perform(item)
+    guard inFlight == id, active?.id == id, authorized(item) else {
+      show(id, .denied)
+      return .denied("本次电脑操作已停止。")
+    }
+    show(id, result.ok ? .done : .denied)
+    if result.ok { owner?.computerDidAct(thread: item.thread) }
+    return result
+  }
+  private func perform(_ item: Operation) async -> ComputerResult {
     func valid() -> Bool {
-      inFlight == id && active?.id == id && authorized(item)
+      inFlight == item.id && active?.id == item.id && authorized(item)
     }
     do {
       switch item.action.action {
@@ -361,7 +434,9 @@ import WebKit
         let panel = preview.panel
         let rect = preview.bounds
         let focus = AXWindow.element(root, kAXFocusedUIElementAttribute)
-        guard focus.map({ !AXWindow.secured($0) }) ?? true else { throw DeskIssue("当前为受保护输入框。") }
+        guard focus.map({ !AXWindow.secured($0) }) ?? true else {
+          throw ProtectedComputerStep.requiresOwner
+        }
         let title = preview.title
         let capture = item.action.action == .screenshot
         let image =
@@ -389,6 +464,9 @@ import WebKit
         guard valid() else { throw DeskIssue.expired }
         return ComputerResult(text: "已执行一步，请重新查看应用核对结果。")
       }
+    } catch is ProtectedComputerStep {
+      if active?.id == item.id { pause(sensitive: true) }
+      return .denied("受保护的窗口或输入框，请本人接管。")
     } catch let e as DeskIssue { return .denied(e.message) } catch { return .denied("操作中止，未自动重试。") }
   }
   private func reviewText(_ value: String) -> NSView {
@@ -431,7 +509,11 @@ extension Workbench {
       : continuous
         ? "所有获准使用电脑的助手可持续操作普通应用，窗口文字和截图会发到对应服务商。暂停将撤销完整权限。"
         : "每步操作前，Sine 都会请你核对目标。开启完整电脑操作后，Sine 将不再逐步询问。助手通道仍可能要求批准。"
-    alert.informativeText = explanation
+    if let last = computer.activity {
+      alert.informativeText = last.text + "\n\n" + explanation
+    } else {
+      alert.informativeText = explanation
+    }
     alert.addButton(withTitle: "完成")
     alert.addButton(withTitle: paused ? "恢复询问" : "暂停所有操作")
     let toggle = paused ? nil : alert.addButton(withTitle: continuous ? "改为逐次询问" : "开启完整电脑操作…")

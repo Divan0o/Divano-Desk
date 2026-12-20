@@ -226,12 +226,28 @@ export async function verifyTeam({
   const model = await field("模型").inputValue();
   NodeAssert.ok(model);
   await field("思考强度").selectOption("low");
+  await btn("脉冲波").click();
+  await btn("浅紫").click();
+  const portrait = p.locator('[data-locked="false"] [data-avatar="iris"][data-wave="pulse"]');
+  await portrait.waitFor();
+  NodeAssert.ok(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length > 0));
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  NodeAssert.equal(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length), 0);
+  await p.emulateMedia({ reducedMotion: "no-preference" });
   await screenshot("新建同账号助手");
   await btn("保存并加入").click();
   const chips = p.locator("[data-worker]");
   await chips.nth(2).waitFor();
   const extra = await chips.nth(2).getAttribute("data-worker");
   NodeAssert.equal(await chips.nth(2).getAttribute("aria-pressed"), "false");
+  await btn("添加助手").click();
+  await btn("置顶 异常验收").click();
+  await btn("取消置顶 异常验收").waitFor();
+  await btn("编辑 异常验收").click();
+  await p.locator('[data-locked="true"] [data-avatar="iris"][data-wave="pulse"]').waitFor();
+  NodeAssert.equal(await btn("正弦波").count(), 0);
+  await btn("取消", p.locator("[role=dialog]").last()).click();
+  await btn("完成", p.locator("[role=dialog]").last()).click();
   await chips.nth(2).click();
   await mode("split").click();
   await field("共同目标").fill("上线前还要检查什么？");
@@ -245,6 +261,32 @@ export async function verifyTeam({
   NodeAssert.equal(!!(await field("开发项目").inputValue()), !!workspace);
   NodeAssert.deepEqual(counts(), [0, 0]);
   await p.waitForTimeout(280);
+  NodeAssert.equal(await p.locator("[data-bot]").first().getAttribute("data-bot"), extra);
+  const library = p.locator("[data-memory-library]");
+  const saveTestNote = async (text) => {
+    await field("记忆内容").fill(text);
+    await btn("保存记忆").click();
+    await library.getByText(text, { exact: true }).waitFor();
+  };
+  const removeTestNote = async () => {
+    await btn("删除第 1 条记忆").click();
+    await library.getByText(privateNote, { exact: true }).waitFor();
+    setConfirm(true);
+    try {
+      await btn("删除第 1 条记忆").click();
+    } finally {
+      setConfirm(false);
+    }
+    await library.getByText("还没有记忆", { exact: true }).waitFor();
+  };
+  const privateNote = "只给丙的测试标记";
+  await btn("助手记忆").click();
+  await field("记忆所属助手").selectOption(extra);
+  await btn("新增记忆").click();
+  await saveTestNote(privateNote);
+  await btn("完成", library).click();
+  await p.reload();
+  await field("给 异常验收").waitFor();
   await screenshot("三位独立分工");
   await preview.click();
   await panel("plan").waitFor();
@@ -260,14 +302,41 @@ export async function verifyTeam({
     NodeAssert.equal(text.includes("专门复核边界情况"), name === "异常验收");
   }
   NodeAssert.equal((await panel("plan").innerText()).includes("同一个项目"), !!workspace);
+  NodeAssert.equal(await p.locator("[data-memory-preview]").count(), 1);
+  NodeAssert.equal(await field("带入 异常验收 的第 1 条记忆").isChecked(), true);
   await screenshot("三人核对");
   await confirm();
   NodeAssert.match(dialogs.at(-1), /3 位助手/);
   const first = await ready("plan", 3);
   NodeAssert.deepEqual(counts(), [2, 1]);
   const room = await current();
+  NodeAssert.equal(agy().filter((line) => line.includes(privateNote)).length, 1);
+  NodeAssert.ok(
+    agy()
+      .find((line) => line.includes(privateNote))
+      .includes("丙专属"),
+  );
+  NodeAssert.ok(!JSON.stringify(room).includes(privateNote));
+  NodeAssert.ok(!codex().join("").includes(privateNote));
+  await btn("助手记忆").click();
+  await field("记忆所属助手").selectOption(extra);
+  await removeTestNote();
+  await btn("完成", library).click();
+  console.log(
+    "PASS same-account recipient isolation, separate transport text and local receipts, explicit delete",
+  );
   NodeAssert.equal(room.agents[0].model, model);
   NodeAssert.equal(room.agents[0].id, extra);
+  const badge = p.locator('[data-bot="' + extra + '"] [data-avatar]');
+  NodeAssert.equal(
+    await badge.getAttribute("data-mood"),
+    "done",
+    "A named assistant's completed team task should reach the sidebar",
+  );
+  NodeAssert.equal(room.agents[0].face, "iris");
+  NodeAssert.equal(room.agents[0].wave, "pulse");
+  await btn("定位异常验收的任务 · 已回复").click();
+  NodeAssert.equal(await p.locator("[data-recipient]:focus").getAttribute("data-recipient"), extra);
   NodeAssert.equal(room.agents[0].effort, "low");
   NodeAssert.equal(log(calls + ".effort").trim(), "high");
   NodeAssert.ok(
@@ -680,6 +749,15 @@ export async function verifyTeam({
   await step.waitFor();
   NodeAssert.match(await step.innerText(), /读取窗口控件.+local\.sine\.actionlab/u);
   NodeAssert.equal(await btn("本次 Codex 会话允许", step).count(), 0);
+  const pauseBadge = p.locator('[data-bot] [data-avatar][data-mood="waiting"]');
+  await pauseBadge.locator("[data-pause]").waitFor();
+  NodeAssert.equal(
+    await pauseBadge.evaluate((el) => el.getAnimations({ subtree: true }).length),
+    0,
+  );
+  await p.locator("[data-attention]").waitFor();
+  await btn("查看小弦的状态").click();
+  NodeAssert.equal(await p.locator("[data-recipient]:focus [data-computer-step]").count(), 1);
   await screenshot("聊天内电脑操作");
   const once = btn("只允许这一步", step);
   await once.evaluate((b) => b.click());
@@ -707,6 +785,115 @@ export async function verifyTeam({
   await codexCard.waitFor({ state: "hidden" });
   console.log(
     "PASS simulated Codex permission with session option cancelled and explicit once decision",
+  );
+  await btn("存为小弦的记忆", codexReply).click();
+  NodeAssert.match(await field("记忆内容").inputValue(), /模拟单次允许/u);
+  await saveTestNote("我喜欢先看异常");
+  await btn("编辑第 1 条记忆").click();
+  const edited = "先给结论，再列出验证步骤。";
+  await saveTestNote(edited);
+  await screenshot("助手记忆与出处");
+  await library.getByRole("button", { name: /^查看出处/ }).click();
+  await library.waitFor({ state: "hidden" });
+  await codexReply.locator("[data-recipient]:focus").waitFor({ state: "visible" });
+  await p.reload();
+  await ready("follow", 1, 5);
+  await selector.selectOption(initialModel);
+  await input.fill("按保存的偏好回答");
+  await preview.click();
+  const selectedMemory = field("带入 小弦 的第 1 条记忆");
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await confirm();
+  await ready("follow", 1, 6);
+  NodeAssert.ok(codex().at(-1).includes(edited));
+  NodeAssert.ok(!JSON.stringify(await current()).includes(edited));
+  const beforeSwitch = counts();
+  await selector.selectOption(altModel);
+  await btn("助手记忆").click();
+  await btn("编辑第 1 条记忆").click();
+  await saveTestNote(edited + "只使用本轮资料。");
+  await library.getByText("发送前需确认", { exact: true }).waitFor();
+  await btn("完成", library).click();
+  await input.fill("只交接选中的内容");
+  await preview.click();
+  NodeAssert.equal(await selectedMemory.isChecked(), false);
+  NodeAssert.ok(await check.isDisabled());
+  await selectedMemory.check();
+  NodeAssert.ok(await check.isDisabled());
+  await screenshot("切换模型重新确认记忆");
+  await btn("确认带入所选").click();
+  await check.click();
+  await cancel();
+  NodeAssert.deepEqual(counts(), beforeSwitch);
+  await preview.click();
+  NodeAssert.equal(await selectedMemory.isChecked(), false);
+  await selectedMemory.check();
+  await btn("确认带入所选").click();
+  await confirm();
+  await ready("follow", 1, 7);
+  NodeAssert.ok(agy().at(-1).includes(edited));
+  await selector.selectOption(apiChoice);
+  await input.fill("本次不给 API 记忆");
+  await preview.click();
+  NodeAssert.ok(await check.isDisabled());
+  await btn("这次不带").click();
+  await confirm();
+  await ready("follow", 1, 8);
+  const dispatched = () => p.evaluate(() => window.fixtureDispatches.at(-1));
+  NodeAssert.ok(!JSON.stringify(await dispatched()).includes(edited));
+  await input.fill("这次同意给 API");
+  await preview.click();
+  await selectedMemory.check();
+  await btn("确认带入所选").click();
+  await confirm();
+  const busyWave = p.locator(
+    '[data-bot] [data-avatar][data-mood="running"] [data-action-wave="true"]',
+  );
+  await busyWave.waitFor();
+  await p.waitForFunction(() => typeof window.fixtureComplete === "function");
+  const runningId = (await current()).entries[9].packets[0].threadId;
+  NodeAssert.deepEqual(
+    await busyWave.evaluate((el, thread) => {
+      const pulse = (detail) =>
+        window.dispatchEvent(new CustomEvent("sine:computer-beat", { detail }));
+      pulse("not-the-active-thread");
+      const before = el.getAnimations().length;
+      pulse(thread);
+      return [before, el.getAnimations().length];
+    }, runningId),
+    [0, 1],
+  );
+  await screenshot("任务中的波形");
+  await p.evaluate(() => window.fixtureComplete());
+  await ready("follow", 1, 9);
+  await busyWave.waitFor({ state: "detached" });
+  NodeAssert.ok((await dispatched()).body.includes(edited));
+  await input.fill("不要在历史里重复发送");
+  await preview.click();
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await btn("这次不带").click();
+  await confirm();
+  await ready("follow", 1, 10);
+  NodeAssert.ok(!JSON.stringify(await dispatched()).includes(edited));
+  await input.fill("失效的旧核对页");
+  await preview.click();
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await p.evaluate(() => {
+    for (const key of Object.keys(localStorage))
+      if (key.startsWith("sine:memory:v1:")) localStorage.removeItem(key);
+  });
+  const countDialogs = dialogs.length;
+  await check.click();
+  await panel("follow")
+    .getByText(/模型或记忆已变化/u)
+    .waitFor();
+  NodeAssert.equal(dialogs.length, countDialogs);
+  await cancel();
+  await preview.click();
+  NodeAssert.equal(await p.locator("[data-memory-preview]").count(), 0);
+  await cancel();
+  console.log(
+    "PASS user-saved and edited memories, source links, reload, deliberate switch and cancellation, API history, stale memory revocation",
   );
   NodeAssert.equal(ctx.pages().length, 1);
   NodeAssert.ok(!log(calls).includes("thread/sample"));

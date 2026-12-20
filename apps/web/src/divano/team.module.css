@@ -1162,6 +1162,10 @@
   max-height: 32dvh;
   min-height: 185px;
 }
+.previewBody:has([data-memory-preview]) textarea {
+  min-height: 108px;
+  max-height: 20dvh;
+}
 .previewBody .textLink {
   justify-content: flex-start;
   padding-inline: 0;
@@ -1645,4 +1649,10 @@
   .providerPick button {
     min-width: fit-content;
   }
+}
+
+.reply:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 12px;
 }

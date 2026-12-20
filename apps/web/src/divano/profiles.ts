@@ -4,7 +4,35 @@ import { copyThinking, type Thinking } from "./effort.ts";
 
 export const faces = ["fern", "tide", "ember", "iris", "honey", "berry"] as const;
 export type Face = (typeof faces)[number];
-export function faceFor(id: string): Face {
+export const waves = ["sine", "rounded", "triangle", "saw", "square", "pulse"] as const;
+export type Wave = (typeof waves)[number];
+export type Portrait = { face: Face; wave: Wave };
+// Old face values are the permanent color keys. Never use a model or a
+// mutable name when deriving a portrait for a pre-0.9 snapshot.
+const legacyWaves: Record<Face, Wave> = {
+  fern: "sine",
+  tide: "triangle",
+  ember: "saw",
+  iris: "pulse",
+  honey: "square",
+  berry: "rounded",
+};
+export function look(person: Pick<Assistant, "id" | "face" | "wave">): Portrait {
+  const face = person.face ?? faceFor(person.id);
+  return { face, wave: person.wave ?? legacyWaves[face] };
+}
+export function lockedProfiles(before: readonly Assistant[], next: readonly Assistant[]) {
+  const prior = new Map(before.map((a) => [a.id, look(a)]));
+  return copyAssistants(next).map((a) => {
+    const old = prior.get(a.id);
+    const current = look(a);
+    if (old && (current.face !== old.face || current.wave !== old.wave))
+      throw new Error("助手创建后，颜色和波形已固定。");
+    if (a.id === primaryBotId) throw new Error("不能替换小弦的身份。");
+    return { ...a, ...current };
+  });
+}
+function faceFor(id: string): Face {
   let h = 0;
   for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return faces[1 + (h % (faces.length - 1))]!;
@@ -12,6 +40,7 @@ export function faceFor(id: string): Face {
 export const primaryBotId = "051e0000-0000-4000-8000-000000000001";
 export type Assistant = Thinking & {
   face?: Face;
+  wave?: Wave;
   id: string;
   member: Member;
   name: string;
@@ -62,6 +91,7 @@ export function copyAssistants(value: unknown): Assistant[] {
       name: name.trim(),
       model,
       ...(assistant.face && faces.includes(assistant.face) ? { face: assistant.face } : {}),
+      ...(assistant.wave && waves.includes(assistant.wave) ? { wave: assistant.wave } : {}),
       ...copyThinking(assistant),
       duty: duty.trim(),
     });

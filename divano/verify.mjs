@@ -244,7 +244,10 @@ try {
     )
       return d.accept();
     dialogs.push(d.message());
-    return confirmSend && d.message().includes("发送给") ? d.accept() : d.dismiss();
+    return confirmSend &&
+      (d.message().includes("发送给") || d.message().startsWith("删除这条本机记忆？"))
+      ? d.accept()
+      : d.dismiss();
   });
   const url = await session(work, port);
   await p.goto(url, { waitUntil: "domcontentloaded" });

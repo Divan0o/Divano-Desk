@@ -1,5 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Local Chinese agent and model controls. */
 import { useState } from "react";
+import { usePrimaryEnvironmentId } from "../state/environments";
+import { deleteNotes } from "./memoryStore";
 import {
   Check,
   Cable,
@@ -7,6 +9,8 @@ import {
   MonitorCog,
   ChevronDown,
   Crown,
+  Pin,
+  PinOff,
   Pencil,
   Plus,
   Trash2,
@@ -14,10 +18,9 @@ import {
   UserRoundPlus,
 } from "lucide-react";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
-import { useAssistants, writeAssistants, createAssistant } from "./assistantStore";
-import { Avatar, look, faceNames } from "./Avatar";
-import a from "./avatar.module.css";
-import { type Assistant, copyAssistants, validModelId, faces } from "./profiles";
+import { usePins, useAssistants, writeAssistants, createAssistant } from "./assistantStore";
+import { look, PortraitPicker } from "./Avatar";
+import { type Assistant, copyAssistants, validModelId } from "./profiles";
 import { iconFor, Mark } from "./products";
 import { useDesk } from "./session";
 import {
@@ -248,6 +251,8 @@ export function AssistantLibrary({
   close: () => void;
 }) {
   const { items, snapshot, invalid } = useAssistants();
+  const env = usePrimaryEnvironmentId();
+  const pins = usePins();
   const [edit, setEdit] = useState<{ agent: Assistant; before: string; initial: Assistant } | null>(
     null,
   );
@@ -298,12 +303,20 @@ export function AssistantLibrary({
     }
   }
   function remove(agent: Assistant) {
-    if (!window.confirm("删除助手「" + agent.name + "」？\n现有对话和团队中的快照会保留。")) return;
+    if (!env) return setError("请等本机工作台连接后再删除。");
+    if (
+      !window.confirm(
+        "删除助手「" + agent.name + "」和它在本工作台的记忆？\n现有对话和团队中的快照会保留。",
+      )
+    )
+      return;
     try {
       writeAssistants(
         snapshot,
         items.filter((item) => item.id !== agent.id),
       );
+      deleteNotes(env, agent.id);
+      if (pins.ids.includes(agent.id)) pins.toggle(agent.id, items);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "无法删除助手。");
@@ -386,18 +399,13 @@ export function AssistantLibrary({
               <>
                 {edit ? (
                   <>
-                    <div role="group" aria-label="选择助手形象" className={a.options}>
-                      {faces.map((face) => (
-                        <button
-                          key={face}
-                          aria-label={faceNames[face]}
-                          aria-pressed={look(edit.agent) === face}
-                          onClick={() => setEdit({ ...edit, agent: { ...edit.agent, face } })}
-                        >
-                          <Avatar face={face} size={41} />
-                        </button>
-                      ))}
-                    </div>
+                    <PortraitPicker
+                      value={look(edit.agent)}
+                      locked={!!existing}
+                      change={(portrait) =>
+                        setEdit({ ...edit, agent: { ...edit.agent, ...portrait } })
+                      }
+                    />
                     <label className={styles.field}>
                       助手名称
                       <input
@@ -491,6 +499,7 @@ export function AssistantLibrary({
                         <div className={styles.profileList}>
                           {shown.map((agent) => {
                             const added = agents.some((a) => a.id === agent.id);
+                            const pinned = pins.ids.includes(agent.id);
                             return (
                               <div key={agent.id}>
                                 <Mark kind={iconFor(agent.member)} face={look(agent)} small />
@@ -504,6 +513,21 @@ export function AssistantLibrary({
                                     <span aria-description={agent.duty}>{agent.duty}</span>
                                   )}
                                 </span>
+                                <HintButton
+                                  hint={pinned ? "取消置顶" : "置顶"}
+                                  aria-label={(pinned ? "取消置顶 " : "置顶 ") + agent.name}
+                                  aria-pressed={pinned}
+                                  onClick={() => {
+                                    try {
+                                      pins.toggle(agent.id, items);
+                                      setError("");
+                                    } catch (e) {
+                                      setError(e instanceof Error ? e.message : "置顶失败。");
+                                    }
+                                  }}
+                                >
+                                  {pinned ? <PinOff size={16} /> : <Pin size={16} />}
+                                </HintButton>
                                 <HintButton
                                   hint="编辑"
                                   aria-label={"编辑 " + agent.name}

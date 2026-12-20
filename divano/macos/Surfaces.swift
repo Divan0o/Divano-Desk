@@ -36,6 +36,18 @@ extension Workbench: WKScriptMessageHandler {
       in: nil, in: .page, completionHandler: nil)
   }
 
+  func computerDidAct(thread: String) {
+    guard UUID(uuidString: thread) != nil, privateForm == nil, DeskPaths.isLocal(desk.url) else {
+      return
+    }
+    desk.callAsyncJavaScript(
+      """
+      if(location.origin===local && window===window.top)
+        window.dispatchEvent(new CustomEvent("sine:computer-beat",{detail:thread}));
+      """, arguments: ["thread": thread, "local": "http://127.0.0.1:\(DeskPaths.port)"],
+      in: nil, in: .page, completionHandler: nil)
+  }
+
   func userContentController(
     _ userContentController: WKUserContentController,
     didReceive message: WKScriptMessage
@@ -49,6 +61,8 @@ extension Workbench: WKScriptMessageHandler {
     case "view":
       busy = max(0, body["busy"] as? Int ?? 0)
       if !paired || waitingForView { connected() } else { updateGuide() }
+    case "actors":
+      computer.replaceOperators(body["rows"] as? [DeskObject] ?? [])
     case "guide":
       group.stage = body["stage"] as? String ?? "other"
       group.panel = body["panel"] as? String ?? ""

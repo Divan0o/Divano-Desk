@@ -31,6 +31,10 @@ export function mockNativeConnections() {
               if (index === undefined || index < 0) throw Error("Bad ticket");
               const [turn] = list.splice(index, 1);
               sent.push(turn);
+              if (turn.body.startsWith("这次同意给 API"))
+                await new Promise((resolve) => {
+                  window.fixtureComplete = resolve;
+                });
               return {
                 reply: turn.chair ? "## 任务 1\n先核对回执。" : "本机 API 回放 " + sent.length,
               };
@@ -107,6 +111,16 @@ export async function verifyConnections({
   NodeAssert.equal(second.history[0].assistant, "本机 API 回放 1");
   NodeAssert.equal(second.threadId, (await sent())[0].threadId);
   await screenshot("第三方独立对话");
+  await btn("任务看板").click();
+  const board = p.locator("[data-desk-board]");
+  await board.waitFor();
+  const apiTask = board.getByRole("button").filter({ hasText: "接口测试员 · 第三方 API" });
+  NodeAssert.equal(await apiTask.count(), 1, "each API thread has one task on the board");
+  await apiTask.getByText("已完成", { exact: true }).waitFor();
+  await apiTask.click();
+  await ready("follow", 1, 1);
+  NodeAssert.equal((await current()).id, initial.id);
+  NodeAssert.equal((await sent()).length, 2);
   await p.reload();
   await ready("follow", 1, 1);
   NodeAssert.deepEqual(await sent(), []);

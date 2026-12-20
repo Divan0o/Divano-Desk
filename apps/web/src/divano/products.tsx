@@ -1,5 +1,5 @@
-import { Avatar } from "./Avatar";
-import type { Face } from "./profiles";
+import { Avatar, type Mood } from "./Avatar";
+import type { Portrait } from "./profiles";
 import type { Member } from "./team";
 import styles from "./team.module.css";
 
@@ -14,11 +14,17 @@ export const iconFor = (id: Member): Product => (id === "antigravity" ? "agy" : 
 export function Mark({
   kind,
   face,
+  mood = "idle",
   small = false,
   bare = false,
+  beat,
+  thread,
 }: {
   kind: Product;
-  face?: Face | undefined;
+  face?: Portrait | undefined;
+  mood?: Mood;
+  beat?: number;
+  thread?: string | undefined;
   small?: boolean;
   bare?: boolean;
 }) {
@@ -28,9 +34,15 @@ export function Mark({
       aria-hidden="true"
       className={styles.mark}
       data-size={bare ? "bare" : small ? "small" : "normal"}
-      data-character={identity}
+      data-character={typeof identity === "string" ? identity : identity.face}
     >
-      <Avatar face={identity} size={bare ? 22 : small ? 34 : 44} />
+      <Avatar
+        face={identity}
+        size={bare ? 22 : small ? 34 : 44}
+        mood={mood}
+        beat={beat}
+        thread={thread}
+      />
     </span>
   );
 }

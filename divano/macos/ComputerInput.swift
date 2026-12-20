@@ -3,6 +3,20 @@ import ApplicationServices
 
 @MainActor
 enum ComputerInput {
+  // Each short chunk goes through the same live permission and focus check as a key press.
+  static func typeChunks(_ text: String, send: ([UniChar]) throws -> Void) async throws {
+    var units: [UniChar] = []
+    for scalar in text.unicodeScalars {
+      let next = Array(scalar.utf16)
+      if units.count + next.count > 18 {
+        try send(units)
+        try await Task.sleep(nanoseconds: 12_000_000)
+        units = []
+      }
+      units.append(contentsOf: next)
+    }
+    if !units.isEmpty { try send(units) }
+  }
   static func perform(
     _ p: ComputerActionRequest, in view: ObservedWindow, on app: NSRunningApplication,
     current: () -> Bool
@@ -11,6 +25,7 @@ enum ComputerInput {
       throw DeskIssue("无法激活应用。")
     }
     for _ in 0..<24 where !app.isActive {
+      guard current() else { throw DeskIssue.expired }
       try await Task.sleep(nanoseconds: 25_000_000)
     }
     let root = try view.verified(app)
@@ -22,6 +37,9 @@ enum ComputerInput {
         let window = AXWindow.element(root, kAXFocusedWindowAttribute),
         CFEqual(window, view.panel)
       else { throw DeskIssue("前台窗口或授权已改变，已停止。") }
+      if let focus = AXWindow.element(root, kAXFocusedUIElementAttribute), AXWindow.secured(focus) {
+        throw ProtectedComputerStep.requiresOwner
+      }
     }
     try check()
     func keyboardFocus() throws {
@@ -64,7 +82,8 @@ enum ComputerInput {
         throw DeskIssue.invalid
       }
       let element = view.elements[index]
-      guard !AXWindow.secured(element), let window = AXWindow.element(element, kAXWindowAttribute),
+      guard !AXWindow.secured(element) else { throw ProtectedComputerStep.requiresOwner }
+      guard let window = AXWindow.element(element, kAXWindowAttribute),
         CFEqual(window, view.panel),
         AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
       else { throw DeskIssue("无法按下这个控件，请重新查看窗口。") }
@@ -77,17 +96,7 @@ enum ComputerInput {
       try key(code, flags: flags)
     case .type:
       guard let text = p.text else { throw DeskIssue.invalid }
-      var units: [UniChar] = []
-      for scalar in text.unicodeScalars {
-        let next = Array(scalar.utf16)
-        if units.count + next.count > 18 {
-          try key(0, units: units)
-          try await Task.sleep(nanoseconds: 12_000_000)
-          units = []
-        }
-        units.append(contentsOf: next)
-      }
-      if !units.isEmpty { try key(0, units: units) }
+      try await typeChunks(text) { try key(0, units: $0) }
     case .move, .click, .double_click, .right_click, .drag, .scroll:
       let point = try view.point(p.x, p.y)
       let destination = p.action == .drag ? try view.point(p.toX, p.toY) : point

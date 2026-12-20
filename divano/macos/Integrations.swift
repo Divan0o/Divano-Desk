@@ -153,7 +153,8 @@ extension Workbench: WKScriptMessageHandlerWithReply {
         var results: [(APIExchange.Call, ComputerResult)] = []
         for call in calls {
           try Task.checkCancellation()
-          let output = await computer.request(run: run, actor: caption, fields: call.input)
+          let output = await computer.request(
+            run: run, thread: job.turn.threadId, actor: caption, fields: call.input)
           if !output.ok { throw DeskIssue(output.text) }
           results.append((call, output))
         }

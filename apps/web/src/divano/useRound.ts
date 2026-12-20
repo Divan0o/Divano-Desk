@@ -50,6 +50,8 @@ import { apiEntry, useApiProfiles, useDefaults, nativeRequest, type ApiTurn } fr
 import { apiHistory, runApi, useActiveApi } from "./apiRuns";
 import { effortControl } from "./effort";
 import { retryIndex } from "./progress";
+import type { MemoryPlan } from "./memory";
+import { deliveryText, commitChoices } from "./memoryStore";
 import { withBusy } from "./withBusy";
 
 export type Message = Pick<
@@ -161,7 +163,10 @@ export function useRoomState(room: Room) {
           message.from === "me"
         : message.chatModel === undefined && (chair || person?.member === id))
     );
-    const phase = shell?.runtime?.status ?? shell?.latestRun?.status ?? "idle";
+    const phase =
+      shell?.runtime?.status && shell.runtime.status !== "idle"
+        ? shell.runtime.status
+        : (shell?.latestRun?.status ?? "idle");
     const waiting = shell?.hasPendingApprovals || shell?.hasPendingUserInput || phase === "waiting";
     const sending = ["starting", "preparing", "queued", "running"].includes(phase);
     const unconfirmed =
@@ -219,6 +224,7 @@ export function useRoomState(room: Room) {
                           : "已就绪";
     return {
       shell,
+      mismatch,
       projection: mismatch ? null : projection,
       ready,
       model,
@@ -247,7 +253,9 @@ export function useRound(room: Room) {
   const m = useMessages();
   const [pending, setPending] = useState(false);
   const busyRef = useRef(false);
-  async function send(proposal: Proposal) {
+  async function send(proposal: Proposal, plans: readonly (MemoryPlan | undefined)[]) {
+    if (plans.length !== proposal.messages.length)
+      throw new Error("本轮接收人已变化，请重新预览。");
     if (busyRef.current || !env || env !== room.environmentId || room.archived || room.historyOnly)
       return false;
     return withBusy(
@@ -299,7 +307,7 @@ export function useRound(room: Room) {
             )
               throw new Error("项目已移动、归档或尚未连接。请核对目录后重试。");
             const timestamp = new Date().toISOString();
-            const turns: StartThreadTurnInput[] = proposal.messages.map((item) => {
+            const turns: StartThreadTurnInput[] = proposal.messages.map((item, index) => {
               const { to, body } = item;
               if (
                 isChairAction(proposal.kind) !== (item.chairModel !== undefined) ||
@@ -334,7 +342,7 @@ export function useRound(room: Room) {
                 message: {
                   messageId: newMessageId(),
                   role: "user",
-                  text: body.trim(),
+                  text: deliveryText(room, item, member.model, plans[index]),
                   attachments: [],
                 },
                 modelSelection,
@@ -362,6 +370,14 @@ export function useRound(room: Room) {
                   : {}),
               };
             });
+            const verifyMemories = () => {
+              for (const [i, input] of turns.entries()) {
+                const message = proposal.messages[i]!;
+                const model = lookup(message).model;
+                if (!model || deliveryText(room, message, model, plans[i]) !== input.message.text)
+                  throw new Error("记忆已更新，请重新预览。");
+              }
+            };
             const external: ApiTurn[] = [];
             for (const [index, turn] of turns.entries()) {
               const item = proposal.messages[index]!;
@@ -383,21 +399,30 @@ export function useRound(room: Room) {
               : undefined;
             if ((readRoom(room.id)?.revision ?? "") !== room.revision)
               throw new Error("对话已更新，请重新预览。");
+            verifyMemories();
             if (
               !confirmDeskRound(
                 env,
                 room.workspace + (room.scratch ? "（每位助手独立目录）" : ""),
                 turns,
-                proposal.messages.map((item) => ({
+                proposal.messages.map((item, i) => ({
                   id: targetId(item),
                   member: item.to,
                   name: lookup(item).name,
-                  detail: lookup(item).detail,
+                  detail:
+                    lookup(item).detail +
+                    (plans[i]?.selected.length
+                      ? " · 带入 " + plans[i]!.selected.length + " 条记忆"
+                      : ""),
                 })),
                 ticket,
               )
             )
               return false;
+            verifyMemories();
+            // Consent follows an explicit confirmation. Neither a preview nor a cancelled
+            // round can change which model receives an assistant's notes by default.
+            commitChoices(plans);
             // Persist immutable IDs before dispatch, never replay an unfinished record on mount.
             const entry: Entry = {
               id: randomUUID(),
@@ -407,7 +432,8 @@ export function useRound(room: Room) {
               packets: turns.map((turn, i) => ({
                 ...proposal.messages[i]!,
                 threadId: turn.threadId,
-                body: turn.message.text,
+                // Keep the delivery attachment out of retries, exports and API history.
+                body: proposal.messages[i]!.body.trim(),
                 messageId: turn.message.messageId,
                 ...(lookup(proposal.messages[i]!).effort
                   ? { effort: lookup(proposal.messages[i]!).effort! }

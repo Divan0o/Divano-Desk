@@ -1,58 +1,94 @@
 .avatar {
+  --signal-rim: #0c1715;
+  --signal-trace: #fff;
   display: inline-block;
   flex: none;
   vertical-align: middle;
   overflow: visible;
 }
-.head {
-  transform-origin: 50% 82%;
+.signal {
+  transform-origin: 50% 50%;
 }
-.sprout {
-  transform-origin: 49% 28%;
+.beat {
+  opacity: 0;
 }
-.eyes {
-  transform-origin: 50% 60%;
+.sweep {
+  display: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .avatar[data-mood="running"] .head {
-    animation: sway 1.5s ease-in-out infinite;
+  /* Four uneven accents per 2.4 s phrase, 140% tempo, 60% depth. */
+  .beat {
+    animation: beat 380ms ease-out;
   }
-  .avatar[data-mood="waiting"] .sprout {
-    animation: wave 1.4s ease-in-out infinite;
+  .avatar[data-mood="running"] .signal {
+    animation: playing 1714ms ease-in-out infinite;
   }
-  button:hover .avatar .sprout {
-    animation: wave 0.6s ease-in-out;
+  .avatar[data-mood="running"] .sweep {
+    display: inline;
+    stroke-dasharray: 13 100;
+    opacity: 0;
   }
-  .hero .avatar .eyes {
-    animation: blink 6s linear infinite;
+  .avatar[data-mood="running"] .sweep[data-action-wave="false"] {
+    animation: travel 1320ms linear infinite;
+  }
+  .avatar[data-mood="done"] .signal {
+    animation: settle 440ms ease-out;
   }
 }
-@keyframes sway {
+@keyframes beat {
+  from {
+    opacity: 0.85;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes playing {
   0%,
   100% {
-    transform: rotate(-4deg);
+    transform: scaleY(1.19);
   }
-  50% {
-    transform: rotate(4deg) translateY(-5px);
+  14%,
+  67% {
+    transform: scaleY(0.71);
+  }
+  27% {
+    transform: scaleY(1.04);
+  }
+  40%,
+  88% {
+    transform: scaleY(0.86);
+  }
+  55% {
+    transform: scaleY(1.12);
+  }
+  76% {
+    transform: scaleY(0.97);
   }
 }
-@keyframes wave {
-  20% {
-    transform: rotate(13deg);
+@keyframes travel {
+  from {
+    stroke-dashoffset: 13;
+    opacity: 0.2;
   }
-  65% {
-    transform: rotate(-12deg);
+  40%,
+  68% {
+    opacity: 0.9;
+  }
+  to {
+    stroke-dashoffset: -100;
+    opacity: 0.2;
   }
 }
-@keyframes blink {
-  0%,
-  92%,
-  96%,
+@keyframes settle {
+  0% {
+    transform: scaleY(1.26);
+  }
+  60% {
+    transform: scaleY(0.86);
+  }
   100% {
     transform: scaleY(1);
-  }
-  94% {
-    transform: scaleY(0.18);
   }
 }
 .hero {
@@ -68,26 +104,89 @@
 .hero[data-small="true"] .avatar {
   width: 56px;
 }
-.options {
+.picker {
   display: flex;
-  gap: 5px;
   align-items: center;
-  flex-wrap: wrap;
+  gap: 22px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--rail);
+  container-type: inline-size;
+}
+.picker[data-locked="true"] {
+  gap: 12px;
+  padding: 9px 14px;
+}
+.picker strong {
+  font-size: 16px;
+  font-weight: 530;
+}
+.customize {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.options {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
 }
 .options button {
-  width: 52px;
-  height: 52px;
-  border-radius: 16px;
   display: grid;
   place-items: center;
-  background: var(--rail);
-}
-.options button[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 2px var(--accent);
-  background: var(--accentBg);
+  min-height: 37px;
+  border-radius: 11px;
+  color: var(--secondary);
+  border: 1px solid transparent;
 }
 .options button:hover {
   background: var(--over);
+}
+.options button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accentBg);
+  color: var(--accent);
+}
+.options button i {
+  display: block;
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 11%);
+}
+.fixedNote {
+  font-size: 14px;
+  color: var(--secondary);
+  padding-left: 3px;
+}
+@container (max-width:400px) {
+  .picker > .avatar {
+    width: 48px;
+    height: 48px;
+  }
+  .options {
+    gap: 2px;
+  }
+  .options button svg {
+    max-width: 96%;
+  }
+  .options button i {
+    width: 19px;
+    height: 19px;
+  }
+}
+@media (max-width: 470px) {
+  .picker {
+    gap: 8px;
+    padding: 9px;
+  }
+  .picker:not([data-locked="true"]) {
+    flex-direction: column;
+  }
+  .customize {
+    width: 100%;
+  }
 }
 @media (max-height: 670px) {
   .hero .avatar {
@@ -198,35 +297,67 @@
   align-items: center;
   flex: none;
 }
-.bot button:first-child {
+.bot {
+  border-radius: 12px;
+}
+.bot[data-current="true"] {
+  background: var(--accentBg);
+  color: var(--accent);
+}
+.bot .botName,
+.bot .signalLink {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 5px 33px 5px 9px;
-  text-align: left;
-  border-radius: 12px;
+  color: inherit;
+  border-radius: 10px;
+  gap: 4px;
+  min-height: 42px;
+  min-width: 0;
+}
+.bot .signalLink {
+  flex: none;
+  padding: 4px 5px 4px 7px;
+}
+.bot .botName {
+  flex: 1;
+  padding: 5px 4px;
   font-size: 16px;
   font-weight: 540;
-  min-width: 0;
-  width: 100%;
-  color: var(--ink);
 }
-.bot button:first-child span {
+.bot .botName span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.bot button:first-child[aria-current="page"] {
-  background: var(--accentBg);
+.bot .badge {
+  font-size: 13px;
+  flex: none;
+  color: var(--secondary);
+  font-weight: 500;
+  border-radius: 9px;
+  padding: 6px 5px;
+}
+.bot .badge:hover {
+  background: var(--over);
+  text-decoration: underline;
+}
+.bot .badge[data-presence="running"] {
   color: var(--accent);
 }
-.bot button:first-child:hover,
+.bot .badge[data-presence="waiting"] {
+  color: var(--warning);
+  font-weight: 620;
+}
+.bot .badge[data-presence="error"] {
+  color: var(--error);
+}
+.bot .signalLink:hover,
+.bot .botName:hover,
 .bot .start:hover {
   background: var(--over);
 }
 .bot .start {
-  position: absolute;
-  right: 5px;
+  flex: none;
   width: 28px;
   height: 28px;
   display: grid;

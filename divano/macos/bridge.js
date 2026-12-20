@@ -8,6 +8,24 @@
       send({ type: "view", busy: event.detail });
   });
 
+  window.addEventListener("sine:actors", (event) => {
+    if (!Array.isArray(event.detail) || event.detail.length > 1024) return;
+    const rows = [];
+    for (const item of event.detail) {
+      if (
+        !item ||
+        typeof item.thread !== "string" ||
+        item.thread.length !== 36 ||
+        !["codex", "antigravity", "api"].includes(item.product) ||
+        typeof item.alias !== "string" ||
+        item.alias.length > 30
+      )
+        continue;
+      rows.push({ thread: item.thread, product: item.product, alias: item.alias });
+    }
+    send({ type: "actors", rows });
+  });
+
   let last = "";
   function refresh() {
     const panel = document.querySelector("[data-team-panel]")?.dataset.teamPanel ?? "";

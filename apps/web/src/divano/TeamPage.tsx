@@ -14,6 +14,7 @@ import { ProjectPicker, useWorkspace } from "./Workspace";
 import { SendPanel, type Preview } from "./SendPanel";
 import { Avatar, look } from "./Avatar";
 import a from "./avatar.module.css";
+import { MemoryLibrary, MemoryButton } from "./MemoryLibrary";
 import { useAssistants } from "./assistantStore";
 import { useDefaults } from "./connections";
 import { primaryBot, chatChoice, directProposal } from "./direct";
@@ -97,6 +98,7 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
   const [preview, setPreview] = useState<Preview | null>(null);
   const [editor, setEditor] = useState<Playbook | null>(null);
   const [book, setBook] = useState(initial.book);
+  const [memory, setMemory] = useState(false);
   const [managing, setManaging] = useState(selected === "assistants");
   const [chair, setChair] = useState(initial.chair);
   const [agents, setAgents] = useState(initial.agents);
@@ -275,6 +277,7 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
       <header className={cn(styles.top, !sidebar && styles.inset)}>
         <ProjectPicker workspace={workspace} disabled={busy} />
         <div className={styles.tools}>
+          <MemoryButton open={() => setMemory(true)} />
           <ChairPicker choice={chair} save={setChair} disabled={busy} />
           <HintButton
             className={styles.plain}
@@ -300,6 +303,12 @@ export function TeamPage({ selected, rooms }: { selected: string; rooms: Room[] 
           }}
         />
       </header>
+      {memory && (
+        <MemoryLibrary
+          focus={direct && person ? { id: person.id, choice } : undefined}
+          close={() => setMemory(false)}
+        />
+      )}
       <div className={styles.newScroll}>
         <div className={styles.welcome} data-split={writing.mode === "split"}>
           <div className={a.hero} data-small={writing.mode === "split"}>

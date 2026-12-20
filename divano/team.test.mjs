@@ -29,7 +29,20 @@ import { digestFor, outlineFor, tasksFromOutline } from "../apps/web/src/divano/
 import { chatChoice, directProposal, primaryBot } from "../apps/web/src/divano/direct.ts";
 import { computerStep } from "../apps/web/src/divano/computerStep.ts";
 import { effortControl } from "../apps/web/src/divano/effort.ts";
-import { copyAssistants } from "../apps/web/src/divano/profiles.ts";
+import {
+  operatorHints,
+  roomActivity,
+  summarizeActivity,
+  packetMood,
+} from "../apps/web/src/divano/presence.ts";
+import {
+  copyAssistants,
+  faces,
+  waves,
+  lockedProfiles,
+  look,
+  primaryBotId,
+} from "../apps/web/src/divano/profiles.ts";
 import { draftTitle, emptyDraft, proposalFor, splitText } from "../apps/web/src/divano/compose.ts";
 import { progressFor, receiptFor, retryIndex } from "../apps/web/src/divano/progress.ts";
 import { roomRecords, teamRecords } from "../apps/web/src/divano/migration.ts";
@@ -44,6 +57,16 @@ import {
   validChecks,
   workerBrief,
 } from "../apps/web/src/divano/playbooks.ts";
+import {
+  memoryOwner,
+  memoryRoute,
+  readMemory,
+  writeMemory,
+  previewMemory,
+  attachMemory,
+  rememberChoice,
+  memoryKey,
+} from "../apps/web/src/divano/memory.ts";
 const test = NodeTest.test;
 test("reusable teams contain only reviewed fields and no previous permissions or chat state", () => {
   for (const sample of examples) {
@@ -1453,4 +1476,191 @@ test("desktop prompts require a live, unambiguous request for the same provider 
     NodeAssert.equal(computerStep(projection, { ...p, historical: true }), undefined);
     NodeAssert.equal(computerStep(projection, { ...p, chairModel: "no-tools" }), undefined);
   }
+});
+
+test("36 wave portraits are stable through duty, model and name changes, reusable teams and v1 migration", () => {
+  const legacy = assistant("测试");
+  const assigned = look(legacy);
+  NodeAssert.deepEqual(
+    look({ ...legacy, member: "antigravity", model: "other", name: "新名" }),
+    assigned,
+  );
+  NodeAssert.deepEqual(look({ ...legacy, face: "fern" }), { face: "fern", wave: "sine" });
+  NodeAssert.deepEqual(lockedProfiles([legacy], [legacy]), [{ ...legacy, ...assigned }]);
+  NodeAssert.throws(() => lockedProfiles([], [{ ...legacy, id: primaryBotId }]));
+  for (const face of faces)
+    for (const wave of waves) {
+      const named = { ...legacy, face, wave };
+      const [after] = lockedProfiles(
+        [named],
+        [{ ...named, model: "new", name: "改名", duty: "任务" }],
+      );
+      NodeAssert.deepEqual(look(after), { face, wave });
+      NodeAssert.throws(() =>
+        lockedProfiles([named], [{ ...named, face: face === "iris" ? "tide" : "iris" }]),
+      );
+      NodeAssert.throws(() =>
+        lockedProfiles([named], [{ ...named, wave: wave === "pulse" ? "sine" : "pulse" }]),
+      );
+      const book = { ...examples[0], agents: [named] };
+      NodeAssert.deepEqual(importPlaybook(exportPlaybook(book)).agents, [named]);
+    }
+});
+test("individual live work and pending approvals outrank completed work without attributing a peer's activity", () => {
+  const a = assistant("甲"),
+    b = assistant("乙");
+  const [aa, ab, ac, ba] = [at(a), at(a), at(a), at(b)];
+  const room = makeRoom(entry("plan", aa, ba), entry("follow", ab), entry("follow", ac));
+  const tasks = new Map(
+    [aa, ab, ac, ba].map((item, i) => [
+      "t:" + item.threadId,
+      {
+        kind: "codex",
+        status: ["waiting", "running", "done", "done"][i],
+        updated: i + room.created + 1000,
+      },
+    ]),
+  );
+  function activity(client = a, options = {}, connected = true) {
+    return summarizeActivity(
+      roomActivity({ ...room, ...options }, tasks, new Set(), connected).filter(
+        (t) => t.assistant === client.id,
+      ),
+    );
+  }
+  NodeAssert.equal(activity().top.messageId, aa.messageId);
+  NodeAssert.equal(activity().live, 2);
+  NodeAssert.equal(activity(b).top.status, "done");
+  NodeAssert.equal(activity(b).live, 0);
+  NodeAssert.equal(activity(a, { historyOnly: true }).top, undefined);
+  NodeAssert.equal(activity(b, { archived: true }).top, undefined);
+  NodeAssert.equal(activity(a, { archived: true }).live, 2);
+  NodeAssert.equal(activity(a, {}, false).live, 0);
+  NodeAssert.equal(packetMood(aa, tasks.get("t:" + aa.threadId), false, false), "error");
+  const retry = { ...aa, messageId: uuid(), retryOf: aa.messageId };
+  const recovered = makeRoom(entry("plan", { ...aa, state: "failed" }), entry("retry", retry));
+  const active = roomActivity(recovered, tasks, new Set(), true);
+  NodeAssert.deepEqual(
+    active.map((t) => t.messageId),
+    [retry.messageId],
+  );
+  const api = { ...at(a), to: "api", state: "pending" };
+  NodeAssert.equal(packetMood(api, undefined, true, false), "running");
+  NodeAssert.equal(packetMood(api, undefined, false, true), "error");
+  NodeAssert.equal(
+    packetMood({ ...api, state: "sent", apiReply: "ok" }, undefined, false, false),
+    "done",
+  );
+});
+
+test("memory is isolated by environment and assistant, never taken from a file, host or a stale preview", () => {
+  const alice = assistant("甲"),
+    bob = assistant("乙");
+  const saved = [alice, bob];
+  const room = { ...makeRoom(), agents: saved };
+  const own = at(alice);
+  const env = room.environmentId;
+  NodeAssert.equal(memoryOwner(room, own, saved), alice.id);
+  NodeAssert.equal(memoryOwner(room, own, [bob]), undefined);
+  NodeAssert.equal(memoryOwner({ ...room, imported: true }, own, saved), undefined);
+  NodeAssert.equal(memoryOwner(room, chaired(), saved), undefined);
+  NodeAssert.equal(memoryOwner(room, own, [{ ...alice, name: "别人" }]), undefined);
+  NodeAssert.equal(memoryOwner(room, packet("codex"), saved), "codex");
+  NodeAssert.notEqual(memoryKey(env, alice.id), memoryKey(env, bob.id));
+  NodeAssert.notEqual(memoryKey(env, alice.id), memoryKey("other", alice.id));
+  const local = new Map();
+  const storage = {
+    getItem: (k) => local.get(k) ?? null,
+    setItem: (k, v) => local.set(k, v),
+    removeItem: (k) => local.delete(k),
+  };
+  const route = memoryRoute("codex", "model");
+  const key = memoryKey(env, alice.id);
+  const first = readMemory(storage, key);
+  const note = {
+    id: uuid(),
+    text: "测试专属段落",
+    route,
+    time: 1700000000100,
+    source: { room: room.id, message: own.messageId },
+  };
+  writeMemory(storage, first, [note]);
+  NodeAssert.throws(() => writeMemory(storage, first, []));
+  const fresh = readMemory(storage, key);
+  const plan = previewMemory(fresh, route);
+  NodeAssert.deepEqual(plan.selected, [note.id]);
+  NodeAssert.equal(
+    attachMemory(plan, "任务", key, route, fresh),
+    "任务\n\n已选助手记忆\n测试专属段落",
+  );
+  NodeAssert.throws(() => attachMemory(plan, "任务", memoryKey(env, bob.id), route, fresh));
+  NodeAssert.throws(() =>
+    attachMemory(plan, "任务", key, memoryRoute("antigravity", "model"), fresh),
+  );
+  NodeAssert.throws(() => attachMemory(plan, "长".repeat(24000), key, route, fresh));
+  NodeAssert.throws(() => attachMemory({ ...plan, selected: [uuid()] }, "任务", key, route, fresh));
+  NodeAssert.equal(attachMemory({ ...plan, selected: [] }, "任务", key, route, fresh), "任务");
+  NodeAssert.deepEqual(readMemory(storage, memoryKey(env, bob.id)).notes, []);
+  writeMemory(storage, fresh, []);
+  NodeAssert.throws(() => attachMemory(plan, "任务", key, route, readMemory(storage, key)));
+  NodeAssert.equal(local.size, 0);
+  NodeAssert.throws(() => writeMemory(storage, first, [note, note]));
+  NodeAssert.throws(() => writeMemory(storage, first, [{ ...note, text: "  " }]));
+  local.set(key, "{broken");
+  NodeAssert.throws(() => readMemory(storage, key));
+});
+test("changing provider, model, API connection or origin requires a fresh decision for every selected note", () => {
+  const original = memoryRoute("codex", "model");
+  const next = memoryRoute("antigravity", "model");
+  const api = { id: uuid(), model: "same", protocol: "chat", base: "https://example.invalid" };
+  const apiRoute = (p) => memoryRoute("api", p.id + "/" + p.model, p);
+  for (const patch of [
+    { id: uuid() },
+    { model: "new" },
+    { base: "https://other.invalid" },
+    { protocol: "responses" },
+  ])
+    NodeAssert.notEqual(apiRoute(api), apiRoute({ ...api, ...patch }));
+  const note = { id: uuid(), text: "第一份", route: original, time: 1700000000100 };
+  const second = { ...note, id: uuid(), text: "第二份" };
+  const shelf = { key: memoryKey("local", uuid()), notes: [note, second], snapshot: "fixture" };
+  const changed = previewMemory(shelf, next);
+  NodeAssert.deepEqual(changed.selected, []);
+  NodeAssert.equal(changed.confirmed, false);
+  NodeAssert.throws(() => attachMemory(changed, "x", shelf.key, next, shelf));
+  const chosen = { ...changed, confirmed: true, selected: [note.id] };
+  NodeAssert.equal(attachMemory(chosen, "x", shelf.key, next, shelf), "x\n\n已选助手记忆\n第一份");
+  const after = { ...shelf, notes: rememberChoice(chosen, shelf) };
+  NodeAssert.deepEqual(previewMemory(after, next).selected, [note.id]);
+  NodeAssert.equal(previewMemory(after, original).confirmed, false);
+  const skipped = { ...shelf, notes: rememberChoice({ ...changed, confirmed: true }, shelf) };
+  NodeAssert.equal(previewMemory(skipped, original).confirmed, false);
+  NodeAssert.equal(previewMemory(skipped, next).confirmed, false);
+  NodeAssert.throws(() => rememberChoice(chosen, { ...shelf, snapshot: "changed" }));
+});
+
+test("the local computer strip can identify same-account assistants without copying task content or accepting ambiguous imports", () => {
+  const a = assistant("甲"),
+    b = assistant("乙");
+  const first = at(a),
+    second = at(b);
+  const room = { ...makeRoom(entry("plan", first, second)), agents: [a, b] };
+  const visible = operatorHints([room], "local");
+  NodeAssert.deepEqual(visible, [
+    { thread: first.threadId, alias: "甲", product: "codex" },
+    { thread: second.threadId, alias: "乙", product: "codex" },
+  ]);
+  NodeAssert.deepEqual(
+    operatorHints(
+      [
+        { ...room, imported: true },
+        { ...room, historyOnly: true },
+      ],
+      "local",
+    ),
+    [],
+  );
+  NodeAssert.deepEqual(operatorHints([room], "foreign"), []);
+  const conflict = { ...room, entries: [entry("plan", { ...second, threadId: first.threadId })] };
+  NodeAssert.deepEqual(operatorHints([room, conflict], "local"), [visible[1]]);
 });

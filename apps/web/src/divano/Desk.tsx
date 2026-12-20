@@ -16,6 +16,10 @@ import { useDefaults } from "./connections";
 import { effortControl } from "./effort";
 import { labels, useDesk } from "./session";
 import { roomTitle } from "./team";
+import { look } from "./profiles";
+import { requestReveal } from "./reveal";
+import { useActiveApi } from "./apiRuns";
+import { roomActivity } from "./presence";
 import { TeamPage } from "./TeamPage";
 import { TeamChat } from "./TeamChat";
 import { withBusy } from "./withBusy";
@@ -35,8 +39,8 @@ export function Desk() {
           <p role="status" className={styles.loading}>
             正在连接本机工作台…
           </p>
-        ) : hash === "board" ? (
-          <Board />
+        ) : hash === "board" || hash === "attention" ? (
+          <Board key={hash} attention={hash === "attention"} />
         ) : room ? (
           <TeamChat room={room} key={room.id} />
         ) : (
@@ -51,12 +55,13 @@ export function Desk() {
   );
 }
 
-function Board() {
-  const { tasks, providers, go } = useDesk();
+function Board({ attention }: { attention: boolean }) {
+  const { tasks: threads, providers, go, connected } = useDesk();
+  const activeIds = new Set(useActiveApi().map((run) => run.id));
   const workspace = useWorkspace();
   const { env } = workspace;
   const sidebar = useSidebarVisibility();
-  const [filter, setFilter] = useState("全部");
+  const [filter, setFilter] = useState(attention ? "待处理" : "全部");
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
   const navigate = useNavigate();
@@ -67,9 +72,30 @@ function Board() {
   );
   const bound = new Map(
     rooms.flatMap((room) =>
-      room.entries.flatMap((entry) => entry.packets.map((p) => ["t:" + p.threadId, room] as const)),
+      room.entries.flatMap((entry) =>
+        entry.packets.map((p) => ["t:" + p.threadId, { room, packet: p }] as const),
+      ),
     ),
   );
+  // API conversations have local receipts, no server thread shell. Use the
+  // sidebar's receipt rules and show only the latest task per thread.
+  const taskById = new Map(threads.map((task) => [task.id, task]));
+  const apiTasks = rooms.flatMap((room) =>
+    roomActivity(room, taskById, activeIds, connected).flatMap((event) => {
+      const id = "t:" + event.threadId;
+      if (bound.get(id)?.packet.to !== "api") return [];
+      return [
+        {
+          id,
+          kind: "api" as const,
+          title: event.title,
+          status: event.status,
+          updated: event.updated,
+        },
+      ];
+    }),
+  );
+  const tasks = [...threads, ...apiTasks].sort((a, b) => b.updated - a.updated);
   const defaults = useDefaults();
   function connection(kind: Product) {
     const p = providers.find((provider) => provider.instanceId === products[kind].member);
@@ -136,68 +162,72 @@ function Board() {
       </header>
       <div className={styles.boardPage}>
         <h1>任务看板</h1>
-        <div className={styles.sectionTitle}>
-          <h2>独立开发会话</h2>
-        </div>
-        <div className={styles.products}>
-          {(["codex", "agy"] as const).map((kind) => {
-            const status = connection(kind);
-            return (
-              <button
-                key={kind}
-                disabled={opening}
-                data-product={kind}
-                onClick={() => void begin(kind)}
-              >
-                <Mark kind={kind} />
-                <span>
-                  <strong>{products[kind].name}</strong>
-                  <span data-ready={status === "已连接"}>{status}</span>
-                </span>
-                <ArrowUpRight size={19} />
-              </button>
-            );
-          })}
-        </div>
-        {error && (
-          <p role="alert" className={styles.error}>
-            {error}
-          </p>
-        )}
-        {!!runs.length && (
-          <section data-team-runs>
+        {filter !== "待处理" && (
+          <>
             <div className={styles.sectionTitle}>
-              <h2>团队进度</h2>
+              <h2>独立开发会话</h2>
             </div>
-            {runs.map(({ room, book }) => {
-              const checked = room.checked ?? [];
-              const next = book.steps.find((_, i) => !checked.includes(i));
-              return (
-                <div key={room.id} className={styles.taskRow}>
-                  <button onClick={() => go("team-" + room.id)}>
-                    <ListChecks size={19} />
-                    <span>
-                      <strong>{roomTitle(room)}</strong>
-                      <span>
-                        {book.name} · {next ?? "已完成"}
-                      </span>
-                    </span>
-                    <em>
-                      {checked.length}/{book.steps.length}
-                    </em>
-                  </button>
+            <div className={styles.products}>
+              {(["codex", "agy"] as const).map((kind) => {
+                const status = connection(kind);
+                return (
                   <button
-                    className={styles.plain}
-                    aria-label={"复用团队 " + book.name + " · " + roomTitle(room)}
-                    onClick={() => go("team-repeat-" + room.id)}
+                    key={kind}
+                    disabled={opening}
+                    data-product={kind}
+                    onClick={() => void begin(kind)}
                   >
-                    <Repeat2 size={17} />
-                    复用
+                    <Mark kind={kind} />
+                    <span>
+                      <strong>{products[kind].name}</strong>
+                      <span data-ready={status === "已连接"}>{status}</span>
+                    </span>
+                    <ArrowUpRight size={19} />
                   </button>
+                );
+              })}
+            </div>
+            {error && (
+              <p role="alert" className={styles.error}>
+                {error}
+              </p>
+            )}
+            {!!runs.length && (
+              <section data-team-runs>
+                <div className={styles.sectionTitle}>
+                  <h2>团队进度</h2>
                 </div>
-              );
-            })}
-          </section>
+                {runs.map(({ room, book }) => {
+                  const checked = room.checked ?? [];
+                  const next = book.steps.find((_, i) => !checked.includes(i));
+                  return (
+                    <div key={room.id} className={styles.taskRow}>
+                      <button onClick={() => go("team-" + room.id)}>
+                        <ListChecks size={19} />
+                        <span>
+                          <strong>{roomTitle(room)}</strong>
+                          <span>
+                            {book.name} · {next ?? "已完成"}
+                          </span>
+                        </span>
+                        <em>
+                          {checked.length}/{book.steps.length}
+                        </em>
+                      </button>
+                      <button
+                        className={styles.plain}
+                        aria-label={"复用团队 " + book.name + " · " + roomTitle(room)}
+                        onClick={() => go("team-repeat-" + room.id)}
+                      >
+                        <Repeat2 size={17} />
+                        复用
+                      </button>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+          </>
         )}
         <div className={styles.sectionTitle}>
           <h2>开发任务</h2>
@@ -218,16 +248,28 @@ function Board() {
           ))}
         </div>
         {list.map((task) => {
-          const room = bound.get(task.id);
+          const { room, packet } = bound.get(task.id) ?? {};
+          const person = room?.agents?.find((a) => a.id === packet?.agentId);
           return (
             <div key={task.id} className={styles.taskRow}>
               <button
-                onClick={() => go(room && task.status !== "waiting" ? "team-" + room.id : task.id)}
+                onClick={() => {
+                  if (!room || !packet || task.status === "waiting") return go(task.id);
+                  requestReveal({ roomId: room.id, messageId: packet.messageId });
+                  go("team-" + room.id);
+                }}
               >
-                <Mark kind={task.kind} small />
+                <Mark
+                  kind={task.kind}
+                  small
+                  face={person ? look(person) : undefined}
+                  mood={task.status}
+                  thread={task.id.slice(2)}
+                />
                 <span>
                   <strong>{room ? roomTitle(room) : task.title}</strong>
                   <span>
+                    {person ? person.name + " · " : packet?.chairModel ? "主持 · " : ""}
                     {products[task.kind].name}
                     {room?.historyOnly ? " · 历史任务" : ""}
                   </span>

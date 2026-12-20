@@ -2,12 +2,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useEffectEvent } from "react";
+import { operatorHints } from "./presence";
 import { useActiveApi } from "./apiRuns";
 import { hasNativeBridge, manageProfiles } from "./connections";
 import { guardDeskThreads } from "@t3tools/client-runtime/operations";
 import { lastRoom, visitRoom, useRooms } from "./rooms";
 import { useVisibleThreadShells } from "../state/entities";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { useConnectedEnvironmentIds, usePrimaryEnvironmentId } from "../state/environments";
 import { primaryServerProvidersIgnoringCheckedAtAtom } from "../state/server";
 
 export const labels = {
@@ -21,6 +22,8 @@ export const labels = {
 type Status = keyof typeof labels;
 export function useDesk() {
   const env = usePrimaryEnvironmentId();
+  const connections = useConnectedEnvironmentIds();
+  const connected = !!env && connections.includes(env);
   const threads = useVisibleThreadShells().filter(
     (t) =>
       t.environmentId === env &&
@@ -31,9 +34,15 @@ export function useDesk() {
   const navigate = useNavigate();
   const tasks = threads
     .map((t) => {
-      const phase = t.runtime?.status ?? t.latestRun?.status ?? "idle";
+      const phase =
+        t.runtime?.status && t.runtime.status !== "idle"
+          ? t.runtime.status
+          : (t.latestRun?.status ?? "idle");
       const status: Status =
-        t.hasPendingApprovals || t.hasPendingUserInput || phase === "waiting"
+        t.hasPendingApprovals ||
+        t.hasPendingUserInput ||
+        t.pendingSubagentRequest ||
+        phase === "waiting"
           ? "waiting"
           : ["starting", "queued", "running", "preparing"].includes(phase)
             ? "running"
@@ -49,6 +58,17 @@ export function useDesk() {
         title: t.title,
         kind: t.providerInstanceId === "codex" ? ("codex" as const) : ("agy" as const),
         status,
+        reason: t.hasPendingApprovals
+          ? "等待审批"
+          : t.hasPendingUserInput
+            ? "等待补充信息"
+            : phase === "queued"
+              ? "排队中"
+              : phase === "preparing" || phase === "starting"
+                ? "正在准备"
+                : t.latestRun?.turnEnded
+                  ? "正在收尾"
+                  : undefined,
         updated: Date.parse(t.updatedAt),
       };
     })
@@ -84,7 +104,7 @@ export function useDesk() {
       if (room !== "new") visitRoom(room);
       return void navigate({ to: "/", hash: "team-" + room });
     }
-    if (id === "board") return void navigate({ to: "/", hash: "board" });
+    if (id === "board" || id === "attention") return void navigate({ to: "/", hash: id });
     if (id === "settings") return void navigate({ to: "/settings/providers" });
     if (id === "archive") return void navigate({ to: "/settings/archived" });
     const thread = threads.find((t) => "t:" + t.id === id);
@@ -94,7 +114,7 @@ export function useDesk() {
         params: { environmentId: thread.environmentId, threadId: thread.id },
       });
   }
-  return { tasks, providers, go };
+  return { tasks, providers, go, connected };
 }
 
 export type DeskTask = ReturnType<typeof useDesk>["tasks"][number];
@@ -102,6 +122,7 @@ export type DeskTask = ReturnType<typeof useDesk>["tasks"][number];
 // The native menu can only navigate. No transcripts, URLs, or task triggers cross the bridge.
 export function DeskBridge() {
   const { go, tasks } = useDesk();
+  const env = usePrimaryEnvironmentId();
   const rooms = useRooms();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- read the native, key-free connection catalogue on launch
   useEffect(() => {
@@ -121,6 +142,13 @@ export function DeskBridge() {
     }
     return guardDeskThreads((env, id) => blocked.get(env)?.has(id) ?? false);
   }, [rooms]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- give the native status strip local display names only
+  useEffect(() => {
+    if (hasNativeBridge())
+      window.dispatchEvent(
+        new CustomEvent("sine:actors", { detail: env ? operatorHints(rooms, env) : [] }),
+      );
+  }, [env, rooms]);
   const navigate = useEffectEvent(go);
   const activeApi = useActiveApi();
   const busy =
