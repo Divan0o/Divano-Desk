@@ -439,6 +439,34 @@ test("5 crash boundaries x20 with SQLite reopen: only the original owner action 
           token: card.token,
           decision: "accept",
         };
+        if (member === "antigravity") {
+          // A pre-binding conversation stays visible, but a fresh login must
+          // not silently inherit its pending approval.
+          await assert.rejects(actOnRequest(c, answer), /原账号未确认/u);
+          assert(!calls.some(([name]) => name === "orchestration.dispatchCommand"));
+          const directory = NodePath.join(
+            home,
+            "userdata/providers/antigravity",
+            digest(member),
+            "antigravity-acp",
+          );
+          NodeFS.mkdirSync(directory, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(directory, "antigravity-oauth-token"), "fixture");
+          const provider = {
+            instanceId: member,
+            driver: member,
+            installed: true,
+            enabled: true,
+            auth: { type: "oauth-personal", status: "authenticated", profileId: "simulation" },
+          };
+          c.cfg.providers = [provider];
+          const bound = room();
+          const stamp = connectionStamp(home, provider);
+          assert(stamp);
+          bound.entries[0].packets[0].connection = stamp;
+          c.store.save(bound);
+          answer.token = view().rows[1].requests[0].token;
+        }
         await assert.rejects(actOnRequest(c, answer), /审批/u);
         assert(!JSON.stringify(room()).includes("private-fixture-command"));
         assert(!JSON.stringify(room()).includes('"accept"'));

@@ -1,4 +1,4 @@
-import type { Presence } from "./presence";
+import type { Presence } from "@t3tools/client-runtime/divano/presence";
 let pending: Pick<Presence, "roomId" | "messageId"> | undefined;
 export function requestReveal(item: Pick<Presence, "roomId" | "messageId">) {
   pending = { roomId: item.roomId, messageId: item.messageId };

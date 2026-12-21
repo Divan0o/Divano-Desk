@@ -22,6 +22,7 @@ const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", NODE_DISABLE_COMPILE_CACHE:
 const run = (file, args, timeout = 12000) =>
   exec(file, args, { timeout, env, cwd: root, maxBuffer: 256 * 1024 });
 const canRun = (file) => {
+  if (typeof file !== "string" || !file || !NodePath.isAbsolute(file)) return false;
   try {
     NodeFS.accessSync(file, NodeFS.constants.X_OK);
     return NodeFS.statSync(file).isFile();
@@ -202,7 +203,7 @@ export async function inspect() {
   if (!bundled && !canRun(command))
     checks.push(result("agent", "Agent 入口", "warn", "已安装版本尚未提供本机维护命令。"));
   const runtimeText = {
-    ok: "T3 " + identity.serverVersion + " · 本机服务与本版一致",
+    ok: "Sine " + identity.serverVersion + " · 本机服务与本版一致",
     client: "当前服务加载了另一版界面。请先保存工作，再退出旧启动器并重开应用。",
     server: "本机服务版本不符。请先确认没有进行中的任务，再退出旧启动器。",
     unavailable: "本机服务未就绪。打开工作台或重新连接后再检查。",
@@ -215,19 +216,21 @@ export async function inspect() {
       runtimeText[live],
     ),
   );
+  const hasCodex = canRun(codexBinary());
+  const hasAgy = canRun(join(base, "runtime/agy"));
+  const available = [];
   const missing = [];
-  if (!canRun(codexBinary())) missing.push("Codex");
-  if (!canRun(join(base, "runtime/agy"))) missing.push("Antigravity");
-  checks.push(
-    result(
-      "tools",
-      "开发工具",
-      missing.length ? "warn" : "ok",
-      missing.length
-        ? "未找到可运行的 " + missing.join("、") + "，请在连接设置中检查。"
-        : "Antigravity 和 Codex 可执行，未调用模型或检查登录。",
-    ),
-  );
+  if (hasCodex) available.push("Codex");
+  else missing.push("Codex");
+  if (hasAgy) available.push("Antigravity");
+  else missing.push("Antigravity");
+  const toolsDetail =
+    missing.length === 0
+      ? "Antigravity 和 Codex 可执行，未调用模型或检查登录。"
+      : available.length === 1
+        ? `未找到可运行的 ${missing[0]}，该助手已禁用；${available[0]} 与直连 API 仍可正常使用，未调用模型或检查登录。`
+        : "未找到可运行的 Codex 和 Antigravity，两项助手已禁用；本机管理与直连 API 仍可正常使用。";
+  checks.push(result("tools", "开发工具", missing.length ? "warn" : "ok", toolsDetail));
   checks.push(
     result(
       "rules",

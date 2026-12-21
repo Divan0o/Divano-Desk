@@ -2,136 +2,298 @@
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeReadline from "node:readline";
 import * as NodeNet from "node:net";
-import { base, live, localPort, origin, root, session, start } from "../start.mjs";
+import { base, live, localPort, origin, root, session, start, stopChild } from "../start.mjs";
 import { identityFor, probeRuntime } from "./runtime.mjs";
 import { Workspace } from "./native/workspace.mjs";
 import { safeIssue } from "./native/store.mjs";
 
-function inUse(port) {
+function inUse(port, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const socket = NodeNet.createConnection({ host: "127.0.0.1", port });
+    let settled = false;
     const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       resolve(value);
     };
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.setTimeout(1500, () => finish(true));
     socket.once("connect", () => finish(true));
     socket.once("error", (error) => finish(error.code !== "ECONNREFUSED"));
   });
 }
 
+const startupReasons = new Set([
+  "本机端口正被使用。请核对已打开的工作台。",
+  "服务未就绪",
+  "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
+  "无法连接本机工作台，请重试。",
+  "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。",
+]);
+const missingToolReason = "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。";
+const startupTimeoutReason = "本机服务连接超时，请重试。";
+
+export function safeStartupError(error) {
+  const message = typeof error?.message === "string" ? error.message : "";
+  if (startupReasons.has(message)) return message;
+  if (message.startsWith("找不到 ")) return missingToolReason;
+  if (message.startsWith("本机服务没有")) return startupTimeoutReason;
+  return safeIssue(error);
+}
+
+export function nextProbeState({ failures = 0, ready = false }, isLive) {
+  if (isLive) {
+    return {
+      failures: 0,
+      action: ready ? "none" : "connect",
+    };
+  }
+  const nextFailures = failures + 1;
+  if (!ready) {
+    return {
+      failures: nextFailures,
+      action: nextFailures >= 2 ? "connect" : "none",
+    };
+  }
+  if (nextFailures === 1) return { failures: 1, action: "none" };
+  if (nextFailures === 2) return { failures: 2, action: "lost_and_connect" };
+  return { failures: nextFailures, action: "connect" };
+}
+
 export async function serveDesktop(home = base, port = localPort, binaries = {}) {
   if (process.stdout.isTTY || process.stdin.isTTY) throw new Error("请从应用启动。");
+  const shutdown = new AbortController();
+  const { signal } = shutdown;
   let owned,
     desktop,
+    watch,
+    closingPromise,
+    connectQueue = Promise.resolve(),
+    activeChildStop = Promise.resolve(),
+    epoch = 0,
     closing = false,
     starting = false,
+    watching = false,
     failures = 0,
     ready = false;
   const out = (event) => {
-    if (!closing && !process.stdout.destroyed) process.stdout.write(JSON.stringify(event) + "\n");
+    if (!closing && !signal.aborted && !process.stdout.destroyed && process.stdout.writable) {
+      process.stdout.write(JSON.stringify(event) + "\n");
+    }
   };
-  const finish = () => {
-    closing = true;
-    void desktop?.close();
-    process.stdin.destroy();
-    if (owned?.exitCode === null && owned.signalCode === null) owned.kill("SIGTERM");
+  const onComputer = (event) => {
+    if (!closing && !signal.aborted) out(event);
+  };
+  const onSpawn = (child) => {
+    owned = child;
+    if (closing || signal.aborted) {
+      activeChildStop = Promise.all([activeChildStop, stopChild(child)]).then(() => undefined);
+    }
   };
   const inbox = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const finish = () => {
+    if (closingPromise) return closingPromise;
+    closing = true;
+    epoch += 1;
+    if (watch) {
+      clearInterval(watch);
+      watch = undefined;
+    }
+    shutdown.abort();
+    inbox.close();
+    process.stdin.destroy();
+    const closingDesktop = desktop;
+    desktop = undefined;
+    ready = false;
+    const closingChild = owned;
+    closingPromise = (async () => {
+      try {
+        await closingDesktop?.close();
+      } catch {
+        /* Ignore close errors during shutdown. */
+      }
+      await stopChild(closingChild);
+      await activeChildStop;
+      if (owned && owned !== closingChild) await stopChild(owned);
+    })();
+    return closingPromise;
+  };
   inbox.on("line", (line) => {
-    if (closing || line.length > 16_000_000) return;
+    if (closing || signal.aborted || line.length > 16_000_000) return;
     try {
       const reply = JSON.parse(line);
       if (reply?.type === "computerReply" && owned?.connected) owned.send(reply, () => undefined);
-      if (reply?.type === "native" && desktop?.loaded) void desktop.receive(reply.action);
+      if (reply?.type === "native" && desktop?.loaded && !desktop.closed)
+        void desktop.receive(reply.action);
     } catch {
       /* A closed desktop never grants a pending request. */
     }
   });
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(signal, finish);
-  process.stdin.once("end", finish);
-  process.stdin.once("error", finish);
-  process.stdout.once("error", finish);
-  function lost() {
-    if (closing || !desktop || desktop.closed) return;
-    void desktop.close();
+  const handleClose = () => {
+    void finish();
+  };
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, handleClose);
+  process.stdin.once("end", handleClose);
+  process.stdin.once("error", handleClose);
+  process.stdout.once("error", handleClose);
+  function lost(forEpoch = epoch, forDesktop = desktop) {
+    if (
+      closing ||
+      signal.aborted ||
+      forEpoch !== epoch ||
+      !forDesktop ||
+      forDesktop !== desktop ||
+      forDesktop.closed
+    )
+      return;
+    epoch += 1;
+    desktop = undefined;
     ready = false;
-    failures = 1;
+    failures = Math.max(failures, 1);
+    try {
+      Promise.resolve(forDesktop.close()).catch(() => undefined);
+    } catch {
+      /* Ignore close errors from an old desktop epoch. */
+    }
     out({ type: "lost" });
   }
-  async function connect() {
-    if (closing || starting) return;
-    starting = true;
-    try {
-      if (!(await live(port))) {
-        if (await inUse(port)) throw new Error("本机端口正被使用。请核对已打开的工作台。");
-        if (closing) return;
-        owned = await start(home, port, binaries, out);
-        if (closing) return finish();
-      }
-      // A browser launcher can own this port. Never pair on the icon alone.
-      const liveVersion = await probeRuntime(port, identityFor(root));
-      if (liveVersion !== "ok")
-        throw new Error(
-          liveVersion === "unavailable"
-            ? "服务未就绪"
-            : "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
-        );
-      if (!ready || !desktop || desktop.closed) {
-        let link;
-        for (let i = 0; i < 5 && !link && !closing; i++) {
-          try {
-            link = await session(home, port);
-          } catch {
-            await NodeTimersPromises.setTimeout(650);
+  function connect() {
+    if (closing || starting) return connectQueue;
+    const run = async () => {
+      if (closing || starting) return;
+      starting = true;
+      let myEpoch = epoch;
+      const abortedOrClosed = () => closing || signal.aborted;
+      const isStale = () => abortedOrClosed() || myEpoch !== epoch;
+      try {
+        if (!(await live(port, signal))) {
+          if (isStale()) return;
+          if (await inUse(port, signal))
+            throw new Error("本机端口正被使用。请核对已打开的工作台。");
+          if (isStale()) return;
+          if (owned) {
+            const previousChild = owned;
+            owned = undefined;
+            await stopChild(previousChild);
+            if (isStale()) return;
+          }
+          owned = await start(home, port, binaries, onComputer, { onSpawn, signal });
+          if (isStale()) {
+            if (abortedOrClosed()) await finish();
+            return;
           }
         }
-        if (!link || !link.startsWith(origin(port) + "/pair#token="))
-          throw new Error("无法连接本机工作台，请重试。");
-        const { connect: pair, quotaSummary } = await import("./native/rpc.mjs");
-        const rpc = await pair(link, port, lost);
-        if (closing) return rpc.close();
-        desktop = new Workspace({
-          home,
-          rpc,
-          summary: quotaSummary,
-          lost,
-          emit: (event, data) => out({ type: "desktop", event, data }),
+        // A browser launcher can own this port. Never pair on the icon alone.
+        const liveVersion = await probeRuntime(port, identityFor(root), false, signal);
+        if (isStale()) return;
+        if (liveVersion !== "ok")
+          throw new Error(
+            liveVersion === "unavailable"
+              ? "服务未就绪"
+              : "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
+          );
+        if (!ready || !desktop || desktop.closed) {
+          myEpoch = ++epoch;
+          let link;
+          for (let i = 0; i < 5 && !link && !isStale(); i++) {
+            try {
+              link = await session(home, port, signal);
+            } catch (err) {
+              if (isStale() || err?.name === "AbortError") break;
+              try {
+                await NodeTimersPromises.setTimeout(650, undefined, { signal });
+              } catch {
+                break;
+              }
+            }
+          }
+          if (isStale()) return;
+          if (!link || !link.startsWith(origin(port) + "/pair#token="))
+            throw new Error("无法连接本机工作台，请重试。");
+          const { connect: pair, quotaSummary } = await import("./native/rpc.mjs");
+          if (isStale()) return;
+          let createdDesktop;
+          const handleLost = () => lost(myEpoch, createdDesktop);
+          const rpc = await pair(link, port, handleLost);
+          if (isStale()) {
+            await rpc.close();
+            return;
+          }
+          createdDesktop = new Workspace({
+            home,
+            rpc,
+            summary: quotaSummary,
+            lost: handleLost,
+            emit: (event, data) => {
+              if (closing || signal.aborted || myEpoch !== epoch || desktop !== createdDesktop)
+                return;
+              out({ type: "desktop", event, data });
+            },
+          });
+          const previousDesktop = desktop;
+          desktop = createdDesktop;
+          if (previousDesktop && previousDesktop !== createdDesktop) void previousDesktop.close();
+          await createdDesktop.open();
+          if (isStale()) {
+            if (desktop === createdDesktop) desktop = undefined;
+            await createdDesktop.close();
+            return;
+          }
+          out({ type: "open", owned: !!owned?.connected });
+          ready = true;
+        } else {
+          out({ type: "restored", owned: !!owned });
+        }
+        failures = 0;
+      } catch (e) {
+        if (closing || signal.aborted || e?.name === "AbortError") {
+          await finish();
+          return;
+        }
+        if (myEpoch !== epoch) return;
+        out({
+          type: "error",
+          reason: safeStartupError(e),
         });
-        await desktop.open();
-        if (closing) return finish();
-        out({ type: "open", owned: !!owned?.connected });
-        ready = true;
-      } else {
-        out({ type: "restored", owned: !!owned });
+        await finish();
+      } finally {
+        starting = false;
       }
-      failures = 0;
-    } catch (e) {
-      const message = String(e?.message ?? "");
-      out({
-        type: "error",
-        reason: message.startsWith("找不到 ")
-          ? "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。"
-          : message.startsWith("本机端口") || message.startsWith("本机版本不符")
-            ? message
-            : message.startsWith("本机服务没有")
-              ? message
-              : safeIssue(e),
-      });
-      finish();
-    } finally {
-      starting = false;
-    }
+    };
+    connectQueue = connectQueue.then(run, run);
+    return connectQueue;
   }
   await connect();
-  if (closing) return;
+  if (closing) {
+    await closingPromise;
+    return;
+  }
   // A separate browser launcher may own the service. Only take over after it exits.
-  const watch = setInterval(async () => {
-    if (closing || starting) return;
-    if (await live(port)) {
-      if (failures || !ready) await connect();
-    } else if (++failures === 1) lost();
-    else if (failures >= 2) await connect();
+  watch = setInterval(() => {
+    if (closing || starting || watching) return;
+    watching = true;
+    void (async () => {
+      try {
+        if (closing || starting) return;
+        const probeEpoch = epoch;
+        const isLive = await live(port, signal);
+        if (closing || starting || probeEpoch !== epoch) return;
+        const decision = nextProbeState({ failures, ready }, isLive);
+        failures = decision.failures;
+        if (decision.action === "lost_and_connect") {
+          lost(probeEpoch, desktop);
+          await connect();
+        } else if (decision.action === "connect") {
+          await connect();
+        }
+      } finally {
+        watching = false;
+      }
+    })();
   }, 5500);
   watch.unref();
 }

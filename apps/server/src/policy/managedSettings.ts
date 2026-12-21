@@ -94,7 +94,7 @@ const fillMissing = (target: unknown, defaults: unknown): unknown => {
   return next;
 };
 
-const jsonEqual = (left: unknown, right: unknown): boolean => {
+export const jsonEqual = (left: unknown, right: unknown): boolean => {
   if (Object.is(left, right)) return true;
   if (Array.isArray(left) && Array.isArray(right)) {
     return (
@@ -106,7 +106,7 @@ const jsonEqual = (left: unknown, right: unknown): boolean => {
   const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined);
   return (
     leftKeys.length === rightKeys.length &&
-    leftKeys.every((key) => jsonEqual(left[key], right[key]))
+    leftKeys.every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]))
   );
 };
 

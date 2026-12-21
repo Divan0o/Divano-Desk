@@ -138,6 +138,129 @@ struct PersonEditor: View {
   }
 }
 
+struct MemoryEditorDraft: Equatable {
+  var owner: String = ""
+  var note: String = ""
+  var text: String = ""
+  var remember: Bool = true
+  var route: String = ""
+}
+
+struct MemorySaveRequest: Equatable {
+  let requestId: String
+  let snapshot: MemoryEditorDraft
+}
+
+struct MemoryDeleteRequest: Equatable {
+  let requestId: String
+  let owner: String
+  let noteId: String
+}
+
+enum MemoryEditorLogic {
+  /// Returns `route` only if non-empty and present in `models`; otherwise "".
+  /// Never substitutes another available model.
+  static func validatedRoute(_ route: String, models: [SineItem]) -> String {
+    guard !route.isEmpty, models.contains(where: { $0.id == route }) else { return "" }
+    return route
+  }
+
+  static func initialRoute(
+    explicitRoute: String,
+    fallbackModelID: String,
+    owner: String,
+    currentAssistant: String,
+    people: [SineItem],
+    models: [SineItem]
+  ) -> (route: String, remember: Bool) {
+    if !explicitRoute.isEmpty {
+      let valid = validatedRoute(explicitRoute, models: models)
+      return (valid, !valid.isEmpty)
+    }
+    if !owner.isEmpty && owner != currentAssistant {
+      if let person = people.first(where: { $0.id == owner && !$0["model"].isEmpty }) {
+        let valid = validatedRoute(person.routeID, models: models)
+        return (valid, !valid.isEmpty)
+      }
+      let matching = models.first { $0["member"] == owner }?.id ?? ""
+      let valid = validatedRoute(matching, models: models)
+      return (valid, !valid.isEmpty)
+    }
+    let valid = validatedRoute(fallbackModelID, models: models)
+    return (valid, !valid.isEmpty)
+  }
+
+  static func sanitizeRoute(_ draft: inout MemoryEditorDraft, models: [SineItem]) {
+    if !draft.route.isEmpty && !models.contains(where: { $0.id == draft.route }) {
+      draft.route = ""
+    }
+  }
+
+  static func canSave(draft: MemoryEditorDraft, version: String, models: [SineItem]) -> Bool {
+    guard !draft.owner.isEmpty,
+      !version.isEmpty,
+      !draft.text.trimmed.isEmpty,
+      draft.text.utf16.count <= 2000
+    else { return false }
+    if draft.remember {
+      return !draft.route.isEmpty && models.contains(where: { $0.id == draft.route })
+    }
+    return true
+  }
+
+  static func applyReceipt(
+    _ receipt: SineItem,
+    draft: inout MemoryEditorDraft,
+    pendingSave: inout MemorySaveRequest?,
+    pendingDeletes: inout [String: MemoryDeleteRequest],
+    models: [SineItem]
+  ) {
+    let op = receipt["op"]
+    let receiptOwner = receipt["owner"]
+    let requestId = receipt["requestId"]
+
+    if op == "saveMemory",
+      let pending = pendingSave,
+      !requestId.isEmpty,
+      requestId == pending.requestId,
+      receiptOwner == pending.snapshot.owner
+    {
+      pendingSave = nil
+      if draft == pending.snapshot {
+        draft.note = ""
+        draft.text = ""
+      }
+      sanitizeRoute(&draft, models: models)
+      return
+    }
+
+    if op == "dropMemory",
+      !requestId.isEmpty,
+      let deleting = pendingDeletes[requestId],
+      receiptOwner == deleting.owner
+    {
+      pendingDeletes.removeValue(forKey: requestId)
+      if draft.owner == deleting.owner && draft.note == deleting.noteId {
+        let stillExists = receipt.items("notes").contains { $0.id == deleting.noteId }
+        if !stillExists {
+          draft.note = ""
+          draft.remember = false
+          draft.route = ""
+        }
+      }
+      if pendingSave?.snapshot.owner == deleting.owner
+        && pendingSave?.snapshot.note == deleting.noteId
+      {
+        pendingSave = nil
+      }
+      sanitizeRoute(&draft, models: models)
+      return
+    }
+
+    sanitizeRoute(&draft, models: models)
+  }
+}
+
 struct MemoryEditor: View {
   @ObservedObject var model: SineSession
   @SineState private var note = ""
@@ -145,8 +268,19 @@ struct MemoryEditor: View {
   @SineState private var remember = true
   @SineState private var route = ""
   @SineState private var deleting = ""
+  @SineState private var pendingSave: MemorySaveRequest?
+  @SineState private var pendingDeletes = [String: MemoryDeleteRequest]()
   var owner: String { model.memory["owner"] }
   var name: String { model.people.first { $0.id == owner }?["name"] ?? Ink.letters[owner] ?? "" }
+  var currentDraft: MemoryEditorDraft {
+    MemoryEditorDraft(owner: owner, note: note, text: text, remember: remember, route: route)
+  }
+  func applyDraft(_ draft: MemoryEditorDraft) {
+    note = draft.note
+    text = draft.text
+    remember = draft.remember
+    route = draft.route
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       Text(name + " · 仅这位助手").font(.system(size: 18, weight: .medium))
@@ -157,6 +291,9 @@ struct MemoryEditor: View {
         Toggle("默认带给同一模型", isOn: $remember).toggleStyle(.checkbox)
         if remember {
           Picker("模型", selection: $route) {
+            if route.isEmpty {
+              Text("请选择模型").tag("")
+            }
             ForEach(model.models) { item in
               Text(item["service"] + " · " + item["name"]).tag(item.id)
             }
@@ -167,22 +304,33 @@ struct MemoryEditor: View {
       }
       HStack {
         Button(note.isEmpty ? "保存记忆" : "保存修改") {
-          let r = model.models.first { $0.id == route } ?? SineItem()
-          model.send(
+          let snapshot = currentDraft
+          guard
+            MemoryEditorLogic.canSave(
+              draft: snapshot, version: model.memory["version"], models: model.models)
+          else { return }
+          let r =
+            snapshot.remember
+            ? (model.models.first { $0.id == snapshot.route } ?? SineItem()) : SineItem()
+          let reqId = UUID().uuidString.lowercased()
+          pendingSave = MemorySaveRequest(requestId: reqId, snapshot: snapshot)
+          let ok = model.send(
             "saveMemory",
             [
-              "owner": owner, "version": model.memory["version"], "note": note,
-              "text": text, "remember": remember, "route": r.raw,
+              "owner": snapshot.owner, "version": model.memory["version"], "note": snapshot.note,
+              "text": snapshot.text, "remember": snapshot.remember, "route": r.raw,
+              "requestId": reqId,
             ])
+          if !ok { pendingSave = nil }
         }.buttonStyle(QuietButton(prominent: true, pad: 13))
           .disabled(
-            owner.isEmpty || model.memory["version"].isEmpty || text.trimmed.isEmpty
-              || text.utf16.count > 2000
-              || (remember && !model.models.contains { $0.id == route }))
+            !MemoryEditorLogic.canSave(
+              draft: currentDraft, version: model.memory["version"], models: model.models))
         if !note.isEmpty {
           Button("取消修改") {
             note = ""
             text = ""
+            pendingSave = nil
           }.buttonStyle(QuietButton())
         }
       }
@@ -198,15 +346,26 @@ struct MemoryEditor: View {
             Button("编辑") {
               note = item.id
               text = item["text"]
-              let id = item["model"].replacingOccurrences(of: " · ", with: ":")
-              remember = item.flag("bound") && model.models.contains { $0.id == id }
-              if remember { route = id }
+              pendingSave = nil
+              let id = item["routeID"]
+              let available = !id.isEmpty && model.models.contains { $0.id == id }
+              remember = item.flag("bound") && available
+              route = available ? id : ""
             }.buttonStyle(QuietButton(hot: true))
             Button(deleting == item.id ? "确认删除" : "删除") {
               if deleting == item.id {
-                model.send(
+                let reqId = UUID().uuidString.lowercased()
+                let deleteOwner = owner
+                let targetId = item.id
+                pendingDeletes[reqId] = MemoryDeleteRequest(
+                  requestId: reqId, owner: deleteOwner, noteId: targetId)
+                let ok = model.send(
                   "dropMemory",
-                  ["owner": owner, "note": item.id, "version": model.memory["version"]])
+                  [
+                    "owner": deleteOwner, "note": targetId, "version": model.memory["version"],
+                    "requestId": reqId,
+                  ])
+                if !ok { pendingDeletes.removeValue(forKey: reqId) }
                 deleting = ""
               } else {
                 deleting = item.id
@@ -217,32 +376,55 @@ struct MemoryEditor: View {
       }
     }.onAppear {
       text = model.memorySeed
-      route = model.modelID
       model.memorySeed = ""
-      selectRoute()
+      let resolved = MemoryEditorLogic.initialRoute(
+        explicitRoute: model.memoryRoute,
+        fallbackModelID: model.modelID,
+        owner: owner,
+        currentAssistant: model.assistant,
+        people: model.people,
+        models: model.models)
+      route = resolved.route
+      remember = resolved.remember
     }
-    .onChange(of: model.savedMemoryCounter) { _, _ in
-      if !note.isEmpty
-        || model.memory.items("notes").contains(where: { $0["text"] == text.trimmed })
-      {
-        text = ""
-        note = ""
+    .onChange(of: owner) { oldOwner, newOwner in
+      guard oldOwner != newOwner else { return }
+      note = ""
+      text = ""
+      pendingSave = nil
+      pendingDeletes = [:]
+      deleting = ""
+      let resolved = MemoryEditorLogic.initialRoute(
+        explicitRoute: model.memoryRoute,
+        fallbackModelID: model.modelID,
+        owner: newOwner,
+        currentAssistant: model.assistant,
+        people: model.people,
+        models: model.models)
+      route = resolved.route
+      remember = resolved.remember
+    }
+    .onChange(of: remember) { _, isOn in
+      if isOn {
+        var draft = currentDraft
+        MemoryEditorLogic.sanitizeRoute(&draft, models: model.models)
+        route = draft.route
       }
     }
-  }
-  func selectRoute() {
-    if !model.memoryRoute.isEmpty {
-      route = model.memoryRoute
-      remember = model.models.contains { $0.id == route }
-      return
+    .onChange(of: model.models.map(\.id)) { _, _ in
+      var draft = currentDraft
+      MemoryEditorLogic.sanitizeRoute(&draft, models: model.models)
+      route = draft.route
     }
-    if !owner.isEmpty && owner != model.assistant {
-      route =
-        model.people.first { $0.id == owner && !$0["model"].isEmpty }?.routeID ?? model.models.first
-      {
-        $0["member"] == owner
-      }?.id ?? ""
-      if route.isEmpty { remember = false }
+    .onChange(of: model.savedMemoryCounter) { _, _ in
+      var draft = currentDraft
+      MemoryEditorLogic.applyReceipt(
+        model.memory,
+        draft: &draft,
+        pendingSave: &pendingSave,
+        pendingDeletes: &pendingDeletes,
+        models: model.models)
+      applyDraft(draft)
     }
   }
 }

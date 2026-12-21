@@ -1,8 +1,8 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { levelName, effortControl } from "../../../apps/web/src/divano/effort.ts";
-import { validModelId } from "../../../apps/web/src/divano/profiles.ts";
+import { levelName, effortControl } from "../../../packages/client-runtime/src/divano/effort.ts";
+import { validModelId } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { digest, need } from "./store.mjs";
 
 export const peers = ["codex", "antigravity"];
@@ -30,30 +30,88 @@ export function accountStamp(p) {
   if (!accountOK(p) || p.driver !== "codex" || !p.auth.deskAccountTag) return "";
   return digest(JSON.stringify([...accountFields(p), p.auth.deskAccountTag]));
 }
+function unifiedLoginEnabled() {
+  return ["", "1", "true", "on"].includes(
+    (process.env.AGY_UNIFIED_LOGIN ?? "").trim().toLowerCase(),
+  );
+}
+function statLocalDir(dir) {
+  const st = NodeFS.lstatSync(dir, { bigint: true });
+  return st.isDirectory() && NodeFS.realpathSync(dir) === dir ? st : null;
+}
+function statLocalFile(file, requireNonEmpty) {
+  const st = NodeFS.lstatSync(file, { bigint: true });
+  return st.isFile() &&
+    st.nlink === 1n &&
+    (!requireNonEmpty || st.size > 0n) &&
+    NodeFS.realpathSync(file) === file
+    ? st
+    : null;
+}
+function antigravityConnectionStamp(home, ids) {
+  const profileDir = NodePath.join(home, "userdata/providers/antigravity", digest("antigravity"));
+  const acpDir = NodePath.join(profileDir, "antigravity-acp");
+  const legacyName = "antigravity-oauth-token";
+  const unifiedName = legacyName + "-unified";
+  const markerName = unifiedName + "-session";
+  try {
+    const profileStat = statLocalDir(profileDir);
+    const acpStat = statLocalDir(acpDir);
+    if (!profileStat || !acpStat) return "";
+    let token = legacyName;
+    if (unifiedLoginEnabled()) {
+      const markerPath = NodePath.join(acpDir, markerName);
+      let markerStat;
+      try {
+        markerStat = statLocalFile(markerPath, false);
+        if (!markerStat) return "";
+      } catch (error) {
+        if (error?.code !== "ENOENT") return "";
+      }
+      if (markerStat) token = unifiedName;
+    }
+    const tokenPath = NodePath.join(acpDir, token);
+    const st = statLocalFile(tokenPath, true);
+    if (!st) return "";
+    if (token === unifiedName) {
+      return digest(
+        JSON.stringify([
+          ...ids,
+          token,
+          String(st.ino),
+          String(st.ctimeNs),
+          String(st.dev),
+          String(st.size),
+          String(profileStat.dev),
+          String(profileStat.ino),
+          String(acpStat.dev),
+          String(acpStat.ino),
+        ]),
+      );
+    }
+    return digest(JSON.stringify([...ids, String(st.ino), String(st.ctimeNs), String(st.dev)]));
+  } catch {
+    return "";
+  }
+}
 // Identity only. Never open a credential or return account identifiers to the view.
 export function connectionStamp(home, p) {
   if (!accountOK(p)) return "";
   const ids = accountFields(p);
-  {
-    try {
-      const f =
-        p.instanceId === "codex"
-          ? NodePath.join(NodeOS.homedir(), ".codex/auth.json")
-          : NodePath.join(
-              home,
-              "userdata/providers/antigravity",
-              digest("antigravity"),
-              "antigravity-acp",
-              "antigravity-oauth-token",
-            );
-      const st = NodeFS.lstatSync(f, { bigint: true });
-      if (st.isFile() && st.nlink === 1n && NodeFS.realpathSync(f) === f)
-        return digest(JSON.stringify([...ids, String(st.ino), String(st.ctimeNs), String(st.dev)]));
-    } catch {
-      /* no stable local profile */
+  if (p.instanceId === "antigravity") return antigravityConnectionStamp(home, ids);
+  const codexDir = NodePath.join(NodeOS.homedir(), ".codex");
+  const f = NodePath.join(codexDir, "auth.json");
+  try {
+    if (!statLocalDir(codexDir)) return "";
+    const st = statLocalFile(f, true);
+    if (!st) return "";
+    return digest(JSON.stringify([...ids, String(st.ino), String(st.ctimeNs), String(st.dev)]));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return p.auth.email || p.auth.profileId ? digest(JSON.stringify(ids)) : "";
     }
+    return "";
   }
-  return p.auth.email || p.auth.profileId ? digest(JSON.stringify(ids)) : "";
 }
 function levels(values) {
   return values.map((v) => ({ id: v.id, name: levelName(v.id, v.label) }));
@@ -103,7 +161,8 @@ export function catalog(cfg, profiles) {
 export function selection(cfg, profiles, choice) {
   const { member, model, effort } = choice;
   const picked = catalog(cfg, profiles).find((m) => m.member === member && m.model === model);
-  need(picked, (titles[member] || "助手") + " 尚未连接或模型不可用，请检查设置。");
+  const serviceTitle = Object.hasOwn(titles, member) ? titles[member] : "助手";
+  need(picked, serviceTitle + " 尚未连接或模型不可用，请检查设置。");
   need(
     effort === undefined || picked.levels.some((l) => l.id === effort),
     "请重新选择可用的思考强度。",

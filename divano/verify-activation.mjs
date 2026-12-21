@@ -126,7 +126,10 @@ try {
   copy(TARGET, target);
   const client = join(repo, "apps/web/dist");
   copy(join(PRIMARY, "apps/web/dist"), client);
-  copy(join(PRIMARY, "apps/server/dist/bin.mjs"), join(repo, "apps/server/dist/bin.mjs"));
+  const priorEntry = NodeFS.existsSync(join(PRIMARY, "apps/sine/dist/bin.mjs"))
+    ? "apps/sine/dist/bin.mjs"
+    : "apps/server/dist/bin.mjs";
+  copy(join(PRIMARY, priorEntry), join(repo, priorEntry));
   const front = join(client, "index.html");
   const preview = join(client, "epub-preview.html");
   const previewBefore = NodeFS.readFileSync(preview);
@@ -158,9 +161,7 @@ try {
     NodeFS.rmdirSync(installed);
     console.log("PASS a second existing application with the new name blocks migration");
   }
-  const cold =
-    release.identity.serverEntry !==
-    digest(NodeFS.readFileSync(join(repo, "apps/server/dist/bin.mjs")));
+  const cold = release.identity.serverEntry !== digest(NodeFS.readFileSync(join(repo, priorEntry)));
   if (cold) {
     await NodeAssert.rejects(() => activate(opts), /旧启动器正在使用不同版本/);
     await new Promise((resolve) => service.close(resolve));

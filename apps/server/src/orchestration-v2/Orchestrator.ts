@@ -4068,6 +4068,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect) => Effect.ignore(effect),
   );
 
+  const PERSONAL_DESK_TURN_CAPTURE_WAIT_TIMEOUT = Duration.seconds(5);
+
+  const shouldAwaitPersonalDeskTurnCapture = (
+    command: DispatchCommand,
+  ): command is Extract<DispatchCommand, { readonly type: "message.dispatch" }> => {
+    if (!personalDesk || command.type !== "message.dispatch") return false;
+    const instanceId = command.modelSelection?.instanceId;
+    if (
+      instanceId === undefined ||
+      command.createdBy !== "user" ||
+      command.creationSource !== "web" ||
+      command.dispatchMode.type !== "start_immediately" ||
+      (command.deliveryIntent !== undefined && command.deliveryIntent !== "auto") ||
+      command.scheduledTaskId !== undefined ||
+      command.senderThreadId !== undefined ||
+      command.notification !== undefined ||
+      command.idleCompaction !== undefined ||
+      command.restartContinuationOfRunId !== undefined ||
+      command.usageLimitContinuationOfRunId !== undefined ||
+      command.steerFollowUpOfRunId !== undefined ||
+      command.delegatedCompletion !== undefined ||
+      !manualTurns.matches(command.threadId, command.messageId, instanceId)
+    ) {
+      return false;
+    }
+    const goalControl = parseGoalCommand(command);
+    return goalControl?.type !== "pause" && goalControl?.type !== "clear";
+  };
+
+  // The desktop can show a completed reply before its checkpoint commits.
+  // Wait outside the thread locks and keep the manual grant for the normal dispatch checks.
+  const awaitPersonalDeskTurnCapture = Effect.fn("Orchestrator.awaitPersonalDeskTurnCapture")(
+    function* (threadId: ThreadId) {
+      // Filter with the outbox index first to avoid loading all runs on long threads.
+      // Read failures fall through to normal checks and never widen authorization.
+      const hasPendingCapture = yield* effectOutbox
+        .hasUnsettledCheckpointCapture(threadId)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!hasPendingCapture) return;
+      yield* awaitLatestRunCapture(threadId);
+    },
+    (effect) =>
+      effect.pipe(Effect.timeoutOption(PERSONAL_DESK_TURN_CAPTURE_WAIT_TIMEOUT), Effect.ignore),
+  );
+
   const awaitActiveSteerDelivery = Effect.fn("Orchestrator.awaitActiveSteerDelivery")(
     function* (
       threadId: ThreadId,
@@ -19462,6 +19507,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.sourcePoint.type === "latest_stable"
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
+    }
+    // Wait for a just-completed turn's checkpoint capture outside thread/intake locks and before
+    // ensureLaunchWorktree. If the wait times out or fails, proceed unchanged to the authoritative
+    // authorization, busy, and deduplication checks inside the lock.
+    if (shouldAwaitPersonalDeskTurnCapture(command)) {
+      yield* awaitPersonalDeskTurnCapture(command.threadId);
     }
     if (
       command.type === "message.dispatch" &&

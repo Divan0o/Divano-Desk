@@ -1,8 +1,15 @@
-import { type Chair, type Room, type Packet, isChair, maxBody, recipients } from "./team.ts";
+import {
+  type Chair,
+  type Room,
+  type Packet,
+  type Proposal,
+  isChair,
+  maxBody,
+  recipients,
+} from "./team.ts";
 import { copyThinking } from "./effort.ts";
 import { validateAddresses } from "./compose.ts";
 import { type Assistant, primaryBotId } from "./profiles.ts";
-import type { Proposal } from "./useRound";
 
 export function primaryBot(choice: Chair): Assistant {
   return {

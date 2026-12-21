@@ -450,16 +450,29 @@ import Foundation
       }
       print("PASS \(wire) \(thinking) effort, turn history, tool round-trip and duplicate guard")
     }
-    for (name, fragment) in [("redirect", "重定向"), ("unauthorized", "拒绝认证"), ("ratelimit", "限流")] {
+    let errors: [(String, APIFailureKind, Int?, String)] = [
+      ("redirect", .redirect, 307, "重定向"), ("unauthorized", .auth, 401, "拒绝认证"),
+      ("ratelimit", .limited, 429, "限流"), ("check-400", .invalid, 400, "参数"),
+      ("check-403", .auth, 403, "认证"), ("check-404", .invalid, 404, "参数"),
+      ("check-422", .invalid, 422, "参数"), ("check-503", .unknown, 503, "计费"),
+      ("check-malformed", .unknown, nil, "核对"), ("check-slow", .timeout, nil, "超时"),
+    ]
+    for (name, kind, status, fragment) in errors {
       let model = try profile("chat", base + "/" + name)
       do {
-        _ = try await APITransport.send(
-          APITransport.request(model, key: "fixture", body: ["model": "mock"]))
+        var request = try APITransport.request(model, key: "fixture", body: ["model": "mock"])
+        if name == "check-slow" { request.timeoutInterval = 0.38 }
+        _ = try await APITransport.send(request)
         fatalError("unsafe reply accepted")
-      } catch let issue as DeskIssue {
-        precondition(issue.message.contains(fragment) && !issue.message.contains("fixture"))
+      } catch let issue as APIFailure {
+        precondition(issue.kind == kind && issue.status == status, name)
+        precondition(issue.message.contains(fragment), name)
+        precondition(!issue.message.contains("fixture") && !issue.message.contains("internal-sensitive-response"))
       }
     }
+    precondition(APIFailure(.auth, status: 429).status == nil)
+    precondition(APIFailure(.partial, status: 401).message.contains("计费"))
+    print("PASS 10 loopback API failure paths, classified HTTP status, transport timeout and partial progress")
     print(
       "PASS cancellation, stale/expired ticket, validation, 307 refusal, 401/429 redaction and no retry"
     )

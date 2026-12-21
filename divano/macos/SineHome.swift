@@ -23,6 +23,7 @@ struct SineHome: View {
               ConversationStream(model: model).id(model.state.id)
             }
             VStack(spacing: 12) {
+              OfflineDraftBar(model: model)
               NoticeBar(model: model)
               if !model.state.flag("archived") && !model.state.flag("readonly") {
                 TaskStrip(model: model)
@@ -264,5 +265,71 @@ struct ConversationLink: View {
         .contentShape(Rectangle())
     }.buttonStyle(.plain).help(room["title"] + "  ·  " + room["project"])
       .onHover { hover = $0 }.contextMenu { ConversationCommands(model: model, room: room) }
+  }
+}
+
+struct OfflineDraftBar: View {
+  @ObservedObject var model: SineSession
+  var body: some View {
+    let ids = model.offlineDraftRoomIDs
+    if !ids.isEmpty {
+      let hasCurrent = model.hasOfflineDraft(for: model.state.id)
+      let otherIDs = ids.filter { $0 != model.state.id }
+      HStack(alignment: .center, spacing: 10) {
+        Image(systemName: "exclamationmark.circle")
+          .accessibilityHidden(true)
+        Text(model.offlineDraftStatusText)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+        if hasCurrent {
+          Button("核对离线草稿") {
+            model.app.resolveOfflineDraftConflict(for: model.state.id)
+          }
+          .buttonStyle(QuietButton(hot: true))
+          .accessibilityLabel("核对当前对话的离线草稿")
+        }
+        if !otherIDs.isEmpty {
+          Menu {
+            ForEach(otherIDs, id: \.self) { id in
+              let title = model.offlineDraftDisplayTitle(for: id)
+              let target = id.isEmpty ? nil : model.rooms.first(where: { $0.id == id })
+              let missing = !id.isEmpty && target == nil
+              let isArchived = target?.flag("archived") == true
+              let canSwitch = model.online && !model.isSwitching && model.nonce.isEmpty
+              if missing {
+                Button("放弃「\(title)」离线草稿（对话已移除）") {
+                  model.app.resolveOfflineDraftConflict(for: id)
+                }
+              } else if isArchived {
+                Button("核对或放弃「\(title)」（已归档）") {
+                  model.app.resolveOfflineDraftConflict(for: id)
+                }
+                Button("查看「\(title)」") { model.select(id) }
+                  .disabled(!canSwitch)
+              } else {
+                Button("切换到「\(title)」") { model.select(id) }
+                  .disabled(!canSwitch)
+                Button("核对或放弃「\(title)」") {
+                  model.app.resolveOfflineDraftConflict(for: id)
+                }
+              }
+            }
+          } label: {
+            Text(hasCurrent ? "其他（\(otherIDs.count)）" : "选择原对话")
+              .font(.system(size: 14, weight: .medium))
+              .foregroundStyle(Ink.green)
+              .padding(.vertical, 6).padding(.horizontal, 8)
+          }
+          .menuStyle(.borderlessButton)
+          .fixedSize()
+          .accessibilityLabel("选择其他有离线草稿的对话")
+        }
+      }
+      .font(.system(size: 15))
+      .foregroundStyle(Ink.warning)
+      .padding(12)
+      .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .accessibilityElement(children: .contain)
+    }
   }
 }

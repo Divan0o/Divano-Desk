@@ -7,14 +7,14 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { Mark, iconFor } from "./products";
 import { useDesk } from "./session";
-import { maxBody, names, targetId, type Room } from "./team";
+import { maxBody, names, targetId, type Room } from "@t3tools/client-runtime/divano/team";
 import { useRound, type Proposal } from "./useRound";
 import { look } from "./Avatar";
 import { planFor } from "./memoryStore";
-import type { MemoryPlan } from "./memory";
+import type { MemoryPlan } from "@t3tools/client-runtime/divano/memory";
 import { MemoryChoices } from "./MemoryChoices";
-import { validateDirect } from "./direct";
-import { validateAddresses } from "./compose";
+import { validateDirect } from "@t3tools/client-runtime/divano/direct";
+import { validateAddresses } from "@t3tools/client-runtime/divano/compose";
 import styles from "./team.module.css";
 
 export type Preview = { room: Room; proposal: Proposal };

@@ -2,9 +2,9 @@
 
 在同一段对话里切换 Codex、Antigravity 和第三方 API。输入 `/` 查看常用技能，选中后在原窗口核对。指令本身不会发给助手。
 
-**0.12.1** 面向 Apple 芯片和 macOS 14 及以上版本。SwiftUI 与 AppKit 负责窗口、消息和输入框。Sine 是非官方独立改版，底层复用 [T3 Code](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c) 的会话、模型适配和工具执行。安装包不依赖网页聊天界面。使用订阅需要对应的官方命令行工具和账号。
+**0.13.0** 面向 Apple 芯片和 macOS 14 及以上版本。Sine 用 SwiftUI 和 AppKit 绘制窗口、消息和输入框，随应用启动自己的本机服务。使用时无需安装 T3 Code、启动通用服务或打开浏览器。只装一种官方命令行工具就能使用对应订阅。两种都没有时，仍可打开工作台、查看本地记录或配置第三方 API。
 
-[使用说明](./使用说明.md) · [原生客户端](./divano/macos) · [共享会话逻辑](./apps/web/src/divano) · [来源声明](./apps/web/public/divano-credits/NOTICE.txt)
+[使用说明](./使用说明.md) · [原生客户端](./divano/macos) · [共享会话逻辑](./packages/client-runtime/src/divano) · [本机服务入口](./apps/sine/src/main.ts) · [来源声明](./apps/web/public/divano-credits/NOTICE.txt)
 
 ## 从第一段对话开始
 
@@ -25,21 +25,37 @@
 | ⇧⌘C · ⌥⌘.        | 查看电脑操作与权限，随时接管。读取和截图可能把窗口内容发给对应模型服务商                |
 | ⇧⌘U              | 体检、离线验证及上一版回退入口                                                          |
 
-升级会保留原应用标识、连接与旧数据。0.12.1 与 0.12.0 共用本地对话索引。回退到 0.12.0 后，API 历史恢复旧版上限，请先核对本轮内容。回退前请处理未决任务并核对目标状态。详细范围见[记录与迁移](./使用说明.md#记录与迁移)。
+升级会保留原应用标识、连接与旧数据。0.13.0 和 0.12.1 共用本地对话索引。回退前请处理未决任务并核对目标状态、收件人和记忆。详细范围见[记录与迁移](./使用说明.md#记录与迁移)。
+
+## Sine 和 T3 Code 的关系
+
+Sine 从 [T3 Code 的这次提交](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c) 分出，独立维护。两者共享部分源码。
+
+- **Sine 负责**原生输入、助手与团队、记忆、审批、归档，以及[本机服务的启动和装配](./apps/sine/src/runtime.ts)。[桌面连接](./apps/sine/src/routes.ts)只开放会话、项目、连接和必要设置。电脑操作需要当前任务的授权。
+- **复用并改造的部分**包括[会话协议处理](./apps/server/src/SessionRpc.ts)、[任务执行](./apps/server/src/orchestration-v2/sessionRuntime.ts)、模型适配和 SQLite 存储。为兼容旧对话和已配置工具，一些内部标识及本机数据目录仍沿用旧名称。
+- **留在源码仓的部分**包括通用服务入口、浏览器聊天界面和兼容性测试。构建 Mac 应用时可以移走这些入口。包内的静态首页和波形图只用于核对服务版本，不提供网页聊天。
+
+桌面版连接两家命令行工具时，初始化信息使用 [Sine 的客户端名称和版本](./apps/sine/src/clientIdentity.ts)。旧的 `t3-code` 仍用作电脑工具的协议标识。遇到审批卡片时，请核对工具、目标应用和具体动作。
 
 ## 本机构建
 
 源码不含账号、聊天数据库、模型工具、已签名应用或回退包。需要带 macOS 27.3 SDK 的 Xcode 命令行工具、Node.js 和 pnpm。开发使用官方 Apple 芯片版 Node.js 26.14.0 和 pnpm 12.26.0，打包会复制 Node 运行时及许可。
 
-在独立源码目录执行以下命令。构建旧客户端用于兼容性回归，打包只带入静态标识、许可与共享会话逻辑。打包目标是尚不存在的新路径。若要让本机更新沿用同一签名身份，请先按[签名说明](./使用说明.md#本机签名)选择证书。
+在独立源码目录执行以下命令。打包脚本从源码编译原生界面和 Sine 专用服务，只注册 Codex 和 Antigravity 两条命令行通道。第三方 API 通过 Swift 发起。构建不需要先生成浏览器客户端或通用 T3 CLI。打包目标是尚不存在的新路径。若要让本机更新沿用同一签名身份，请先按[签名说明](./使用说明.md#本机签名)选择证书。
 
 ```zsh
-pnpm install --frozen-lockfile
+pnpm --filter @sine/mac-build --filter effect-acp install --prod --frozen-lockfile --ignore-scripts
 node --test divano/team.test.mjs divano/native-*.test.mjs
-(cd apps/server && pnpm run build:bundle)
-(cd apps/web && T3CODE_WEB_SOURCEMAP=false NODE_OPTIONS=--max-old-space-size=7400 pnpm exec vp build)
 ./divano/macos/package.zsh "$HOME/Downloads/Sine.app"
+node divano/verify-service.mjs "$HOME/Downloads/Sine.app"
+node divano/verify-native.mjs "$HOME/Downloads/Sine.app"
 ```
+
+原生构建只安装[专用清单](./apps/sine/package.json)和模拟 ACP 进程所需依赖。若还需要修改浏览器端，在另一个工作副本用 `pnpm install --frozen-lockfile` 准备通用开发环境。两种安装方式请在独立目录运行，以免互相删减开发依赖。
+
+服务的依赖清单在包内的 `Contents/Resources/divano/service.json`。打包时检查模块来源和外部导入。运行时由内置 Node 加载一个服务文件，应用内没有 `node_modules`、完整 T3 CLI 或浏览器聊天脚本。原生窗口继续使用共享协议、任务编排和 SQLite 数据。旧版网页只参与可选兼容性验证。
+
+[构建检查](./divano/macos/Packaging/bundle-service.mjs)会核对实际导入与专用依赖清单。服务只监听本机回环地址，启动时不恢复 T3 Connect 隧道、远端任务接力或上游自动更新。包中保留了读取和脱敏旧设置所需的部分定义，它们不提供对应厂商的执行入口。
 
 Sine 沿用原工作台的应用标识和数据目录。升级和回退都使用原安装位置和已验证的版本切换工具，避免同时安装两份应用。
 

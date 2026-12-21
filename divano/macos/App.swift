@@ -35,7 +35,40 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var reachable: Bool?
   var waitingForView = false
   var online = true
+  private var connectionFailed = false
+  var pendingTerminate = false
+  var terminateGeneration: UInt64 = 0
   var startupCheck: DispatchWorkItem?
+  static let defaultFailureMessage = "本机服务连接已结束。请重新连接，已有任务不会自动重发。"
+  private static let allowedFailureMessages: Set<String> = [
+    defaultFailureMessage,
+    "工作台尚未就绪。请重新连接，已有会话会保留。",
+    "无法向本机服务发送指令。请重新连接，已有任务不会自动重发。",
+    "旧的本机服务尚未完全退出，已停止本次启动。请稍后重新连接，已有任务不会自动重发。",
+    "无法打开内置运行程序。请检查应用是否完整。",
+    "收到无法识别的服务响应，已断开连接。",
+    "连接失败，请重试。",
+    "本机端口正被使用。请核对已打开的工作台。",
+    "服务未就绪",
+    "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
+    "无法连接本机工作台，请重试。",
+    "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。",
+    "本机服务连接超时，请重试。",
+    "本机操作未完成，请检查连接和可用空间。没有自动重发。",
+    "无法确认本机环境。",
+    "对话目录已更改。",
+    "本机服务身份发生变化。请先核对数据目录。",
+    "原有记录校验不符，迁移已回滚。",
+    "导入核对未通过，旧数据仍然保留。",
+    "旧版目录发生变化，无法安全导入。",
+    "旧版存储包含链接，已停止迁移。",
+    "检测到重复的本机记录，请先核对旧版。",
+  ]
+  static func displayFailure(_ message: String) -> String {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard allowedFailureMessages.contains(trimmed) else { return defaultFailureMessage }
+    return trimmed
+  }
   let body = NSView()
   let overlay = NSView()
   let spinner = NSProgressIndicator()
@@ -83,16 +116,23 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     layout()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    service.onComputer = { [weak self] request in self?.computer.receive(request) }
+    service.onComputer = { [weak self] request in
+      guard let self, !self.connectionFailed else { return }
+      self.computer.receive(request)
+    }
     service.onStart = { [weak self] in self?.openLocal() }
-    service.onDesktop = { [weak self] event, data in self?.session.receive(event, data) }
+    service.onDesktop = { [weak self] event, data in
+      guard let self, !self.connectionFailed else { return }
+      self.session.receive(event, data)
+    }
     service.onFailure = { [weak self] message in self?.failed(message) }
     service.onConnection = { [weak self] value in
       guard let self else { return }
+      if value && (self.connectionFailed || (!self.paired && !self.waitingForView)) { return }
       self.online = value
       if !value {
         self.session.disconnect()
-        self.computer.reset(keepingDenials: true)
+        self.releaseIntegrations(keepingDenials: true)
       }
       self.updateGuide()
     }
@@ -137,14 +177,18 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   @objc func reconnect() {
-    releaseIntegrations()
+    failPendingTerminate(reason: "正在重新连接本机工作台，退出已取消。")
+    connectionFailed = false
+    releaseIntegrations(keepingDenials: true)
     startupCheck?.cancel()
+    startupCheck = nil
+    waitingForView = false
     loading.stringValue = "正在连接本机工作台…"
     retry.isHidden = true
     spinner.startAnimation(nil)
     overlay.isHidden = false
     paired = false
-    online = true
+    online = false
     session.disconnect()
     service.launch()
   }
@@ -153,6 +197,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   @objc func wake() { if paired { service.send(["op": "wake"]) } }
 
   func openLocal() {
+    guard !connectionFailed else { return }
     loading.stringValue = "正在载入工作台和助手状态…"
     waitingForView = true
     session.hello()
@@ -165,21 +210,26 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   func failed(_ message: String) {
-    releaseIntegrations()
+    connectionFailed = true
     startupCheck?.cancel()
+    startupCheck = nil
     waitingForView = false
+    paired = false
     online = false
-    if !paired {
-      loading.stringValue = message
-      retry.isHidden = false
-      spinner.stopAnimation(nil)
-      overlay.isHidden = false
-    }
+    service.stop()
+    session.disconnect()
+    releaseIntegrations(keepingDenials: true)
+    loading.stringValue = Self.displayFailure(message)
+    retry.isHidden = false
+    spinner.stopAnimation(nil)
+    overlay.isHidden = false
     updateGuide()
   }
 
   func connected() {
+    guard !connectionFailed else { return }
     startupCheck?.cancel()
+    startupCheck = nil
     waitingForView = false
     paired = true
     online = true
@@ -199,7 +249,142 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     return true
   }
 
+  private func showUnsavedDraftAlert(reason: String, canRetry: Bool) -> NSApplication.ModalResponse
+  {
+    window?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    let dialog = NSAlert()
+    dialog.messageText = "草稿尚未确认保存"
+    dialog.informativeText =
+      reason + "\n\n当前文字已保留。你可以返回窗口保留内容、重试保存并退出，或明确放弃未保存内容并退出。"
+    dialog.addButton(withTitle: "保留并返回")
+    let retryButton = dialog.addButton(withTitle: "重试保存并退出")
+    retryButton.isEnabled = canRetry
+    dialog.addButton(withTitle: "放弃未保存并退出")
+    return dialog.runModal()
+  }
+
+  private var resolvingOfflineDraft = false
+
+  @discardableResult
+  func resolveOfflineDraftConflict(
+    for roomId: String,
+    alert: ((String, String, Bool) -> NSApplication.ModalResponse)? = nil
+  ) -> Bool {
+    guard !resolvingOfflineDraft,
+      let snapshot = session.offlineDraftSnapshot(for: roomId)
+    else { return false }
+    resolvingOfflineDraft = true
+    defer { resolvingOfflineDraft = false }
+    let title = session.offlineDraftDisplayTitle(for: roomId)
+    let message = "发现尚未恢复的离线草稿"
+    let detail =
+      snapshot.canRestore
+      ? "「\(title)」有一份离线草稿。恢复会替换当前输入框，放弃会清除此份离线草稿，两种操作都不会发送。"
+      : "「\(title)」有一份离线草稿，当前无法直接恢复。你可以放弃此份离线草稿，它不会发送，也不会改动当前输入框。"
+    let response: NSApplication.ModalResponse
+    if let alert {
+      response = alert(message, detail, snapshot.canRestore)
+    } else {
+      window?.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+      let dialog = NSAlert()
+      dialog.messageText = message
+      dialog.informativeText = detail
+      dialog.addButton(withTitle: "暂不处理")
+      let restoreButton = dialog.addButton(withTitle: "恢复离线草稿")
+      restoreButton.isEnabled = snapshot.canRestore
+      dialog.addButton(withTitle: "放弃离线草稿")
+      response = dialog.runModal()
+    }
+    switch response {
+    case .alertSecondButtonReturn where snapshot.canRestore:
+      guard session.restoreOfflineDraft(for: roomId, matching: snapshot) else {
+        session.note("状态已变化，未恢复离线草稿，当前内容和离线草稿均已保留。")
+        return false
+      }
+      return true
+    case .alertThirdButtonReturn:
+      guard session.discardOfflineDraft(for: roomId, matching: snapshot) else {
+        session.note("状态已变化，未放弃离线草稿，请重新核对。")
+        return false
+      }
+      return true
+    default:
+      return false
+    }
+  }
+
+  @discardableResult
+  func resolveTerminateFlush(
+    generation: UInt64,
+    outcome: SineSession.DraftFlushOutcome,
+    alert: ((String, Bool) -> NSApplication.ModalResponse)? = nil,
+    reply: ((Bool) -> Void)? = nil
+  ) -> Bool {
+    guard pendingTerminate, terminateGeneration == generation else { return false }
+    let effectiveOutcome: SineSession.DraftFlushOutcome
+    if case .flushed = outcome, session.hasUnconfirmedDraft {
+      effectiveOutcome = .failed("草稿在等待退出期间发生变化，尚未确认保存。")
+    } else {
+      effectiveOutcome = outcome
+    }
+    let showAlert =
+      alert ?? { [weak self] reason, canRetry in
+        self?.showUnsavedDraftAlert(reason: reason, canRetry: canRetry) ?? .alertFirstButtonReturn
+      }
+    let sendReply = reply ?? { NSApp.reply(toApplicationShouldTerminate: $0) }
+    switch effectiveOutcome {
+    case .flushed:
+      pendingTerminate = false
+      terminateGeneration &+= 1
+      sendReply(true)
+      return true
+    case .failed(let reason):
+      let response = showAlert(reason, session.canFlushDraft)
+      guard pendingTerminate, terminateGeneration == generation else { return false }
+      switch response {
+      case .alertSecondButtonReturn where session.canFlushDraft:
+        beginTerminateFlush()
+        return true
+      case .alertThirdButtonReturn:
+        pendingTerminate = false
+        terminateGeneration &+= 1
+        sendReply(true)
+        return true
+      default:
+        pendingTerminate = false
+        terminateGeneration &+= 1
+        session.note(reason)
+        sendReply(false)
+        return true
+      }
+    }
+  }
+
+  func beginTerminateFlush() {
+    pendingTerminate = true
+    terminateGeneration &+= 1
+    let currentGeneration = terminateGeneration
+    session.flushDraftForTerminate { [weak self] outcome in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        _ = self.resolveTerminateFlush(generation: currentGeneration, outcome: outcome)
+      }
+    }
+  }
+
+  private func failPendingTerminate(reason: String) {
+    session.cancelDraftFlush()
+    guard pendingTerminate else { return }
+    pendingTerminate = false
+    terminateGeneration &+= 1
+    session.note(reason)
+    NSApp.reply(toApplicationShouldTerminate: false)
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if pendingTerminate { return .terminateLater }
     if (busy > 0 && service.ownsServer) || !apiTasks.isEmpty {
       let dialog = NSAlert()
       dialog.messageText = "还有任务在执行或等待审批"
@@ -208,14 +393,36 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
       dialog.addButton(withTitle: "退出应用")
       if dialog.runModal() != .alertSecondButtonReturn { return .terminateCancel }
     }
-    return .terminateNow
+    guard session.hasUnconfirmedDraft else { return .terminateNow }
+    if session.canFlushDraft {
+      beginTerminateFlush()
+      return .terminateLater
+    }
+    let reason =
+      session.hasUnconfirmedOfflineDrafts
+      ? (session.offlineConflicts.isEmpty
+        ? "有其他对话的离线未确认草稿尚未处理。"
+        : "有离线未确认草稿与较新保存内容冲突，尚未处理。")
+      : !session.nonce.isEmpty
+        ? "当前有待确认的发送请求，草稿尚未确认保存。"
+        : session.isSwitching
+          ? "正在切换对话，当前草稿尚未确认保存。"
+          : !session.online
+            ? "当前未连接本机服务，草稿尚未确认保存。"
+            : "当前状态无法确认保存草稿。"
+    let response = showUnsavedDraftAlert(reason: reason, canRetry: false)
+    if response == .alertThirdButtonReturn { return .terminateNow }
+    session.note(reason)
+    return .terminateCancel
   }
 
   func applicationWillTerminate(_ notification: Notification) {
     network.cancel()
-    session.saveDraft()
+    pendingTerminate = false
+    terminateGeneration &+= 1
+    session.cancelDraftFlush()
     NSWorkspace.shared.notificationCenter.removeObserver(self)
-    releaseIntegrations()
+    releaseIntegrations(keepingDenials: true)
     service.stop()
   }
 }

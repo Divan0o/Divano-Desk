@@ -672,7 +672,8 @@ export default defineConfig({
         },
       },
       {
-        files: ["apps/server/src/mcp/McpHttpServer.ts"],
+        // Registration and access checks live at these two exact transport boundaries.
+        files: ["apps/server/src/mcp/McpHttpServer.ts", "apps/server/src/mcp/SessionMcp.ts"],
         rules: { "t3code/no-raw-mcp-registration": "off" },
       },
       {

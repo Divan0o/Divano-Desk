@@ -3,22 +3,81 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
-import { roomRecords, teamRecords } from "../../../apps/web/src/divano/migration.ts";
-import { storedRoom } from "../../../apps/web/src/divano/transfer.ts";
-import { copyAssistants, primaryBotId } from "../../../apps/web/src/divano/profiles.ts";
-import { templateCopy } from "../../../apps/web/src/divano/playbooks.ts";
-import { readMemory } from "../../../apps/web/src/divano/memory.ts";
+import { roomRecords, teamRecords } from "../../../packages/client-runtime/src/divano/migration.ts";
+import { storedRoom } from "../../../packages/client-runtime/src/divano/transfer.ts";
+import {
+  copyAssistants,
+  primaryBotId,
+} from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { templateCopy } from "../../../packages/client-runtime/src/divano/playbooks.ts";
+import { readMemory } from "../../../packages/client-runtime/src/divano/memory.ts";
 
 export const digest = (value) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 export const uuid = () => NodeCrypto.randomUUID();
-export function need(condition, reason = "这项内容已变化，请重新核对。") {
-  if (!condition) throw new Error(reason);
+// Module-private registry of trusted, built-in user-facing messages minted by
+// localError() / need(). Safe callers must only pass static Chinese copy (or
+// fixed templates built from vetted constants / safe integer counts). Reading
+// from this WeakMap ensures later mutation of error.message cannot leak text.
+const trustedIssues = new WeakMap();
+const defaultIssue = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
+function isSafeLocalText(text) {
+  return (
+    typeof text === "string" && text.length > 0 && text.length <= 240 && !/[\r\n\0]/u.test(text)
+  );
 }
+/**
+ * Create a local Error whose fixed, built-in visible message is recorded in the
+ * internal WeakMap. Only pass static built-in copy; never pass dynamic text,
+ * external errors, raw causes, names, paths, URLs, or tokens.
+ */
+export function localError(reason, options) {
+  const text = isSafeLocalText(reason) ? reason : defaultIssue;
+  const error =
+    options && Object.hasOwn(options, "cause")
+      ? new Error(text, { cause: options.cause })
+      : new Error(text);
+  if (text !== defaultIssue) trustedIssues.set(error, text);
+  return error;
+}
+/**
+ * Assert a local invariant. `reason` MUST be a built-in static string literal
+ * or vetted constant; never pass dynamic or untrusted text.
+ */
+export function need(condition, reason = "这项内容已变化，请重新核对。") {
+  if (!condition) throw localError(reason);
+}
+// Compatibility allowlist ONLY for untagged bare Error instances thrown by
+// shared runtime modules (memory.ts) and exact legacy test assertions.
+// Do NOT add new native error copy here — use need() or localError() instead.
+const knownIssues = new Set([
+  "Codex 尚未连接或模型不可用，请检查设置。",
+  "Antigravity 尚未连接或模型不可用，请检查设置。",
+  "API 尚未连接或模型不可用，请检查设置。",
+  "API 连接已变化，请重新核对。",
+  "请先选择本机助手。",
+  "请先选择模型。",
+  "每位助手最多保存 32 条记忆。",
+  "这份记忆不完整。",
+  "每条记忆请填写 1 至 2,000 字。",
+  "无法读取本机记忆，未带入任何内容。",
+  "记忆已更新，请重新查看。",
+  "无法保存记忆，请检查本机空间。",
+  "模型或记忆已变化，请重新预览。",
+  "请重新选择带入的记忆。",
+  "接收助手或模型已变化，请重新预览。",
+  "每条消息含记忆最多 24,000 字，请减少选择。",
+  "这项内容已变化，请重新核对。",
+]);
 export function safeIssue(error) {
-  const text = error?.message;
-  return typeof text === "string" && /^[\u3400-\u9fff「」]/u.test(text) && !/[\n/]/u.test(text)
-    ? text.slice(0, 240)
-    : "本机操作未完成，请检查连接和可用空间。没有自动重发。";
+  if (!(error instanceof Error)) return defaultIssue;
+  const trusted = trustedIssues.get(error);
+  if (trusted !== undefined) return trusted;
+  try {
+    const text = error.message;
+    return typeof text === "string" && knownIssues.has(text) ? text : defaultIssue;
+  } catch {
+    return defaultIssue;
+  }
 }
 
 const wanted =

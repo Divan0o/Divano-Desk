@@ -6,10 +6,7 @@ export async function bundleNative(root, output) {
   await build({
     absWorkingDir: root,
     entryPoints: ["divano/macos/native/rpc.mjs"],
-    nodePaths: [
-      NodePath.join(root, "scripts/node_modules"),
-      NodePath.join(root, "apps/server/node_modules"),
-    ],
+    nodePaths: [NodePath.join(root, "apps/sine/node_modules")],
     bundle: true,
     platform: "node",
     format: "esm",

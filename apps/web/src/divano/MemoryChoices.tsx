@@ -1,6 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Local model handoff confirmation. */
 import { BookmarkCheck } from "lucide-react";
-import { type MemoryPlan } from "./memory";
+import { type MemoryPlan } from "@t3tools/client-runtime/divano/memory";
 import a from "./memory.module.css";
 export function MemoryChoices({
   plan,

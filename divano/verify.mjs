@@ -1,3 +1,4 @@
+import { computerProbe } from "./verify-computer.mjs";
 // Isolated desktop-client tests, only disposable local mock adapters.
 import * as NodeEvents from "node:events";
 import * as NodePath from "node:path";
@@ -34,45 +35,11 @@ const shots = join(
 mkdirSync(shots, { recursive: true });
 let ctx, server, p;
 const computerLog = join(work, "computer.log");
-const attempts = new Map();
-const waitingForReceipt = new Set();
-let receipts = 0;
-const fakeDesktop = (msg) => {
-  if (msg.phase === "receipt") {
-    NodeAssert.ok(waitingForReceipt.delete(msg.id));
-    receipts++;
-    return;
-  }
-  if (msg.phase === "cancel") {
-    NodeAssert.ok(
-      !waitingForReceipt.has(msg.id),
-      "The operation ended without host acknowledgment",
-    );
-    attempts.delete(msg.id);
-    return;
-  }
-  if (msg.phase === "review") {
-    NodeAssert.ok(["codex", "antigravity"].includes(msg.provider));
-    if (msg.payload.action === "apps") attempts.set(msg.id, msg.run);
-    server.send({
-      type: "computerReply",
-      id: msg.id,
-      phase: msg.phase,
-      ok: attempts.has(msg.id),
-      text: "fixture-decline",
-    });
-  } else if (msg.phase === "execute") {
-    NodeAssert.ok(attempts.delete(msg.id), "No execution without a matching approval");
-    waitingForReceipt.add(msg.id);
-    server.send({
-      type: "computerReply",
-      id: msg.id,
-      phase: msg.phase,
-      ok: true,
-      text: "fixture-only",
-    });
-  }
-};
+const { fakeDesktop, verify: verifyComputer } = computerProbe(
+  computerLog,
+  (m) => server.send(m),
+  "web",
+);
 const screenshot = async (title, page = p) =>
   page.screenshot({ path: join(shots, title + ".png") });
 const errors = [];
@@ -82,7 +49,7 @@ const summary = async () =>
   );
 try {
   NodeAssert.ok(!(await live(port)), "Verification port is occupied");
-  const { calls, fake, testAgy, trace } = providerFixtures(work, team);
+  const { calls, fake, testAgy, trace } = providerFixtures(work, team, { profile: "web" });
   process.env.HOME = work;
   server = await start(work, port, { codex: fake, agy: testAgy }, team ? fakeDesktop : undefined);
   const chrome = join(
@@ -334,14 +301,7 @@ try {
     console.log("PASS server reboot + re-pair, stored replies intact, no resends");
   }
   if (team) {
-    NodeAssert.ok(
-      receipts >= 2 && waitingForReceipt.size === 0,
-      "Both native tool replies acknowledged",
-    );
-    const markers = readFileSync(computerLog, "utf8").trim().split("\n");
-    for (const name of ["codex", "antigravity"])
-      for (const step of ["listed", "refused", "executed"])
-        NodeAssert.ok(markers.includes(name + " " + step), name + " " + step);
+    verifyComputer();
     console.log("PASS both real MCP paths with mock peers: list, approve once, execute, refuse");
   }
   NodeAssert.equal(errors.length, 0);

@@ -4,14 +4,25 @@ import * as NodeOS from "node:os";
 import * as NodeURL from "node:url";
 import * as NodeAssert from "node:assert";
 import * as NodeTimersPromises from "node:timers/promises";
-import { Workspace } from "./macos/native/workspace.mjs";
-import { DesktopStore } from "./macos/native/store.mjs";
 import { bundleNative } from "./macos/Packaging/bundle-native.mjs";
 import { providerFixtures } from "./verify-providers.mjs";
-import { root, start, session, live } from "./start.mjs";
-import { handle } from "./macos/native/actions.mjs";
-import { importRoom } from "../apps/web/src/divano/transfer.ts";
-import { installationIntent } from "./macos/native/checks.mjs";
+
+// When a signed app is supplied, run its exact transport, storage, service and actions.
+// The two disposable CLI fixtures live outside the app and never inherit account data.
+const app = process.argv[2];
+if (app && (!NodePath.isAbsolute(app) || !app.endsWith("/Sine.app"))) {
+  throw new Error("Expected a candidate Sine.app");
+}
+const baseURL = app
+  ? NodeURL.pathToFileURL(NodePath.join(app, "Contents/Resources/divano/") + "/")
+  : new URL("./", import.meta.url);
+const load = (relative) => import(new URL(relative, baseURL));
+const { root, start, session, live } = await load("start.mjs");
+const { Workspace } = await load("macos/native/workspace.mjs");
+const { DesktopStore } = await load("macos/native/store.mjs");
+const { handle } = await load("macos/native/actions.mjs");
+const { importRoom } = await load("../packages/client-runtime/src/divano/transfer.ts");
+const { installationIntent } = await load("macos/native/checks.mjs");
 
 const { strict: assert } = NodeAssert;
 assert.equal(installationIntent("帮我检查一下 Antigravity 的安装状态。"), "antigravity");
@@ -105,8 +116,10 @@ async function open(connect, quotaSummary) {
   await act({ op: "hello", profiles: [], archive: { enabled: false } });
 }
 try {
-  await bundleNative(root, bundle);
-  const { connect, quotaSummary } = await import(NodeURL.pathToFileURL(bundle));
+  if (!app) await bundleNative(root, bundle);
+  const { connect, quotaSummary } = app
+    ? await load("macos/native/rpc.mjs")
+    : await import(NodeURL.pathToFileURL(bundle));
   process.env.HOME = home;
   NodeFS.mkdirSync(NodePath.join(home, ".codex"), { recursive: true });
   NodeFS.writeFileSync(NodePath.join(home, ".codex/auth.json"), "{}");

@@ -12,10 +12,11 @@ import {
   type Member,
   type Chair,
   type Room,
+  type Message,
+  type Proposal,
 } from "./team.ts";
 import { baseTeam, templateCopy, type Playbook } from "./playbooks.ts";
 import { copyAssistants, look, type Portrait, type Assistant } from "./profiles.ts";
-import type { Message, Proposal } from "./useRound";
 
 export type Mode = Member | "both" | "split";
 export type Writing = {

@@ -1,6 +1,6 @@
 import { Avatar, type Mood } from "./Avatar";
-import type { Portrait } from "./profiles";
-import type { Member } from "./team";
+import type { Portrait } from "@t3tools/client-runtime/divano/profiles";
+import type { Member } from "@t3tools/client-runtime/divano/team";
 import styles from "./team.module.css";
 
 export const products = {

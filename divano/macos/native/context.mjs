@@ -1,5 +1,5 @@
-import { apiHistory } from "../../../apps/web/src/divano/apiHistory.ts";
-import { conversationFor, targetId } from "../../../apps/web/src/divano/team.ts";
+import { apiHistory } from "../../../packages/client-runtime/src/divano/apiHistory.ts";
+import { conversationFor, targetId } from "../../../packages/client-runtime/src/divano/team.ts";
 import { sameThread, runFor, finished } from "./timeline.mjs";
 import { accountStamp, connectionStamp, providerOf } from "./catalog.mjs";
 import { materials, selectMaterials, quotes } from "./materials.mjs";
@@ -10,18 +10,14 @@ const hash = (values) => digest(JSON.stringify(values));
 const asTime = (value) => Date.parse(value?.toJSON?.() ?? value ?? "") || undefined;
 
 // A connection file can rotate independently of a model. Use stable account
-// metadata where available and also bind pending previews to this connection.
-function identity(c, route, profile) {
+// metadata only while the underlying connection check succeeds.
+export function identity(c, route, profile) {
   if (route.member === "api")
-    return hash([profile.id, profile.protocol, profile.base, profile.model]);
+    return profile ? hash([profile.id, profile.protocol, profile.base, profile.model]) : "";
   const provider = providerOf(c.cfg, route.member);
-  const a = provider?.auth;
-  return (
-    accountStamp(provider) ||
-    (a?.email || a?.profileId
-      ? hash([route.member, a.type, a.profileId, a.workspaceId, a.email, a.endpoint])
-      : connectionStamp(c.home, provider))
-  );
+  const stamp = connectionStamp(c.home, provider);
+  if (!stamp) return "";
+  return accountStamp(provider) || stamp;
 }
 
 // Memory opt-in is per note, not a blanket authorization for other users
@@ -41,20 +37,44 @@ export function bindNotes(c, key, ids, route, profile) {
 }
 
 export function checkMemoryAccount(c, notes, route, profile) {
-  if (!notes?.selected.length) return;
-  const bindings = c.store.get(memoryBindings(notes.shelf.key), {});
+  if (!notes) return;
+  const bindingKey = memoryBindings(notes.shelf.key);
+  notes.bindingsSnapshot = c.store.getItem(bindingKey);
+  if (!notes.selected.length) return;
+  const bindings = c.store.get(bindingKey, {});
   const owner = identity(c, route, profile);
-  notes.otherAccount = notes.selected.filter((id) => bindings[id] && bindings[id] !== owner);
+  notes.otherAccount = notes.selected.filter(
+    (id) => !owner || !bindings[id] || bindings[id] !== owner,
+  );
   if (notes.otherAccount.length) {
     notes.selected = notes.selected.filter((id) => !notes.otherAccount.includes(id));
     notes.confirmed = false;
   }
 }
 
+// Treat explicitly unbound records and legacy Antigravity packets lacking both
+// contextOwner and connection as unverified so a later account cannot attach.
+export function isUnboundIdentity(prior) {
+  if (!prior) return false;
+  if (prior.identityUnbound) return true;
+  return prior.to === "antigravity" && !prior.contextOwner && !prior.connection;
+}
+
+export function verifyPacketIdentity(prior, owner, stamp, { requireConnection = false } = {}) {
+  if (!prior) return "ok";
+  if (isUnboundIdentity(prior)) return "unbound";
+  if (requireConnection && (!stamp || stamp !== prior.connection)) return "changed";
+  if (prior.contextOwner && (!owner || prior.contextOwner !== owner)) return "changed";
+  if (prior.connection && (!stamp || prior.connection !== stamp)) return "changed";
+  return "ok";
+}
+
 function differentAccount(prior, owner, stamp) {
   if (!prior) return false;
-  if (prior.contextOwner) return prior.contextOwner !== owner;
-  return !!prior.connection && prior.connection !== stamp;
+  if (isUnboundIdentity(prior)) return true;
+  if (prior.contextOwner) return !owner || prior.contextOwner !== owner;
+  if (prior.connection) return !stamp || prior.connection !== stamp;
+  return !owner;
 }
 
 export function previousPacket(c, room, m) {
@@ -177,7 +197,11 @@ export function contextBadges(c, room) {
       const sameAccount =
         member === "api" && !profile
           ? false
-          : !p.contextOwner || identity(c, { member }, profile) === p.contextOwner;
+          : !differentAccount(
+              p,
+              identity(c, { member }, profile),
+              member === "api" ? "" : connectionStamp(c.home, providerOf(c.cfg, member)),
+            );
       badges.set(key, {
         ...badges.get(key),
         id: key,
@@ -353,7 +377,9 @@ export function prepareContext(c, room, j, origin, choice) {
   const fresh = mode !== "continue";
   need(
     fresh || !differentAccount(j.prior, scope.owner, j.stamp),
-    "接收账号有变化，请核对上下文并选择新开。",
+    isUnboundIdentity(j.prior)
+      ? "原账号未确认，请核对上下文并选择不带历史新开。"
+      : "接收账号有变化，请核对上下文并选择新开。",
   );
   const items = choice ? checkChoice(c, room, j, choice) : [];
   need(scope.owner || (!pins.length && !items.length), "暂时无法核实接收账号，请检查模型连接。");
@@ -379,8 +405,9 @@ export function prepareContext(c, room, j, origin, choice) {
   if (items.length) j.packet.references = items.map(({ kind, anchor }) => ({ kind, anchor }));
 }
 export function recheckContext(c, room, j, origin) {
-  if (j.packet.contextOwner)
-    need(identity(c, j.route, j.model.profile) === j.packet.contextOwner, changed);
+  const currentOwner = identity(c, j.route, j.model.profile);
+  need(currentOwner === j.identity, changed);
+  if (j.packet.contextOwner) need(currentOwner && currentOwner === j.packet.contextOwner, changed);
   if (!j.context) return;
   need(scopeFor(c, room, j, origin).token === j.context.scope.token, changed);
   if (j.fork) canFork(c, room, j.fork);

@@ -4,11 +4,17 @@ import { ArrowRight, Bookmark, ChevronDown, FolderInput, Layers3, X } from "luci
 import { randomUUID, cn } from "../lib/utils";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useSidebarVisibility } from "../components/ui/sidebar";
-import { copyThinking } from "./effort";
+import { copyThinking } from "@t3tools/client-runtime/divano/effort";
 import { Composer, useWriting } from "./Composer";
-import { emptyDraft, draftTitle, hasWriting, proposalFor, fromDuties } from "./compose";
+import {
+  emptyDraft,
+  draftTitle,
+  hasWriting,
+  proposalFor,
+  fromDuties,
+} from "@t3tools/client-runtime/divano/compose";
 import { PlaybookLibrary, TeamEditor, TeamSpec } from "./PlaybookLibrary";
-import { templateCopy, type Playbook } from "./playbooks";
+import { templateCopy, type Playbook } from "@t3tools/client-runtime/divano/playbooks";
 import { usePlaybooks } from "./playbookStore";
 import { ProjectPicker, useWorkspace } from "./Workspace";
 import { SendPanel, type Preview } from "./SendPanel";
@@ -17,15 +23,15 @@ import a from "./avatar.module.css";
 import { MemoryLibrary, MemoryButton } from "./MemoryLibrary";
 import { useAssistants } from "./assistantStore";
 import { useDefaults } from "./connections";
-import { primaryBot, chatChoice, directProposal } from "./direct";
+import { primaryBot, chatChoice, directProposal } from "@t3tools/client-runtime/divano/direct";
 import { DirectComposer } from "./DirectComposer";
 import { saveRoom } from "./rooms";
 import { useDesk } from "./session";
-import { outlineFor } from "./chair";
+import { outlineFor } from "@t3tools/client-runtime/divano/chair";
 import { AssistantLibrary, ChairPicker, useCatalog } from "./Roster";
-import { type Assistant, copyAssistants } from "./profiles";
-import { isChair, roomTitle, type Room, type Chair } from "./team";
-import { importRoom, transferLimit } from "./transfer";
+import { type Assistant, copyAssistants } from "@t3tools/client-runtime/divano/profiles";
+import { isChair, roomTitle, type Room, type Chair } from "@t3tools/client-runtime/divano/team";
+import { importRoom, transferLimit } from "@t3tools/client-runtime/divano/transfer";
 import { withBusy } from "./withBusy";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";

@@ -20,7 +20,11 @@ import {
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { usePins, useAssistants, writeAssistants, createAssistant } from "./assistantStore";
 import { look, PortraitPicker } from "./Avatar";
-import { type Assistant, copyAssistants, validModelId } from "./profiles";
+import {
+  type Assistant,
+  copyAssistants,
+  validModelId,
+} from "@t3tools/client-runtime/divano/profiles";
 import { iconFor, Mark } from "./products";
 import { useDesk } from "./session";
 import {
@@ -32,8 +36,15 @@ import {
   useDefaults,
 } from "./connections";
 import { Connections } from "./ApiConnections";
-import { levelName, effortControl } from "./effort";
-import { channels, members, names, type Builtin, type Member, type Chair } from "./team";
+import { levelName, effortControl } from "@t3tools/client-runtime/divano/effort";
+import {
+  channels,
+  members,
+  names,
+  type Builtin,
+  type Member,
+  type Chair,
+} from "@t3tools/client-runtime/divano/team";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 

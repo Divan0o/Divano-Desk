@@ -6,8 +6,8 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { readEnvironmentScope } from "../state/session";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
-import { names, type Packet } from "./team";
-import type { ComputerStep } from "./computerStep";
+import { names, type Packet } from "@t3tools/client-runtime/divano/team";
+import type { ComputerStep } from "@t3tools/client-runtime/divano/computerStep";
 import styles from "./team.module.css";
 import a from "./avatar.module.css";
 

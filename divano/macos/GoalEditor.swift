@@ -51,7 +51,9 @@ struct GoalCard: View {
       } else if !goal["rebindToken"].isEmpty {
         Text("Codex 登录已更新，请核对原目标。").foregroundStyle(Ink.warning)
         Button("核对并恢复控制…") { reconfirm = goal["rebindToken"] }
-          .buttonStyle(QuietButton(hot: true)).disabled(!model.online || !model.nonce.isEmpty)
+          .buttonStyle(QuietButton(hot: true)).disabled(
+            !model.online || !model.nonce.isEmpty || model.isSwitching
+              || model.state.flag("archived") || model.state.flag("readonly"))
           .alert(
             "恢复这项目标的控制？",
             isPresented: Binding(get: { reconfirm != nil }, set: { if !$0 { reconfirm = nil } }),
@@ -73,7 +75,9 @@ struct GoalCard: View {
             control("resume")
           }
           control("clear")
-        }.disabled(!model.online || !model.nonce.isEmpty)
+        }.disabled(
+          !model.online || !model.nonce.isEmpty || model.isSwitching
+            || model.state.flag("archived") || model.state.flag("readonly"))
       } else if goal["member"] == "antigravity" {
         Text("Antigravity 只支持设置目标。可在原回复停止本轮，目标以原服务状态为准。")
           .foregroundStyle(Ink.sub)
@@ -128,12 +132,18 @@ struct GoalEditor: View {
           Text(validBudget ? "按服务实际返回的用量提醒，达到提醒值后仍可继续执行。" : "请填写 1 到 100000000 之间的整数。")
             .font(.system(size: 15)).foregroundStyle(validBudget ? Ink.sub : Ink.warning)
         }
+        if model.staged?.needsRecheck == true {
+          Text("接收人、模型、职责或工作目录已变化，编辑文字已保留。请核对后重新放入草稿。")
+            .font(.system(size: 15)).foregroundStyle(Ink.warning)
+        }
         Text("仅授权这位助手推进当前目标。需要审批时会等你确认。")
           .foregroundStyle(Ink.sub)
         HStack {
           if model.context.direct.empty {
             Button("放入草稿") {
-              model.stageGoal(objective, actor: selection, checks: checks, budget: budget)
+              model.stageGoal(
+                objective, actor: group ? selection : model.assistant, checks: checks,
+                budget: budget)
             }.buttonStyle(QuietButton(hot: true, pad: 16))
           }
           Button("核对目标") {
@@ -144,9 +154,10 @@ struct GoalEditor: View {
             ])
           }.buttonStyle(QuietButton(prominent: true, pad: 16))
         }.disabled(
-          objective.trimmed.isEmpty || checks.trimmed.isEmpty
+          objective.trimmed.isEmpty || checks.trimmed.isEmpty || (group && selection.isEmpty)
             || (!validBudget && route["member"] == "codex") || !model.nonce.isEmpty
-            || !model.online)
+            || !model.online || model.isSwitching || model.state.flag("archived")
+            || model.state.flag("readonly"))
       } else if !group || !selection.isEmpty || actors.isEmpty {
         Text("当前连接未报告持续目标能力。可继续普通对话，或重新核对模型连接。")
           .foregroundStyle(Ink.sub)
@@ -159,7 +170,7 @@ struct GoalEditor: View {
     }.onAppear {
       objective = model.goalSeed
       if case .goal(let actor, let savedChecks, let savedBudget) = model.staged?.payload {
-        selection = actor
+        if group { selection = actor }
         checks = savedChecks
         budget = savedBudget
       }

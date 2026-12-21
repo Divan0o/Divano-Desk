@@ -1,5 +1,5 @@
 import { freshRoom } from "./proposal.mjs";
-import { uuid, digest, need } from "./store.mjs";
+import { uuid, digest, need, localError } from "./store.mjs";
 import { portrait } from "./timeline.mjs";
 import { peers, titles, providerOf, connectionStamp } from "./catalog.mjs";
 
@@ -118,7 +118,7 @@ export function acceptCheck(c, a) {
     card.token = uuid();
     c.store.save(room);
     c.publish();
-    throw new Error("连接已变化，请重新确认安装检查。");
+    throw localError("连接已变化，请重新确认安装检查。");
   }
   if (a.decision === "always" || a.decision === "stored")
     need(grant.id, "无法识别当前账户，请选择仅这次。");

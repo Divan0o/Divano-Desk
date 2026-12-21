@@ -3,25 +3,33 @@ import {
   bindNotes,
   checkMemoryAccount,
   contextDetails,
+  identity,
+  isUnboundIdentity,
+  memoryBindings,
   previousPacket,
   applyContext,
   prepareContext,
   recheckContext,
   commitContext,
+  verifyPacketIdentity,
 } from "./context.mjs";
-import { sensitive } from "./archive.mjs";
-import { directProposal, primaryBot } from "../../../apps/web/src/divano/direct.ts";
-import { primaryBotId, copyAssistants } from "../../../apps/web/src/divano/profiles.ts";
-import { proposalFor, people } from "../../../apps/web/src/divano/compose.ts";
+import { mergeSensitiveReason, sensitiveReason } from "./archive.mjs";
+import { directProposal, primaryBot } from "../../../packages/client-runtime/src/divano/direct.ts";
+import {
+  primaryBotId,
+  copyAssistants,
+} from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { proposalFor, people } from "../../../packages/client-runtime/src/divano/compose.ts";
 import {
   relay,
   responseFor,
   targetId,
   maxBody,
+  isChair,
   isChairAction,
-} from "../../../apps/web/src/divano/team.ts";
-import { outlineFor, digestFor } from "../../../apps/web/src/divano/chair.ts";
-import { apiHistory } from "../../../apps/web/src/divano/apiHistory.ts";
+} from "../../../packages/client-runtime/src/divano/team.ts";
+import { outlineFor, digestFor } from "../../../packages/client-runtime/src/divano/chair.ts";
+import { apiHistory } from "../../../packages/client-runtime/src/divano/apiHistory.ts";
 import {
   memoryOwner,
   memoryKey,
@@ -31,8 +39,8 @@ import {
   attachMemory,
   rememberChoice,
   writeMemory,
-} from "../../../apps/web/src/divano/memory.ts";
-import { need, uuid, digest } from "./store.mjs";
+} from "../../../packages/client-runtime/src/divano/memory.ts";
+import { need, localError, uuid, digest } from "./store.mjs";
 import {
   catalog,
   preferred,
@@ -50,6 +58,109 @@ import {
   runFor,
   canContinue,
 } from "./timeline.mjs";
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isUUID(value) {
+  return typeof value === "string" && uuidPattern.test(value);
+}
+export function normalizeRoute(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = {
+    member: value.member,
+    model: value.model,
+    ...(value.effort === undefined || value.effort === null || value.effort === ""
+      ? {}
+      : { effort: value.effort }),
+  };
+  return isChair(candidate) ? candidate : null;
+}
+export function sameRoute(a, b) {
+  return (
+    !!a &&
+    !!b &&
+    a.member === b.member &&
+    a.model === b.model &&
+    (a.effort ?? "") === (b.effort ?? "")
+  );
+}
+export function isGoalCommandWithArgs(text) {
+  if (typeof text !== "string") return false;
+  return /^\/goal\s+(.*\S.*)$/isu.test(text.trimStart());
+}
+const knownPathRoots = new Set([
+  "etc",
+  "tmp",
+  "var",
+  "opt",
+  "applications",
+  "users",
+  "library",
+  "system",
+  "volumes",
+  "private",
+  "usr",
+  "bin",
+  "sbin",
+  "dev",
+  "home",
+  "root",
+  "mnt",
+  "srv",
+  "run",
+  "proc",
+  "sys",
+  "boot",
+  "media",
+  "lib",
+  "lib64",
+  "cores",
+  "network",
+]);
+const builtInSkillNames = new Set([
+  "context",
+  "handoff",
+  "kb",
+  "team",
+  "review",
+  "goal",
+  "pin",
+  "compact",
+  "fresh",
+]);
+const asciiLower = (value) =>
+  value.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+const commandPrefix = /^\/([\p{L}\p{N}_-]*)(.*)$/u;
+const validFirstSegment = /^[\p{L}\p{N}._-]+$/u;
+export function isAllowedSlashPath(head) {
+  if (typeof head !== "string" || !head.startsWith("/")) return false;
+  if (head.startsWith("//")) return true;
+  const afterSlash = head.slice(1);
+  if (!afterSlash) return false;
+  const match = commandPrefix.exec(head);
+  if (!match) return false;
+  const core = asciiLower(match[1]);
+  const suffix = match[2];
+  const slash = afterSlash.indexOf("/");
+  if (slash !== -1) {
+    const firstSeg = afterSlash.slice(0, slash);
+    if (
+      firstSeg &&
+      validFirstSegment.test(firstSeg) &&
+      !/^\.+$/u.test(firstSeg) &&
+      !(builtInSkillNames.has(core) && suffix.startsWith("."))
+    ) {
+      return true;
+    }
+  }
+  return core.length > 0 && knownPathRoots.has(core);
+}
+export function isBlockedSlashCommand(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  const head = /^\S+/u.exec(trimmed)?.[0] ?? "";
+  return !isAllowedSlashPath(head);
+}
 
 export const brief =
   "Sine 沟通规则：先用一句话说结论，通常最多补充三点，尽量在 120 字内。只问最必要的问题，不连发长文。用户要详述、代码或完整成果时按需展开。保留风险和未完成事项。不得自行派单、转发或代为审批。安装状态优先用 Sine 的内置安装检查，未明确要求时不要另跑脚本。";
@@ -113,9 +224,7 @@ function propose(c, room, a) {
   if (a.mode === "split")
     for (const id of a.selected ?? []) requests.push(a.assignments?.[id] ?? "");
   need(
-    requests.every(
-      (x) => typeof x === "string" && !/^\/[\p{L}\p{N}_-]*(?:\s|$)/u.test(x.trimStart()),
-    ),
+    requests.every((x) => typeof x === "string" && !isBlockedSlashCommand(x)),
     "请在输入框选择内置技能或持续目标。引用指令时请用反引号包裹。",
   );
   if (a.mode === "direct") {
@@ -201,7 +310,7 @@ function job(c, room, a, m, reading = false) {
       : (custom ??
         a.routes?.[id] ??
         (fixed ? { member: m.to, model: fixed, effort: prior?.effort } : pref));
-  need(source?.model && source.member === m.to, "请选择 " + person.name + " 的可用模型。");
+  need(source?.model && source.member === m.to, "请选择这位助手的可用模型。");
   const route = resolvedModel(source);
   const model = selection(c.cfg, c.profiles, route);
   if (!reading && prior) {
@@ -215,6 +324,8 @@ function job(c, room, a, m, reading = false) {
       );
     else if (a.mode !== "goal") checkResumption(room, prior, projection, route.model);
   }
+  const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
+  const ownerIdentity = identity(c, route, model.profile);
   const key = memoryOwner(room, m, c.assistants());
   const owner = key && memoryKey(room.environmentId, key);
   const notes =
@@ -228,6 +339,7 @@ function job(c, room, a, m, reading = false) {
     notes &&
     !notes.confirmed &&
     !notes.otherAccount?.length &&
+    ownerIdentity &&
     c.store.get("emptyChoice:" + owner) ===
       digest(JSON.stringify([notes.route, notes.shelf.snapshot]))
   )
@@ -241,8 +353,7 @@ function job(c, room, a, m, reading = false) {
     model: route.model,
     ...(route.effort ? { effort: route.effort } : {}),
   };
-  const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
-  const j = { packet, route, model, notes, prior, stamp, person };
+  const j = { packet, route, model, notes, prior, stamp, identity: ownerIdentity, person };
   if (m.to === "api") {
     need(
       a.historyLimit === undefined || [3, 6, 12].includes(a.historyLimit),
@@ -251,24 +362,31 @@ function job(c, room, a, m, reading = false) {
     j.historyLimit = a.historyLimit ?? 12;
   }
   if (stamp) packet.connection = stamp;
+  else if (m.to !== "api") packet.identityUnbound = true;
   if (!reading && !m.chairModel && !["goal", "resume"].includes(a.mode))
     prepareContext(c, room, j, a.id, a.contexts?.[id]);
-  if (a.mode === "repair" && prior?.connection)
-    need(prior.connection === stamp, "原账号已变化。请核对后另行发起任务。");
+  if (a.mode === "repair" && prior) {
+    const identityState = verifyPacketIdentity(prior, ownerIdentity, stamp);
+    need(identityState !== "unbound", "原账号未确认。请核对后另行发起任务。");
+    need(identityState === "ok", "原账号已变化。请核对后另行发起任务。");
+  }
   if (a.mode === "resume") {
     const source = prior && runFor(prior, projection);
+    need(!isUnboundIdentity(prior), "原账号未确认，本轮无法原生继续，请核对后准备新消息。");
     need(
       source &&
         prior.messageId === a.message &&
         canContinue(prior, projection, source) &&
-        stamp &&
-        stamp === prior.connection &&
+        verifyPacketIdentity(prior, ownerIdentity, stamp, { requireConnection: true }) === "ok" &&
         !c.stale.has(prior.threadId),
       "本轮无法原生继续，请核对后准备新消息。",
     );
     packet.continuation = source.id;
   }
-  if (a.mode === "goal") prepareGoal(c, room, j, a, brief);
+  if (a.mode === "goal") {
+    need(!isUnboundIdentity(prior), "原账号未确认，请先新开对话后再设置持续目标。");
+    prepareGoal(c, room, j, a, brief);
+  }
   return j;
 }
 export function inspectContext(c, a) {
@@ -350,15 +468,54 @@ export function proposeRound(c, a, project) {
     packets: jobs.map((j) => j.packet),
   };
   if (isChairAction(entry.kind)) room.chair = resolvedModel(a.route);
+  const origin = a.id || "";
+  const draftKey = "draft:" + origin;
+  const currentDraft = c.store.get(draftKey);
+  let pendingDraft = null;
+  if (a.mode === "goal" && a.goalAction === "set") {
+    if (
+      typeof a.goalCommandDraft === "string" &&
+      isGoalCommandWithArgs(a.goalCommandDraft) &&
+      isUUID(a.draftRevision) &&
+      currentDraft &&
+      currentDraft.text === a.goalCommandDraft &&
+      isGoalCommandWithArgs(currentDraft.text) &&
+      isUUID(currentDraft.draftRevision) &&
+      currentDraft.draftRevision === a.draftRevision
+    ) {
+      pendingDraft = {
+        key: draftKey,
+        text: currentDraft.text,
+        draftRevision: currentDraft.draftRevision,
+        draftVersion: currentDraft.draftVersion,
+        goalCommand: true,
+      };
+    }
+  } else if (!rework && currentDraft && currentDraft.text === a.text) {
+    const hasRev =
+      a.draftRevision !== undefined && a.draftRevision !== null && a.draftRevision !== "";
+    const revMatches =
+      !hasRev || (isUUID(a.draftRevision) && currentDraft.draftRevision === a.draftRevision);
+    if (revMatches) {
+      pendingDraft = {
+        key: draftKey,
+        text: currentDraft.text,
+        draftRevision: currentDraft.draftRevision,
+        draftVersion: currentDraft.draftVersion,
+        goalCommand: false,
+      };
+    }
+  }
   const batch = {
     room,
     entry,
     jobs,
     nonce: a.nonce,
-    origin: a.id || "",
+    origin,
     token: uuid(),
     expires: Date.now() + 180_000,
     userText: a.mode === "goal" || rework ? null : a.text,
+    pendingDraft,
     changing: jobs.some((j) => j.notes && !j.notes.confirmed),
     direct: a.mode === "direct" || (room.direct && a.mode === "goal"),
     personDigest: digest(JSON.stringify(c.assistants())),
@@ -425,7 +582,8 @@ export function recheckBatch(c, batch) {
     const current = selection(c.cfg, c.profiles, j.route);
     need(
       JSON.stringify(current) === JSON.stringify(j.model) &&
-        connectionStamp(c.home, providerOf(c.cfg, j.route.member)) === j.stamp,
+        connectionStamp(c.home, providerOf(c.cfg, j.route.member)) === j.stamp &&
+        identity(c, j.route, current.profile) === j.identity,
       "模型或账户发生变化，请重新核对。",
     );
     recheckContext(c, room, j, batch.origin);
@@ -434,7 +592,8 @@ export function recheckBatch(c, batch) {
       const pr = c.projected.get(j.packet.threadId);
       const source = runFor(j.prior, pr);
       need(
-        source &&
+        j.stamp &&
+          source &&
           source.id === j.packet.continuation &&
           !c.stale.has(j.packet.threadId) &&
           canContinue(j.prior, pr, source),
@@ -444,20 +603,27 @@ export function recheckBatch(c, batch) {
     if (j.packet.control) validateGoal(c, room, j);
     else if (j.prior && j.packet.to !== "api")
       checkResumption(room, j.prior, c.projected.get(j.packet.threadId), j.route.model);
-    if (j.notes)
+    if (j.notes) {
       need(
         j.notes.shelf.snapshot === c.store.getItem(j.notes.shelf.key),
         "记忆已更新，请重新预览。",
       );
+      need(
+        (j.notes.bindingsSnapshot ?? null) === c.store.getItem(memoryBindings(j.notes.shelf.key)),
+        "记忆绑定已更新，请重新预览。",
+      );
+    }
   }
 }
 function checkSize(text) {
-  need(
-    text.length <= maxBody,
-    "本轮超过本地上限 " +
-      (text.length - maxBody) +
-      " 个 UTF-16 单元。请缩短输入、固定内容或交接材料。",
-  );
+  if (text.length > maxBody) {
+    const over = text.length - maxBody;
+    throw localError(
+      Number.isSafeInteger(over) && over > 0
+        ? `本轮超过本地上限 ${over} 个 UTF-16 单元。请缩短输入、固定内容或交接材料。`
+        : "本轮超过本地上限。请缩短输入、固定内容或交接材料。",
+    );
+  }
   need(!text.includes("\0"), "消息含有无法发送的字符。");
 }
 export function prepareDelivery(c, batch, picks) {
@@ -469,11 +635,15 @@ export function prepareDelivery(c, batch, picks) {
     let body = p.body + (j.attachment ?? "");
     if (!j.controlText && !p.continuation) checkSize(brief + "\n\n" + body);
     if (plan) {
+      const ownerIdentity = identity(c, j.route, j.model.profile);
       if (picks) {
         const ids = picks[p.messageId] ?? [];
         need(Array.isArray(ids) && ids.length === new Set(ids).size);
+        need(ownerIdentity || !ids.length, "暂时无法核实接收账号，请检查模型连接。");
         plan.selected = ids;
         plan.confirmed = true;
+      } else if (plan.selected.length) {
+        need(ownerIdentity, "暂时无法核实接收账号，请检查模型连接。");
       }
       body = attachMemory(
         plan,
@@ -511,16 +681,20 @@ export function prepareDelivery(c, batch, picks) {
 export function recordBatch(c, batch) {
   recheckBatch(c, batch);
   const { room, entry } = batch;
+  let consumedText = null;
   c.store.transact(() => {
     for (const j of batch.jobs)
       if (j.notes) {
         const n = j.notes;
+        const ownerIdentity = identity(c, j.route, j.model.profile);
         const next = rememberChoice(n, n.shelf).map((note) =>
-          n.otherAccount?.includes(note.id) && !n.selected.includes(note.id)
+          (!ownerIdentity && note.route === n.route) ||
+          (n.otherAccount?.includes(note.id) && !n.selected.includes(note.id))
             ? { ...note, route: null }
             : note,
         );
-        if (n.selected.length) bindNotes(c, n.shelf.key, n.selected, j.route, j.model.profile);
+        if (n.selected.length && ownerIdentity)
+          bindNotes(c, n.shelf.key, n.selected, j.route, j.model.profile);
         writeMemory(c.store, n.shelf, next);
         if (n.selected.length)
           j.packet.memorySource = {
@@ -528,27 +702,64 @@ export function recordBatch(c, batch) {
             snapshot: digest(c.store.getItem(n.shelf.key) ?? ""),
           };
         const key = "emptyChoice:" + n.shelf.key;
-        if (next.length && !n.selected.length && !next.some((x) => x.route === n.route)) {
+        if (
+          ownerIdentity &&
+          next.length &&
+          !n.selected.length &&
+          !next.some((x) => x.route === n.route)
+        ) {
           c.store.set(key, digest(JSON.stringify([n.route, c.store.getItem(n.shelf.key)])));
         } else c.store.removeItem(key);
       }
     for (const j of batch.jobs) commitContext(c, batch, j);
     entry.time = Date.now();
     // Check the final private prompts, including attached memory, before any
-    // send. Retain the exclusion, never an extra copy of the prompt.
-    if (batch.jobs.some((j) => sensitive(j.text))) room.restricted = true;
+    // send. Retain the exclusion and whitelisted short reason, never an extra copy of the prompt.
+    let nextReason = "";
+    for (const j of batch.jobs)
+      nextReason = mergeSensitiveReason(nextReason, sensitiveReason(j.text));
+    if (nextReason) {
+      room.restricted = true;
+      room.restrictedReason = mergeSensitiveReason(room.restrictedReason, nextReason);
+    }
     room.entries.push(entry);
     room.archived = false;
     c.store.save(room);
     c.store.set("selected", room.id);
     if (batch.direct) c.store.set("lastChoice", batch.jobs[0].route);
-    const draft = c.store.get("draft:" + batch.origin);
-    if (draft?.text === batch.userText) c.store.removeItem("draft:" + batch.origin);
-    if (draft && !batch.origin && batch.userText === null) {
+    const draftKey = "draft:" + batch.origin;
+    const draft = c.store.get(draftKey);
+    const pending = batch.pendingDraft;
+    const matchesPending =
+      !!draft &&
+      !!pending &&
+      pending.key === draftKey &&
+      draft.text === pending.text &&
+      (pending.goalCommand
+        ? isGoalCommandWithArgs(draft.text) &&
+          isUUID(pending.draftRevision) &&
+          isUUID(draft.draftRevision) &&
+          draft.draftRevision === pending.draftRevision &&
+          draft.draftVersion === pending.draftVersion
+        : (draft.draftRevision ?? undefined) === (pending.draftRevision ?? undefined) &&
+          draft.draftVersion === pending.draftVersion);
+    if (matchesPending) {
+      c.store.removeItem(draftKey);
+      if (pending.goalCommand) consumedText = pending.text;
+    } else if (draft && !batch.origin) {
       c.store.set("draft:" + room.id, draft);
       c.store.removeItem("draft:");
     }
+    if (!batch.origin) {
+      const originRoute = c.store.get("route:");
+      if (originRoute) {
+        if (draft && !matchesPending && !c.store.get("route:" + room.id))
+          c.store.set("route:" + room.id, originRoute);
+        c.store.removeItem("route:");
+      }
+    }
   });
+  if (consumedText !== null) batch.consumedText = consumedText;
   for (const p of entry.packets) c.active.add(p.messageId);
 }
 export async function sendPacket(c, batch, j) {

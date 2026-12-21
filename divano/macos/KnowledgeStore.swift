@@ -97,6 +97,9 @@ private func readBytes(_ fd: Int32, limit: Int) throws -> Data {
 }
 
 struct KnowledgeStore: Codable, Equatable, Sendable {
+  enum RootError: Error, Sendable {
+    case changed
+  }
   let root, device, inode: String
   let id: UUID
   var name: String { URL(fileURLWithPath: root, isDirectory: true).lastPathComponent }
@@ -138,26 +141,46 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
     inode = String(info.st_ino)
   }
 
+  private static func posixError(_ code: Int32) -> Error {
+    if let error = POSIXErrorCode(rawValue: code) {
+      return POSIXError(error)
+    }
+    return NoteError.unavailable
+  }
+
   private static func directory(_ path: String) throws -> (Int32, stat) {
     guard path.hasPrefix("/"), path != "/", !path.contains("\0"),
       !path.split(separator: "/").contains(where: { $0.hasPrefix(".") }),
       path != FileManager.default.homeDirectoryForCurrentUser.path
     else { throw NoteError.invalid }
     let fd = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY)
-    guard fd >= 0 else { throw NoteError.unavailable }
+    guard fd >= 0 else {
+      let code = errno
+      throw Self.posixError(code)
+    }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_flags & UInt32(UF_HIDDEN) == 0 else {
+    guard fstat(fd, &info) == 0 else {
+      let code = errno
       close(fd)
-      throw NoteError.unavailable
+      throw Self.posixError(code)
+    }
+    guard info.st_flags & UInt32(UF_HIDDEN) == 0 else {
+      close(fd)
+      throw RootError.changed
     }
     return (fd, info)
   }
 
   func openRoot() throws -> Int32 {
-    let (fd, info) = try Self.directory(root)
+    let (fd, info): (Int32, stat)
+    do {
+      (fd, info) = try Self.directory(root)
+    } catch NoteError.invalid {
+      throw RootError.changed
+    }
     guard String(info.st_dev) == device && String(info.st_ino) == inode else {
       close(fd)
-      throw NoteError.unavailable
+      throw RootError.changed
     }
     return fd
   }

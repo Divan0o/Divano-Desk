@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
-import { recordId, roomRecords } from "./migration";
-import type { Entry, Room } from "./team";
-import { storedRoom } from "./transfer";
+import { recordId, roomRecords } from "@t3tools/client-runtime/divano/migration";
+import type { Entry, Room } from "@t3tools/client-runtime/divano/team";
+import { storedRoom } from "@t3tools/client-runtime/divano/transfer";
 
 const changed = "divano:room-change";
 

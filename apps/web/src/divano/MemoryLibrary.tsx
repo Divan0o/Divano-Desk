@@ -5,8 +5,8 @@ import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { randomUUID } from "../lib/utils";
 import { HintButton } from "./HintButton";
-import { primaryBotId, look } from "./profiles";
-import { names, members, roomTitle, type Chair } from "./team";
+import { primaryBotId, look } from "@t3tools/client-runtime/divano/profiles";
+import { names, members, roomTitle, type Chair } from "@t3tools/client-runtime/divano/team";
 import { Avatar } from "./Avatar";
 import { useAssistants } from "./assistantStore";
 import { useCatalog } from "./Roster";
@@ -14,7 +14,14 @@ import { useDefaults, displayModel, useApiProfiles } from "./connections";
 import { useDesk } from "./session";
 import { useRooms } from "./rooms";
 import { requestReveal } from "./reveal";
-import { memoryKey, maxNotes, noteLimit, type Note, type Source, type Shelf } from "./memory";
+import {
+  memoryKey,
+  maxNotes,
+  noteLimit,
+  type Note,
+  type Source,
+  type Shelf,
+} from "@t3tools/client-runtime/divano/memory";
 import { useShelf, destination, storeNotes } from "./memoryStore";
 import styles from "./team.module.css";
 import a from "./memory.module.css";

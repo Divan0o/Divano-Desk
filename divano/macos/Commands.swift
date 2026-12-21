@@ -118,7 +118,7 @@ extension Workbench {
       .applicationName: "Sine",
       .credits: NSAttributedString(
         string:
-          "原生 Mac 对话工作台 · 原创部分采用 MITNC-1.0\n基于 T3 Code 的非官方改版 · 上游采用 MIT\n点名识别来自 OpenMausBot · Apache-2.0"
+          "原生 Mac 工作台 · 由 Sine 独立维护\nSine 原创部分采用 MITNC-1.0\n复用 T3 Code 会话等源码 · MIT\n点名识别来自 OpenMausBot · Apache-2.0"
       ),
     ])
   }

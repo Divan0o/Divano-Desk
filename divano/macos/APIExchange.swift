@@ -17,9 +17,100 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sen
   }
 }
 
+enum APIFailureKind: String, Sendable {
+  case local, auth, limited, invalid, redirect, timeout, cancelled, unknown, partial
+}
+
+struct APIFailure: LocalizedError, Sendable {
+  let kind: APIFailureKind
+  let status: Int?
+  let message: String
+
+  init(_ kind: APIFailureKind, status: Int? = nil, message: String? = nil) {
+    self.kind = kind
+    let safeStatus = status.flatMap { Self.isAllowedStatus($0, for: kind) ? $0 : nil }
+    self.status = safeStatus
+    self.message = message ?? Self.defaultMessage(kind, status: safeStatus)
+  }
+
+  var errorDescription: String? { message }
+
+  static func isAllowedStatus(_ code: Int, for kind: APIFailureKind) -> Bool {
+    switch kind {
+    case .auth: return code == 401 || code == 403
+    case .limited: return code == 429
+    case .invalid: return code == 400 || code == 404 || code == 422
+    case .redirect: return (300..<400).contains(code)
+    case .unknown: return (500..<600).contains(code)
+    case .partial:
+      return (300..<400).contains(code) || code == 400 || code == 401 || code == 403
+        || code == 404 || code == 422 || code == 429 || (500..<600).contains(code)
+    case .local, .timeout, .cancelled:
+      return false
+    }
+  }
+
+  static func defaultMessage(_ kind: APIFailureKind, status: Int? = nil) -> String {
+    switch kind {
+    case .local:
+      return "本机请求未发出，请检查授权、连接配置和参数后重试。"
+    case .auth:
+      return "服务商拒绝认证，请检查密钥和模型权限。"
+    case .limited:
+      return "服务商限流或余额不足，请核对后再试。"
+    case .invalid:
+      if let status {
+        return "服务商返回 \(status)，请核对模型 ID、协议、思考参数和工具支持。"
+      }
+      return "请求参数或模型不被支持，请核对模型 ID、协议、思考参数和工具支持。"
+    case .redirect:
+      return "服务商要求重定向。为保护密钥已停止，请核对接口根地址。"
+    case .timeout:
+      return "API 请求超时，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
+    case .cancelled:
+      return "请求已停止，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
+    case .partial:
+      if let status {
+        return "后续步骤失败（HTTP \(status)），先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
+      }
+      return "后续步骤失败，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
+    case .unknown:
+      if let status {
+        return "服务商返回 HTTP \(status)，请核对服务商记录与计费，未自动重发。"
+      }
+      return "无法核实 API 是否已收到请求，请核对服务商记录与计费，未自动重发。"
+    }
+  }
+}
+
+struct APIOutcome: Sendable {
+  let ok: Bool
+  let text: String
+  let failure: APIFailureKind?
+  let status: Int?
+
+  static func success(_ text: String) -> Self {
+    Self(ok: true, text: text, failure: nil, status: nil)
+  }
+
+  static func fail(_ failure: APIFailure) -> Self {
+    Self(ok: false, text: failure.message, failure: failure.kind, status: failure.status)
+  }
+}
+
 enum APITransport {
   static func request(_ profile: APIProfile, key: String, body: DeskObject) throws -> URLRequest {
-    guard let url = try profile.checked().endpoint else { throw DeskIssue.invalid }
+    let checked: APIProfile
+    do {
+      checked = try profile.checked()
+    } catch let issue as DeskIssue {
+      throw APIFailure(.local, message: issue.message)
+    } catch {
+      throw APIFailure(.local, message: DeskIssue.invalid.message)
+    }
+    guard let url = checked.endpoint else {
+      throw APIFailure(.local, message: DeskIssue.invalid.message)
+    }
     var request = URLRequest(
       url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
     request.httpMethod = "POST"
@@ -34,7 +125,7 @@ enum APITransport {
     }
     guard JSONSerialization.isValidJSONObject(body),
       let data = try? JSONSerialization.data(withJSONObject: body), data.count <= 16_000_000
-    else { throw DeskIssue("请求太长，请新开对话。") }
+    else { throw APIFailure(.local, message: "请求太长，请新开对话。") }
     request.httpBody = data
     return request
   }
@@ -48,24 +139,59 @@ enum APITransport {
     config.timeoutIntervalForResource = 180
     let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     defer { session.invalidateAndCancel() }
-    let (bytes, response) = try await session.bytes(for: request)
-    guard let http = response as? HTTPURLResponse else { throw DeskIssue("API 没有返回有效的 HTTP 响应。") }
+    let bytes: URLSession.AsyncBytes
+    let response: URLResponse
+    do {
+      (bytes, response) = try await session.bytes(for: request)
+    } catch is CancellationError {
+      throw APIFailure(.cancelled)
+    } catch let error as URLError {
+      switch error.code {
+      case .timedOut: throw APIFailure(.timeout)
+      case .cancelled: throw APIFailure(.cancelled)
+      default: throw APIFailure(.unknown)
+      }
+    } catch {
+      throw APIFailure(.unknown)
+    }
+    guard let http = response as? HTTPURLResponse else {
+      throw APIFailure(.unknown, message: "API 没有返回有效的 HTTP 响应，请核对服务商记录与计费，未自动重发。")
+    }
     switch http.statusCode {
     case 200..<300: break
-    case 300..<400: throw DeskIssue("服务商要求重定向。为保护密钥已停止，请核对接口根地址。")
-    case 401, 403: throw DeskIssue("服务商拒绝认证，请检查密钥和模型权限。")
-    case 429: throw DeskIssue("服务商限流或余额不足，请核对后再试。")
-    case 400, 404, 422: throw DeskIssue("服务商返回 \(http.statusCode)，请核对模型 ID、协议、思考参数和工具支持。")
-    default: throw DeskIssue("服务商返回 HTTP \(http.statusCode)，未自动重发。")
+    case 300..<400: throw APIFailure(.redirect, status: http.statusCode)
+    case 401, 403: throw APIFailure(.auth, status: http.statusCode)
+    case 429: throw APIFailure(.limited, status: http.statusCode)
+    case 400, 404, 422: throw APIFailure(.invalid, status: http.statusCode)
+    case 500..<600: throw APIFailure(.unknown, status: http.statusCode)
+    default: throw APIFailure(.unknown)
     }
     var data = Data()
-    for try await byte in bytes {
-      guard data.count < 4_000_000 else { throw DeskIssue("API 响应过大。") }
-      data.append(byte)
+    do {
+      for try await byte in bytes {
+        guard data.count < 4_000_000 else {
+          throw APIFailure(.unknown, message: "API 响应过大，请核对服务商记录与计费，未自动重发。")
+        }
+        data.append(byte)
+      }
+    } catch let failure as APIFailure {
+      throw failure
+    } catch is CancellationError {
+      throw APIFailure(.cancelled)
+    } catch let error as URLError {
+      switch error.code {
+      case .timedOut: throw APIFailure(.timeout)
+      case .cancelled: throw APIFailure(.cancelled)
+      default: throw APIFailure(.unknown)
+      }
+    } catch {
+      throw APIFailure(.unknown)
     }
     guard let result = (try? JSONSerialization.jsonObject(with: data)) as? DeskObject,
       result["error"] == nil || result["error"] is NSNull
-    else { throw DeskIssue("API 响应格式异常，请核对协议和模型。") }
+    else {
+      throw APIFailure(.unknown, message: "API 响应格式异常，请核对协议、模型与计费，未自动重发。")
+    }
     return result
   }
 }

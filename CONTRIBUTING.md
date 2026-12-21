@@ -1,4 +1,10 @@
-# Contributing
+# Contributing to Sine
+
+Sine is maintained independently at [Divan0o/Divano-Desk](https://github.com/Divan0o/Divano-Desk). The [current Mac work](https://github.com/Divan0o/Divano-Desk/pull/1) lives on the draft branch. See the [build and verification steps](README.md#本机构建) and [licensing split](LICENSE). For Sine issues, include the app version, expected behavior and a minimal example using fictional data. See [security reporting](SECURITY.md) for sensitive issues.
+
+## Upstream T3 Code contribution guide
+
+The original guidelines below describe contributions to the upstream T3 Code project.
 
 T3 Code is a project built by and for the community of agentic devs pushing the absolute limits of
 modern AI tools.

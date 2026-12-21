@@ -35,6 +35,18 @@ const server = NodeHttp.createServer(async (req, res) => {
       res.writeHead(path.startsWith("/ratelimit/") ? 429 : 401).end("fixture");
       return;
     }
+    if (path.startsWith("/check-")) {
+      const code = path.slice(7).split("/")[0];
+      if (code === "slow") {
+        setTimeout(() => res.end("{}"), 1500);
+      } else if (code === "malformed") {
+        res.writeHead(200).end("internal-sensitive-response");
+      } else {
+        NodeAssert.ok(["400", "403", "404", "422", "503"].includes(code));
+        res.writeHead(Number(code)).end("internal-sensitive-response");
+      }
+      return;
+    }
     NodeAssert.ok(messages || responses || path === "/chat/completions");
     if (messages) {
       NodeAssert.equal(req.headers["anthropic-version"], "2023-06-01");
@@ -119,6 +131,8 @@ try {
   NodeAssert.equal(calls.get("/redirect/chat/completions"), 1);
   NodeAssert.equal(calls.get("/unauthorized/chat/completions"), 1);
   NodeAssert.equal(calls.get("/ratelimit/chat/completions"), 1);
+  for (const name of ["400", "403", "404", "422", "503", "malformed", "slow"])
+    NodeAssert.equal(calls.get("/check-" + name + "/chat/completions"), 1, name);
   console.log(
     "PASS local transport observed no credential redirect, cookies, or automatic retries",
   );

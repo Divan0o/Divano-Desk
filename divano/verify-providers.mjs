@@ -36,7 +36,15 @@ function goalReply({ method, id, params }, script, write) {
   return true;
 }
 
-export function providerFixtures(work, team = false) {
+export function providerFixtures(work, team = false, options = {}) {
+  const profile = options.profile ?? "service";
+  if (profile !== "service" && profile !== "web") {
+    throw new Error("Unknown provider fixture profile: " + String(profile));
+  }
+  const identityLog =
+    profile === "service" && typeof options.identityLog === "string"
+      ? options.identityLog
+      : undefined;
   const { join } = NodePath;
   const { readFileSync, writeFileSync, chmodSync, mkdirSync } = NodeFS;
   const computerLog = join(work, "computer.log");
@@ -135,6 +143,14 @@ export function providerFixtures(work, team = false) {
         mockCodexQuota + " if (false) {",
       )
       .replace(
+        'if (method === "initialize") {',
+        identityLog
+          ? 'if (method === "initialize") { { const client = message.params?.clientInfo; NodeFS.appendFileSync(' +
+              JSON.stringify(identityLog) +
+              ', JSON.stringify({ provider: "codex", name: typeof client?.name === "string" ? client.name : null, title: typeof client?.title === "string" ? client.title : null, version: typeof client?.version === "string" ? client.version : null }) + "\\n"); }'
+          : 'if (method === "initialize") {',
+      )
+      .replace(
         'if (method === "turn/start") {',
         'if (method === "turn/start") {NodeFS.appendFileSync(' +
           JSON.stringify(calls + ".effort") +
@@ -142,7 +158,7 @@ export function providerFixtures(work, team = false) {
       );
     writeFileSync(
       join(work, "peer.mjs"),
-      team ? withComputerFixture(instrumented, computerLog, "codex") : instrumented,
+      team ? withComputerFixture(instrumented, computerLog, "codex", profile) : instrumented,
     );
     writeFileSync(
       fake,
@@ -156,27 +172,33 @@ export function providerFixtures(work, team = false) {
     );
     chmodSync(fake, 0o700);
     const mocks = join(root, "apps/server/scripts");
-    NodeFS.symlinkSync(join(root, "apps/server/node_modules"), join(work, "node_modules"), "dir");
+    NodeFS.symlinkSync(join(root, "apps/sine/node_modules"), join(work, "node_modules"), "dir");
     NodeFS.copyFileSync(
       join(mocks, "acpMockCancellationState.ts"),
       join(work, "acpMockCancellationState.ts"),
     );
-    const acp = readFileSync(join(mocks, "acp-mock-agent.ts"), "utf8").replace(
-      'const sessionId = "mock-session-1";',
-      "const sessionId = crypto.randomUUID();",
-    );
+    const acp = readFileSync(join(mocks, "acp-mock-agent.ts"), "utf8")
+      .replace('const sessionId = "mock-session-1";', "const sessionId = crypto.randomUUID();")
+      .replace(
+        "const payload = event.payload;\n              return Effect.sync(() => {",
+        identityLog
+          ? 'const payload = event.payload;\n              return Effect.sync(() => { try { const msg = JSON.parse(payload); if (msg?.method === "initialize") { const client = msg.params?.clientInfo ?? msg.params?.info; NodeFS.appendFileSync(' +
+              JSON.stringify(identityLog) +
+              ', JSON.stringify({ provider: "antigravity", name: typeof client?.name === "string" ? client.name : null, title: typeof client?.title === "string" ? client.title : null, version: typeof client?.version === "string" ? client.version : null }) + "\\n", "utf8"); } } catch {}'
+          : "const payload = event.payload;\n              return Effect.sync(() => {",
+      );
     writeFileSync(
       join(work, "acp-mock-agent.ts"),
-      team ? withComputerFixture(acp, computerLog, "antigravity") : acp,
+      team ? withComputerFixture(acp, computerLog, "antigravity", profile) : acp,
     );
-    const profile = join(
+    const profileDir = join(
       work,
       "userdata/providers/antigravity",
       NodeCrypto.createHash("sha256").update("antigravity").digest("hex"),
       "antigravity-acp",
     );
-    mkdirSync(profile, { recursive: true });
-    writeFileSync(join(profile, "antigravity-oauth-token"), "fake-fixture");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "antigravity-oauth-token"), "fake-fixture");
     writeFileSync(
       testAgy,
       [

@@ -18,19 +18,19 @@ import {
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { displayModel, nativeRequest } from "./connections";
-import { levelName } from "./effort";
+import { levelName } from "@t3tools/client-runtime/divano/effort";
 import { finishApi, useActiveApi } from "./apiRuns";
 import { observeResize } from "../lib/observeResize";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { useSidebarVisibility } from "../components/ui/sidebar";
 import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
-import { computerStep } from "./computerStep";
+import { computerStep } from "@t3tools/client-runtime/divano/computerStep";
 import { ComputerStepPanel } from "./ComputerStepPanel";
 import { MemoryButton, MemoryLibrary, type MemoryFocus } from "./MemoryLibrary";
 import { useAssistants } from "./assistantStore";
-import { memoryOwner } from "./memory";
+import { memoryOwner } from "@t3tools/client-runtime/divano/memory";
 import { DirectComposer } from "./DirectComposer";
-import { chatChoice, directProposal } from "./direct";
+import { chatChoice, directProposal } from "@t3tools/client-runtime/divano/direct";
 import { look } from "./Avatar";
 import { Composer, useWriting } from "./Composer";
 import {
@@ -42,11 +42,11 @@ import {
   selection,
   taskOf,
   withTask,
-} from "./compose";
+} from "@t3tools/client-runtime/divano/compose";
 import { RunChecklist, TeamEditor } from "./PlaybookLibrary";
 import { Mark, iconFor } from "./products";
-import { type Playbook } from "./playbooks";
-import { progressFor, receiptFor, retryIndex } from "./progress";
+import { type Playbook } from "@t3tools/client-runtime/divano/playbooks";
+import { progressFor, receiptFor, retryIndex } from "@t3tools/client-runtime/divano/progress";
 import { saveRoom } from "./rooms";
 import { SendPanel, type Preview } from "./SendPanel";
 import { useDesk } from "./session";
@@ -64,11 +64,11 @@ import {
   type Entry,
   type Packet,
   type Chair,
-} from "./team";
-import { exportRoom } from "./transfer";
+} from "@t3tools/client-runtime/divano/team";
+import { exportRoom } from "@t3tools/client-runtime/divano/transfer";
 import { AssistantLibrary, ChairPicker } from "./Roster";
 import { HandOff, Suggestions, type Sharing } from "./HandOff";
-import { outlineFor, digestFor } from "./chair";
+import { outlineFor, digestFor } from "@t3tools/client-runtime/divano/chair";
 import { useRoomState, type Proposal } from "./useRound";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";

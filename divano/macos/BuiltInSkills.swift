@@ -47,6 +47,51 @@ enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
         $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
       }
   }
+  static let commandNames: Set<String> = Set(allCases.map(\.id))
+  static let systemRoots: Set<String> = [
+    "etc", "tmp", "var", "opt", "applications", "users", "library", "system", "volumes",
+    "private", "usr", "bin", "sbin", "dev", "home", "root", "mnt", "srv", "run", "proc",
+    "sys", "boot", "media", "lib", "lib64", "cores", "network",
+  ]
+  static let ambiguousCommandNotice = "指令未发送。输入 / 查找技能，引用指令时可用反引号包裹。"
+  static func asciiLower(_ text: some StringProtocol) -> String {
+    var out = ""
+    out.reserveCapacity(text.utf8.count)
+    for ch in text {
+      if let ascii = ch.asciiValue, ascii >= 65 && ascii <= 90 {
+        out.append(Character(UnicodeScalar(ascii + 32)))
+      } else {
+        out.append(ch)
+      }
+    }
+    return out
+  }
+  static func splitCommandPrefix(_ head: String) -> (core: String, suffix: Substring)? {
+    guard head.first == "/" else { return nil }
+    let afterSlash = head.index(after: head.startIndex)
+    let body = head[afterSlash...].prefix {
+      $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+    }
+    return (String(head[..<body.endIndex]), head[body.endIndex...])
+  }
+  static func isAllowedPath(_ head: String) -> Bool {
+    guard head.first == "/" else { return false }
+    if head.hasPrefix("//") { return true }
+    let afterSlash = head.dropFirst()
+    guard !afterSlash.isEmpty, let split = splitCommandPrefix(head) else { return false }
+    let core = asciiLower(split.core.dropFirst())
+    if let slash = afterSlash.firstIndex(of: "/") {
+      let firstSeg = afterSlash[..<slash]
+      if !firstSeg.isEmpty,
+        firstSeg.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-" }),
+        !firstSeg.allSatisfy({ $0 == "." }),
+        !(commandNames.contains(core) && split.suffix.first == ".")
+      {
+        return true
+      }
+    }
+    return !core.isEmpty && systemRoots.contains(core)
+  }
 }
 
 struct SkillPreferences: Codable, Equatable {
@@ -101,9 +146,21 @@ struct SkillMenu {
   var command: String?
   var catalog = false
   var index = 0
-  var query: String { String((command ?? "").dropFirst()) }
+  var isCommandQuery: Bool {
+    guard let command else { return true }
+    return BuiltInSkill.isCommand(command)
+  }
+  var query: String {
+    guard let command, command.hasPrefix("/") else { return "" }
+    return String(command.dropFirst())
+  }
+  var isSystemRootCommand: Bool {
+    guard let command, BuiltInSkill.isCommand(command) else { return false }
+    return BuiltInSkill.systemRoots.contains(BuiltInSkill.asciiLower(command.dropFirst()))
+  }
   func results(_ preferences: SkillPreferences) -> [BuiltInSkill] {
     if catalog { return BuiltInSkill.groups.flatMap { $0.1 } }
+    guard isCommandQuery else { return [] }
     if query.isEmpty { return preferences.favorites }
     return BuiltInSkill.search(query)
   }
@@ -122,8 +179,14 @@ extension SineSession {
     return list.indices.contains(menu.index) ? list[menu.index] : nil
   }
   func editComposer(_ value: String, typed: Bool = true) {
+    guard online, !isSwitching, nonce.isEmpty, !state.flag("archived"), !state.flag("readonly")
+    else { return }
     if value.isEmpty && skillMenu?.command != nil {
       cancelSkills()
+    } else if skillMenu?.command != nil, !draft.isEmpty || staged != nil {
+      skillMenu?.command = value
+      skillMenu?.catalog = false
+      skillMenu?.index = 0
     } else if typed && canBrowseSkills && BuiltInSkill.isCommand(value) {
       skillMenu = SkillMenu(command: value)
     } else if staged != nil {
@@ -162,69 +225,108 @@ extension SineSession {
     return true
   }
 
+  func blocksDirectContext(for skill: BuiltInSkill) -> Bool {
+    guard !context.direct.empty && [.team, .review, .handoff, .goal].contains(skill) else {
+      return false
+    }
+    note("请先核对或移除这轮的上下文，避免把材料带给其他助手。", temporary: true)
+    return true
+  }
+
   // Paste and restored drafts don't open a picker by themselves. Enter still cannot send
   // a command as a prompt. Only an exact command can open a panel without the picker.
   func interceptSkill() -> Bool {
     if skillMenu != nil {
-      if let activeSkill { openSkill(activeSkill) }
+      if draft.isEmpty && staged == nil, let cmd = skillMenu?.command,
+        skillMenu?.isSystemRootCommand == true
+      {
+        skillMenu = nil
+        refreshDraft(cmd)
+        return false
+      }
+      if let activeSkill {
+        openSkill(activeSkill)
+      } else {
+        note("未找到匹配技能。按 Esc 收起并恢复原草稿。", temporary: true)
+      }
       return true
     }
-    guard let head = draft.trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first,
-      BuiltInSkill.isCommand(String(head))
-    else { return false }
-    let name = head.dropFirst().lowercased()
-    if name == "goal" { return false }  // Existing /goal controls and objectives.
-    if draft.trimmed == head, !name.isEmpty,
-      let match = BuiltInSkill.allCases.first(where: { $0.terms.contains(name) })
-    {
-      refreshDraft("")
-      openSkill(match)
-    } else {
-      note("指令未发送。输入 / 查找技能，引用指令时可用反引号包裹。", temporary: true)
+    let trimmed = draft.trimmed
+    let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+    guard let rawHead = parts.first else { return false }
+    let head = String(rawHead)
+    guard let split = BuiltInSkill.splitCommandPrefix(head) else { return false }
+    if BuiltInSkill.isAllowedPath(head) { return false }
+    let name = BuiltInSkill.asciiLower(split.core.dropFirst())
+    if split.suffix.isEmpty {
+      if name == "goal" { return false }  // Existing /goal controls and objectives with whitespace.
+      let match = BuiltInSkill.allCases.first { $0.terms.contains(name) }
+      if trimmed == head, let match {
+        _ = openSkill(match, clearDraft: true)
+        return true
+      }
     }
+    note(BuiltInSkill.ambiguousCommandNotice, temporary: true)
     return true
   }
 
-  func openSkill(_ skill: BuiltInSkill) {
-    guard canBrowseSkills else { return }
+  @discardableResult
+  func openSkill(_ skill: BuiltInSkill, clearDraft: Bool = false) -> Bool {
+    guard canBrowseSkills else { return false }
     cancelSkills()
     if let staged, skill != .kb {
       if staged.skill == skill { editStage() } else { note("请先核对或移除当前技能草稿。", temporary: true) }
-      return
+      return false
     }
-    if !context.direct.empty && [.team, .review, .handoff, .goal].contains(skill) {
-      note("请先核对或移除这轮的上下文，避免把材料带给其他助手。", temporary: true)
-      return
-    }
+    if blocksDirectContext(for: skill) { return false }
     switch skill {
-    case .kb: app.showKnowledge()
+    case .kb:
+      if clearDraft { refreshDraft("") }
+      app.showKnowledge()
+      return true
     case .goal:
-      goalSeed = draft
+      goalCommandDraft = ""
+      goalCommandRevision = ""
+      goalSeed = clearDraft ? "" : draft
+      if clearDraft { refreshDraft("") }
       show("goal")
-    case .team: round("both", skill: .team)
+      return true
+    case .team:
+      if clearDraft { refreshDraft("") }
+      round("both", skill: .team)
+      return true
     case .review:
       guard rows.contains(where: { $0.canReview }) else {
         note("有助手完成回复后，就可以选择评审对象。", temporary: true)
-        return
+        return false
       }
+      if clearDraft { refreshDraft("") }
       round("review", skill: .review)
+      return true
     case .handoff:
       guard !state.id.isEmpty else {
         note("请在已有回复的对话中选择交接材料。", temporary: true)
-        return
+        return false
       }
+      if clearDraft { refreshDraft("") }
       round("both", skill: skill)
+      return true
     case .context, .pin, .compact, .fresh:
       if skill == .compact && state.id.isEmpty {
         note("当前没有可精简的长文，请在已有回复的对话中使用。", temporary: true)
-        return
+        return false
       }
       if state.flag("group") {
+        if clearDraft { refreshDraft("") }
         round("both", skill: skill)
+        return true
       } else if model.empty {
         note("请先选择可用模型。", temporary: true)
+        return false
       } else {
+        if clearDraft { refreshDraft("") }
         openContext(skill: skill)
+        return true
       }
     }
   }

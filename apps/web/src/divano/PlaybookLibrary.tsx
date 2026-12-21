@@ -18,9 +18,9 @@ import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
 import { saveRoom } from "./rooms";
-import type { Room } from "./team";
+import type { Room } from "@t3tools/client-runtime/divano/team";
 import { useAssistants } from "./assistantStore";
-import { names } from "./team";
+import { names } from "@t3tools/client-runtime/divano/team";
 import { iconFor } from "./products";
 import styles from "./team.module.css";
 import { displayModel } from "./connections";
@@ -36,7 +36,7 @@ import {
   templateCopy,
   type Playbook,
   type ReviewMode,
-} from "./playbooks";
+} from "@t3tools/client-runtime/divano/playbooks";
 import { removePlaybook, savePlaybook, usePlaybooks, type SavedTeam } from "./playbookStore";
 
 const roles = [

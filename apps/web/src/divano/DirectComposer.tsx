@@ -2,10 +2,16 @@
 import { ArrowUp, Brain, ChevronDown, UsersRound, UserRoundPlus } from "lucide-react";
 import { displayModel, useDefaults } from "./connections";
 import { useCatalog } from "./Roster";
-import { type Chair, names, maxBody, planInput, type Member } from "./team";
-import { type Writing, splitText } from "./compose";
-import { type Assistant } from "./profiles";
-import { copyThinking, effortControl, levelName } from "./effort";
+import {
+  type Chair,
+  names,
+  maxBody,
+  planInput,
+  type Member,
+} from "@t3tools/client-runtime/divano/team";
+import { type Writing, splitText } from "@t3tools/client-runtime/divano/compose";
+import { type Assistant } from "@t3tools/client-runtime/divano/profiles";
+import { copyThinking, effortControl, levelName } from "@t3tools/client-runtime/divano/effort";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 import a from "./avatar.module.css";

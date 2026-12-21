@@ -13,8 +13,12 @@ if [[ -e "$destination" || -L "$destination" || "$destination" != /*.app ]]; the
   print -u2 '请指定尚不存在的绝对 .app 路径，以免覆盖已有安装。'
   exit 1
 fi
-if [[ "$(uname -m)" != arm64 || ! -f apps/server/dist/bin.mjs || ! -f apps/web/dist/index.html ]]; then
-  print -u2 '请先在 Apple 芯片 Mac 上构建本机服务和界面。'
+if [[ "$(uname -m)" != arm64 || ! -x "$resourceRoot/tools/node-v26.14.0-darwin-arm64/bin/node" ]]; then
+  print -u2 '请在 Apple 芯片 Mac 上安装固定版本的本机 Node 工具链。'
+  exit 1
+fi
+if [[ ! -d apps/sine/node_modules/esbuild || ! -d apps/sine/node_modules/@modelcontextprotocol/sdk ]]; then
+  print -u2 '请先安装 apps/sine 极简构建依赖（esbuild 与 @modelcontextprotocol/sdk）。'
   exit 1
 fi
 mkdir -p "$(dirname "$destination")"
@@ -46,7 +50,7 @@ node divano/verify-integrations.mjs "$working/CheckIntegrations"
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
   -framework AppKit "$native"/*.swift "$native/Packaging/CheckNative.swift" -o "$working/CheckNative"
 "$working/CheckNative"
-node "$native/Packaging/stage.mjs" "$app/Contents/Resources" "${DIVANO_CLIENT_BUILD:-$PWD/apps/web/dist}"
+node "$native/Packaging/stage.mjs" "$app/Contents/Resources"
 node "$native/Packaging/signing.mjs" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 # Run from the signed bundle, without falling back to repository dependencies.

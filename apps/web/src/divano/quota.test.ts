@@ -5,7 +5,11 @@ import {
   type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { quotaSummary, quotaMaxAge, type QuotaProvider } from "./quota";
+import {
+  quotaSummary,
+  quotaMaxAge,
+  type QuotaProvider,
+} from "@t3tools/client-runtime/divano/quota";
 
 const checkedAt = "2026-12-19T03:00:00Z";
 const now = Date.parse(checkedAt);

@@ -101,7 +101,9 @@ export function validateGoal(c, room, j) {
   const pr = c.projected.get(p.threadId);
   const provider = providerOf(c.cfg, p.to);
   need(
-    connectionStamp(c.home, provider) === j.stamp && accountStamp(provider) === j.goalAccount,
+    j.stamp &&
+      connectionStamp(c.home, provider) === j.stamp &&
+      accountStamp(provider) === j.goalAccount,
     "账号已更新，请先重新核对。",
   );
   need(
@@ -152,7 +154,8 @@ export function rememberGoalAccount(c, p) {
   if (p.to !== "codex" || p.control?.type !== "set" || p.control.account) return false;
   const provider = providerOf(c.cfg, p.to);
   const account = accountStamp(provider);
-  if (!account || connectionStamp(c.home, provider) !== p.control.identity) return false;
+  const stamp = connectionStamp(c.home, provider);
+  if (!account || !stamp || stamp !== p.control.identity) return false;
   p.control.account = account;
   return true;
 }

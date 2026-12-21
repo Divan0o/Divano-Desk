@@ -6,13 +6,36 @@ struct SkillDraft {
   let skill: BuiltInSkill
   let scope: Scope
   struct Scope: Equatable {
-    let room, project, directory, assistant, model, effort, endpoint: String
-    struct Member: Equatable {
-      let id, name, provider, model, effort, duty: String
+    struct SourceIdentity: Equatable, Comparable {
+      let source, id, name, provider, route, model, effort, endpoint, duty: String
+      private var fields: [String] {
+        [source, id, name, provider, route, model, effort, endpoint, duty]
+      }
+      static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.fields.lexicographicallyPrecedes(rhs.fields)
+      }
     }
+    struct Member: Equatable {
+      let id, selectedRoute, selectedEffort: String
+      let sources: [SourceIdentity]
+      var displayName: String {
+        for key in ["roster", "people", "goalActors", "teamAgents"] {
+          if let name = sources.first(where: { $0.source == key && !$0.name.isEmpty })?.name {
+            return name
+          }
+        }
+        return sources.first { !$0.name.isEmpty }?.name ?? ""
+      }
+    }
+    let room, project, directory, assistant, model, effort, endpoint: String
+    let assistantSources: [SourceIdentity]
+    let recipients: [String]
     let members: [Member]
   }
   var text: String
+  var needsRecheck = false
+  var originDraft = ""
+  var originDraftRevision = ""
   let payload: Payload
   enum Payload {
     case round(SineRoundDraft, [String: SineItem])
@@ -20,55 +43,137 @@ struct SkillDraft {
     var recipients: Set<String> {
       switch self {
       case .round(let setup, _): return setup.selected
-      case .goal(let actor, _, _): return [actor]
+      case .goal(let actor, _, _): return actor.isEmpty ? [] : [actor]
       }
     }
   }
   var label: String {
+    let base: String
     switch payload {
-    case .goal: return "目标待核对"
+    case .goal: base = "目标待核对"
     case .round(let setup, let choices):
       if skill == .handoff, let recipient = setup.selected.first {
-        let name = scope.members.first { $0.id == recipient }?.name ?? ""
+        let name = scope.members.first { $0.id == recipient }?.displayName ?? ""
         let target = name.or(Ink.letters[recipient] ?? "所选助手")
-        return "交接给 \(target) · \(choices[recipient]?.items("items").count ?? 0) 段"
+        base = "交接给 \(target) · \(choices[recipient]?.items("items").count ?? 0) 段"
+      } else {
+        base = skill.title + " · \(setup.selected.count) 位"
       }
-      return skill.title + " · \(setup.selected.count) 位"
     }
+    return needsRecheck ? "需重新核对 · " + base : base
   }
 }
 
 extension SineSession {
-  private func skillScope(_ payload: SkillDraft.Payload) -> SkillDraft.Scope {
-    let ids = payload.recipients
-    let roster = state.items("roster") + state.items("people") + state.items("goalActors")
-    let members = roster.filter { ids.contains($0.id) }.map { person in
-      SkillDraft.Scope.Member(
-        id: person.id, name: person["name"], provider: person["member"], model: person["model"],
-        effort: person["effort"], duty: person["duty"])
+  private func sourceIdentity(source: String, item: SineItem, fallbackID: String = "")
+    -> SkillDraft.Scope.SourceIdentity
+  {
+    let provider = item["member"]
+    let modelName = item["model"]
+    let route = provider.isEmpty && modelName.isEmpty ? "" : item.routeID
+    let resolvedEndpoint =
+      item["endpoint"].or(
+        route.isEmpty ? "" : (models.first { $0.id == route }?["endpoint"] ?? ""))
+    return SkillDraft.Scope.SourceIdentity(
+      source: source, id: item.id.or(fallbackID), name: item["name"], provider: provider,
+      route: route, model: modelName, effort: item["effort"], endpoint: resolvedEndpoint,
+      duty: item["duty"])
+  }
+
+  private func memberSources(for id: String, teamBook: SineItem, includePerson: Bool = false)
+    -> [SkillDraft.Scope.SourceIdentity]
+  {
+    var list = [SkillDraft.Scope.SourceIdentity]()
+    for (key, items) in [
+      ("roster", state.items("roster")),
+      ("people", state.items("people")),
+      ("goalActors", state.items("goalActors")),
+      ("teamAgents", teamBook.items("agents")),
+    ] {
+      for item in items where item.id == id {
+        list.append(sourceIdentity(source: key, item: item, fallbackID: id))
+      }
     }
+    if includePerson {
+      let current = state.child("person")
+      if !current.empty && (current.id == id || current.id.isEmpty) {
+        list.append(sourceIdentity(source: "person", item: current, fallbackID: id))
+      }
+    }
+    if !teamBook[id].isEmpty {
+      list.append(
+        SkillDraft.Scope.SourceIdentity(
+          source: "teamDuty", id: id, name: "", provider: "", route: "", model: "", effort: "",
+          endpoint: "", duty: teamBook[id]))
+    }
+    return list.sorted()
+  }
+
+  func skillScope(_ payload: SkillDraft.Payload) -> SkillDraft.Scope {
+    let teamBook: SineItem
+    let setupRoutes: [String: String]
+    let setupEfforts: [String: String]
+    switch payload {
+    case .round(let setup, _):
+      setupRoutes = setup.routes
+      setupEfforts = setup.efforts
+      if !state.id.isEmpty {
+        teamBook = state.child("book")
+      } else if !setup.template.isEmpty {
+        teamBook = state.items("teams").first { $0.id == setup.template }?.child("book") ?? SineItem()
+      } else {
+        teamBook = SineItem()
+      }
+    case .goal:
+      setupRoutes = [:]
+      setupEfforts = [:]
+      teamBook = state.child("book")
+    }
+    let recipients = payload.recipients.sorted()
+    let members = recipients.map { id in
+      SkillDraft.Scope.Member(
+        id: id, selectedRoute: setupRoutes[id] ?? "", selectedEffort: setupEfforts[id] ?? "",
+        sources: memberSources(for: id, teamBook: teamBook))
+    }
+    let assistantSources =
+      assistant.isEmpty ? [] : memberSources(for: assistant, teamBook: teamBook, includePerson: true)
     return .init(
       room: state.id, project: project, directory: projectInfo["workspaceRoot"],
       assistant: assistant, model: modelID, effort: effort, endpoint: model["endpoint"],
-      members: members)
+      assistantSources: assistantSources, recipients: recipients, members: members)
+  }
+
+  func refreshStageValidity() {
+    guard let current = staged else { return }
+    if current.scope != skillScope(current.payload) {
+      staged?.needsRecheck = true
+    }
   }
 
   func validateStage() -> Bool {
-    guard let staged else { return true }
-    guard staged.scope == skillScope(staged.payload) else {
-      if panel?.id == "round" || panel?.id == "goal" { closePanel() }
-      clearStage()
-      note("接收人、模型或工作目录已变化，请重新选择。原草稿已恢复。", temporary: true)
+    guard let current = staged else { return true }
+    guard !current.needsRecheck, current.scope == skillScope(current.payload) else {
+      staged?.needsRecheck = true
+      note("接收人、模型、职责或工作目录已变化，编辑文字已保留。请重新核对并点击「放入草稿」后再发送。")
       return false
     }
     return true
   }
 
-  private func stage(_ skill: BuiltInSkill, text: String, payload: SkillDraft.Payload) {
-    guard validateStage(), context.direct.empty else { return }
-    staged = SkillDraft(skill: skill, scope: skillScope(payload), text: text, payload: payload)
+  @discardableResult
+  private func stage(
+    _ skill: BuiltInSkill, text: String, payload: SkillDraft.Payload,
+    originDraft: String = "", originDraftRevision: String = ""
+  ) -> Bool {
+    guard online, !isSwitching, nonce.isEmpty, !state.flag("archived"),
+      !state.flag("readonly"), context.direct.empty
+    else { return false }
+    staged = SkillDraft(
+      skill: skill, scope: skillScope(payload), text: text, needsRecheck: false,
+      originDraft: originDraft, originDraftRevision: originDraftRevision, payload: payload)
     closePanel()
     focus += 1
+    return true
   }
 
   func canStageHandoff(_ recipients: Set<String>) -> Bool {
@@ -79,8 +184,10 @@ extension SineSession {
   }
 
   func stageRound() {
-    guard panel?.id == "round", nonce.isEmpty, let setup = roundDraft, setup.room == state.id,
-      let skill = roundSkill, [.handoff, .team, .review].contains(skill)
+    guard panel?.id == "round", nonce.isEmpty, !isSwitching, !state.flag("archived"),
+      !state.flag("readonly"), let setup = roundDraft, setup.room == state.id,
+      let skill = roundSkill, [.handoff, .team, .review].contains(skill),
+      !blocksDirectContext(for: skill)
     else { return }
     let choices = context.choices.filter { setup.selected.contains($0.key) && $0.key != "direct" }
     if skill == .handoff && !canStageHandoff(setup.selected) { return }
@@ -88,25 +195,53 @@ extension SineSession {
   }
 
   func stageGoal(_ text: String, actor: String, checks: String, budget: String) {
-    guard panel?.id == "goal", nonce.isEmpty else { return }
-    stage(.goal, text: text, payload: .goal(actor: actor, checks: checks, budget: budget))
+    guard panel?.id == "goal", nonce.isEmpty, !isSwitching, !state.flag("archived"),
+      !state.flag("readonly"), !blocksDirectContext(for: .goal)
+    else { return }
+    let target = state.flag("group") ? actor : assistant
+    guard !target.isEmpty else { return }
+    let keepOrigin =
+      !goalCommandDraft.isEmpty && draft == goalCommandDraft
+      && !goalCommandRevision.isEmpty && goalCommandRevision == draftRevision
+    let originDraft = keepOrigin ? goalCommandDraft : ""
+    let originRevision = keepOrigin ? goalCommandRevision : ""
+    if stage(
+      .goal, text: text, payload: .goal(actor: target, checks: checks, budget: budget),
+      originDraft: originDraft, originDraftRevision: originRevision)
+    {
+      goalCommandDraft = ""
+      goalCommandRevision = ""
+    }
   }
 
   func editStage() {
-    guard canBrowseSkills, let staged, validateStage() else { return }
-    switch staged.payload {
+    guard canBrowseSkills, let current = staged else { return }
+    guard current.scope.room == state.id else {
+      clearStage()
+      return
+    }
+    if current.needsRecheck || current.scope != skillScope(current.payload) {
+      staged?.needsRecheck = true
+      note("接收人、模型、职责或工作目录已变化，编辑文字已保留，请核对后重新放入草稿。")
+    }
+    switch current.payload {
     case .goal:
-      goalSeed = staged.text
+      let matchesOrigin =
+        !current.originDraft.isEmpty && current.originDraft == draft
+        && !current.originDraftRevision.isEmpty && current.originDraftRevision == draftRevision
+      goalCommandDraft = matchesOrigin ? current.originDraft : ""
+      goalCommandRevision = matchesOrigin ? current.originDraftRevision : ""
+      goalSeed = current.text
       show("goal")
     case .round(var setup, let choices):
       guard setup.room == state.id else {
         clearStage()
         return
       }
-      setup.goal = staged.text
+      setup.goal = current.text
       roundDraft = setup
       intent = setup.mode
-      roundSkill = staged.skill
+      roundSkill = current.skill
       context.discardGroup()
       context.choices.merge(choices) { _, item in item }
       show("round")

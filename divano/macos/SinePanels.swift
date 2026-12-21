@@ -220,6 +220,33 @@ struct ArchivePanel: View {
   @ObservedObject var model: SineSession
   @SineState private var summary = false
   @SineState private var excluded = Set<String>()
+  private static let genericBlockReason = "可能含敏感信息或附件，保留在本机。"
+  private static let genericError = ArchiveFailure.other.message
+  private static let blockReasons: Set<String> = [
+    "含笔记引用或安全表单",
+    "含凭据或密钥特征",
+    "含命令行或证书头",
+    "含附件或内嵌资源",
+    "含本机文件路径",
+    "含电话、号码或邮箱",
+    "含验证码特征",
+  ]
+  private static let currentErrorMessages: Set<String> = Set(ArchiveFailure.allCases.map(\.message))
+  private static let legacyErrorMappings: [String: String] = [
+    "归档文件或目录权限已变化，请恢复为仅本人可读写（0600 或 0400）后重试。原对话已保留。":
+      ArchiveFailure.permissions.message,
+    "归档文件内容已被修改或与记录不一致，已停止覆盖。原对话已保留。":
+      ArchiveFailure.changed.message,
+    "归档未完成，原对话已保留。可在设置中重试。":
+      ArchiveFailure.other.message,
+  ]
+  private static func displayReason(_ value: String) -> String {
+    blockReasons.contains(value) ? value : genericBlockReason
+  }
+  static func displayError(_ value: String) -> String {
+    if currentErrorMessages.contains(value) { return value }
+    return legacyErrorMappings[value] ?? genericError
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 17) {
       HStack {
@@ -253,10 +280,12 @@ struct ArchivePanel: View {
             VStack(alignment: .leading, spacing: 6) {
               Text(r["title"]).lineLimit(2)
               if r.flag("blocked") {
-                Text("可能含敏感信息或附件，保留在本机。").foregroundStyle(Ink.warning).font(.system(size: 14))
+                Text(Self.displayReason(r["reason"])).foregroundStyle(Ink.warning).font(
+                  .system(size: 14))
               }
               if !r["error"].isEmpty {
-                Text(r["error"]).foregroundStyle(Ink.warning).font(.system(size: 14))
+                Text(Self.displayError(r["error"])).foregroundStyle(Ink.warning).font(
+                  .system(size: 14))
               }
             }
             Spacer()

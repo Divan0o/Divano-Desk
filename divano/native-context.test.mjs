@@ -3,10 +3,11 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
-import { DesktopStore, uuid } from "./macos/native/store.mjs";
+import { DesktopStore, localError, safeIssue, uuid } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { handle } from "./macos/native/actions.mjs";
-import { primaryBot } from "../apps/web/src/divano/direct.ts";
+import { nextProbeState } from "./macos/host.mjs";
+import { primaryBot } from "../packages/client-runtime/src/divano/direct.ts";
 
 const assert = NodeAssert.strict;
 const { test } = NodeTest;
@@ -33,7 +34,7 @@ const profile = {
 const api = { member: "api", model: profile.id + "/demo" };
 const primary = primaryBot(route);
 const project = { id: uuid(), name: "Test", scratch: false, workspaceRoot: "/fixture" };
-function fixture(t) {
+function fixture(t, { signedIn = true } = {}) {
   const home = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sine-context-")),
   );
@@ -176,6 +177,7 @@ function fixture(t) {
     assert.equal(events.at(-1)[0], "context");
     return events.at(-1)[1];
   }
+  if (signedIn) loginFixture({ home, c }).write("");
   return { c, events, calls, add, context, input, home, room: () => c.store.room(c.selected) };
 }
 
@@ -764,6 +766,19 @@ test("a failed fresh branch cannot fall back to its discarded API history on the
     ok: true,
     text: "",
   });
+  const saved = f.room().entries.at(-1).packets[0];
+  assert.equal(saved.state, "unknown");
+  assert.equal(saved.apiFailure, "replyInvalid");
+  assert.equal(saved.apiReply, undefined);
+  const row = f.c.view(f.room()).rows.find((x) => x.id === turn.id);
+  assert.equal(row.state, "unverified");
+  assert.equal(row.handled, false);
+  assert.equal(row.canRepair, false);
+  assert.match(row.error, /为空|格式异常/);
+  assert.match(row.error, /计费|费用|扣费/);
+  assert.ok(row.issueToken);
+  await assert.rejects(handle(f.c, { op: "export", id: f.c.selected, kind: "room" }));
+  await handle(f.c, { op: "resolve", id: f.c.selected, message: turn.id, token: row.issueToken });
   const next = await plan(f, a);
   assert.notEqual(next.jobs[0].packet.threadId, previous.threadId);
   assert.deepEqual(f.events.at(-1)[1].turns[0].history, []);
@@ -882,4 +897,990 @@ test("the handoff library pages across team answers without duplicating or omitt
   }
   assert.equal(ids.length, 13);
   assert.equal(new Set(ids).size, 13);
+});
+
+import { digest as fingerprint } from "./macos/native/store.mjs";
+import { connectionStamp } from "./macos/native/catalog.mjs";
+import {
+  isBlockedSlashCommand,
+  isGoalCommandWithArgs,
+  recheckBatch,
+  recordBatch,
+} from "./macos/native/proposal.mjs";
+
+test("slash guard covers punctuation, aliases, paths and split assignments", async (t) => {
+  const f = fixture(t);
+  const names = [
+    "context",
+    "handoff",
+    "kb",
+    "team",
+    "review",
+    "goal",
+    "pin",
+    "compact",
+    "fresh",
+    "评审",
+    "ctx",
+  ];
+  for (const name of names) {
+    for (const sep of [
+      "：",
+      ":",
+      "，",
+      ",",
+      "。",
+      "？",
+      "!",
+      " ",
+      "\n",
+      "\t",
+      "（",
+      "#",
+      "?",
+      "💡",
+      "`",
+    ]) {
+      await assert.rejects(plan(f, { text: "  /" + name + sep + "演示" }), /技能|目标/);
+      assert(!f.c.batch);
+    }
+  }
+  for (const text of [
+    "/tmp 文件",
+    "/TMP",
+    "/users",
+    "/Users",
+    "/Library",
+    "/tmp，看看",
+    "/etc：配置",
+    "/.github/workflows/ci.yml",
+    "/v1.0/api",
+    "/etc",
+    "/usr",
+    "/private",
+    "/Library 文件",
+    "/tmp/path:1",
+    "// 示例",
+    "https://example.org",
+    "说明 /review",
+  ]) {
+    assert.equal(isBlockedSlashCommand(text), false, text);
+    const b = await plan(f, { text });
+    assert.equal(b.entry.text, text);
+    f.c.batch = null;
+  }
+  for (const text of [
+    "/review.extra",
+    "/review.extra/a",
+    "/team（样例）",
+    "/review，/tmp",
+    "/goal: 请求",
+    "/goal：请求",
+    "/tmp_extra",
+    "/./a",
+  ]) {
+    assert.equal(isBlockedSlashCommand(text), true, text);
+    await assert.rejects(plan(f, { text }), /技能|目标/);
+    assert(!f.c.batch);
+  }
+  assert.equal(isGoalCommandWithArgs("/goal 核对"), true);
+  assert.equal(isGoalCommandWithArgs("/goal: 请求"), false);
+  assert.equal(isGoalCommandWithArgs("/goal：请求"), false);
+  assert(!f.calls.some(([op]) => op.includes("dispatch")));
+});
+
+function published(f) {
+  f.c.summary = () => ({ status: "offline", groups: [] });
+  f.c.cfg.settings = { providerInstances: {} };
+  delete f.c.publish;
+  f.c.watch = () => {};
+  f.c.lastSent = "";
+  f.c.publish();
+  return f.events.findLast(([name]) => name === "state")[1];
+}
+test("empty model preference survives selection without becoming a draft or auto-archive blocker", async (t) => {
+  for (const text of ["", "  ", "保留正文"]) {
+    const f = fixture(t),
+      id = f.c.selected;
+    f.add();
+    f.c.cfg.providers[1].models[0].capabilities = {
+      optionDescriptors: [
+        {
+          id: "thought_level",
+          type: "select",
+          role: "reasoning",
+          options: [{ id: "high", label: "High" }],
+        },
+      ],
+    };
+    await handle(f.c, f.input({ op: "draft", route: { ...alternate, effort: "high" }, text }));
+    await handle(f.c, { op: "select", id: "" });
+    await handle(f.c, { op: "select", id });
+    const state = published(f);
+    assert.equal(state.route.member, alternate.member);
+    assert.equal(state.route.effort, "high");
+    assert.equal(!!f.c.draft(f.room()), !!text.trim());
+  }
+});
+test("editing is ephemeral, cannot target a stale conversation, and is never persisted", async (t) => {
+  const f = fixture(t),
+    id = f.c.selected;
+  await handle(f.c, { op: "editing", id, active: true });
+  assert.equal(f.c.editing, id);
+  assert(!f.c.draft(f.room()));
+  await handle(f.c, { op: "select", id: "" });
+  assert(!f.c.editing);
+  await handle(f.c, { op: "editing", id, active: true }).catch(() => {});
+  assert(!f.c.editing);
+});
+
+test("only a matching /goal source revision is consumed after a successful local commit", async (t) => {
+  for (const origin of ["current", "new"]) {
+    for (const mode of ["consume", "unrelated", "newRevision", "ordinary"]) {
+      const f = fixture(t),
+        c = f.c;
+      c.cfg.providers[0].slashCommands = [{ name: "goal" }];
+      c.refreshConfig = async () => {};
+      if (origin === "new") c.select("");
+      const command = "/goal 核对";
+      const text = mode === "ordinary" ? "普通正文" : command;
+      const draftRevision = uuid();
+      await handle(c, f.input({ op: "draft", text, draftRevision }));
+      const b = await plan(f, {
+        mode: "goal",
+        goalAction: "set",
+        text: "核对",
+        acceptance: "有结果",
+        draftRevision,
+        ...(["consume", "newRevision"].includes(mode) ? { goalCommandDraft: command } : {}),
+      });
+      assert.equal(c.store.get("draft:" + c.selected).text, text);
+      await handle(c, { op: "confirm", nonce: b.nonce, token: b.token, picks: {} });
+      if (mode === "newRevision")
+        await handle(c, f.input({ op: "draft", text, draftRevision: uuid() }));
+      recordBatch(c, b);
+      const saved = c.store.room(b.room.id);
+      assert.equal(c.draft(saved)?.text ?? "", mode === "consume" ? "" : text, origin + " " + mode);
+      assert(!JSON.stringify(saved.entries).includes(command));
+      assert(!f.calls.some(([op]) => op.includes("dispatch")));
+    }
+  }
+});
+async function remember(f, route) {
+  await handle(f.c, { op: "memory", owner: primary.id });
+  await handle(f.c, {
+    op: "saveMemory",
+    owner: primary.id,
+    version: f.events.at(-1)[1].version,
+    remember: true,
+    route,
+    text: "模拟风格",
+  });
+  return f.events.findLast(([e]) => e === "memory")[1].notes[0];
+}
+test("memory labels follow the exact API profile, not display names or deleted endpoints", async (t) => {
+  const f = fixture(t);
+  f.c.profiles.unshift({ ...profile, id: uuid() });
+  const item = await remember(f, api);
+  assert(item.model.includes(profile.name) && item.model.includes(profile.model));
+  assert(!item.model.includes(profile.id));
+  assert.equal(item.routeID, "api:" + api.model);
+  const read = async () => {
+    await handle(f.c, { op: "memory", owner: primary.id });
+    return f.events.at(-1)[1].notes[0];
+  };
+  f.c.profiles[1] = { ...profile, name: "重命名" };
+  assert((await read()).model.includes("重命名"));
+  f.c.profiles[1] = { ...profile, base: "https://other.example.invalid" };
+  assert(!(await read()).routeID);
+  f.c.profiles.pop();
+  assert(!(await read()).routeID);
+});
+function loginFixture(f) {
+  const dir = NodePath.join(
+    f.home,
+    "userdata/providers/antigravity",
+    fingerprint("antigravity"),
+    "antigravity-acp",
+  );
+  NodeFS.mkdirSync(dir, { recursive: true });
+  const provider = f.c.cfg.providers[1];
+  provider.auth = {
+    status: "authenticated",
+    type: "oauth-personal",
+    profileId: "same-cached-profile",
+  };
+  const path = (s) => NodePath.join(dir, "antigravity-oauth-token" + s);
+  const write = (s) => {
+    NodeFS.rmSync(path(s), { force: true });
+    NodeFS.writeFileSync(path(s), "fixture", { mode: 0o600 });
+  };
+  const stamp = () => connectionStamp(f.home, provider);
+  return { dir, write, path, stamp };
+}
+test("unified identity is authoritative even with an unchanged legacy credential and cached profile", async (t) => {
+  const prev = process.env.AGY_UNIFIED_LOGIN;
+  delete process.env.AGY_UNIFIED_LOGIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_UNIFIED_LOGIN;
+    else process.env.AGY_UNIFIED_LOGIN = prev;
+  });
+  const f = fixture(t, { signedIn: false }),
+    { write, stamp, path } = loginFixture(f);
+  assert(!stamp());
+  write("");
+  const legacy = stamp();
+  assert(legacy);
+  write("-unified-session");
+  assert(!stamp());
+  write("-unified");
+  assert(stamp() && stamp() !== legacy);
+  process.env.AGY_UNIFIED_LOGIN = "off";
+  assert.equal(stamp(), legacy);
+  process.env.AGY_UNIFIED_LOGIN = "on";
+  await remember(f, alternate);
+  const b = await plan(f, { route: alternate });
+  assert.equal(b.jobs[0].notes.selected.length, 1);
+  recheckBatch(f.c, b);
+  write("-unified");
+  assert.throws(() => recheckBatch(f.c, b));
+  f.c.batch = null;
+  const next = await plan(f, { route: alternate });
+  assert.deepEqual(next.jobs[0].notes.selected, []);
+  assert(!next.jobs[0].text?.includes("模拟风格"));
+  f.c.batch = null;
+  NodeFS.rmSync(path("-unified"));
+  NodeFS.symlinkSync(path(""), path("-unified"));
+  assert(!stamp());
+});
+test("unknown or unbound accounts cannot silently inherit notes", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  loginFixture(f);
+  await remember(f, alternate);
+  const b = await plan(f, { route: alternate });
+  assert.deepEqual(b.jobs[0].notes.selected, []);
+  assert(!b.delivery);
+  assert(!f.calls.some(([op]) => op.includes("dispatch")));
+});
+
+import { importRoom } from "../packages/client-runtime/src/divano/transfer.ts";
+
+function pendingAPI(f, question = "仅本轮的内容") {
+  const packet = f.add(api, "placeholder", question);
+  const r = f.room(),
+    p = r.entries.at(-1).packets[0];
+  p.state = "pending";
+  delete p.completedAt;
+  delete p.apiReply;
+  f.c.store.save(r);
+  f.c.active.add(packet.messageId);
+  return {
+    op: "apiResult",
+    id: r.id,
+    thread: p.threadId,
+    message: p.messageId,
+    ok: false,
+    text: "internal-sensitive-response",
+  };
+}
+test("only known API error classes reach the timeline. uncertain delivery never retries", async (t) => {
+  for (const [failure, status, expected, diagnostic] of [
+    ["local", undefined, "failed", /本机|本地|授权/],
+    ["auth", 401, "failed", /授权|认证|密钥|权限/],
+    ["auth", 403, "failed", /授权|认证|密钥|权限/],
+    ["limited", 429, "failed", /额度|频|限制|限流/],
+    ["invalid", 422, "failed", /无效|不支持|拒绝|参数|请求/],
+    ["redirect", 302, "failed", /跳转|重定向/],
+    ["timeout", undefined, "unverified", /超时/],
+    ["cancelled", undefined, "unverified", /取消|停止/],
+    ["partial", 401, "unverified", /后续|前|部分|已开始|执行|多步/],
+    ["unknown", 503, "unverified", /核实|核对/],
+    [undefined, undefined, "unverified", /核实|核对/],
+    ["auth", 503, "unverified", /核实|核对/],
+    ["limited", 401, "unverified", /核实|核对/],
+    ["local", 400, "unverified", /核实|核对/],
+    ["redirect", "307", "unverified", /核实|核对/],
+    ["invalid", 200, "unverified", /核实|核对/],
+    ["invented", 401, "unverified", /核实|核对/],
+  ]) {
+    const f = fixture(t);
+    const attempt = { ...pendingAPI(f), failure, status };
+    await handle(f.c, attempt);
+    const r = f.room(),
+      row = f.c.view(r).rows.find((x) => x.id === attempt.message);
+    assert.equal(row.state, expected, String(failure));
+    assert.match(row.error, diagnostic, String(failure));
+    if (expected === "unverified") assert.match(row.error, /计费|费用|扣费/);
+    assert(!JSON.stringify([r, row]).includes("internal-sensitive-response"));
+    await assert.rejects(handle(f.c, attempt));
+    assert(!f.calls.some(([name]) => name.includes("dispatch")));
+  }
+});
+test("an unknown API round must be resolved and omitted, all retained references must re-import", async (t) => {
+  for (const keep of [true, false]) {
+    const f = fixture(t),
+      c = f.c;
+    const a = pendingAPI(f, "omit-whole-turn");
+    const request = { op: "export", id: c.selected, kind: "room" };
+    await assert.rejects(handle(c, request));
+    await handle(c, { ...a, failure: "timeout" });
+    await assert.rejects(handle(c, request));
+    const r = f.room(),
+      packet = r.entries[0].packets[0];
+    packet.resolution = "no-longer-valid";
+    r.goal = "omit-whole-turn";
+    c.store.save(r);
+    await assert.rejects(handle(c, request));
+    const row = c.view(f.room()).rows.find((x) => x.id === a.message);
+    assert(row.issueToken);
+    await handle(c, { op: "resolve", id: c.selected, message: a.message, token: row.issueToken });
+    if (!keep) {
+      await assert.rejects(handle(c, request));
+      continue;
+    }
+    f.add(api, "可保留的结果", "keep-successful-turn");
+    const before = f.room();
+    await handle(c, request);
+    const data = f.events.findLast(([name]) => name === "export")[1];
+    assert(!data.text.includes("omit-whole-turn"));
+    assert(!data.text.includes(a.message));
+    assert(data.text.includes("keep-successful-turn"));
+    assert(Object.values(data).includes(1), "save sheet should receive an omission count");
+    assert(
+      Object.entries(JSON.parse(data.text)).some(
+        ([k, v]) => !["room", "format"].includes(k) && JSON.stringify(v).includes("1"),
+      ),
+      "export should declare omissions",
+    );
+    assert.equal(importRoom(data.text, "local", [], true).room.entries.length, 1);
+    assert.deepEqual(f.room(), before);
+    assert.equal(before.entries[0].packets[0].state, "unknown");
+    assert(!f.calls.some(([op]) => op.includes("dispatch")));
+  }
+});
+
+test("a rejected SQLite write cannot race the next select or begin in the same pipe", async (t) => {
+  const f = fixture(t),
+    c = f.c,
+    id = c.selected;
+  const draft = f.input({ op: "draft", draftRevision: uuid(), text: "只保存在旧对话" });
+  const original = c.store.set;
+  c.store.set = function (key, value) {
+    if (key === "draft:" + id) throw new Error("synthetic storage failure");
+    return original.call(this, key, value);
+  };
+  try {
+    const write = c.receive(draft);
+    const next = c.receive({ op: "select", id: "" });
+    await Promise.all([write, next]);
+    assert.equal(c.selected, id);
+    assert.equal(
+      f.events.findLast(([name, d]) => name === "issue" && d.op === "draft")?.[1].draftRevision,
+      draft.draftRevision,
+    );
+    assert(f.events.some(([name, d]) => name === "issue" && d.op === "select"));
+    await assert.rejects(plan(f, { draftRevision: draft.draftRevision, text: draft.text }));
+    assert(!c.batch);
+  } finally {
+    c.store.set = original;
+  }
+  await c.receive(draft);
+  assert.equal(published(f).draftRevision, draft.draftRevision);
+  await c.receive({ op: "select", id: "" });
+  assert.equal(c.selected, "");
+  await c.receive({ ...draft, text: "迟到的覆盖请求" });
+  assert.equal(c.store.get("draft:" + id).text, draft.text);
+});
+test("same text with a new revision survives submit, and a changed sign-in invalidates pins before dispatch", async (t) => {
+  const f = fixture(t),
+    { c } = f;
+  const fields = { text: "保留同文", draftRevision: uuid() };
+  await handle(c, f.input({ ...fields, op: "draft" }));
+  const batch = await plan(f, fields);
+  const second = { ...fields, draftRevision: uuid() };
+  await handle(c, f.input({ ...second, op: "draft" }));
+  recordBatch(c, batch);
+  assert.equal(c.draft(f.room()).draftRevision, second.draftRevision);
+  const g = fixture(t);
+  const { write } = loginFixture(g);
+  write("-unified");
+  write("-unified-session");
+  const route = { ...alternate };
+  await choose(g, { route }, { pins: [{ text: "仅当前助手使用" }] });
+  const b = await plan(g, { route });
+  assert.match(b.jobs[0].text, /仅当前助手使用/);
+  write("-unified");
+  assert.throws(() => recheckBatch(g.c, b));
+  g.c.batch = null;
+  await assert.rejects(plan(g, { route }), /核对|变化/);
+  assert(!g.calls.some(([name]) => name.includes("dispatch")));
+});
+test("an empty active login, hard links and invalid session markers must not restore stale trust", (t) => {
+  const f = fixture(t);
+  const { write, stamp, path } = loginFixture(f);
+  assert(stamp());
+  write("-unified-session");
+  write("-unified");
+  assert(stamp());
+  NodeFS.writeFileSync(path("-unified"), "");
+  assert(!stamp());
+  write("-unified");
+  NodeFS.linkSync(path("-unified"), path("-copy"));
+  assert(!stamp());
+  NodeFS.unlinkSync(path("-copy"));
+  assert(stamp());
+  NodeFS.rmSync(path("-unified-session"));
+  NodeFS.symlinkSync(path(""), path("-unified-session"));
+  assert(!stamp());
+});
+test("missing Antigravity identity never attaches a later account to an unverified conversation", async (t) => {
+  for (const legacy of [false, true]) {
+    const f = fixture(t, { signedIn: false });
+    const { write } = loginFixture(f);
+    const original = f.add(alternate);
+    if (!legacy) {
+      const room = f.room();
+      room.entries[0].packets[0].identityUnbound = true;
+      f.c.store.save(room);
+    }
+    write("-unified");
+    write("-unified-session");
+    const recipient = { route: alternate };
+    await assert.rejects(plan(f, recipient), /账号|核对|新开|未确认/);
+    const report = await f.context(recipient);
+    assert.equal(report.usage.kind, "unknown");
+    const fresh = await choose(f, recipient, { mode: "empty" });
+    const after = await plan(f, recipient, fresh);
+    assert.notEqual(after.jobs[0].packet.threadId, original.threadId);
+    assert(!after.jobs[0].prior);
+    assert(!f.calls.some(([op]) => op.includes("dispatch")));
+  }
+});
+
+test("safeIssue allows only exact known local errors and masks paths, links, newlines, credentials and modified prefixes", () => {
+  const fallback = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
+  for (const known of [
+    "Codex 尚未连接或模型不可用，请检查设置。",
+    "Antigravity 尚未连接或模型不可用，请检查设置。",
+    "API 尚未连接或模型不可用，请检查设置。",
+    "API 连接已变化，请重新核对。",
+    "这项内容已变化，请重新核对。",
+  ]) {
+    assert.equal(safeIssue(new Error(known)), known);
+  }
+  for (const bad of [
+    "Codex 尚未连接或模型不可用，请检查设置。额外",
+    "API 连接已变化，请重新核对。/private/fixture",
+    "API 连接已变化，请重新核对。\nsecret",
+    "API key sk-test-secret",
+    "Codex error https://example.invalid",
+    "/private/fixture/secret",
+    "https://example.invalid/token",
+    "这项内容已变化，请重新核对。extra",
+    "中文异常 sk-secret",
+    "中文异常\n换行",
+    "中文异常 /tmp/file",
+    "",
+  ]) {
+    assert.equal(safeIssue(new Error(bad)), fallback, bad);
+  }
+  assert.equal(safeIssue(undefined), fallback);
+  assert.equal(safeIssue({}), fallback);
+});
+test("ambiguous API acknowledgments cannot publish response bodies or start follow-up work", async (t) => {
+  for (const overrides of [
+    { ok: "true" },
+    { ok: 1 },
+    { ok: true, status: 503, failure: "auth" },
+    { ok: true, failure: "timeout" },
+    { ok: false, failure: "replyInvalid" },
+  ]) {
+    const f = fixture(t);
+    const a = { ...pendingAPI(f), ...overrides };
+    await handle(f.c, a);
+    const r = f.room();
+    const row = f.c.view(r).rows.find((x) => x.id === a.message);
+    assert.equal(row.state, "unverified");
+    assert.equal(row.canRepair, false);
+    assert(!JSON.stringify([row, r]).includes(a.text));
+    await assert.rejects(handle(f.c, a));
+    assert(!f.calls.some(([op]) => op.includes("dispatch")));
+  }
+});
+
+test("invalid ok:true API receipts are unverified, omit references on export, and never leak abnormal text", async (t) => {
+  for (const [label, text] of [
+    ["empty", ""],
+    ["whitespace", " \n\t "],
+    ["nul", "abnormal\0secret-payload"],
+    ["overlong", "x".repeat(200001)],
+  ]) {
+    const f = fixture(t);
+    const c = f.c;
+    const a = pendingAPI(f, "invalid-turn-" + label);
+    await handle(c, { ...a, ok: true, text });
+    const packet = f.room().entries[0].packets[0];
+    assert.equal(packet.state, "unknown", label);
+    assert.equal(packet.apiFailure, "replyInvalid", label);
+    assert.equal(packet.apiReply, undefined, label);
+    if (text) assert(!JSON.stringify(f.room()).includes(text), label);
+    if (label === "nul") assert(!JSON.stringify(f.room()).includes("secret-payload"), label);
+    const row = c.view(f.room()).rows.find((x) => x.id === a.message);
+    assert.equal(row.state, "unverified", label);
+    assert.equal(row.canRepair, false, label);
+    assert.equal(row.handled, false, label);
+    assert.match(row.error, /为空|格式异常/, label);
+    assert.match(row.error, /计费|费用|扣费/, label);
+    assert.ok(row.issueToken, label);
+    await assert.rejects(handle(c, { ...a, ok: true, text: "duplicate-ignored" }));
+    const kept = f.add(api, "确认有效的回复", "kept-turn-" + label);
+    const refPacket = f.add(route, "引用了无效回复的轮次", "ref-turn-" + label);
+    const r = f.room();
+    r.entries.at(-1).packets[0].references = [{ kind: "reply", anchor: a.message }];
+    c.store.save(r);
+    assert.ok(!(await f.context()).items.some((i) => i.anchor === a.message));
+    const exportReq = { op: "export", id: c.selected, kind: "room" };
+    await assert.rejects(handle(c, exportReq));
+    await handle(c, { op: "resolve", id: c.selected, message: a.message, token: row.issueToken });
+    await handle(c, exportReq);
+    const exported = f.events.findLast(([name]) => name === "export")[1];
+    assert(!exported.text.includes("invalid-turn-" + label), label);
+    assert(!exported.text.includes(a.message), label);
+    assert(!exported.text.includes(refPacket.messageId), label);
+    assert(exported.text.includes(kept.messageId), label);
+    assert.equal(exported.omitted, 2, label);
+    assert.equal(importRoom(exported.text, "local", [], true).room.entries.length, 1, label);
+    assert(!f.calls.some(([op]) => op.includes("dispatch")));
+  }
+});
+
+test("legacy failed replyInvalid packets remain unverified and omitted with references after resolution", async (t) => {
+  const f = fixture(t);
+  const c = f.c;
+  const legacy = f.add(api, "legacy-abnormal-body", "legacy-invalid-question");
+  const kept = f.add(api, "可保留的已确认回复", "legacy-kept-question");
+  const referencing = f.add(route, "关联引用", "legacy-ref-question");
+  const r = f.room();
+  Object.assign(r.entries[0].packets[0], {
+    state: "failed",
+    apiFailure: "replyInvalid",
+    error: "legacy-error",
+  });
+  r.entries[2].packets[0].references = [{ kind: "reply", anchor: legacy.messageId }];
+  c.store.save(r);
+  const row = c.view(f.room()).rows.find((x) => x.id === legacy.messageId);
+  assert.equal(row.state, "unverified");
+  assert.equal(row.canRepair, false);
+  assert.equal(row.handled, false);
+  assert.equal(row.body, "");
+  assert.match(row.error, /为空|格式异常/);
+  assert.match(row.error, /计费|费用|扣费/);
+  assert.ok(row.issueToken);
+  const report = await f.context();
+  assert(!JSON.stringify(report).includes("legacy-abnormal-body"));
+  assert(!report.items.some((i) => i.anchor === legacy.messageId));
+  await assert.rejects(
+    handle(c, {
+      op: "apiResult",
+      id: c.selected,
+      thread: legacy.threadId,
+      message: legacy.messageId,
+      ok: true,
+      text: "should-reject",
+    }),
+  );
+  const exportReq = { op: "export", id: c.selected, kind: "room" };
+  await assert.rejects(handle(c, exportReq));
+  await handle(c, {
+    op: "resolve",
+    id: c.selected,
+    message: legacy.messageId,
+    token: row.issueToken,
+  });
+  await handle(c, exportReq);
+  const exported = f.events.findLast(([name]) => name === "export")[1];
+  assert(!exported.text.includes("legacy-abnormal-body"));
+  assert(!exported.text.includes("legacy-invalid-question"));
+  assert(!exported.text.includes(referencing.messageId));
+  assert(exported.text.includes(kept.messageId));
+  assert.equal(exported.omitted, 2);
+  assert.equal(importRoom(exported.text, "local", [], true).room.entries.length, 1);
+  assert(!f.calls.some(([op]) => op.includes("dispatch")));
+});
+
+test("memory requestId validation rejects non-UUID and echoes valid UUID", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(handle(f.c, { op: "memory", owner: primary.id, requestId: "not-a-uuid" }));
+  assert.equal(f.events.filter(([name]) => name === "memory").length, 0);
+  const requestId = uuid();
+  await handle(f.c, { op: "memory", owner: primary.id, requestId });
+  const memoryEvent = f.events.findLast(([name]) => name === "memory");
+  assert(memoryEvent);
+  assert.equal(memoryEvent[1].requestId, requestId);
+});
+
+test("draft flush emits draftFlushed without body only after transact and unsavedDrafts cleanup", async (t) => {
+  const f = fixture(t);
+  const c = f.c;
+  const draftRevision = uuid();
+  const flushToken = uuid();
+  await handle(c, {
+    op: "draft",
+    id: c.selected,
+    text: "待退出保存的草稿正文",
+    project: project.id,
+    assistant: primary.id,
+    draftRevision,
+    flushToken,
+  });
+  assert.equal(c.unsavedDrafts.has(c.selected), false);
+  assert.equal(c.store.get("draft:" + c.selected)?.text, "待退出保存的草稿正文");
+  assert.equal(c.store.get("draft:" + c.selected)?.draftRevision, draftRevision);
+  const flushed = f.events.filter(([name]) => name === "draftFlushed");
+  assert.equal(flushed.length, 1);
+  assert.deepEqual(flushed[0][1], { flushToken, id: c.selected, draftRevision });
+  assert.equal("text" in flushed[0][1], false);
+
+  // Clearing draft with flushToken removes stored draft and still confirms without body
+  const clearRevision = uuid();
+  const clearToken = uuid();
+  await handle(c, {
+    op: "draft",
+    id: c.selected,
+    text: "",
+    project: project.id,
+    assistant: primary.id,
+    draftRevision: clearRevision,
+    flushToken: clearToken,
+  });
+  assert.equal(c.store.getItem("draft:" + c.selected), null);
+  assert.equal(c.unsavedDrafts.has(c.selected), false);
+  const clearEvent = f.events.findLast(([name]) => name === "draftFlushed");
+  assert.deepEqual(clearEvent[1], {
+    flushToken: clearToken,
+    id: c.selected,
+    draftRevision: clearRevision,
+  });
+
+  // Invalid flushToken throws and never emits draftFlushed
+  await assert.rejects(
+    handle(c, {
+      op: "draft",
+      id: c.selected,
+      text: "不应落盘",
+      flushToken: "bad-token",
+    }),
+  );
+  assert.equal(f.events.filter(([name]) => name === "draftFlushed").length, 2);
+
+  // Stale room id never writes or emits draftFlushed
+  await handle(c, {
+    op: "draft",
+    id: "",
+    text: "不应写入当前房间",
+    draftRevision: uuid(),
+    flushToken: uuid(),
+  });
+  assert.equal(c.store.getItem("draft:"), null);
+  assert.equal(f.events.filter(([name]) => name === "draftFlushed").length, 2);
+
+  // Store transact failure never clears unsavedDrafts or emits draftFlushed
+  const originalTransact = c.store.transact.bind(c.store);
+  c.store.transact = () => {
+    throw new Error("simulated disk failure");
+  };
+  try {
+    await assert.rejects(
+      handle(c, {
+        op: "draft",
+        id: c.selected,
+        text: "写盘失败草稿",
+        draftRevision: uuid(),
+        flushToken: uuid(),
+      }),
+    );
+  } finally {
+    c.store.transact = originalTransact;
+  }
+  assert.equal(c.unsavedDrafts.has(c.selected), true);
+  assert.equal(f.events.filter(([name]) => name === "draftFlushed").length, 2);
+});
+
+test("nextProbeState tolerates one transient live() jitter and triggers lost only after two consecutive failures", () => {
+  // Single failure followed by success: no lost, no connect
+  assert.deepEqual(nextProbeState({ failures: 0, ready: true }, true), {
+    failures: 0,
+    action: "none",
+  });
+  const firstFail = nextProbeState({ failures: 0, ready: true }, false);
+  assert.deepEqual(firstFail, { failures: 1, action: "none" });
+  const recovered = nextProbeState({ failures: firstFail.failures, ready: true }, true);
+  assert.deepEqual(recovered, { failures: 0, action: "none" });
+
+  // Two consecutive failures trigger lost + connect once; later failures while !ready only connect
+  const secondFail = nextProbeState({ failures: firstFail.failures, ready: true }, false);
+  assert.deepEqual(secondFail, { failures: 2, action: "lost_and_connect" });
+  assert.deepEqual(nextProbeState({ failures: 2, ready: false }, false), {
+    failures: 3,
+    action: "connect",
+  });
+  assert.deepEqual(nextProbeState({ failures: 1, ready: false }, true), {
+    failures: 0,
+    action: "connect",
+  });
+  assert.deepEqual(nextProbeState({ failures: 1, ready: false }, false), {
+    failures: 2,
+    action: "connect",
+  });
+});
+
+test("safeIssue trusts only WeakMap-tagged localError values and resists mutation, cause leaks, and forged objects", () => {
+  const fallback = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
+
+  // Tampering with Error.message after localError creation never leaks the new value.
+  const mutable = localError("导出已阻断，请先处理待核实任务。");
+  mutable.message = "sk-tampered-secret /private/fixture/leak\nline2";
+  assert.equal(safeIssue(mutable), "导出已阻断，请先处理待核实任务。");
+
+  // Redefining message with a throwing/leaking getter is ignored because WeakMap is checked first.
+  const getterErr = localError("连接已变化，请重新确认安装检查。");
+  let getterCalled = false;
+  Object.defineProperty(getterErr, "message", {
+    get() {
+      getterCalled = true;
+      return "sk-getter-secret";
+    },
+  });
+  assert.equal(safeIssue(getterErr), "连接已变化，请重新确认安装检查。");
+  assert.equal(getterCalled, false);
+
+  // Local error carrying a raw mock cause emits only the fixed local copy.
+  const wrappedRaw = localError("停止待确认。将核对原任务，不会自动重发。", {
+    cause: new Error("sk-cause-secret /private/fixture/key https://example.invalid"),
+  });
+  assert.equal(safeIssue(wrappedRaw), "停止待确认。将核对原任务，不会自动重发。");
+
+  // External/raw error wrapping a localError as its cause is still masked.
+  const rawWithLocalCause = new Error("raw mock sk-outer", { cause: mutable });
+  assert.equal(safeIssue(rawWithLocalCause), fallback);
+
+  // Forged objects, prototypes, plain objects with known messages, and unknown Chinese are masked.
+  const derivedFromTrusted = Object.create(mutable);
+  const plainWithKnown = { message: "Codex 尚未连接或模型不可用，请检查设置。" };
+  const forgedProto = Object.assign(Object.create(Error.prototype), {
+    message: "sk-forged-secret",
+  });
+  assert.equal(safeIssue(derivedFromTrusted), fallback);
+  assert.equal(safeIssue(plainWithKnown), fallback);
+  assert.equal(safeIssue(forgedProto), fallback);
+  assert.equal(safeIssue(new Error("陌生中文错误提示。")), fallback);
+
+  // Removed duplicate native strings are no longer trusted when passed as bare untagged Error.
+  assert.equal(
+    safeIssue(new Error("还有消息未确认送达，请先在原对话核实，避免重复派单。")),
+    fallback,
+  );
+
+  // Invalid text passed to localError is never registered as trusted.
+  assert.equal(safeIssue(localError("含换行\n非法提示")), fallback);
+  assert.equal(safeIssue(localError("含空字节\0非法提示")), fallback);
+  assert.equal(safeIssue(localError("")), fallback);
+  assert.equal(safeIssue(localError(123)), fallback);
+
+  // Shared library (memory.ts) bare Error compatibility remains intact.
+  assert.equal(
+    safeIssue(new Error("每条记忆请填写 1 至 2,000 字。")),
+    "每条记忆请填写 1 至 2,000 字。",
+  );
+});
+
+test("Workspace.receive preserves trusted local failure reasons and masks raw mock errors", async (t) => {
+  const fallback = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
+  const lastIssue = (events) => events.findLast(([name]) => name === "issue")?.[1];
+
+  // Export blocked by pending / unknown receipt
+  {
+    const f = fixture(t);
+    const pending = pendingAPI(f, "pending-export-turn");
+    await f.c.receive({ op: "export", id: f.c.selected, kind: "room" });
+    assert.equal(lastIssue(f.events)?.text, "还有消息未确认送达，请先在原对话核实，避免重复派单。");
+    await handle(f.c, { ...pending, failure: "timeout" });
+    await f.c.receive({ op: "export", id: f.c.selected, kind: "room" });
+    assert.equal(
+      lastIssue(f.events)?.text,
+      "还有结果未知的消息未处理，请先核实并标记已处理后再导出。",
+    );
+  }
+
+  // Missing model, prototype-key member, and missing-model assistant (never leaks names or prototypes)
+  {
+    const f = fixture(t);
+    await f.c.receive(f.input({ op: "begin", route: { member: "codex", model: "missing-model" } }));
+    assert.equal(lastIssue(f.events)?.text, "Codex 尚未连接或模型不可用，请检查设置。");
+
+    await f.c.receive({
+      op: "savePerson",
+      person: { name: "测试", duty: "", member: "toString", model: "x" },
+    });
+    assert.equal(lastIssue(f.events)?.text, "助手 尚未连接或模型不可用，请检查设置。");
+
+    const r = f.room();
+    r.direct = false;
+    r.agents = [];
+    f.c.store.save(r);
+    f.c.cfg.providers[0].models = [];
+    await f.c.receive(
+      f.input({ op: "begin", mode: "both", selected: ["codex"], text: "缺少模型测试" }),
+    );
+    assert.equal(lastIssue(f.events)?.text, "请选择这位助手的可用模型。");
+  }
+
+  // Invalid editing and draft parameters
+  {
+    const f = fixture(t);
+    await f.c.receive({ op: "editing", id: f.c.selected, active: "yes" });
+    assert.equal(lastIssue(f.events)?.text, "编辑状态无效。");
+
+    await f.c.receive(f.input({ op: "draft", draftRevision: "bad-rev", text: "草稿" }));
+    assert.equal(lastIssue(f.events)?.text, "草稿版本无效，请重新编辑。");
+
+    await f.c.receive(f.input({ op: "draft", flushToken: "bad-tok", text: "草稿" }));
+    assert.equal(lastIssue(f.events)?.text, "草稿确认标识无效，请重试。");
+  }
+
+  // Unsaved draft blocks switching (select and restore)
+  {
+    const f = fixture(t);
+    const archivedId = uuid();
+    f.c.store.save({ ...f.room(), id: archivedId, revision: "", archived: true });
+    f.c.unsavedDrafts.add(f.c.selected);
+    await f.c.receive({ op: "select", id: "" });
+    assert.equal(lastIssue(f.events)?.text, "当前草稿尚未保存，请先重试保存后再切换对话。");
+    await f.c.receive({ op: "restore", id: archivedId });
+    assert.equal(lastIssue(f.events)?.text, "当前草稿尚未保存，请先重试保存后再切换对话。");
+    f.c.unsavedDrafts.delete(f.c.selected);
+  }
+
+  // Unknown op and connection change on local check
+  {
+    const f = fixture(t);
+    await f.c.receive({ op: "unknown-op" });
+    assert.equal(lastIssue(f.events)?.text, "无法识别这项操作。");
+
+    await f.c.receive(
+      f.input({ op: "begin", mode: "check", target: "codex", text: "检查 Codex 的安装状态" }),
+    );
+    const checkRow = f.room().local.find((row) => row.localCheck);
+    assert.ok(checkRow);
+    f.c.cfg.providers[0].auth.profileId = "changed-profile";
+    await f.c.receive({
+      op: "checkDecision",
+      id: f.c.selected,
+      message: checkRow.id,
+      token: checkRow.localCheck.token,
+      decision: "once",
+    });
+    assert.equal(lastIssue(f.events)?.text, "连接已变化，请重新确认安装检查。");
+  }
+
+  // Oversize message retains only the safe computed integer count
+  {
+    const f = fixture(t);
+    const text = "模".repeat(23700);
+    await choose(f, {}, { pins: [{ text: "边".repeat(400) }] });
+    await f.c.receive(f.input({ op: "begin", text }));
+    assert.match(
+      lastIssue(f.events)?.text ?? "",
+      /^本轮超过本地上限 [1-9][0-9]* 个 UTF-16 单元。请缩短输入、固定内容或交接材料。$/,
+    );
+  }
+
+  // Stop uncertain receipt masks raw RPC error cause
+  {
+    const f = fixture(t);
+    f.c.online = false;
+    const p = f.add(route, "运行中", "停止测试");
+    const r = f.room();
+    r.entries[0].packets[0].receipt.status = "active";
+    f.c.store.save(r);
+    const pr = f.c.projected.get(p.threadId);
+    pr.runs[0].status = "running";
+    delete pr.runs[0].completedAt;
+    f.c.rpc.request = async (name, data) => {
+      if (name === "orchestration.getThreadProjection") return f.c.projected.get(data.threadId);
+      throw new Error("mock secret sk-stop /private/fixture/leak https://example.invalid");
+    };
+    await f.c.receive({
+      op: "stop",
+      id: f.c.selected,
+      message: p.messageId,
+      runId: pr.runs[0].id,
+    });
+    assert.equal(lastIssue(f.events)?.text, "停止待确认。将核对原任务，不会自动重发。");
+    assert.doesNotMatch(lastIssue(f.events)?.text ?? "", /sk-stop|\/private|https:/);
+  }
+
+  // Approval uncertain receipt masks raw RPC error cause
+  {
+    const f = fixture(t);
+    f.c.online = false;
+    const p = f.add(route, "等待审批", "审批测试");
+    const r = f.room();
+    r.entries[0].packets[0].receipt.status = "active";
+    f.c.store.save(r);
+    const pr = f.c.projected.get(p.threadId);
+    const run = pr.runs[0];
+    run.status = "waiting";
+    delete run.completedAt;
+    const reqFields = {
+      id: "req-1",
+      threadId: p.threadId,
+      nodeId: "node-1",
+      providerTurnId: "turn-1",
+      runId: run.id,
+    };
+    pr.runtimeRequests = [
+      { ...reqFields, status: "pending", responseCapability: { type: "live" } },
+    ];
+    pr.turnItems.push({
+      ...reqFields,
+      id: "card-1",
+      requestId: reqFields.id,
+      status: "waiting",
+      type: "approval_request",
+      requestKind: "command",
+      prompt: "fixture-approval",
+    });
+    const card = f.c.view(f.room()).rows.find((row) => row.id === p.messageId).requests[0];
+    assert.ok(card?.token);
+    f.c.rpc.request = async (name, data) => {
+      if (name === "orchestration.getThreadProjection") return f.c.projected.get(data.threadId);
+      throw new Error("mock approval sk-resp /private/fixture/leak https://example.invalid");
+    };
+    await f.c.receive({
+      op: "response",
+      id: f.c.selected,
+      message: p.messageId,
+      request: card.id,
+      token: card.token,
+      decision: "accept",
+    });
+    assert.equal(lastIssue(f.events)?.text, "未收到审批回执，请刷新核实。没有自动重复提交。");
+    assert.doesNotMatch(lastIssue(f.events)?.text ?? "", /sk-resp|\/private|https:/);
+  }
+
+  // Raw mock error inside handle (disk write failure) stays masked to fallback
+  {
+    const f = fixture(t);
+    const originalTransact = f.c.store.transact.bind(f.c.store);
+    f.c.store.transact = () => {
+      throw new Error("disk sk-raw /private/fixture/secret\nline2");
+    };
+    try {
+      await f.c.receive(f.input({ op: "draft", draftRevision: uuid(), text: "落盘失败草稿" }));
+    } finally {
+      f.c.store.transact = originalTransact;
+    }
+    assert.equal(lastIssue(f.events)?.text, fallback);
+  }
 });

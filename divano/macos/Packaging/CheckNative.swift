@@ -1,9 +1,220 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
 // A real AppKit hosting surface with synthetic values. No live data or service launches.
 @main @MainActor struct CheckNative {
+
+  static func checkEditingBoundaries(_ host: Workbench, state: DeskObject) {
+    let model = SineSession(host, skillStore: nil)
+    var calls = [SineItem]()
+    var refused = ""
+    model.post = { data in
+      let action = SineItem(data)
+      calls.append(action)
+      return action["op"] != refused
+    }
+    model.online = true
+    model.setState(SineItem(state))
+    let original = "已有正文 🌿"
+    model.refreshDraft(original)
+    for staged in [false, true] {
+      if staged {
+        model.openSkill(.goal)
+        model.stageGoal("临时文字", actor: "", checks: "保留", budget: "")
+        precondition(calls.last?["op"] == "editing" && calls.last?.flag("active") == true)
+        precondition(calls.last?.raw["text"] == nil)
+      }
+      let before = calls.count
+      for _ in 0..<25 {
+        for input in ["/rev ", "rev", "/rev.", "替换粘贴"] {
+          model.editComposer("/")
+          model.editComposer("/rev")
+          model.editComposer(input, typed: input != "替换粘贴")
+          precondition(model.handleSkillKey(53))
+          precondition(model.draft == original)
+          precondition(model.composerText == (staged ? "临时文字" : original))
+        }
+      }
+      let emitted = calls[before...]
+      if staged {
+        precondition(emitted.isEmpty)
+      } else {
+        precondition(emitted.count == 200)
+        for (offset, call) in emitted.enumerated() {
+          precondition(call["op"] == "editing")
+          precondition(call.id == state["id"] as? String)
+          precondition(call.flag("active") == (offset % 2 == 0))
+          precondition(call.raw["text"] == nil)
+        }
+      }
+      model.clearStage()
+    }
+    for name in BuiltInSkill.allCases.map(\.id) + ["评审", "ctx"] {
+      for separator in ["：", ":", "，", ",", "。", "？", "!", " ", "\n", "\t", "#", "（", "?", "💡"] {
+        let value = "  /" + name + separator + "演示"
+        model.editComposer(value, typed: false)
+        model.sendMessage()
+        precondition(model.nonce.isEmpty && model.draft == value)
+        model.closePanel()
+      }
+    }
+    for sample in ["/unregistered?", "/尚未配置！", "/review#ref", "/team（样例）"] {
+      model.refreshDraft(sample)
+      model.sendMessage()
+      precondition(model.nonce.isEmpty && model.draft == sample)
+      model.closePanel()
+    }
+    precondition(!calls.contains { $0["op"] == "begin" })
+    model.context.choices["direct"] = SineItem(["id": "pending"])
+    model.refreshDraft("/goal 检查")
+    model.sendMessage()
+    precondition(model.panel == nil && !model.context.direct.empty)
+    model.dropContext()
+    model.sendMessage()
+    precondition(model.panel?.id == "goal")
+    model.begin([
+      "mode": "goal", "goalAction": "set", "text": "检查", "acceptance": "核对结果",
+      "assistant": model.assistant,
+    ])
+    let active = model.nonce
+    precondition(calls.last?["goalCommandDraft"] == model.draft)
+    precondition(!active.isEmpty && calls.last?["draftRevision"] == model.draftRevision)
+    model.receive("prepared", ["origin": model.state.id, "nonce": "other", "turns": []])
+    model.receive("issue", ["op": "confirm", "nonce": "other", "text": "旧回执"])
+    model.receive("sent", ["id": model.state.id, "nonce": "other", "text": model.draft])
+    precondition(model.nonce == active && model.draft == "/goal 检查")
+    model.abandon()
+    model.closePanel()
+    model.sendMessage()
+    precondition(model.panel?.id == "goal")
+    model.stageGoal("检查", actor: model.assistant, checks: "验证", budget: "")
+    precondition(model.staged?.text == "检查")
+    model.editStage()
+    model.begin([
+      "mode": "goal", "goalAction": "set", "text": "检查", "acceptance": "验证",
+      "assistant": model.assistant,
+    ])
+    precondition(!model.nonce.isEmpty && calls.last?["goalCommandDraft"] == "/goal 检查")
+    model.abandon()
+    model.closePanel()
+    model.clearStage()
+    refused = "draft"
+    model.refreshDraft(original)
+    model.select("other")
+    precondition(!model.isSwitching && !model.message.isEmpty && model.draft == original)
+    refused = "select"
+    model.select("other")
+    precondition(!model.isSwitching && !model.message.isEmpty && model.draft == original)
+    refused = ""
+    model.select("other")
+    let before = calls.count
+    model.editComposer("早到按键")
+    model.sendMessage()
+    precondition(!model.appendCitation("引用文字", room: model.state.id))
+    precondition(model.isSwitching && model.draft == original && calls.count == before)
+    var next = state
+    next["id"] = "other"
+    next["draft"] = "另一个对话"
+    model.setState(SineItem(next))
+    precondition(!model.isSwitching && model.draft == "另一个对话")
+    model.editComposer("编辑新会话")
+    precondition(calls.last?["text"] == "编辑新会话" && calls.last?.id == "other")
+    next["assistant"] = "custom"
+    next["id"] = "member"
+    next["people"] = [["id": "custom", "name": "A", "duty": "核对"]]
+    model.setState(SineItem(next))
+    model.openSkill(.goal)
+    model.stageGoal("不丢失内容", actor: "", checks: "检查", budget: "")
+    precondition(model.staged?.payload.recipients == ["custom"])
+    next["people"] = [["id": "custom", "name": "A", "duty": "变更后"]]
+    model.setState(SineItem(next))
+    precondition(!model.validateStage() && model.staged?.text == "不丢失内容")
+    model.context.choices["direct"] = SineItem(["id": "pending"])
+    next["archived"] = true
+    model.setState(SineItem(next))
+    precondition(model.staged == nil && model.context.direct.empty && !model.canSend)
+    // Temporary skillMenu without a draft acts as editing state across sync and archive gates.
+    var idleRoom = state
+    let idleID = state["id"] as! String
+    idleRoom["draft"] = ""
+    idleRoom["activity"] = "idle"
+    idleRoom["rooms"] = [
+      ["id": idleID, "title": "闲置对话", "state": "idle", "assistant": state["assistant"] ?? ""]
+        as DeskObject,
+      ["id": "other", "title": "另一个对话", "state": "idle", "assistant": state["assistant"] ?? ""]
+        as DeskObject,
+    ]
+    model.setState(SineItem(idleRoom))
+    model.refreshDraft("")
+    let menuStart = calls.count
+    precondition(!model.isEditing(idleID) && model.canArchiveRoom(idleID))
+    model.editComposer("/")
+    precondition(model.skillMenu != nil && model.isEditing(idleID) && !model.canArchiveRoom(idleID))
+    precondition(calls.count == menuStart + 1)
+    precondition(calls.last?["op"] == "editing" && calls.last?.id == idleID)
+    precondition(calls.last?.flag("active") == true)
+    // Updating query, toggling catalog, or moving selection must not resend editing.
+    model.editComposer("/rev")
+    model.toggleCatalog()
+    precondition(model.handleSkillKey(125))
+    precondition(calls.count == menuStart + 1)
+    // Esc closes the menu and releases editing state.
+    precondition(model.handleSkillKey(53))
+    precondition(model.skillMenu == nil && !model.isEditing(idleID) && model.canArchiveRoom(idleID))
+    precondition(calls.count == menuStart + 2)
+    precondition(calls.last?["op"] == "editing" && calls.last?.id == idleID)
+    precondition(calls.last?.flag("active") == false)
+    // Menu cooperates with staged draft without duplicate toggles.
+    model.openSkill(.goal)
+    model.stageGoal("暂存目标", actor: "", checks: "检查", budget: "")
+    let coopStart = calls.count
+    precondition(model.isEditing(idleID) && !model.canArchiveRoom(idleID))
+    model.toggleSkills()
+    precondition(model.skillMenu != nil && calls.count == coopStart)
+    precondition(model.handleSkillKey(53))
+    precondition(model.skillMenu == nil && model.staged != nil && calls.count == coopStart)
+    precondition(model.isEditing(idleID) && !model.canArchiveRoom(idleID))
+    // Switching rooms while both menu and staged draft are active sends only one false for the old room.
+    model.toggleSkills()
+    let switchStart = calls.count
+    var otherRoom = idleRoom
+    otherRoom["id"] = "other"
+    model.setState(SineItem(otherRoom))
+    precondition(model.skillMenu == nil && model.staged == nil)
+    precondition(calls.count == switchStart + 1)
+    precondition(calls.last?["op"] == "editing" && calls.last?.id == idleID)
+    precondition(calls.last?.flag("active") == false)
+    // Disconnect clears the menu without sending editing while offline.
+    model.editComposer("/")
+    precondition(model.skillMenu != nil && calls.last?.flag("active") == true)
+    let disconnectStart = calls.count
+    model.disconnect()
+    precondition(model.skillMenu == nil && calls.count == disconnectStart)
+    model.online = true
+    model.setState(SineItem(idleRoom))
+    // ArchivePanel display whitelist supports current and legacy messages without 0600/0400 directory guidance.
+    for failure in ArchiveFailure.allCases {
+      precondition(ArchivePanel.displayError(failure.message) == failure.message)
+      precondition(!failure.message.contains("0600") && !failure.message.contains("0400"))
+    }
+    precondition(
+      ArchivePanel.displayError(
+        "归档文件或目录权限已变化，请恢复为仅本人可读写（0600 或 0400）后重试。原对话已保留。")
+        == ArchiveFailure.permissions.message)
+    precondition(
+      ArchivePanel.displayError("归档文件内容已被修改或与记录不一致，已停止覆盖。原对话已保留。")
+        == ArchiveFailure.changed.message)
+    precondition(
+      ArchivePanel.displayError("归档未完成，原对话已保留。可在设置中重试。")
+        == ArchiveFailure.other.message)
+    precondition(
+      ArchivePanel.displayError("/private/fixture/secret/path") == ArchiveFailure.other.message)
+    print(
+      "PASS 200 temporary searches, slash punctuation and aliases, goal origin, late events, switch and role edits"
+    )
+  }
 
   static func checkSkills(_ host: Workbench, state: DeskObject) {
     let domain = "sine.check." + UUID().uuidString
@@ -125,13 +336,19 @@ import SwiftUI
     precondition(model.staged?.skill == .goal)
     model.project = "changed"
     model.sendMessage()
-    precondition(model.panel == nil && model.staged == nil && model.draft == previous)
+    precondition(model.panel?.id == "goal" && model.staged?.needsRecheck == true)
+    precondition(!model.validateStage() && model.staged?.text == "核对发布" && model.draft == previous)
+    model.closePanel()
+    model.clearStage()
     model.project = "scratch"
     model.openSkill(.goal)
     model.stageGoal("核对发布", actor: "codex", checks: "无重复", budget: "3000")
     model.chooseModel("codex:demo")
     model.sendMessage()
-    precondition(model.panel == nil && model.staged == nil && model.draft == previous)
+    precondition(model.panel?.id == "goal" && model.staged?.needsRecheck == true)
+    precondition(!model.validateStage() && model.staged?.text == "核对发布" && model.draft == previous)
+    model.closePanel()
+    model.clearStage()
     model.openSkill(.goal)
     model.stageGoal("核对发布", actor: "codex", checks: "无重复", budget: "3000")
     model.editComposer("/team")
@@ -139,7 +356,7 @@ import SwiftUI
     team["draft"] = "另一个对话"
     model.setState(SineItem(team))
     precondition(model.skillMenu == nil && model.staged == nil && model.composerText == "另一个对话")
-    precondition(calls.allSatisfy { ["draft", "context"].contains($0["op"]) })
+    precondition(calls.allSatisfy { ["draft", "context", "editing"].contains($0["op"]) })
     print(
       "PASS built-in skills, keyboard wrap, paths, aliases, guarded routing, room isolation and no delivery"
     )
@@ -163,6 +380,1091 @@ import SwiftUI
     model.begin(["mode": "both", "text": model.draft])
     precondition(calls.last?["op"] == "begin" && calls.last?.count("historyLimit") == 3)
     print("PASS local skill preferences, persisted ordering, limits and unknown quota")
+  }
+
+  static func checkMemoryEditor() {
+    let codex = SineItem([
+      "id": "codex:demo", "member": "codex", "model": "demo", "name": "Codex", "service": "Codex",
+    ])
+    let ag = SineItem([
+      "id": "antigravity:gemini-test", "member": "antigravity", "model": "gemini-test",
+      "name": "Antigravity", "service": "Antigravity",
+    ])
+    let allModels = [codex, ag]
+    let missingOwner = SineItem([
+      "id": "custom-missing", "name": "旧助手", "member": "api", "model": "gone/model",
+    ])
+
+    let badExplicit = MemoryEditorLogic.initialRoute(
+      explicitRoute: "api:gone/model", fallbackModelID: codex.id, owner: "codex",
+      currentAssistant: "primary", people: [], models: allModels)
+    precondition(badExplicit.route.isEmpty && !badExplicit.remember)
+
+    let badOwner = MemoryEditorLogic.initialRoute(
+      explicitRoute: "", fallbackModelID: codex.id, owner: missingOwner.id,
+      currentAssistant: "primary", people: [missingOwner], models: allModels)
+    precondition(badOwner.route.isEmpty && !badOwner.remember)
+
+    let badFallback = MemoryEditorLogic.initialRoute(
+      explicitRoute: "", fallbackModelID: "api:gone/model", owner: "primary",
+      currentAssistant: "primary", people: [], models: allModels)
+    precondition(badFallback.route.isEmpty && !badFallback.remember)
+
+    let validExplicit = MemoryEditorLogic.initialRoute(
+      explicitRoute: ag.id, fallbackModelID: codex.id, owner: "primary",
+      currentAssistant: "primary", people: [], models: allModels)
+    precondition(validExplicit.route == ag.id && validExplicit.remember)
+
+    var draft = MemoryEditorDraft(
+      owner: "primary", note: "note-a", text: "编辑中的 A", remember: true, route: codex.id)
+    precondition(MemoryEditorLogic.canSave(draft: draft, version: "v1", models: allModels))
+    MemoryEditorLogic.sanitizeRoute(&draft, models: [ag])
+    precondition(draft.route.isEmpty)
+    precondition(!MemoryEditorLogic.canSave(draft: draft, version: "v1", models: [ag]))
+    draft.remember = false
+    precondition(MemoryEditorLogic.canSave(draft: draft, version: "v1", models: [ag]))
+    draft.remember = true
+    MemoryEditorLogic.sanitizeRoute(&draft, models: [ag])
+    precondition(draft.route.isEmpty)
+    precondition(!MemoryEditorLogic.canSave(draft: draft, version: "v1", models: [ag]))
+
+    // Bounds validation
+    var invalidDraft = MemoryEditorDraft(
+      owner: "primary", note: "", text: "   \n ", remember: false, route: "")
+    precondition(!MemoryEditorLogic.canSave(draft: invalidDraft, version: "v1", models: allModels))
+    invalidDraft.text = String(repeating: "a", count: 2001)
+    precondition(!MemoryEditorLogic.canSave(draft: invalidDraft, version: "v1", models: allModels))
+    invalidDraft.text = "合法正文"
+    precondition(!MemoryEditorLogic.canSave(draft: invalidDraft, version: "", models: allModels))
+
+    // Buffer protection: refresh, stale/wrong-owner/wrong-id save receipts, and edits in flight
+    draft = MemoryEditorDraft(
+      owner: "primary", note: "note-a", text: "编辑中的 A", remember: true, route: codex.id)
+    var pendingSave: MemorySaveRequest? = MemorySaveRequest(requestId: "save-1", snapshot: draft)
+    var pendingDeletes = [String: MemoryDeleteRequest]()
+    let noteA: DeskObject = ["id": "note-a", "text": "旧 A"]
+    let noteB: DeskObject = ["id": "note-b", "text": "B"]
+
+    MemoryEditorLogic.applyReceipt(
+      SineItem(["op": "memory", "owner": "primary", "version": "v2", "notes": [noteA, noteB]]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.note == "note-a" && draft.text == "编辑中的 A" && pendingSave != nil)
+
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "saveMemory", "owner": "primary", "requestId": "old-save",
+        "version": "v2", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(
+      draft.note == "note-a" && draft.text == "编辑中的 A" && pendingSave?.requestId == "save-1")
+
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "saveMemory", "owner": "other", "requestId": "save-1",
+        "version": "v2", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(
+      draft.note == "note-a" && draft.text == "编辑中的 A" && pendingSave?.requestId == "save-1")
+
+    // Deleting B while editing A must not clear A
+    pendingDeletes["del-b"] = MemoryDeleteRequest(
+      requestId: "del-b", owner: "primary", noteId: "note-b")
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "dropMemory", "owner": "primary", "requestId": "del-b",
+        "version": "v3", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(
+      draft.note == "note-a" && draft.text == "编辑中的 A" && draft.remember
+        && draft.route == codex.id && pendingDeletes.isEmpty)
+
+    // Matching save receipt after user changed text must NOT clear new text
+    draft.text = "编辑中的 A（继续修改）"
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "saveMemory", "owner": "primary", "requestId": "save-1",
+        "version": "v4", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.note == "note-a" && draft.text == "编辑中的 A（继续修改）" && pendingSave == nil)
+
+    // Exact matching save receipt clears the buffer
+    pendingSave = MemorySaveRequest(requestId: "save-2", snapshot: draft)
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "saveMemory", "owner": "primary", "requestId": "save-2",
+        "version": "v5", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.note.isEmpty && draft.text.isEmpty && pendingSave == nil)
+
+    // Unsaved new text survives refresh and unrelated delete receipts
+    draft = MemoryEditorDraft(
+      owner: "primary", note: "", text: "尚未提交的新文本", remember: true, route: codex.id)
+    MemoryEditorLogic.applyReceipt(
+      SineItem(["op": "memory", "owner": "primary", "version": "v6", "notes": [noteA]]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.text == "尚未提交的新文本" && draft.note.isEmpty)
+
+    // Actively deleting the note currently being edited preserves text as unbound new entry
+    draft = MemoryEditorDraft(
+      owner: "primary", note: "note-a", text: "保留这段文字", remember: true, route: codex.id)
+    pendingSave = MemorySaveRequest(requestId: "save-a", snapshot: draft)
+    pendingDeletes["del-a"] = MemoryDeleteRequest(
+      requestId: "del-a", owner: "primary", noteId: "note-a")
+    // Wrong owner or stale receipt still containing note-a must not detach
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "dropMemory", "owner": "other", "requestId": "del-a",
+        "version": "v7", "notes": [],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.note == "note-a" && pendingDeletes["del-a"] != nil)
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "dropMemory", "owner": "primary", "requestId": "del-a",
+        "version": "v7", "notes": [noteA],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.note == "note-a" && draft.text == "保留这段文字" && draft.remember)
+    pendingDeletes["del-a"] = MemoryDeleteRequest(
+      requestId: "del-a", owner: "primary", noteId: "note-a")
+    pendingSave = MemorySaveRequest(requestId: "save-a", snapshot: draft)
+    MemoryEditorLogic.applyReceipt(
+      SineItem([
+        "op": "dropMemory", "owner": "primary", "requestId": "del-a",
+        "version": "v7", "notes": [],
+      ]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(
+      draft.note.isEmpty && draft.text == "保留这段文字" && !draft.remember
+        && draft.route.isEmpty && pendingSave == nil && pendingDeletes.isEmpty)
+    precondition(MemoryEditorLogic.canSave(draft: draft, version: "v7", models: allModels))
+
+    print(
+      "PASS memory editor route clearing, receipt matching, edit buffer protection and active delete detach"
+    )
+  }
+
+  static func checkLifecycleAndFlush(_ state: DeskObject) {
+    // 1. Draft flush verification: enqueue success, stale state, bogus/late/text receipts, issue, edit, disconnect
+    let flushHost = Workbench()
+    let session = flushHost.session
+    var sent = [DeskObject]()
+    var allowPost = true
+    session.post = { data in
+      if allowPost { sent.append(data) }
+      return allowPost
+    }
+    session.online = true
+    session.setState(SineItem(state))
+    precondition(!session.hasUnconfirmedDraft)
+
+    // Edit draft -> enqueue returns true, but draft is NOT yet durably confirmed
+    session.refreshDraft("等待退出确认的草稿")
+    precondition(session.hasUnconfirmedDraft)
+    precondition(session.canFlushDraft)
+
+    // Stale read state publish for the same room must NOT confirm the draft
+    var staleState = state
+    staleState["draft"] = "旧草稿"
+    staleState["draftRevision"] = UUID().uuidString.lowercased()
+    session.setState(SineItem(staleState))
+    precondition(session.hasUnconfirmedDraft)
+    precondition(session.draft == "等待退出确认的草稿")
+
+    var outcome: SineSession.DraftFlushOutcome?
+    let firstSentCount = sent.count
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    precondition(sent.count == firstSentCount + 1)
+    let flushAction = sent.last!
+    let token = flushAction["flushToken"] as? String ?? ""
+    let revision = flushAction["draftRevision"] as? String ?? ""
+    let roomId = flushAction["id"] as? String ?? ""
+    precondition(UUID(uuidString: token) != nil && UUID(uuidString: revision) != nil)
+    precondition(roomId == session.state.id)
+    precondition(outcome == nil)
+
+    // Bogus receipts must all be ignored
+    session.receive(
+      "draftFlushed", ["flushToken": "wrong", "id": roomId, "draftRevision": revision])
+    session.receive(
+      "draftFlushed", ["flushToken": token, "id": "other", "draftRevision": revision])
+    session.receive(
+      "draftFlushed",
+      ["flushToken": token, "id": roomId, "draftRevision": UUID().uuidString.lowercased()])
+    session.receive(
+      "draftFlushed",
+      ["flushToken": token, "id": roomId, "draftRevision": revision, "text": "forbidden"])
+    precondition(outcome == nil && session.hasUnconfirmedDraft)
+
+    // Exact valid receipt completes flush
+    session.receive("draftFlushed", ["flushToken": token, "id": roomId, "draftRevision": revision])
+    precondition(outcome == .flushed && !session.hasUnconfirmedDraft)
+
+    // Draft clear also requires flush confirmation
+    session.refreshDraft("")
+    precondition(session.hasUnconfirmedDraft)
+    outcome = nil
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    let clearAction = sent.last!
+    let clearToken = clearAction["flushToken"] as! String
+    let clearRevision = clearAction["draftRevision"] as! String
+    precondition(clearAction["text"] as? String == "")
+    session.receive(
+      "draftFlushed", ["flushToken": clearToken, "id": roomId, "draftRevision": clearRevision])
+    precondition(outcome == .flushed && !session.hasUnconfirmedDraft)
+
+    // Server issue for op=draft fails pending flush and preserves draft text
+    session.refreshDraft("写盘报错保留文字")
+    outcome = nil
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    let errRev = sent.last!["draftRevision"] as! String
+    session.receive(
+      "issue", ["op": "draft", "id": roomId, "draftRevision": errRev, "text": "保存失败"])
+    if case .failed = outcome {} else { preconditionFailure("Expected failure on draft issue") }
+    precondition(session.draft == "写盘报错保留文字" && session.hasUnconfirmedDraft)
+
+    // Editing during flush cancels the pending flush and rejects late receipt
+    outcome = nil
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    let editFlushToken = sent.last!["flushToken"] as! String
+    let editFlushRev = sent.last!["draftRevision"] as! String
+    session.refreshDraft("又改了")
+    if case .failed = outcome {
+    } else {
+      preconditionFailure("Expected failure after concurrent edit")
+    }
+    session.receive(
+      "draftFlushed", ["flushToken": editFlushToken, "id": roomId, "draftRevision": editFlushRev])
+    precondition(session.draft == "又改了" && session.hasUnconfirmedDraft)
+
+    // Failed enqueue fails immediately without hanging
+    allowPost = false
+    outcome = nil
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    if case .failed = outcome {
+    } else {
+      preconditionFailure("Expected failure when post returns false")
+    }
+    precondition(session.draft == "又改了" && session.hasUnconfirmedDraft)
+    allowPost = true
+
+    // Disconnect (epoch change) fails pending flush, preserves draft, and never writes old draft to another room
+    outcome = nil
+    session.flushDraftForTerminate(timeout: 5.0) { outcome = $0 }
+    let oldEpochToken = sent.last!["flushToken"] as! String
+    let oldEpochRev = sent.last!["draftRevision"] as! String
+    flushHost.paired = true
+    flushHost.online = true
+    flushHost.waitingForView = false
+    flushHost.overlay.isHidden = true
+    session.openSkill(.goal)
+    session.stageGoal("暂存", actor: "", checks: "核对", budget: "")
+    session.nonce = UUID().uuidString.lowercased()
+    session.locks = ["lock-1"]
+    session.ticketByJob["job-1"] = "ticket-1"
+    session.panel = SinePanel(id: "confirm")
+    let beforeFail = sent.count
+    flushHost.failed("本机服务连接已结束。请重新连接，已有任务不会自动重发。")
+    if case .failed = outcome {} else { preconditionFailure("Expected failure on host.failed") }
+    precondition(!flushHost.paired && !flushHost.online && !flushHost.waitingForView)
+    precondition(!flushHost.overlay.isHidden && !flushHost.retry.isHidden)
+    precondition(
+      flushHost.loading.stringValue == "本机服务连接已结束。请重新连接，已有任务不会自动重发。")
+    precondition(session.nonce.isEmpty && session.staged == nil && session.panel == nil)
+    precondition(session.locks.isEmpty && session.ticketByJob.isEmpty)
+    precondition(session.draft == "又改了" && session.hasUnconfirmedDraft)
+    precondition(sent.count == beforeFail)
+
+    // Late open, restored, and connected must not revive the failed session
+    flushHost.openLocal()
+    flushHost.connected()
+    precondition(!flushHost.paired && !flushHost.online && !flushHost.overlay.isHidden)
+    session.receive(
+      "draftFlushed", ["flushToken": oldEpochToken, "id": roomId, "draftRevision": oldEpochRev])
+    precondition(session.hasUnconfirmedDraft)
+
+    // Switching to another room after reconnect must NOT overwrite the other room with the old draft
+    var otherRoom = state
+    otherRoom["id"] = "room-other"
+    otherRoom["draft"] = "另一个房间的原草稿"
+    otherRoom["draftRevision"] = UUID().uuidString.lowercased()
+    session.setState(SineItem(otherRoom))
+    precondition(session.draft == "另一个房间的原草稿")
+    precondition(
+      !sent[beforeFail...].contains {
+        $0["op"] as? String == "draft" && $0["id"] as? String == "room-other"
+      })
+
+    // Archived room has no unconfirmed flush path and does not send draft
+    var archivedRoom = otherRoom
+    archivedRoom["archived"] = true
+    session.online = true
+    session.setState(SineItem(archivedRoom))
+    precondition(!session.canFlushDraft)
+
+    // Unsafe failure strings are replaced by the fixed local failure message
+    flushHost.failed("error /private/secret/path\nline2")
+    precondition(flushHost.loading.stringValue == Workbench.defaultFailureMessage)
+
+    // Release integrations keeping denials is safe and callable
+    flushHost.releaseIntegrations(keepingDenials: true)
+
+    print(
+      "PASS paired failure overlay, late open/restore guard, draft preservation, epoch revocation and draftFlushed checks"
+    )
+  }
+
+  static func checkOfflineDraftAndTerminateGuard(_ state: DeskObject) {
+    let roomAId = state["id"] as! String
+    let roomBId = "room-b-offline"
+    let revA = UUID().uuidString.lowercased()
+    let revB = UUID().uuidString.lowercased()
+    let revNewer = UUID().uuidString.lowercased()
+    let projA: DeskObject = ["id": "proj-a", "name": "项目 A"]
+    let projB: DeskObject = ["id": "proj-b", "name": "项目 B"]
+    var roomA = state
+    roomA["draft"] = "old"
+    roomA["draftRevision"] = revA
+    roomA["project"] = "proj-a"
+    roomA["projects"] = [projA, projB]
+    roomA["rooms"] = [
+      ["id": roomAId, "title": "原房间 A", "state": "idle", "assistant": state["assistant"] ?? ""]
+        as DeskObject,
+      ["id": roomBId, "title": "房间 B", "state": "idle", "assistant": state["assistant"] ?? ""]
+        as DeskObject,
+    ]
+    var roomB = roomA
+    roomB["id"] = roomBId
+    roomB["title"] = "房间 B"
+    roomB["draft"] = "room-b-draft"
+    roomB["draftRevision"] = revB
+    roomB["project"] = "proj-b"
+    roomB["route"] = ["member": "antigravity", "model": "gemini-test"] as DeskObject
+
+    let host = Workbench()
+    let session = host.session
+    var sent = [DeskObject]()
+    var allowPost = true
+    session.post = { data in
+      if allowPost { sent.append(data) }
+      return allowPost
+    }
+    session.online = true
+    session.setState(SineItem(roomA))
+    precondition(!session.hasUnconfirmedDraft && session.offlineDrafts.isEmpty)
+
+    // 1. Normal switch from clean room does not copy rooms into offlineDrafts.
+    session.select(roomBId)
+    session.setState(SineItem(roomB))
+    precondition(session.offlineDrafts.isEmpty)
+    session.select(roomAId)
+    session.setState(SineItem(roomA))
+    precondition(session.offlineDrafts.isEmpty)
+
+    // 2. Edit unsaved in A (plus route change only), fail save, disconnect -> B -> A restores unsaved + route without overwriting B or A's project.
+    allowPost = false
+    session.refreshDraft("unsaved")
+    let revU = session.draftRevision
+    session.chooseModel("codex:demo")
+    let revAfterRoute = session.draftRevision
+    let beforeDisconnect = sent.count
+    host.failed("本机服务连接已结束。请重新连接，已有任务不会自动重发。")
+    precondition(session.hasUnconfirmedOfflineDrafts && session.hasUnconfirmedDraft)
+    precondition(!session.canFlushDraft)
+    allowPost = true
+    // Reconnect lands in B first: B keeps its own text/project/route and receives no draft/dispatch ops.
+    session.online = true
+    session.setState(SineItem(roomB))
+    precondition(
+      session.draft == "room-b-draft" && session.project == "proj-b"
+        && session.modelID == "antigravity:gemini-test")
+    precondition(
+      session.hasUnconfirmedOfflineDrafts && session.hasUnconfirmedDraft && !session.canFlushDraft)
+    let saveFailMessage = "草稿保存失败，当前文字已保留，请检查本机服务连接后重试。"
+    precondition(session.message == saveFailMessage)
+    precondition(session.offlineDraftRoomIDs == [roomAId])
+    precondition(session.hasOfflineDraft(for: roomAId) && !session.hasOfflineDraft(for: roomBId))
+    precondition(session.offlineDraftStatusText == "有 1 份离线草稿")
+    session.message = ""
+    session.setState(SineItem(roomB))
+    precondition(session.message.isEmpty && session.offlineDraftStatusText == "有 1 份离线草稿")
+    precondition(
+      !sent[beforeDisconnect...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+    // Returning to A while server still has baseline restores unsaved draft and changed route only, unconfirmed, without sending.
+    session.setState(SineItem(roomA))
+    precondition(
+      session.draft == "unsaved" && session.draftRevision == revAfterRoute && revAfterRoute != revU)
+    precondition(session.modelID == "codex:demo" && session.project == "proj-a")
+    precondition(session.hasUnconfirmedDraft && !session.hasUnconfirmedOfflineDrafts)
+    precondition(session.offlineDraftRoomIDs.isEmpty && session.offlineDraftStatusText.isEmpty)
+    precondition(session.message.isEmpty && session.notice == "已恢复离线草稿，尚未保存。")
+    precondition(session.canFlushDraft)
+    precondition(
+      !sent[beforeDisconnect...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+
+    // 3. Disconnect -> B -> A where server already persisted matching revision/text drops offline draft cleanly.
+    session.setState(SineItem(roomA))
+    session.refreshDraft("already-persisted")
+    let revSaved = session.draftRevision
+    session.disconnect()
+    session.setState(SineItem(roomB))
+    var roomASaved = roomA
+    roomASaved["draft"] = "already-persisted"
+    roomASaved["draftRevision"] = revSaved
+    session.online = true
+    session.setState(SineItem(roomASaved))
+    precondition(
+      session.draft == "already-persisted" && !session.hasUnconfirmedDraft
+        && !session.hasUnconfirmedOfflineDrafts)
+
+    // 4. Draft clear across disconnect -> B -> A (still old restores clear; already cleared accepts cleanly).
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == revA)
+    allowPost = false
+    session.refreshDraft("")
+    session.disconnect()
+    allowPost = true
+    session.setState(SineItem(roomB))
+    precondition(session.draft == "room-b-draft" && session.hasUnconfirmedOfflineDrafts)
+    session.online = true
+    session.setState(SineItem(roomA))
+    precondition(
+      session.draft.isEmpty && session.hasUnconfirmedDraft && !session.hasUnconfirmedOfflineDrafts)
+    session.disconnect()
+    session.setState(SineItem(roomB))
+    var roomACleared = roomA
+    roomACleared["draft"] = ""
+    roomACleared["draftRevision"] = ""
+    session.online = true
+    session.setState(SineItem(roomACleared))
+    precondition(
+      session.draft.isEmpty && !session.hasUnconfirmedDraft && !session.hasUnconfirmedOfflineDrafts)
+
+    // 5. Post-send clear disconnect -> B -> A restores clear and never restores sent text or redispatches.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == revA)
+    session.refreshDraft("发送后应清空")
+    let sentRev = session.draftRevision
+    session.sendMessage()
+    let sentNonce = session.nonce
+    precondition(!sentNonce.isEmpty)
+    allowPost = false
+    session.receive("sent", ["id": roomAId, "nonce": sentNonce, "text": "发送后应清空"])
+    precondition(session.draft.isEmpty && session.hasUnconfirmedDraft)
+    session.disconnect()
+    allowPost = true
+    let beforeSendReconnect = sent.count
+    session.setState(SineItem(roomB))
+    var roomAWithSentDraft = roomA
+    roomAWithSentDraft["draft"] = "发送后应清空"
+    roomAWithSentDraft["draftRevision"] = sentRev
+    session.online = true
+    session.setState(SineItem(roomAWithSentDraft))
+    precondition(
+      session.draft.isEmpty && session.hasUnconfirmedDraft && !session.hasUnconfirmedOfflineDrafts)
+    precondition(
+      !sent[beforeSendReconnect...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+
+    // 6. Newer server draft on reconnect triggers explicit conflict without silently overwriting server or dropping offline draft.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == revA)
+    allowPost = false
+    session.refreshDraft("local-unsaved")
+    session.disconnect()
+    allowPost = true
+    session.setState(SineItem(roomB))
+    var roomANewer = roomA
+    roomANewer["draft"] = "server-newer"
+    roomANewer["draftRevision"] = revNewer
+    session.online = true
+    session.setState(SineItem(roomANewer))
+    precondition(session.draft == "server-newer")
+    precondition(
+      session.offlineConflicts.contains(roomAId) && session.hasUnconfirmedOfflineDrafts
+        && session.hasUnconfirmedDraft && !session.canFlushDraft)
+    precondition(session.message == saveFailMessage)
+    precondition(session.offlineDraftRoomIDs == [roomAId])
+    precondition(session.hasOfflineDraft(for: roomAId))
+    precondition(session.offlineDraftStatusText == "有两个版本的草稿")
+    session.message = ""
+    session.notice = ""
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomANewer))
+    precondition(session.message.isEmpty && session.offlineConflicts.contains(roomAId))
+    precondition(session.offlineDraftRoomIDs == [roomAId])
+    precondition(session.offlineDraftStatusText == "有两个版本的草稿")
+    let beforeRestore = sent.count
+    precondition(session.restoreOfflineDraft(for: roomAId))
+    precondition(
+      session.draft == "local-unsaved" && session.offlineConflicts.isEmpty
+        && !session.hasUnconfirmedOfflineDrafts && session.hasUnconfirmedDraft)
+    precondition(session.offlineDraftStatusText.isEmpty && session.message.isEmpty)
+    precondition(session.notice == "已恢复离线草稿，尚未保存。")
+    precondition(
+      !sent[beforeRestore...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+
+    // 7. Archived room on reconnect preserves offline draft as conflict and refuses restore.
+    session.disconnect()
+    var roomAArchived = roomA
+    roomAArchived["archived"] = true
+    session.online = true
+    session.setState(SineItem(roomAArchived))
+    precondition(
+      session.offlineConflicts.contains(roomAId) && session.hasUnconfirmedOfflineDrafts
+        && !session.canFlushDraft && !session.restoreOfflineDraft(for: roomAId))
+    precondition(session.message.isEmpty && session.offlineDraftStatusText == "当前对话已归档，有离线草稿")
+    session.discardOfflineDraft(for: roomAId)
+    precondition(!session.hasUnconfirmedOfflineDrafts && session.offlineDraftStatusText.isEmpty)
+
+    // 8. Nonce non-empty does not bypass unconfirmed draft guard, and pendingTerminate rejects stale or dirty callbacks.
+    let termHost = Workbench()
+    let termSession = termHost.session
+    termSession.post = { _ in true }
+    termSession.online = true
+    termSession.setState(SineItem(roomA))
+    termSession.refreshDraft("有nonce未确认")
+    termSession.nonce = UUID().uuidString.lowercased()
+    precondition(
+      !termSession.draftDirty && !termSession.draftSaveFailed && termSession.hasUnconfirmedDraft
+        && !termSession.canFlushDraft)
+    termSession.nonce = ""
+
+    var replies = [Bool]()
+    var alerts = 0
+    termHost.pendingTerminate = true
+    termHost.terminateGeneration = 1
+    termHost.terminateGeneration = 2
+    precondition(
+      !termHost.resolveTerminateFlush(
+        generation: 1, outcome: .flushed,
+        alert: { _, _ in
+          alerts += 1
+          return .alertFirstButtonReturn
+        },
+        reply: { replies.append($0) }))
+    precondition(replies.isEmpty && alerts == 0)
+    precondition(
+      termHost.resolveTerminateFlush(
+        generation: 2, outcome: .flushed,
+        alert: { _, _ in
+          alerts += 1
+          return .alertFirstButtonReturn
+        },
+        reply: { replies.append($0) }))
+    precondition(alerts == 1 && replies == [false])
+    termSession.setState(SineItem(roomB))
+    precondition(!termSession.hasUnconfirmedDraft)
+    termHost.pendingTerminate = true
+    termHost.terminateGeneration = 10
+    precondition(
+      termHost.resolveTerminateFlush(
+        generation: 10, outcome: .flushed,
+        alert: { _, _ in
+          alerts += 1
+          return .alertFirstButtonReturn
+        },
+        reply: { replies.append($0) }))
+    precondition(alerts == 1 && replies == [false, true])
+
+    // 9. Workbench.displayFailure exact-match allowlist blocks forged/unknown messages while keeping known static ones.
+    let allowed = [
+      Workbench.defaultFailureMessage,
+      "工作台尚未就绪。请重新连接，已有会话会保留。",
+      "本机端口正被使用。请核对已打开的工作台。",
+      "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
+      "本机服务连接超时，请重试。",
+      "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。",
+      "原有记录校验不符，迁移已回滚。",
+    ]
+    for msg in allowed {
+      precondition(Workbench.displayFailure(msg) == msg)
+    }
+    let blocked = [
+      "本机端口正常。虚构私人字串",
+      "本机版本不符 12345",
+      "543210",
+      "secret",
+      "error /private/secret/path\nline2",
+      "   ",
+    ]
+    for msg in blocked {
+      precondition(Workbench.displayFailure(msg) == Workbench.defaultFailureMessage)
+    }
+
+    print(
+      "PASS offline draft disconnect->B->A restore/isolation/clear/conflict, terminate nonce/race guard and exact displayFailure allowlist"
+    )
+  }
+
+  static func checkOfflineDraftEntryBaselineAndArchiveGate(_ state: DeskObject) {
+    guard let roomAId = state["id"] as? String else {
+      preconditionFailure("Missing room id in test state")
+    }
+    let roomBId = "room-b-gate"
+    let rev1 = UUID().uuidString.lowercased()
+    let revNewer = UUID().uuidString.lowercased()
+    let revB = UUID().uuidString.lowercased()
+    let assistantId = state["assistant"] as? String ?? ""
+    var roomA = state
+    roomA["title"] = "原房间 A"
+    roomA["draft"] = "old"
+    roomA["draftRevision"] = rev1
+    roomA["project"] = "proj-a"
+    roomA["projects"] = [
+      ["id": "proj-a", "name": "项目 A"] as DeskObject,
+      ["id": "proj-b", "name": "项目 B"] as DeskObject,
+    ]
+    roomA["rooms"] = [
+      [
+        "id": roomAId, "title": "原房间 A", "state": "idle", "draft": false,
+        "assistant": assistantId,
+      ] as DeskObject,
+      [
+        "id": roomBId, "title": "房间 B", "state": "idle", "draft": false,
+        "assistant": assistantId,
+      ] as DeskObject,
+    ]
+    var roomB = roomA
+    roomB["id"] = roomBId
+    roomB["title"] = "房间 B"
+    roomB["draft"] = ""
+    roomB["draftRevision"] = ""
+    roomB["project"] = "proj-b"
+    roomB["route"] = ["member": "antigravity", "model": "gemini-test"] as DeskObject
+
+    var roomNew = roomA
+    roomNew["id"] = ""
+    roomNew["title"] = ""
+    roomNew["draft"] = ""
+    roomNew["draftRevision"] = ""
+
+    let host = Workbench()
+    let session = host.session
+    var sent = [DeskObject]()
+    var allowPost = true
+    session.post = { data in
+      if allowPost { sent.append(data) }
+      return allowPost
+    }
+    var changes = 0
+    let cancellable = session.objectWillChange.sink { _ in changes += 1 }
+    defer { cancellable.cancel() }
+
+    // 1. Resolve entry, observability, wording, non-leakage, and stale-alert safety guards.
+    session.online = true
+    session.setState(SineItem(roomA))
+    let secret = "秘密离线正文-不可出现在提示里"
+    allowPost = false
+    session.refreshDraft(secret)
+    session.disconnect()
+    allowPost = true
+    let beforeConflict = changes
+    var roomANewer = roomA
+    roomANewer["draft"] = "server-newer"
+    roomANewer["draftRevision"] = revNewer
+    session.online = true
+    session.setState(SineItem(roomANewer))
+    precondition(changes > beforeConflict)
+    let saveFailMessage = "草稿保存失败，当前文字已保留，请检查本机服务连接后重试。"
+    precondition(session.message == saveFailMessage)
+    precondition(session.offlineConflicts.contains(roomAId))
+    precondition(session.hasOfflineDraft(for: roomAId))
+    precondition(session.offlineDraftStatusText == "有两个版本的草稿")
+    precondition(session.offlineDraftTitle(for: roomAId) == "原房间 A")
+    precondition(session.offlineDraftTitle(for: "") == "新对话")
+    precondition(session.offlineDraftTitle(for: "missing-room") == "原对话")
+
+    // Real non-draft error is preserved across conflict, bar entry remains reachable.
+    let keptConflict = host.resolveOfflineDraftConflict(for: roomAId) { title, detail, canRestore in
+      precondition(
+        !title.isEmpty && canRestore
+          && !detail.contains("；") && !detail.contains(";")
+          && detail.contains("恢复会替换当前输入框")
+          && detail.contains("放弃会清除此份离线草稿")
+          && detail.contains("都不会发送")
+          && !detail.contains(secret) && !detail.contains(roomAId))
+      return .alertFirstButtonReturn
+    }
+    precondition(!keptConflict && session.message == saveFailMessage)
+    precondition(
+      session.offlineConflicts.contains(roomAId) && session.hasOfflineDraft(for: roomAId))
+
+    // Closing notice must NOT hide offline draft entry.
+    session.message = ""
+    session.notice = ""
+    precondition(session.hasOfflineDraft(for: roomAId))
+    precondition(session.offlineDraftRoomIDs == [roomAId])
+    precondition(session.offlineDraftStatusText == "有两个版本的草稿")
+
+    // Default choice "暂不处理" preserves both current text and offline draft, without leaking body.
+    var sawWording = false
+    let deferred = host.resolveOfflineDraftConflict(for: roomAId) { title, detail, canRestore in
+      sawWording =
+        !title.isEmpty && canRestore
+        && !detail.contains("；") && !detail.contains(";")
+        && detail.contains("恢复会替换当前输入框")
+        && detail.contains("放弃会清除此份离线草稿")
+        && detail.contains("都不会发送")
+        && !detail.contains(secret) && !title.contains(secret)
+        && !detail.contains(roomAId) && !title.contains(roomAId)
+      return .alertFirstButtonReturn
+    }
+    precondition(!deferred && sawWording)
+    precondition(session.draft == "server-newer" && session.hasOfflineDraft(for: roomAId))
+    precondition(!session.message.contains(secret) && !session.notice.contains(secret))
+
+    // Stale alert after user edits draft must NOT overwrite the new edit.
+    let editRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, canRestore in
+      precondition(canRestore)
+      session.refreshDraft("alert期间继续输入")
+      return .alertSecondButtonReturn
+    }
+    precondition(!editRejected)
+    precondition(session.draft == "alert期间继续输入" && session.hasOfflineDraft(for: roomAId))
+
+    // Stale alert after nonce becomes non-empty or confirm panel opens must NOT overwrite/clear.
+    let nonceRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, _ in
+      session.nonce = UUID().uuidString.lowercased()
+      return .alertSecondButtonReturn
+    }
+    precondition(!nonceRejected && session.hasOfflineDraft(for: roomAId))
+    session.nonce = ""
+
+    let confirmRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, _ in
+      session.panel = SinePanel(id: "confirm")
+      return .alertSecondButtonReturn
+    }
+    precondition(!confirmRejected && session.hasOfflineDraft(for: roomAId))
+    session.panel = nil
+
+    // Stale alert after room becomes archived/readonly must NOT restore or discard.
+    var roomAArchived = roomANewer
+    roomAArchived["archived"] = true
+    let archiveRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, _ in
+      session.setState(SineItem(roomAArchived))
+      return .alertThirdButtonReturn
+    }
+    precondition(!archiveRejected && session.hasOfflineDraft(for: roomAId))
+    // Restore editable room A state before next checks.
+    session.setState(SineItem(roomANewer))
+    // Also test stale alert when switching to another room during alert.
+    let switchRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, _ in
+      session.setState(SineItem(roomB))
+      return .alertThirdButtonReturn
+    }
+    precondition(
+      !switchRejected && session.state.id == roomBId && session.hasOfflineDraft(for: roomAId))
+    precondition(session.draft.isEmpty)
+
+    // While in room B, restore for A must be disabled; forged second-button return is ignored.
+    precondition(!session.canArchiveRoom(roomAId))
+    let forgedRestore = host.resolveOfflineDraftConflict(for: roomAId) { _, _, canRestore in
+      precondition(!canRestore)
+      return .alertSecondButtonReturn
+    }
+    precondition(!forgedRestore && session.hasOfflineDraft(for: roomAId) && session.draft.isEmpty)
+
+    // Stale alert after disconnect must NOT clear offline draft.
+    let disconnectRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, _ in
+      session.disconnect()
+      return .alertThirdButtonReturn
+    }
+    precondition(!disconnectRejected && session.hasOfflineDraft(for: roomAId))
+    session.online = true
+    session.setState(SineItem(roomANewer))
+
+    // Valid restore replaces composer with offline draft, without sending.
+    let beforeRestore = sent.count
+    let restored = host.resolveOfflineDraftConflict(for: roomAId) { _, _, canRestore in
+      precondition(canRestore)
+      return .alertSecondButtonReturn
+    }
+    precondition(restored && session.draft == secret && !session.hasOfflineDraft(for: roomAId))
+    precondition(session.hasUnconfirmedDraft)
+    precondition(
+      !sent[beforeRestore...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+
+    // Empty-string new-chat offline draft can be resolved and discarded cleanly.
+    session.setState(SineItem(roomNew))
+    allowPost = false
+    session.refreshDraft("新对话离线草稿")
+    session.disconnect()
+    allowPost = true
+    session.online = true
+    session.setState(SineItem(roomB))
+    precondition(session.hasOfflineDraft(for: ""))
+    precondition(session.offlineDraftRoomIDs == [""])
+    let discardedNew = host.resolveOfflineDraftConflict(for: "") { _, detail, canRestore in
+      precondition(!canRestore && detail.contains("新对话"))
+      return .alertThirdButtonReturn
+    }
+    precondition(discardedNew && !session.hasOfflineDraft(for: ""))
+
+    // 2. Same-room baseline update on matching normal state (without acting as flush receipt).
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("saved now")
+    let rev2 = session.draftRevision
+    var roomASaved2 = roomA
+    roomASaved2["draft"] = "saved now"
+    roomASaved2["draftRevision"] = rev2
+    // Normal matching state updates disconnect baseline, NOT lastConfirmedDraftRevision.
+    session.setState(SineItem(roomASaved2))
+    precondition(session.hasUnconfirmedDraft)
+
+    var flushOutcome: SineSession.DraftFlushOutcome?
+    session.flushDraftForTerminate(timeout: 5.0) { flushOutcome = $0 }
+    let flushToken = sent.last?["flushToken"] as? String ?? ""
+    precondition(!flushToken.isEmpty)
+    // Normal state publish must NOT satisfy pending flushToken.
+    session.setState(SineItem(roomASaved2))
+    precondition(flushOutcome == nil && session.hasUnconfirmedDraft)
+    session.receive(
+      "draftFlushed", ["flushToken": flushToken, "id": roomAId, "draftRevision": rev2])
+    precondition(flushOutcome == .flushed && !session.hasUnconfirmedDraft)
+
+    // Repro: rev1 -> refreshDraft("saved now") rev2 -> normal state rev2 -> refreshDraft("saved now plus current changes") rev3 -> disconnect -> reconnect rev2.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("saved now")
+    let r2 = session.draftRevision
+    var stateR2 = roomA
+    stateR2["draft"] = "saved now"
+    stateR2["draftRevision"] = r2
+    session.setState(SineItem(stateR2))
+    session.refreshDraft("saved now plus current changes")
+    let r3 = session.draftRevision
+    let beforeRepro = sent.count
+    session.disconnect()
+    session.online = true
+    session.setState(SineItem(stateR2))
+    precondition(session.draft == "saved now plus current changes" && session.draftRevision == r3)
+    precondition(session.offlineConflicts.isEmpty && session.offlineDrafts.isEmpty)
+    precondition(session.hasUnconfirmedDraft)
+    precondition(
+      !sent[beforeRepro...].contains {
+        ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+
+    // Clearing a new draft after matching normal state rev2 must restore empty draft without conflict.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("saved now")
+    let clearBaseRev = session.draftRevision
+    var clearBaseState = roomA
+    clearBaseState["draft"] = "saved now"
+    clearBaseState["draftRevision"] = clearBaseRev
+    session.setState(SineItem(clearBaseState))
+    session.refreshDraft("")
+    let clearRev = session.draftRevision
+    session.disconnect()
+    session.online = true
+    session.setState(SineItem(clearBaseState))
+    precondition(session.draft.isEmpty && session.draftRevision == clearRev)
+    precondition(session.offlineConflicts.isEmpty && session.offlineDrafts.isEmpty)
+    precondition(session.hasUnconfirmedDraft)
+
+    // Stale/out-of-order state while local is at newer rev3 must NOT advance baseline to rev2.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("saved now")
+    let staleRev = session.draftRevision
+    var staleState = roomA
+    staleState["draft"] = "saved now"
+    staleState["draftRevision"] = staleRev
+    session.refreshDraft("local newer rev3")
+    session.setState(SineItem(staleState))
+    session.disconnect()
+    session.online = true
+    session.setState(SineItem(staleState))
+    precondition(session.offlineConflicts.contains(roomAId))
+    precondition(session.draft == "saved now")
+    session.discardOfflineDraft(for: roomAId)
+
+    // Mismatched text with same rev must NOT advance baseline.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("local text")
+    let sameRev = session.draftRevision
+    var wrongText = roomA
+    wrongText["draft"] = "different text"
+    wrongText["draftRevision"] = sameRev
+    session.setState(SineItem(wrongText))
+    session.refreshDraft("local text 2")
+    session.disconnect()
+    var sameTextServer = roomA
+    sameTextServer["draft"] = "local text"
+    sameTextServer["draftRevision"] = sameRev
+    session.online = true
+    session.setState(SineItem(sameTextServer))
+    precondition(session.offlineConflicts.contains(roomAId))
+    session.discardOfflineDraft(for: roomAId)
+
+    // Empty server rev must NOT advance baseline for a local non-empty clear rev.
+    session.setState(SineItem(roomB))
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    session.refreshDraft("")
+    var emptyServer = roomA
+    emptyServer["draft"] = ""
+    emptyServer["draftRevision"] = ""
+    session.setState(SineItem(emptyServer))
+    session.refreshDraft("typed after clear")
+    session.disconnect()
+    session.online = true
+    session.setState(SineItem(emptyServer))
+    precondition(session.offlineConflicts.contains(roomAId))
+    session.discardOfflineDraft(for: roomAId)
+
+    // 3. SineLocal.canArchiveRoom protects unselected rooms with offlineDrafts (including cleared-but-pending).
+    var cleanA = roomA
+    cleanA["draft"] = ""
+    cleanA["draftRevision"] = ""
+    var cleanB = roomB
+    cleanB["draft"] = ""
+    cleanB["draftRevision"] = revB
+    session.setState(SineItem(cleanB))
+    precondition(session.canArchiveRoom(roomAId) && session.canArchiveRoom(roomBId))
+    session.setState(SineItem(cleanA))
+    allowPost = false
+    session.refreshDraft("未选中房间离线稿")
+    session.disconnect()
+    allowPost = true
+    session.online = true
+    session.setState(SineItem(cleanB))
+    precondition(session.state.id == roomBId)
+    precondition(!session.canArchiveRoom(roomAId) && session.canArchiveRoom(roomBId))
+    let beforeArchiveDiscard = changes
+    let discardedA = host.resolveOfflineDraftConflict(for: roomAId) { _, _, canRestore in
+      precondition(!canRestore)
+      return .alertThirdButtonReturn
+    }
+    precondition(discardedA && changes > beforeArchiveDiscard)
+    precondition(session.canArchiveRoom(roomAId))
+
+    // Cleared-but-pending offline draft in unselected room A also blocks archiving.
+    session.setState(SineItem(roomA))
+    precondition(session.draft == "old" && session.draftRevision == rev1)
+    allowPost = false
+    session.refreshDraft("")
+    session.disconnect()
+    allowPost = true
+    session.online = true
+    session.setState(SineItem(cleanB))
+    precondition(session.offlineDrafts[roomAId]?.text == "")
+    precondition(!session.canArchiveRoom(roomAId))
+    precondition(session.discardOfflineDraft(for: roomAId))
+    precondition(session.canArchiveRoom(roomAId))
+
+    // 4. Multiple offline drafts sorting, concise bar status, readonly state, and single-line title truncation.
+    let longTitleRoomId = "room-long-title"
+    let longRawTitle = "超长对话标题第一行\n第二行用于检验单行省略与不泄露路径或ID的情况继续加长"
+    var multiRoom = roomA
+    multiRoom["rooms"] = [
+      [
+        "id": roomAId, "title": "原房间 A", "state": "idle", "draft": false,
+        "assistant": assistantId,
+      ] as DeskObject,
+      [
+        "id": roomBId, "title": "房间 B", "state": "idle", "draft": false,
+        "assistant": assistantId,
+      ] as DeskObject,
+      [
+        "id": longTitleRoomId, "title": longRawTitle, "state": "idle", "draft": false,
+        "assistant": assistantId,
+      ] as DeskObject,
+    ]
+    var longRoom = multiRoom
+    longRoom["id"] = longTitleRoomId
+    longRoom["title"] = longRawTitle
+    longRoom["draft"] = ""
+    longRoom["draftRevision"] = ""
+    session.setState(SineItem(longRoom))
+    allowPost = false
+    session.refreshDraft("长标题房间未保存正文")
+    session.disconnect()
+    allowPost = true
+    session.online = true
+    var newMulti = multiRoom
+    newMulti["id"] = ""
+    newMulti["title"] = ""
+    newMulti["draft"] = ""
+    newMulti["draftRevision"] = ""
+    session.setState(SineItem(newMulti))
+    allowPost = false
+    session.refreshDraft("新对话未保存正文")
+    session.disconnect()
+    allowPost = true
+    session.online = true
+    var bMulti = multiRoom
+    bMulti["id"] = roomBId
+    bMulti["title"] = "房间 B"
+    bMulti["draft"] = ""
+    bMulti["draftRevision"] = ""
+    session.setState(SineItem(bMulti))
+    precondition(session.offlineDraftRoomIDs == ["", longTitleRoomId])
+    precondition(session.offlineDraftStatusText == "有 2 份离线草稿")
+    let shortTitle = session.offlineDraftDisplayTitle(for: longTitleRoomId)
+    precondition(!shortTitle.contains("\n") && shortTitle.hasSuffix("…") && shortTitle.count == 24)
+    var sawUnavailableWording = false
+    _ = host.resolveOfflineDraftConflict(for: longTitleRoomId) { _, detail, canRestore in
+      sawUnavailableWording =
+        !canRestore
+        && !detail.contains("；") && !detail.contains(";")
+        && !detail.contains("\n")
+        && detail.contains(shortTitle)
+        && detail.contains("当前无法直接恢复")
+        && detail.contains("它不会发送")
+        && !detail.contains("长标题房间未保存正文")
+        && !detail.contains(longTitleRoomId)
+      return .alertFirstButtonReturn
+    }
+    precondition(sawUnavailableWording)
+    // Current room "" always sorts ahead of non-empty IDs.
+    var newMultiConflict = newMulti
+    newMultiConflict["draft"] = "server-new-chat"
+    newMultiConflict["draftRevision"] = UUID().uuidString.lowercased()
+    session.setState(SineItem(newMultiConflict))
+    precondition(session.offlineDraftRoomIDs == ["", longTitleRoomId])
+    precondition(session.offlineDraftStatusText == "有两个版本的草稿")
+    // Readonly room with offline draft shows concise readonly bar status without overwriting real error.
+    let readonlyError = "未连接本机服务，请重新连接。"
+    session.message = readonlyError
+    var longReadonly = longRoom
+    longReadonly["readonly"] = true
+    session.setState(SineItem(longReadonly))
+    precondition(session.offlineDraftRoomIDs.first == longTitleRoomId)
+    precondition(session.offlineDraftStatusText == "当前对话为只读，有离线草稿")
+    precondition(session.message == readonlyError)
+    precondition(session.discardOfflineDraft(for: longTitleRoomId))
+    precondition(session.discardOfflineDraft(for: ""))
+    precondition(session.offlineDraftRoomIDs.isEmpty && session.offlineDraftStatusText.isEmpty)
+
+    print(
+      "PASS offline draft UI entry/alert guards, same-room baseline update without flush bypass, and archive gate for unselected/cleared offline drafts"
+    )
   }
 
   static func main() throws {
@@ -268,6 +1570,11 @@ import SwiftUI
       "projects": [["id": "scratch", "name": "临时工作区", "scratch": true]], "activity": "waiting",
     ]
     checkSkills(host, state: state)
+    checkEditingBoundaries(host, state: state)
+    checkMemoryEditor()
+    checkLifecycleAndFlush(state)
+    checkOfflineDraftAndTerminateGuard(state)
+    checkOfflineDraftEntryBaselineAndArchiveGate(state)
     var sent = [DeskObject]()
     client.post = {
       sent.append($0)
@@ -441,6 +1748,41 @@ import SwiftUI
         ["begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
       })
     print("PASS AppKit slash, IME marked text, arrows, Return repeat, no fallback and Escape")
+    // Real text-system changes exercise the IME and selection callbacks that
+    // direct session edits skip. Typing after Cmd+A must not replace the draft.
+    func settleEditor() {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+    }
+    func checkTransientSearch() {
+      settleEditor()
+      let original = text.string
+      let originalRevision = client.draftRevision
+      let saved = NSRange(location: 0, length: original.utf16.count)
+      precondition(!original.isEmpty)
+      for suffix in [" ", "，", "。", "：样例"] {
+        text.setSelectedRange(saved)
+        let first = sent.count
+        for part in ["/", "rev", suffix] {
+          text.insertText(part, replacementRange: notFoundRange)
+        }
+        key(53, "\u{1b}")
+        settleEditor()
+        precondition(client.skillMenu == nil && client.composerText == original)
+        precondition(text.string == original && text.selectedRange() == saved)
+        precondition(client.draftRevision == originalRevision)
+        precondition(
+          !sent[first...].contains {
+            ["draft", "begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+          })
+      }
+    }
+    client.refreshDraft("我选中的草稿 🎧")
+    checkTransientSearch()
+    client.refreshDraft("")
+    settleEditor()
+    print("PASS AppKit transient skill search preserves selection, text and revision")
     client.editComposer("/")
     try draw("skills")
     client.toggleCatalog()
@@ -459,6 +1801,8 @@ import SwiftUI
     client.stageRound()
     precondition(client.staged?.label == "交接给 Antigravity · 2 段")
     try draw("skill-draft", 854, 575)
+    client.editComposer("保留这段交接说明")
+    checkTransientSearch()
     client.clearStage()
     client.scale = 1
     try draw("dark", 1030, 680, dark: true)

@@ -7,9 +7,9 @@ import {
   type Chair,
   type ChairAction,
   type Projections,
+  type Proposal,
   type Room,
 } from "./team.ts";
-import type { Proposal } from "./useRound";
 
 function proposal(
   kind: ChairAction,

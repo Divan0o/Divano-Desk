@@ -3,9 +3,9 @@ import {
   targetId,
   names,
   matchesWorkspace,
-} from "../../../apps/web/src/divano/team.ts";
-import { computerStep } from "../../../apps/web/src/divano/computerStep.ts";
-import { look, primaryBotId } from "../../../apps/web/src/divano/profiles.ts";
+} from "../../../packages/client-runtime/src/divano/team.ts";
+import { computerStep } from "../../../packages/client-runtime/src/divano/computerStep.ts";
+import { look, primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { digest, need } from "./store.mjs";
 
 export const finished = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
@@ -261,6 +261,88 @@ const problemNames = {
   unverified: "待核实",
 };
 
+export const API_FAILED_KINDS = new Set(["local", "auth", "limited", "invalid", "redirect"]);
+const API_UNKNOWN_KINDS = new Set(["timeout", "cancelled", "partial", "unknown", "replyInvalid"]);
+const API_STATUS_ALLOWLIST = {
+  auth: new Set([401, 403]),
+  limited: new Set([429]),
+  invalid: new Set([400, 404, 422]),
+};
+
+export function isAllowedAPIStatus(kind, status) {
+  if (!Number.isInteger(status)) return false;
+  if (kind === "redirect") return status >= 300 && status < 400;
+  if (kind === "unknown") return status >= 500 && status < 600;
+  if (kind === "partial")
+    return (
+      (status >= 300 && status < 400) ||
+      status === 400 ||
+      status === 401 ||
+      status === 403 ||
+      status === 404 ||
+      status === 422 ||
+      status === 429 ||
+      (status >= 500 && status < 600)
+    );
+  return API_STATUS_ALLOWLIST[kind]?.has(status) ?? false;
+}
+
+export function normalizeAPIFailure(failure, status) {
+  const raw = typeof failure === "string" ? failure : "";
+  const knownFailed = API_FAILED_KINDS.has(raw);
+  const knownUnknown = API_UNKNOWN_KINDS.has(raw);
+  if (!knownFailed && !knownUnknown) {
+    return { kind: "unknown", status: undefined, state: "unknown" };
+  }
+  if (status !== undefined && !isAllowedAPIStatus(raw, status)) {
+    return { kind: "unknown", status: undefined, state: "unknown" };
+  }
+  return {
+    kind: raw,
+    status,
+    state: knownFailed ? "failed" : "unknown",
+  };
+}
+
+export function apiFailureMessage(failure, status) {
+  const { kind, status: code } = normalizeAPIFailure(failure, status);
+  switch (kind) {
+    case "local":
+      return "本机请求未发出，请检查授权、连接配置和参数后重试。";
+    case "auth":
+      return code
+        ? `服务商拒绝认证（HTTP ${code}），请检查 API 密钥和模型权限。`
+        : "服务商拒绝认证，请检查 API 密钥和模型权限。";
+    case "limited":
+      return code
+        ? `服务商限流或额度不足（HTTP ${code}），请核对额度或稍后再试。`
+        : "服务商限流或额度不足，请核对额度或稍后再试。";
+    case "invalid":
+      return code
+        ? `请求参数或模型不被支持（HTTP ${code}），请核对模型 ID、协议、思考参数和工具支持。`
+        : "请求参数或模型不被支持，请核对模型 ID、协议、思考参数和工具支持。";
+    case "redirect":
+      return code
+        ? `服务商要求重定向（HTTP ${code}），为保护密钥已停止，请核对接口根地址。`
+        : "服务商要求重定向，为保护密钥已停止，请核对接口根地址。";
+    case "replyInvalid":
+      return "已收到服务商响应，但回复内容为空或格式异常，可能已产生费用，请核对服务商记录与计费，未自动重发。";
+    case "timeout":
+      return "API 请求超时，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。";
+    case "cancelled":
+      return "API 请求已取消或停止，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。";
+    case "partial":
+      return code
+        ? `后续步骤失败（HTTP ${code}），先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。`
+        : "后续步骤失败，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。";
+    case "unknown":
+    default:
+      return code
+        ? `无法核实 API 是否已收到请求（HTTP ${code}），请核对服务商记录与计费，未自动重发。`
+        : "无法核实 API 是否已收到请求，请核对服务商记录与计费，未自动重发。";
+  }
+}
+
 // A projection can change in place between reads. Share the indexes only within
 // this render or receipt reconciliation, never across snapshots.
 export function indexProjection(pr) {
@@ -485,7 +567,13 @@ export function viewOf(
       let state =
         resp?.status ??
         (p.state === "failed"
-          ? "failed"
+          ? api
+            ? p.apiFailure === undefined && p.apiStatus === undefined
+              ? "failed"
+              : normalizeAPIFailure(p.apiFailure, p.apiStatus).state === "failed"
+                ? "failed"
+                : "unverified"
+            : "failed"
           : active.has(p.messageId)
             ? "sending"
             : (!loaded || hydrating.has(p.threadId)) && !api
@@ -549,10 +637,14 @@ export function viewOf(
               : state === "rolled_back"
                 ? "本轮已回退。"
                 : state === "failed"
-                  ? p.error || trace.error || "执行未完成，可核对后重新发送。"
+                  ? p.to === "api"
+                    ? p.apiFailure === undefined && p.apiStatus === undefined
+                      ? "API 请求未完成，请核对服务商记录与计费，未自动重发。"
+                      : apiFailureMessage(p.apiFailure, p.apiStatus)
+                    : p.error || trace.error || "执行未完成，可核对后重新发送。"
                   : state === "unverified"
                     ? p.to === "api"
-                      ? "无法核实 API 是否已收到请求。请检查服务商记录，重发可能再次计费。"
+                      ? apiFailureMessage(p.apiFailure, p.apiStatus)
                       : "暂时无法核实原任务。没有自动重发。"
                     : state === "interrupted"
                       ? "已停止本轮。"

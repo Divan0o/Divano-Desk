@@ -1,4 +1,4 @@
-import { quoteText } from "../../../apps/web/src/divano/team.ts";
+import { quoteText } from "../../../packages/client-runtime/src/divano/team.ts";
 import { sensitive } from "./archive.mjs";
 import { digest, need } from "./store.mjs";
 import { indexProjection, runFor } from "./timeline.mjs";

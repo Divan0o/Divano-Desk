@@ -7,16 +7,37 @@ struct Composer: View {
   private var font: CGFloat { 17 * model.scale }
   var picking: Bool { model.skillMenu != nil }
   var ready: Bool {
-    if picking { return model.activeSkill != nil }
+    if picking {
+      if model.draft.isEmpty && model.staged == nil,
+        model.skillMenu?.isSystemRootCommand == true
+      {
+        return model.online && !model.isSwitching && model.nonce.isEmpty
+          && !model.state.flag("archived") && !model.state.flag("readonly")
+          && !model.projectInfo.empty && (model.state.flag("group") || !model.model.empty)
+      }
+      return model.activeSkill != nil
+    }
     return model.staged == nil ? model.canSend : model.canBrowseSkills
   }
   var sendTitle: String {
-    if picking { return "打开" + (model.activeSkill?.title ?? "技能") }
+    if picking {
+      if model.draft.isEmpty && model.staged == nil,
+        model.skillMenu?.isSystemRootCommand == true
+      {
+        return "发送"
+      }
+      if let active = model.activeSkill { return "打开" + active.title }
+      return "打开技能"
+    }
     if model.staged != nil { return "重新核对技能草稿" }
     return model.state.flag("group") ? "核对本轮分工" : "发送"
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if model.isSwitching {
+        Label("正在切换对话…", systemImage: "arrow.triangle.2.circlepath")
+          .font(.system(size: 14)).foregroundStyle(Ink.sub).accessibilityLabel("正在切换对话")
+      }
       if !model.state.id.isEmpty && !model.projectInfo.flag("scratch") {
         Label(model.projectInfo["name"].or("项目不可用"), systemImage: "folder")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).help(model.projectInfo["workspaceRoot"])
@@ -30,8 +51,11 @@ struct Composer: View {
           }.buttonStyle(QuietButton(hot: true))
           SineGlyph("xmark", "移除本轮技能，恢复原草稿") { model.clearStage() }
           Spacer()
-          Text("仅本次 · 待核对").font(.system(size: 14)).foregroundStyle(Ink.sub)
-        }.disabled(!model.nonce.isEmpty || picking)
+          Text(staged.needsRecheck ? "范围已变化 · 请重新核对" : "仅本次 · 待核对")
+            .font(.system(size: 14)).foregroundStyle(staged.needsRecheck ? Ink.warning : Ink.sub)
+        }.disabled(
+          !model.nonce.isEmpty || picking || model.isSwitching
+            || model.state.flag("archived") || model.state.flag("readonly"))
       } else if !model.state.flag("group") && !model.context.direct.empty {
         HStack(spacing: 6) {
           Button {
@@ -40,7 +64,9 @@ struct Composer: View {
             Label(contextSummary(model.context.direct), systemImage: "rectangle.stack.badge.plus")
           }.buttonStyle(QuietButton(hot: true))
           SineGlyph("xmark", "取消本轮交接，已保存的固定内容仍然保留") { model.dropContext() }
-        }.disabled(!model.nonce.isEmpty)
+        }.disabled(
+          !model.nonce.isEmpty || model.isSwitching
+            || model.state.flag("archived") || model.state.flag("readonly"))
       }
       ZStack(alignment: .topLeading) {
         if model.composerText.isEmpty {
@@ -83,26 +109,24 @@ struct Composer: View {
           } label: {
             Label("选助手与分工", systemImage: "person.2")
           }
-          .buttonStyle(QuietButton(hot: true))
+          .buttonStyle(QuietButton(hot: true)).disabled(!model.canBrowseSkills)
         } else {
           ModelPicker(
             models: model.models,
             selected: Binding(get: { model.modelID }, set: { model.chooseModel($0) }),
-            effort: $model.effort, compact: compact
+            effort: Binding(get: { model.effort }, set: { model.chooseEffort($0) }),
+            compact: compact
           )
-          .onChange(of: model.effort) { _, _ in
-            model.dropContext(explain: true)
-            if !model.draft.isEmpty { model.saveDraft() }
-          }
+          .disabled(
+            !model.online || !model.nonce.isEmpty || model.isSwitching
+              || model.state.flag("archived") || model.state.flag("readonly"))
         }
         Spacer(minLength: 0)
         if model.state.id.isEmpty && model.staged == nil {
           Menu {
             ForEach(model.state.items("projects")) { p in
               Button {
-                if model.project != p.id { model.dropContext(explain: true) }
-                model.project = p.id
-                model.saveDraft()
+                model.chooseProject(p.id)
               } label: {
                 if p.id == model.project {
                   Label(p["name"], systemImage: "checkmark")
@@ -126,6 +150,9 @@ struct Composer: View {
           )
           .help(model.projectInfo.flag("scratch") ? "临时工作区" : model.projectInfo["workspaceRoot"])
           .accessibilityLabel("选择项目")
+          .disabled(
+            !model.online || !model.nonce.isEmpty || model.isSwitching
+              || model.state.flag("archived") || model.state.flag("readonly"))
         }
         if !model.state.flag("group") && model.skillPreferences.showMeter && model.staged == nil {
           ContextButton(model: model)
@@ -193,7 +220,10 @@ struct ComposerActions: View {
       }
       Divider()
       Button("持续目标…") {
+        guard !model.blocksDirectContext(for: .goal) else { return }
         model.goalSeed = ""
+        model.goalCommandDraft = ""
+        model.goalCommandRevision = ""
         model.show("goal")
       }
       Button("选择多人或分开写…") { model.round("both") }
@@ -227,6 +257,8 @@ struct ComposerActions: View {
         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
       }.foregroundStyle(Ink.sub)
     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("助手、协作和工具")
-      .accessibilityLabel("更多工具").disabled(!model.online || !model.nonce.isEmpty)
+      .accessibilityLabel("更多工具").disabled(
+        !model.online || !model.nonce.isEmpty || model.isSwitching
+          || model.state.flag("archived") || model.state.flag("readonly"))
   }
 }

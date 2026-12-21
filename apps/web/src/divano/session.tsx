@@ -2,7 +2,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useEffectEvent } from "react";
-import { operatorHints } from "./presence";
+import { operatorHints } from "@t3tools/client-runtime/divano/presence";
 import { useActiveApi } from "./apiRuns";
 import { hasNativeBridge, manageProfiles } from "./connections";
 import { guardDeskThreads } from "@t3tools/client-runtime/operations";

@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from "react";
 import { nativeRequest } from "./connections";
 import { readRoom, saveRoom } from "./rooms";
-import type { Packet } from "./team";
+import type { Packet } from "@t3tools/client-runtime/divano/team";
 
 const ongoing = new Map<string, { room: string; thread: string; at: number }>();
 let snapshot: ReadonlyArray<{ room: string; thread: string; at: number; id: string }> = [];
@@ -21,7 +21,7 @@ const revision = () => snapshot;
 export function useActiveApi() {
   return useSyncExternalStore(subscribe, revision);
 }
-export { apiHistory } from "./apiHistory.ts";
+export { apiHistory } from "@t3tools/client-runtime/divano/apiHistory";
 
 export function finishApi(
   roomId: string,
@@ -41,6 +41,12 @@ export function finishApi(
   saveRoom({ ...room, entries });
 }
 
+const API_REPLY_LIMIT = 200000;
+const API_REPLY_INVALID_MESSAGE =
+  "已收到服务商响应，但回复内容为空或格式异常，可能已产生费用，请核对服务商记录与计费，未自动重发。";
+const API_UNKNOWN_MESSAGE =
+  "无法核实 API 是否已完成请求或返回有效回复，可能已产生费用，请核对服务商记录与计费，未自动重发。";
+
 export async function runApi(roomId: string, packet: Packet, ticket: string) {
   const id = packet.messageId;
   if (ongoing.has(id)) return;
@@ -48,13 +54,29 @@ export async function runApi(roomId: string, packet: Packet, ticket: string) {
   notify();
   try {
     const result = await nativeRequest("run", { id, ticket });
-    if (!result.reply?.trim()) throw new Error("接口没有返回可显示的文字。");
-    finishApi(roomId, id, { state: "sent", apiReply: result.reply.trim() });
-  } catch (e) {
+    const raw = result?.reply;
+    const valid =
+      typeof raw === "string" &&
+      raw.length <= API_REPLY_LIMIT &&
+      !raw.includes("\0") &&
+      !!raw.trim();
+    if (!valid) {
+      try {
+        finishApi(roomId, id, {
+          state: "unknown",
+          error: API_REPLY_INVALID_MESSAGE,
+        });
+      } catch {
+        window.alert("无法在本机保存 API 回执。请检查存储空间和服务商记录，避免重复发送。");
+      }
+      return;
+    }
+    finishApi(roomId, id, { state: "sent", apiReply: raw.trim() });
+  } catch {
     try {
       finishApi(roomId, id, {
-        state: "failed",
-        error: e instanceof Error ? e.message : "连接中断，请核对服务商记录。",
+        state: "unknown",
+        error: API_UNKNOWN_MESSAGE,
       });
     } catch {
       window.alert("无法在本机保存 API 回执。请检查存储空间和服务商记录，避免重复发送。");

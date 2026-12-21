@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
-import { templateCopy, type Playbook } from "./playbooks";
-import { recordId, teamRecords } from "./migration";
+import { templateCopy, type Playbook } from "@t3tools/client-runtime/divano/playbooks";
+import { recordId, teamRecords } from "@t3tools/client-runtime/divano/migration";
 
 export type SavedTeam = { id: string; revision: string; updated: number; book: Playbook };
 const change = "divano:playbooks-changed";

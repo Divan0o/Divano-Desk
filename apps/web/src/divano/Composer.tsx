@@ -2,8 +2,15 @@
 import { useState, type KeyboardEvent } from "react";
 import { ArrowUp, Check, Columns2, Crown, Save, UserRoundPlus, UsersRound } from "lucide-react";
 import { Mark, iconFor } from "./products";
-import { isChair, planInput, maxBody, members, names, type Chair } from "./team";
-import type { Assistant } from "./profiles";
+import {
+  isChair,
+  planInput,
+  maxBody,
+  members,
+  names,
+  type Chair,
+} from "@t3tools/client-runtime/divano/team";
+import type { Assistant } from "@t3tools/client-runtime/divano/profiles";
 import {
   emptyDraft,
   hasWriting,
@@ -14,7 +21,7 @@ import {
   withTask,
   type Mode,
   type Writing,
-} from "./compose";
+} from "@t3tools/client-runtime/divano/compose";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 

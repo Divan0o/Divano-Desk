@@ -48,6 +48,36 @@ try {
     "," +
     JSON.stringify({ codex: fake, agy: testAgy }) +
     ");";
+  // Release the host stdin in the launch gap, then immediately reuse the exact same port.
+  // The child belongs to this test and starts with a throwaway HOME, including the CLI fixtures.
+  for (const delay of [0, 70, 260, 750]) {
+    const probe = NodeChildProcess.spawn(runtime, ["--input-type=module", "-e", boot], {
+      cwd: dir,
+      env: { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "en_US.UTF-8" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    probe.stderr.resume();
+    probe.stdout.resume();
+    probe.stdin.on("error", () => {});
+    const closed = NodeEvents.once(probe, "exit");
+    const timeout = setTimeout(() => {
+      if (probe.exitCode === null) probe.kill("SIGTERM");
+    }, 12000);
+    try {
+      await new Promise((ok) => setTimeout(ok, delay));
+      probe.stdin.end();
+      const [code, signal] = await closed;
+      assert.equal(signal, null);
+      assert.equal(code, 0);
+    } finally {
+      clearTimeout(timeout);
+    }
+    const free = NodeNet.createServer();
+    free.listen(port, "127.0.0.1");
+    await NodeEvents.once(free, "listening");
+    await new Promise((ok) => free.close(ok));
+  }
+  console.log("PASS 4 mid-start host EOFs release the same loopback port before relaunch");
   child = NodeChildProcess.spawn(runtime, ["--input-type=module", "-e", boot], {
     cwd: dir,
     env: { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "en_US.UTF-8" },
@@ -61,6 +91,10 @@ try {
     nonce = crypto.randomUUID(),
     started = false,
     readContext = false,
+    flushToken = crypto.randomUUID(),
+    flushRevision = crypto.randomUUID(),
+    flushSent = false,
+    flushConfirmed = false,
     finished = false;
   const post = (action) => child.stdin.write(JSON.stringify({ type: "native", action }) + "\n");
   const timeout = setTimeout(() => child.stdin.end(), 45_000);
@@ -124,6 +158,25 @@ try {
     }
     if (packet.event === "contextApplied") {
       assert.equal(packet.data.choice.mode, "empty");
+      flushSent = true;
+      post({
+        op: "draft",
+        id: state.id,
+        text: "验收退出前草稿",
+        project: state.project,
+        assistant: state.primary,
+        draftRevision: flushRevision,
+        flushToken,
+      });
+    }
+    if (packet.event === "draftFlushed") {
+      assert(flushSent);
+      assert.equal(packet.data.flushToken, flushToken);
+      assert.equal(packet.data.id, state.id);
+      assert.equal(packet.data.draftRevision, flushRevision);
+      assert.equal("text" in packet.data, false);
+      assert(!line.includes("验收退出前草稿"));
+      flushConfirmed = true;
       finished = true;
       break;
     }
@@ -133,10 +186,10 @@ try {
     }
   }
   clearTimeout(timeout);
-  assert(finished, "No signed round trip");
+  assert(finished && flushConfirmed, "No signed round trip or draft flush confirmation");
   assert.equal(NodeFS.readFileSync(calls, "utf8").split("turn/start").length, 2);
   console.log(
-    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + exactly one dispatch",
+    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + draftFlushed receipt + exactly one dispatch",
   );
 } finally {
   if (child?.exitCode === null) {

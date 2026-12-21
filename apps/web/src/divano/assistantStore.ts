@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
-import { copyAssistants, lockedProfiles, look, type Assistant } from "./profiles";
+import {
+  copyAssistants,
+  lockedProfiles,
+  look,
+  type Assistant,
+} from "@t3tools/client-runtime/divano/profiles";
 
 const pinKey = "sine:assistant-pins:v1";
 const key = "divano:assistants:v2";

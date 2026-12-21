@@ -31,42 +31,31 @@ import {
   targetId,
   workerName,
   isChairAction,
-  type Action,
   type Room,
   type Packet,
   type Entry,
+  type Message,
+  type Proposal,
   names,
   maxBody,
   roomTitle,
   packetOf,
   conversationFor,
   matchesWorkspace,
-} from "./team";
+} from "@t3tools/client-runtime/divano/team";
 import { addEntry, saveRoom, readRoom } from "./rooms";
 import { useDesk } from "./session";
-import { people } from "./compose";
+import { people } from "@t3tools/client-runtime/divano/compose";
 
 import { apiEntry, useApiProfiles, useDefaults, nativeRequest, type ApiTurn } from "./connections";
 import { apiHistory, runApi, useActiveApi } from "./apiRuns";
-import { effortControl } from "./effort";
-import { retryIndex } from "./progress";
-import type { MemoryPlan } from "./memory";
+import { effortControl } from "@t3tools/client-runtime/divano/effort";
+import { retryIndex } from "@t3tools/client-runtime/divano/progress";
+import type { MemoryPlan } from "@t3tools/client-runtime/divano/memory";
 import { deliveryText, commitChoices } from "./memoryStore";
 import { withBusy } from "./withBusy";
 
-export type Message = Pick<
-  Packet,
-  | "to"
-  | "from"
-  | "body"
-  | "retryOf"
-  | "agentId"
-  | "fromAgentId"
-  | "chairModel"
-  | "chatModel"
-  | "effort"
->;
-export type Proposal = { kind: Action; text: string; messages: Message[] };
+export type { Message, Proposal };
 
 // One dynamic subscription per set of thread IDs. Same-account workers still
 // have distinct shell, projection, approval and run histories.

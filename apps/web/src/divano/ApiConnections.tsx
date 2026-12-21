@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { ArrowLeft, Cable, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { manageProfiles, presets, useApiProfiles, type ApiProfile } from "./connections";
-import { validModelId } from "./profiles";
+import { validModelId } from "@t3tools/client-runtime/divano/profiles";
 import { HintButton } from "./HintButton";
 import styles from "./team.module.css";
 

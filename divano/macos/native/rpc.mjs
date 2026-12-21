@@ -7,7 +7,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { RpcClient, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
-export { quotaSummary } from "../../../apps/web/src/divano/quota.ts";
+export { quotaSummary } from "../../../packages/client-runtime/src/divano/quota.ts";
 
 export async function connect(link, port, lost) {
   const url = new URL(link);

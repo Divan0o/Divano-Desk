@@ -13,8 +13,8 @@ import {
   type Note,
   type Shelf,
   type MemoryPlan,
-} from "./memory";
-import type { Member, Room } from "./team";
+} from "@t3tools/client-runtime/divano/memory";
+import type { Member, Room } from "@t3tools/client-runtime/divano/team";
 import type { Message } from "./useRound";
 
 const updated = "sine:memory-change";

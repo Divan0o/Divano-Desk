@@ -52,7 +52,15 @@ function describe(
     Object.keys(input).some((k) => !inputKeys.includes(k))
   )
     return;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(input);
+  } catch {
+    return;
+  }
+  if (typeof serialized !== "string" || serialized.length > 6000) return;
   const obj = input as Record<string, unknown>;
+  if (Object.hasOwn(obj, "toolSummary") && typeof obj.toolSummary !== "string") return;
   if (typeof obj.action !== "string" || !Object.hasOwn(actions, obj.action)) return;
   const action = obj.action as keyof typeof actions;
   if (action === "apps") return { label: actions[action], target: "可操作的普通应用" };

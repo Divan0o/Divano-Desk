@@ -1,6 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Sine desktop task statuses. */
 import { roomTitle, type Room, type Packet } from "./team.ts";
-import type { DeskTask } from "./session";
 import { retryIndex } from "./progress.ts";
 
 export type Mood = "idle" | "running" | "waiting" | "error" | "done" | "stopped";
@@ -23,7 +22,12 @@ export type Presence = {
   updated: number;
   detail: string;
 };
-type Task = Pick<DeskTask, "kind" | "status" | "updated" | "reason">;
+type Task = {
+  readonly kind: "codex" | "agy";
+  readonly status: Mood;
+  readonly reason?: string | undefined;
+  readonly updated: number;
+};
 export function packetMood(
   packet: Packet,
   task: Task | undefined,
@@ -117,7 +121,7 @@ export function operatorHints(rooms: readonly Room[], env: string) {
   for (const room of rooms) {
     if (room.historyOnly || room.imported || room.environmentId !== env) continue;
     const members = new Map(room.agents?.map((person) => [person.id, person.name]));
-    for (const entry of room.entries.toReversed())
+    for (const entry of [...room.entries].reverse())
       for (const packet of entry.packets) {
         if (packet.historical || packet.state === "failed") continue;
         const alias = packet.chairModel

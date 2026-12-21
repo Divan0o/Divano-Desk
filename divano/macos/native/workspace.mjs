@@ -12,15 +12,16 @@ import {
   indexProjection,
   finished,
 } from "./timeline.mjs";
-import { primaryBotId } from "../../../apps/web/src/divano/profiles.ts";
-import { chatChoice } from "../../../apps/web/src/divano/direct.ts";
-import { presets } from "../../../apps/web/src/divano/presets.ts";
-import { examples } from "../../../apps/web/src/divano/playbooks.ts";
+import { primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
+import { presets } from "../../../packages/client-runtime/src/divano/presets.ts";
+import { examples } from "../../../packages/client-runtime/src/divano/playbooks.ts";
 import { contextBadges } from "./context.mjs";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
 import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
 import { handle } from "./actions.mjs";
+import { isUUID, normalizeRoute } from "./proposal.mjs";
 
 function controlChecks(c, threadId) {
   // Normal reads should never rescan the whole history looking for a receipt.
@@ -101,6 +102,8 @@ function reconcileControls(c, p, run, checks, projection) {
 
 export class Workspace {
   selected = "";
+  editing = null;
+  unsavedDrafts = new Set();
   closed = false;
   loaded = false;
   profiles = [];
@@ -133,6 +136,7 @@ export class Workspace {
       if (!this.closed) emit(event, data);
     };
     this.fail = () => {
+      this.editing = null;
       if (!this.closed) lost();
     };
     this.queue = new ArchiveQueue(this);
@@ -387,18 +391,23 @@ export class Workspace {
   draft(r) {
     return this.store.get("draft:" + (r?.id ?? ""));
   }
+  route(r) {
+    return this.store.get("route:" + (r?.id ?? ""));
+  }
   view(room) {
     const v = viewOf(room, this.projected, this);
     const goals = goalsFor(this, room);
     return { ...v, goals, openGoals: goals.filter((g) => g.status !== "complete").length };
   }
   select(id) {
+    need(!this.unsavedDrafts.has(this.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
     need(!id || this.store.room(id), "找不到这段对话。");
     this.store.set("selected", id || "");
     this.showSelected(id);
   }
   showSelected(id) {
     this.selected = id || "";
+    this.editing = null;
     this.lastCount = 80;
     this.batch = null;
     this.lastSent = "";
@@ -711,11 +720,21 @@ export class Workspace {
     if (busyIndex !== -1) start = Math.min(start, busyIndex);
     const currentPerson = room?.direct ? room.agents[0] : undefined;
     const draft = this.draft(room);
+    const savedRoute = normalizeRoute(this.route(room));
+    const draftRoute = normalizeRoute(draft?.route);
     const route =
-      draft?.route ??
+      savedRoute ??
+      draftRoute ??
       (currentPerson
         ? chatChoice(currentPerson, room)
         : (room?.chair ?? this.store.get("lastChoice")));
+    const validDraftProject =
+      draft?.project && this.projects.has(draft.project) ? draft.project : undefined;
+    const validDraftAssistant =
+      draft?.assistant &&
+      (draft.assistant === primaryBotId || this.assistants().some((p) => p.id === draft.assistant))
+        ? draft.assistant
+        : undefined;
     const data = {
       id: this.selected,
       primary: primaryBotId,
@@ -734,15 +753,16 @@ export class Workspace {
       quotas: quotas(this.cfg, this.summary),
       grants: this.store.list("grant:"),
       draft: draft?.text ?? "",
+      draftRevision: draft?.draftRevision ?? "",
       route: route ?? preferred(all, "codex", this.store.get("divano:setting:codex")) ?? all[0],
-      project: room?.projectId ?? draft?.project ?? this.scratch,
+      project: room?.projectId ?? validDraftProject ?? this.scratch,
       title: room ? titleOf(room) : "",
       group: !!room && !room.direct,
       person: currentPerson,
       roster: room?.agents ?? [],
       reading: this.reading.has(this.selected),
       goalActors: goalActors(room),
-      assistant: currentPerson?.id ?? draft?.assistant ?? primaryBotId,
+      assistant: currentPerson?.id ?? validDraftAssistant ?? primaryBotId,
       archived: !!room?.archived,
       readonly:
         !!room &&
@@ -777,13 +797,22 @@ export class Workspace {
     try {
       await handle(this, a);
     } catch (error) {
-      this.emit("issue", { nonce: a.nonce ?? "", op: a.op, text: safeIssue(error) });
+      const issue = {
+        nonce: typeof a?.nonce === "string" ? a.nonce : "",
+        op: a?.op,
+        text: safeIssue(error),
+      };
+      if (typeof a?.id === "string") issue.id = a.id;
+      else if (a?.op === "draft" && (a?.id === undefined || a?.id === null)) issue.id = "";
+      if (a?.op === "draft" && isUUID(a?.draftRevision)) issue.draftRevision = a.draftRevision;
+      this.emit("issue", issue);
       this.publish();
     }
   }
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.editing = null;
     clearInterval(this.tick);
     for (const t of this.timeouts.values()) clearTimeout(t);
     for (const off of [...this.extra, ...this.watched.values(), ...this.auth.values()]) off();

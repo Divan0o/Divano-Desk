@@ -2,41 +2,90 @@ import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
 import { resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
-import { need, uuid, digest } from "./store.mjs";
+import { need, localError, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
 import { bindNotes, memoryBindings } from "./context.mjs";
-import { inspectContext } from "./proposal.mjs";
+import { inspectContext, isUUID, normalizeRoute, sameRoute } from "./proposal.mjs";
 import { finishCheck, acceptCheck } from "./checks.mjs";
-import { peers, selection, resolvedModel } from "./catalog.mjs";
-import { primaryBotId, lockedProfiles } from "../../../apps/web/src/divano/profiles.ts";
+import { peers, titles, apiSlug, catalog, selection, resolvedModel } from "./catalog.mjs";
+import {
+  primaryBotId,
+  lockedProfiles,
+} from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
 import {
   templateCopy,
   validChecks,
   exportPlaybook,
   importPlaybook,
-} from "../../../apps/web/src/divano/playbooks.ts";
-import { importRoom, exportRoom } from "../../../apps/web/src/divano/transfer.ts";
+} from "../../../packages/client-runtime/src/divano/playbooks.ts";
+import {
+  importRoom,
+  exportRoom,
+  transferLimit,
+} from "../../../packages/client-runtime/src/divano/transfer.ts";
 import {
   memoryKey,
   readMemory,
   writeMemory,
   memoryRoute,
-} from "../../../apps/web/src/divano/memory.ts";
+} from "../../../packages/client-runtime/src/divano/memory.ts";
 
-function visibleModel(route) {
-  if (!route) return "";
+function describeMemoryRoute(c, route) {
+  if (!route) return { bound: false, routeID: "", model: "" };
+  let parsed;
   try {
-    const parsed = JSON.parse(route);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length >= 2 &&
-      parsed.slice(0, 2).every((v) => typeof v === "string")
-    )
-      return parsed.slice(0, 2).join(" · ");
+    parsed = JSON.parse(route);
   } catch {
-    /* Retain an old unrecognized route without automatically binding it. */
+    return { bound: true, routeID: "", model: "原连接已不可用" };
   }
-  return "";
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length < 2 ||
+    !parsed.slice(0, 2).every((v) => typeof v === "string")
+  )
+    return { bound: true, routeID: "", model: "原连接已不可用" };
+  const [member, slug] = parsed;
+  if (member === "api") {
+    const slash = slug.indexOf("/");
+    if (slash <= 0) return { bound: true, routeID: "", model: "原连接已不可用" };
+    const profileId = slug.slice(0, slash);
+    const profile = c.profiles.find((p) => p.id === profileId);
+    try {
+      if (!profile || memoryRoute("api", slug, profile) !== route)
+        return { bound: true, routeID: "", model: "原连接已不可用" };
+    } catch {
+      return { bound: true, routeID: "", model: "原连接已不可用" };
+    }
+    return {
+      bound: true,
+      routeID: "api:" + apiSlug(profile),
+      model: (profile.name || "API") + " · " + profile.model,
+    };
+  }
+  if (peers.includes(member)) {
+    try {
+      if (memoryRoute(member, slug) !== route)
+        return { bound: true, routeID: "", model: "原连接已不可用" };
+    } catch {
+      return { bound: true, routeID: "", model: "原连接已不可用" };
+    }
+    const available = catalog(c.cfg, c.profiles).find(
+      (item) => item.member === member && item.model === slug,
+    );
+    if (!available)
+      return {
+        bound: true,
+        routeID: "",
+        model: titles[member] + " · " + slug + "（暂不可用）",
+      };
+    return {
+      bound: true,
+      routeID: available.id,
+      model: available.service + " · " + available.name,
+    };
+  }
+  return { bound: true, routeID: "", model: "原连接已不可用" };
 }
 function memory(c, a) {
   const owner = a.owner;
@@ -44,6 +93,11 @@ function memory(c, a) {
     peers.includes(owner) || owner === primaryBotId || c.assistants().some((p) => p.id === owner),
     "请先选择助手。",
   );
+  let requestId;
+  if (a.requestId !== undefined) {
+    need(isUUID(a.requestId), "记忆操作标识无效。");
+    requestId = a.requestId;
+  }
   const key = memoryKey(c.store.environment, owner);
   let shelf = readMemory(c.store, key);
   if (a.op === "saveMemory" || a.op === "dropMemory") {
@@ -78,12 +132,13 @@ function memory(c, a) {
   c.emit("memory", {
     owner,
     version: digest(shelf.snapshot ?? ""),
+    op: a.op,
+    ...(requestId ? { requestId } : {}),
     notes: shelf.notes.map((n) => ({
       id: n.id,
       time: n.time,
       text: n.text,
-      bound: !!n.route,
-      model: visibleModel(n.route),
+      ...describeMemoryRoute(c, n.route),
     })),
   });
 }
@@ -108,6 +163,13 @@ function person(c, a) {
       c.store.removeItem("emptyChoice:" + memoryKey(c.store.environment, id));
       for (const g of c.store.list("grant:"))
         if (g.owner === id) c.store.removeItem("grant:" + g.id);
+      for (const draftId of ["", ...c.rooms().map((r) => r.id)]) {
+        const d = c.store.get("draft:" + draftId);
+        if (d?.assistant === id) {
+          const { assistant: _, ...rest } = d;
+          c.store.set("draft:" + draftId, rest);
+        }
+      }
     }
   });
   c.emit("saved", { op: a.op, id });
@@ -117,6 +179,7 @@ function flags(c, a) {
   need(r);
   if (a.op === "restore") {
     need(r.archived);
+    need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
     r.archived = false;
     r.restored = Date.now();
   } else if (a.op === "rename") {
@@ -171,6 +234,68 @@ async function registerFolder(c, a) {
   c.publish();
   c.emit("folder", { id: project.id });
 }
+function prepareRoomExport(c, room) {
+  const view = c.view(room);
+  const rowsById = new Map(
+    view.rows.filter((row) => row.role === "assistant").map((row) => [row.id, row]),
+  );
+  const omittedEntries = new Set();
+  for (const entry of room.entries) {
+    let omit = false;
+    for (const p of entry.packets) {
+      need(p.state !== "pending", "还有消息未确认送达，请先在原对话核实，避免重复派单。");
+      const row = rowsById.get(p.messageId);
+      const uncertain = p.state === "unknown" || (p.to === "api" && row?.state === "unverified");
+      if (uncertain) {
+        need(row?.handled === true, "还有结果未知的消息未处理，请先核实并标记已处理后再导出。");
+        omit = true;
+      }
+    }
+    if (omit) omittedEntries.add(entry);
+  }
+  if (omittedEntries.size === 0) return { room, omitted: 0 };
+  const roster = new Map((room.agents ?? []).map((agent) => [agent.id, agent.member]));
+  const omittedMessageIds = new Set();
+  const keptSpeakers = new Set();
+  for (const entry of room.entries) {
+    if (omittedEntries.has(entry)) {
+      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
+      continue;
+    }
+    const orphan = entry.packets.some(
+      (p) =>
+        (p.retryOf !== undefined && omittedMessageIds.has(p.retryOf)) ||
+        (Array.isArray(p.references) &&
+          p.references.some((r) => omittedMessageIds.has(r?.anchor))) ||
+        (p.fromAgentId !== undefined &&
+          roster.get(p.fromAgentId) !== p.from &&
+          !keptSpeakers.has(JSON.stringify([p.fromAgentId, p.from]))),
+    );
+    if (orphan) {
+      omittedEntries.add(entry);
+      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
+      continue;
+    }
+    for (const p of entry.packets) {
+      if (p.agentId) keptSpeakers.add(JSON.stringify([p.agentId, p.to]));
+    }
+  }
+  const kept = room.entries.filter((entry) => !omittedEntries.has(entry));
+  need(kept.length > 0, "所有轮次均包含已处理但结果未知的任务，没有可导出的已确认记录。");
+  const omitted = omittedEntries.size;
+  const firstRemoved = omittedEntries.has(room.entries[0]);
+  const omittedGoals = new Set(
+    room.entries
+      .filter((entry) => omittedEntries.has(entry))
+      .map((entry) => entry.text.trim().slice(0, 4000))
+      .filter(Boolean),
+  );
+  const goal =
+    firstRemoved || omittedGoals.has(room.goal.trim())
+      ? kept[0].text.trim().slice(0, 4000) || "已导出的对话"
+      : room.goal;
+  return { room: { ...room, goal, entries: kept }, omitted };
+}
 async function quota(c, a) {
   const id = a.member;
   need(peers.includes(id));
@@ -194,6 +319,7 @@ export async function handle(c, a) {
       c.profiles = a.profiles ?? [];
       c.archive = a.archive ?? { enabled: false };
       c.lastSent = "";
+      c.editing = null;
       c.later("check", 500, () => c.queue.scan());
       break;
     case "profiles":
@@ -221,16 +347,106 @@ export async function handle(c, a) {
       });
       break;
     }
+    case "editing": {
+      need(typeof a.id === "string" && typeof a.active === "boolean", "编辑状态无效。");
+      if (a.id !== c.selected) return;
+      need(!a.id || c.store.room(a.id));
+      c.editing = a.active && a.id ? a.id : null;
+      return;
+    }
     case "draft": {
-      need(typeof a.text === "string" && a.text.length <= 100000 && (!a.id || c.store.room(a.id)));
-      if (a.text.trim())
-        c.store.set("draft:" + a.id, {
-          text: a.text,
-          project: a.project,
-          assistant: a.assistant,
-          route: a.route,
+      const id = a.id === undefined || a.id === null ? "" : a.id;
+      need(
+        typeof id === "string" &&
+          typeof a.text === "string" &&
+          a.text.length <= 100000 &&
+          (!id || c.store.room(id)),
+      );
+      const hasRevision =
+        a.draftRevision !== undefined && a.draftRevision !== null && a.draftRevision !== "";
+      need(!hasRevision || isUUID(a.draftRevision), "草稿版本无效，请重新编辑。");
+      const hasFlushToken =
+        a.flushToken !== undefined && a.flushToken !== null && a.flushToken !== "";
+      need(!hasFlushToken || isUUID(a.flushToken), "草稿确认标识无效，请重试。");
+      if (id !== c.selected) return;
+      const draftRevision = hasRevision ? a.draftRevision : undefined;
+      const flushToken = hasFlushToken ? a.flushToken : undefined;
+      c.unsavedDrafts.add(id);
+      const room = id ? c.store.room(id) : undefined;
+      const validProject =
+        typeof a.project === "string" && a.project && c.projects.has(a.project)
+          ? a.project
+          : undefined;
+      const validAssistant =
+        typeof a.assistant === "string" &&
+        a.assistant &&
+        (a.assistant === primaryBotId || c.assistants().some((p) => p.id === a.assistant))
+          ? a.assistant
+          : undefined;
+      const draftKey = "draft:" + id;
+      const routeKey = "route:" + id;
+      const existingRoute = normalizeRoute(c.store.get(routeKey) ?? c.store.get(draftKey)?.route);
+      const roomRoute = room?.direct
+        ? room.agents?.[0]
+          ? chatChoice(room.agents[0], room)
+          : undefined
+        : room?.chair;
+      let nextRoute;
+      let clearRoute = false;
+      if (a.route === null) {
+        clearRoute = true;
+      } else if (a.route !== undefined) {
+        const normalized = normalizeRoute(a.route);
+        if (normalized) {
+          let available = false;
+          try {
+            selection(c.cfg, c.profiles, resolvedModel(normalized));
+            available = true;
+          } catch {
+            available = false;
+          }
+          if (
+            available ||
+            sameRoute(normalized, existingRoute) ||
+            sameRoute(normalized, roomRoute)
+          ) {
+            nextRoute = normalized;
+          }
+        }
+      }
+      c.store.transact(() => {
+        const prev = c.store.get(draftKey);
+        if (clearRoute) c.store.removeItem(routeKey);
+        else if (nextRoute) c.store.set(routeKey, nextRoute);
+        else if (a.route === undefined && !c.store.get(routeKey)) {
+          const oldRoute = normalizeRoute(prev?.route);
+          if (oldRoute) c.store.set(routeKey, oldRoute);
+        }
+        if (a.text.trim()) {
+          const sameIncarnation =
+            prev &&
+            prev.text === a.text &&
+            (prev.draftRevision ?? undefined) === (draftRevision ?? undefined) &&
+            typeof prev.draftVersion === "string";
+          c.store.set(draftKey, {
+            text: a.text,
+            ...(validProject ? { project: validProject } : {}),
+            ...(validAssistant ? { assistant: validAssistant } : {}),
+            ...(draftRevision ? { draftRevision } : {}),
+            draftVersion: sameIncarnation ? prev.draftVersion : uuid(),
+          });
+        } else {
+          c.store.removeItem(draftKey);
+        }
+      });
+      c.unsavedDrafts.delete(id);
+      if (flushToken) {
+        c.emit("draftFlushed", {
+          flushToken,
+          id,
+          ...(draftRevision ? { draftRevision } : {}),
         });
-      else c.store.removeItem("draft:" + a.id);
+      }
       c.later("draft", 700, () => c.publish());
       return;
     }
@@ -303,11 +519,29 @@ export async function handle(c, a) {
       break;
     case "export": {
       const team = a.kind === "team";
-      if (!team) need(c.store.room(a.id)?.entries.length, "本机检查没有可导出的任务引用。");
-      const text = team
-        ? exportPlaybook(c.store.get("team:" + a.id).book)
-        : exportRoom(c.store.room(a.id), true);
-      c.emit("export", { kind: a.kind, text });
+      if (team) {
+        const text = exportPlaybook(c.store.get("team:" + a.id).book);
+        c.emit("export", { kind: a.kind, text });
+        return;
+      }
+      const room = c.store.room(a.id);
+      need(room?.entries.length, "本机检查没有可导出的任务引用。");
+      const { room: exportTarget, omitted } = prepareRoomExport(c, room);
+      let text = exportRoom(exportTarget, true);
+      if (omitted > 0) {
+        const payload = JSON.parse(text);
+        payload.omittedUnknownRounds = omitted;
+        text = JSON.stringify(payload);
+        need(
+          new TextEncoder().encode(text).length <= transferLimit,
+          "这个群聊超过 4 MB，请留在原窗口查看。",
+        );
+      }
+      c.emit("export", {
+        kind: a.kind,
+        text,
+        ...(omitted > 0 ? { omitted } : {}),
+      });
       return;
     }
     case "import": {
@@ -372,7 +606,7 @@ export async function handle(c, a) {
       c.later("resume", 200, () => c.queue.scan());
       return c.refreshConfig();
     default:
-      throw new Error("无法识别这项操作。");
+      throw localError("无法识别这项操作。");
   }
   c.publish();
 }

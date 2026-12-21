@@ -18,23 +18,31 @@ import {
   recap,
   relay,
   responseFor,
-} from "../apps/web/src/divano/team.ts";
+} from "../packages/client-runtime/src/divano/team.ts";
 import {
   confirmDeskRound,
   consumeDeskConsent,
   guardDeskThreads,
 } from "../packages/client-runtime/src/operations/deskConsent.ts";
 
-import { digestFor, outlineFor, tasksFromOutline } from "../apps/web/src/divano/chair.ts";
-import { chatChoice, directProposal, primaryBot } from "../apps/web/src/divano/direct.ts";
-import { computerStep } from "../apps/web/src/divano/computerStep.ts";
-import { effortControl } from "../apps/web/src/divano/effort.ts";
+import {
+  digestFor,
+  outlineFor,
+  tasksFromOutline,
+} from "../packages/client-runtime/src/divano/chair.ts";
+import {
+  chatChoice,
+  directProposal,
+  primaryBot,
+} from "../packages/client-runtime/src/divano/direct.ts";
+import { computerStep } from "../packages/client-runtime/src/divano/computerStep.ts";
+import { effortControl } from "../packages/client-runtime/src/divano/effort.ts";
 import {
   operatorHints,
   roomActivity,
   summarizeActivity,
   packetMood,
-} from "../apps/web/src/divano/presence.ts";
+} from "../packages/client-runtime/src/divano/presence.ts";
 import {
   copyAssistants,
   faces,
@@ -42,11 +50,24 @@ import {
   lockedProfiles,
   look,
   primaryBotId,
-} from "../apps/web/src/divano/profiles.ts";
-import { draftTitle, emptyDraft, proposalFor, splitText } from "../apps/web/src/divano/compose.ts";
-import { progressFor, receiptFor, retryIndex } from "../apps/web/src/divano/progress.ts";
-import { roomRecords, teamRecords } from "../apps/web/src/divano/migration.ts";
-import { exportRoom, importRoom, storedRoom } from "../apps/web/src/divano/transfer.ts";
+} from "../packages/client-runtime/src/divano/profiles.ts";
+import {
+  draftTitle,
+  emptyDraft,
+  proposalFor,
+  splitText,
+} from "../packages/client-runtime/src/divano/compose.ts";
+import {
+  progressFor,
+  receiptFor,
+  retryIndex,
+} from "../packages/client-runtime/src/divano/progress.ts";
+import { roomRecords, teamRecords } from "../packages/client-runtime/src/divano/migration.ts";
+import {
+  exportRoom,
+  importRoom,
+  storedRoom,
+} from "../packages/client-runtime/src/divano/transfer.ts";
 import {
   examples,
   exportPlaybook,
@@ -56,7 +77,7 @@ import {
   templateCopy,
   validChecks,
   workerBrief,
-} from "../apps/web/src/divano/playbooks.ts";
+} from "../packages/client-runtime/src/divano/playbooks.ts";
 import {
   memoryOwner,
   memoryRoute,
@@ -66,7 +87,7 @@ import {
   attachMemory,
   rememberChoice,
   memoryKey,
-} from "../apps/web/src/divano/memory.ts";
+} from "../packages/client-runtime/src/divano/memory.ts";
 const test = NodeTest.test;
 test("reusable teams contain only reviewed fields and no previous permissions or chat state", () => {
   for (const sample of examples) {
@@ -1443,6 +1464,17 @@ test("desktop prompts require a live, unambiguous request for the same provider 
     NodeAssert.equal(pair({ ...receipt, output: "other " + receipt.output }), undefined);
     NodeAssert.equal(pair({ ...receipt, output: "observation: " + uuid() }), undefined);
     NodeAssert.equal(pair({ ...receipt, runId: uuid() }), undefined);
+    const withSummary = computerStep(
+      {
+        ...projection,
+        turnItems: [{ ...tool, input: { ...tool.input, toolSummary: "读取窗口信息" } }, card],
+      },
+      p,
+    );
+    NodeAssert.equal(withSummary.target, "local.sine.actionlab");
+    NodeAssert.equal(JSON.stringify(withSummary).includes("读取窗口信息"), false);
+    const circular = { action: "apps" };
+    circular.x = circular;
     for (const overrides of [
       { runs: [{ ...run, status: "completed" }] },
       { runs: [{ ...run, userMessageId: uuid() }] },
@@ -1458,6 +1490,15 @@ test("desktop prompts require a live, unambiguous request for the same provider 
         { ...tool, providerTurnId: uuid() },
         { ...tool, input: { action: "type", text: "unauthorized" } },
         { ...tool, input: { ...tool.input, command: "extra" } },
+        { ...tool, input: { ...tool.input, toolSummary: null } },
+        { ...tool, input: { ...tool.input, toolSummary: 123 } },
+        { ...tool, input: { ...tool.input, toolSummary: true } },
+        { ...tool, input: { ...tool.input, toolSummary: {} } },
+        { ...tool, input: { ...tool.input, toolSummary: [] } },
+        { ...tool, input: { ...tool.input, toolSummary: undefined } },
+        { ...tool, input: { ...tool.input, toolSummary: "a".repeat(6000) } },
+        { ...tool, input: circular },
+        { ...tool, input: { action: "apps", element: 1n } },
         { ...tool, input: { action: "inspect", app: "fake\u202eapp" } },
       ].map((x) => ({ turnItems: [x, card] })),
       ...[

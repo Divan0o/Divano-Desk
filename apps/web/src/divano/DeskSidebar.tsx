@@ -20,12 +20,17 @@ import { SidebarTrigger, useSidebarMobile } from "../components/ui/sidebar";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { useActiveApi } from "./apiRuns";
 import { useRooms } from "./rooms";
-import { roomTitle } from "./team";
-import { presenceLabel, roomActivity, summarizeActivity, type Presence } from "./presence";
+import { roomTitle } from "@t3tools/client-runtime/divano/team";
+import {
+  presenceLabel,
+  roomActivity,
+  summarizeActivity,
+  type Presence,
+} from "@t3tools/client-runtime/divano/presence";
 import { requestReveal } from "./reveal";
 import { labels, useDesk, type DeskTask } from "./session";
 import { Avatar, look } from "./Avatar";
-import { primaryBotId } from "./profiles";
+import { primaryBotId } from "@t3tools/client-runtime/divano/profiles";
 import { useAssistants, usePins } from "./assistantStore";
 import a from "./avatar.module.css";
 import { isDeskWindow } from "./window";

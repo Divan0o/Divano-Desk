@@ -60,6 +60,22 @@ const need = (value, message) => {
 function real(path) {
   need(NodeFS.realpathSync(path) === resolve(path), "检测到链接或路径变化，已停止版本切换。");
 }
+function compareVersions(a, b) {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+function serverEntry(res, version) {
+  const relative =
+    compareVersions(version, "0.13.0") >= 0 ? "apps/sine/dist/bin.mjs" : "apps/server/dist/bin.mjs";
+  const path = join(res, relative);
+  need(exists(path) && stat(path).isFile(), "未找到有效的应用服务入口。");
+  real(path);
+  return { path, relative };
+}
 function describe(app) {
   real(app);
   need(appNames.includes(basename(app)) && stat(app).isDirectory(), "请选择 Sine 或原版工作台。");
@@ -80,8 +96,19 @@ function describe(app) {
   const res = join(contents, "Resources");
   const web = join(res, "apps/web/dist");
   const id = hash(read(join(contents, "MacOS/DivanoDesk")));
-  const entry = hash(read(join(res, "apps/server/dist/bin.mjs")));
-  return { app, name, res, web, id, entry, version, index: hash(read(join(web, "index.html"))) };
+  const server = serverEntry(res, version);
+  const entry = hash(read(server.path));
+  return {
+    app,
+    name,
+    res,
+    web,
+    id,
+    entry,
+    entryRelative: server.relative,
+    version,
+    index: hash(read(join(web, "index.html"))),
+  };
 }
 
 // The archived recovery helper must work without the original source checkout.
@@ -299,12 +326,15 @@ export async function activate({ source, target, repo, data, port, restore = fal
     );
   }
   const client = join(repo, "apps/web/dist");
+  const repoEntry = join(repo, to.entryRelative);
   const active = await sameVersion(port, from.index);
   if (active)
     need(
       exists(client) &&
+        from.entryRelative === to.entryRelative &&
         from.entry === to.entry &&
-        hash(read(join(repo, "apps/server/dist/bin.mjs"))) === to.entry,
+        exists(repoEntry) &&
+        hash(read(repoEntry)) === to.entry,
       "旧启动器正在使用不同版本的服务，请先安全退出旧启动器。",
     );
   if (exists(client)) real(client);

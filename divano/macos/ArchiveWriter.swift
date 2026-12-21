@@ -47,20 +47,68 @@ struct ArchiveDocument: Decodable, Sendable {
     return data
   }
 }
+enum ArchiveFailure: String, Error, CaseIterable, Sendable {
+  case permissions
+  case missing
+  case changed
+  case other
+  var message: String {
+    switch self {
+    case .permissions:
+      return "无法访问归档目录或文件，请先检查知识库目录授权，再检查原归档文件权限（仅本人可访问，目录保留进入权限）。原对话已保留。"
+    case .missing:
+      return "找不到原归档文件或目录，请检查本地知识库位置后重试。原对话已保留。"
+    case .changed:
+      return "知识库目录或归档文件已变化，或与记录不一致，已停止覆盖。原对话已保留。"
+    case .other:
+      return "写入或核对失败，原对话已保留。"
+    }
+  }
+}
+
 enum ArchiveWriter {
+  private static func failure(for code: Int32) -> ArchiveFailure {
+    switch code {
+    case EACCES, EPERM, EROFS: return .permissions
+    case ENOENT: return .missing
+    case ELOOP, ENOTDIR: return .changed
+    default: return .other
+    }
+  }
+  static func classify(_ error: Error) -> ArchiveFailure {
+    if let failure = error as? ArchiveFailure { return failure }
+    if error is KnowledgeStore.RootError { return .changed }
+    if let posix = error as? POSIXError {
+      switch posix.code {
+      case .EACCES, .EPERM, .EROFS: return .permissions
+      case .ENOENT: return .missing
+      case .ELOOP, .ENOTDIR: return .changed
+      default: return .other
+      }
+    }
+    return .other
+  }
   private static func folder(_ root: KnowledgeStore, month: String, create: Bool) throws -> Int32 {
     var dir = try root.openRoot()
     do {
       for name in ["raw", "inbox", "Sine", month] {
-        if create, mkdirat(dir, name, 0o700) != 0, errno != EEXIST { throw NoteError.unavailable }
+        if create, mkdirat(dir, name, 0o700) != 0 {
+          let code = errno
+          if code != EEXIST { throw failure(for: code) }
+        }
         let child = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK)
-        guard child >= 0 else { throw NoteError.unavailable }
+        guard child >= 0 else {
+          let code = errno
+          throw failure(for: code)
+        }
         close(dir)
         dir = child
         var st = stat()
-        guard fstat(dir, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == getuid(),
-          st.st_mode & 0o022 == 0, String(st.st_dev) == root.device
-        else { throw NoteError.invalid }
+        guard fstat(dir, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, String(st.st_dev) == root.device
+        else { throw ArchiveFailure.other }
+        guard st.st_uid == getuid(), st.st_mode & 0o022 == 0 else {
+          throw ArchiveFailure.permissions
+        }
       }
       return dir
     } catch {
@@ -70,42 +118,54 @@ enum ArchiveWriter {
   }
   private static func readFile(_ dir: Int32, name: String) throws -> Data {
     let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-    guard fd >= 0 else { throw NoteError.unavailable }
+    guard fd >= 0 else {
+      let code = errno
+      throw failure(for: code)
+    }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-      info.st_mode & 0o077 == 0, info.st_uid == getuid(), info.st_size > 0,
-      info.st_size <= 3_000_000,
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+      throw ArchiveFailure.other
+    }
+    let mode = info.st_mode & 0o7777
+    guard info.st_uid == getuid(), mode == 0o400 || mode == 0o600 else {
+      throw ArchiveFailure.permissions
+    }
+    guard info.st_size > 0, info.st_size <= 3_000_000,
       let bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(
         upToCount: Int(info.st_size) + 1),
       bytes.count == info.st_size
-    else { throw NoteError.invalid }
+    else { throw ArchiveFailure.changed }
     return bytes
   }
   private static func validateFile(_ dir: Int32, name: String, expected: Data) throws {
-    guard try readFile(dir, name: name) == expected else { throw NoteError.invalid }
+    guard try readFile(dir, name: name) == expected else { throw ArchiveFailure.changed }
   }
   static func verify(
     _ note: ArchiveDocument, previous: String, grant: ArchiveConsent, active: () throws -> Bool
   ) throws {
     _ = try note.validate(grant)
-    guard previous.utf8.count == 64, try active() else { throw NoteError.unavailable }
+    guard previous.utf8.count == 64, try active() else { throw ArchiveFailure.other }
     let dir = try folder(grant.library, month: note.month, create: false)
     defer { close(dir) }
     let bytes = try readFile(dir, name: note.filename)
     let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-    guard digest == previous, try active() else { throw NoteError.invalid }
+    guard digest == previous else { throw ArchiveFailure.changed }
+    guard try active() else { throw ArchiveFailure.other }
   }
   static func write(_ note: ArchiveDocument, grant: ArchiveConsent, active: () throws -> Bool)
     throws
   {
     let data = try note.validate(grant)
-    guard try active() else { throw NoteError.unavailable }
+    guard try active() else { throw ArchiveFailure.other }
     let dir = try folder(grant.library, month: note.month, create: true)
     defer { close(dir) }
     let temp = ".sine-" + UUID().uuidString
     let fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { throw NoteError.unavailable }
+    guard fd >= 0 else {
+      let code = errno
+      throw failure(for: code)
+    }
     var staged = true
     defer {
       close(fd)
@@ -122,16 +182,17 @@ enum ArchiveWriter {
     guard fstat(dir, &a) == 0, fstat(checked, &b) == 0, a.st_ino == b.st_ino, a.st_dev == b.st_dev,
       try active()
     else {
-      throw NoteError.unavailable
+      throw ArchiveFailure.other
     }
     if renameatx_np(dir, temp, checked, note.filename, UInt32(RENAME_EXCL)) == 0 {
       staged = false
-    } else if errno != EEXIST {
-      throw NoteError.unavailable
+    } else {
+      let code = errno
+      if code != EEXIST { throw failure(for: code) }
     }
     let result = try folder(grant.library, month: note.month, create: false)
     defer { close(result) }
     try validateFile(result, name: note.filename, expected: data)
-    guard try active() else { throw NoteError.unavailable }
+    guard try active() else { throw ArchiveFailure.other }
   }
 }

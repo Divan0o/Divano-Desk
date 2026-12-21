@@ -56,17 +56,45 @@ extension SineSession {
       note("已停止自动归档，现有笔记会保留。", temporary: true)
     } catch { note("无法保存设置。") }
   }
+  func isEditing(_ roomID: String) -> Bool {
+    guard state.id == roomID else { return false }
+    if skillMenu != nil || staged != nil || !nonce.isEmpty || !draft.trimmed.isEmpty { return true }
+    if !goalSeed.trimmed.isEmpty || !goalCommandDraft.isEmpty || !goalCommandRevision.isEmpty {
+      return true
+    }
+    if !preview.empty || !context.direct.empty || !context.choices.isEmpty
+      || context.loading || context.saving || !context.request.isEmpty
+    {
+      return true
+    }
+    if roundSkill != nil || roundDraft?.room == roomID { return true }
+    if ["goal", "context", "round", "confirm"].contains(panel?.id) { return true }
+    return false
+  }
+  func canArchiveRoom(_ id: String) -> Bool {
+    guard !hasOfflineDraft(for: id),
+      !offlineConflicts.contains(id),
+      let current = rooms.first(where: { $0.id == id }),
+      !current.flag("draft"),
+      !current.flag("private"),
+      !current.flag("pinned"),
+      !current.flag("excluded"),
+      !current.flag("archived"),
+      !["running", "waiting", "unverified"].contains(current["state"]),
+      !isEditing(id)
+    else { return false }
+    return true
+  }
   func writeArchive(_ fields: DeskObject) {
     guard let token = fields["token"] as? String else { return }
     guard let grant = ArchiveConsent.current,
-      let note = try? deskDecode(ArchiveDocument.self, fields),
-      let current = rooms.first(where: { $0.id == note.id }), !current.flag("draft"),
-      !current.flag("private"),
-      !current.flag("pinned"), !current.flag("excluded"), !current.flag("archived"),
-      !["running", "waiting", "unverified"].contains(current["state"]),
-      !(state.id == note.id && (!draft.trimmed.isEmpty || !nonce.isEmpty))
+      let note = try? deskDecode(ArchiveDocument.self, fields)
     else {
-      send("archiveAck", ["token": token, "ok": false])
+      send("archiveAck", ["token": token, "ok": false, "failure": ArchiveFailure.other.rawValue])
+      return
+    }
+    guard canArchiveRoom(note.id) else {
+      send("archiveAck", ["token": token, "ok": false, "deferred": true])
       return
     }
     let file = libraryFile
@@ -84,15 +112,23 @@ extension SineSession {
             try ArchiveWriter.verify(note, previous: previous, grant: grant, active: active)
           }
         }
-        self?.send(
-          "archiveAck",
-          [
-            "token": token, "ok": true, "checksum": previous.or(note.checksum),
-            "file": note.relative,
-          ])
+        guard let self else { return }
+        guard ArchiveConsent.current == grant else {
+          self.send("archiveAck", ["token": token, "ok": false, "deferred": true])
+          return
+        }
+        var ack: DeskObject = [
+          "token": token, "ok": true, "root": grant.root, "checksum": previous.or(note.checksum),
+          "file": note.relative,
+        ]
+        if !self.canArchiveRoom(note.id) {
+          ack["deferred"] = true
+        }
+        self.send("archiveAck", ack)
       } catch {
-        self?.send("archiveAck", ["token": token, "ok": false])
-        self?.note("归档未完成，对话还在。可在设置中重试。")
+        let failure = ArchiveWriter.classify(error)
+        self?.send("archiveAck", ["token": token, "ok": false, "failure": failure.rawValue])
+        self?.note(failure.message)
       }
     }
   }
@@ -128,8 +164,16 @@ extension SineSession {
   func exportFile(_ data: SineItem) {
     let save = NSSavePanel()
     let team = data["kind"] == "team"
+    let omitted = team ? 0 : max(0, data.count("omitted"))
     save.nameFieldStringValue = team ? "Sine 团队.divanoteam" : "Sine 对话.divanodesk"
-    save.message = team ? "只导出分工模板。" : "包含消息、任务引用、项目路径和你转交的原文。不会另附助手回复、审批或私有记忆。请妥善保管。"
+    if team {
+      save.message = "只导出分工模板。"
+    } else if omitted > 0 {
+      save.message =
+        "已排除 \(omitted) 轮结果未知（已人工处理）的记录，未将其标为成功。导出文件包含其余消息、任务引用、项目路径和你转交的原文，不含助手回复、审批或私有记忆。请选择保存或取消。"
+    } else {
+      save.message = "包含消息、任务引用、项目路径和你转交的原文。不会另附助手回复、审批或私有记忆。请妥善保管。"
+    }
     if save.runModal() == .OK, let url = save.url {
       do { try data["text"].write(to: url, atomically: true, encoding: .utf8) } catch {
         note("导出未完成。")

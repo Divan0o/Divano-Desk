@@ -16,7 +16,7 @@ import {
   quotaSummary,
   type QuotaProvider,
   type QuotaWindow,
-} from "./quota";
+} from "@t3tools/client-runtime/divano/quota";
 import styles from "./quota.module.css";
 
 const names = { codex: "Codex", antigravity: "Antigravity" };

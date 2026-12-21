@@ -1,7 +1,8 @@
 // Serialized into the two disposable peers only. Never writes a session URL, header or tool body.
-async function probeComputer(server, path, source) {
+async function probeComputer(server, path, source, profile = "service") {
   const fs = await import("node:fs");
   const log = (value) => fs.appendFileSync(path, source + " " + value + "\n");
+  if (profile !== "service" && profile !== "web") return log("invalid-profile");
   if (!server?.url) return log("unavailable-" + (server?.type || "missing"));
   const endpoint = new URL(server.url);
   if (endpoint.origin !== "http://127.0.0.1:42873" || endpoint.pathname !== "/mcp")
@@ -44,15 +45,25 @@ async function probeComputer(server, path, source) {
   try {
     const listed = await request("tools/list", {});
     const names = listed?.result?.tools?.map((t) => t.name) ?? [];
+    const unexpected = names.filter((n) => n !== "computer_use" && n !== "tool_call");
     log(
-      names.includes("computer_use")
-        ? "listed"
-        : "hidden-" + (listed.error?.code ?? names.slice(0, 8).join(",")),
+      !names.includes("computer_use")
+        ? "hidden-" + (listed.error?.code ?? names.slice(0, 8).join(","))
+        : profile === "service"
+          ? unexpected.length > 0
+            ? "unexpected-tools-" + unexpected.slice(0, 8).join(",")
+            : "listed"
+          : unexpected.length > 0
+            ? "listed"
+            : "missing-generic-tools",
     );
     for (const action of ["apps", "inspect"]) {
       const reply = await request("tools/call", {
         name: "computer_use",
-        arguments: action === "apps" ? { action } : { action, app: "Synthetic" },
+        arguments:
+          action === "apps"
+            ? { action, toolSummary: "List fixture apps" }
+            : { action, app: "Synthetic", toolSummary: "Inspect fixture" },
       });
       const content = reply.result?.content?.[0]?.text;
       log(
@@ -69,6 +80,83 @@ async function probeComputer(server, path, source) {
                     : "other")),
       );
     }
+    const invoke = (args, indirect) =>
+      request(
+        "tools/call",
+        indirect
+          ? { name: "tool_call", arguments: { name: "computer_use", arguments: args } }
+          : { name: "computer_use", arguments: args },
+      );
+    const via = await invoke({ action: "apps", toolSummary: "Display only" }, true);
+    log(via.result?.content?.[0]?.text === "fixture-only" ? "via-tool-call" : "tool-call-failed");
+    const longSummary = "s".repeat(1200);
+    const longDirect = await invoke({ action: "apps", toolSummary: longSummary }, false);
+    const longProxy = await invoke({ action: "apps", toolSummary: longSummary }, true);
+    log(
+      longDirect.result?.content?.[0]?.text === "fixture-only" &&
+        longProxy.result?.content?.[0]?.text === "fixture-only"
+        ? "accepted-long-summary"
+        : "long-summary-failed",
+    );
+    const outerSummary = await request("tools/call", {
+      name: "tool_call",
+      arguments: {
+        name: "computer_use",
+        arguments: { action: "apps" },
+        toolSummary: "Outer display only",
+      },
+    });
+    log(
+      outerSummary.result?.content?.[0]?.text === "fixture-only"
+        ? "accepted-outer-summary"
+        : "outer-summary-failed",
+    );
+    const rejected = (reply) =>
+      (Boolean(reply?.error) && !/^status-5/.test(String(reply.error.code))) ||
+      reply?.result?.isError === true;
+    let deep = "leaf";
+    for (let i = 0; i < 64; i++) deep = { next: deep };
+    const badArgs = [
+      { action: "apps", toolSummary: false },
+      { action: "apps", toolSummary: { action: "apps" } },
+      { action: "apps", toolSummary: ["bad"] },
+      { action: "apps", toolSummary: 123 },
+      { action: "apps", toolSummary: null },
+      { action: "apps", toolSummary: "x".repeat(5967) },
+      { action: "apps", toolSummary: "x".repeat(6010) },
+      { action: "apps", hidden: "nope" },
+      JSON.parse('{"action":"apps","__proto__":{"polluted":true}}'),
+      { action: "apps", app: { name: "Synthetic" } },
+      { action: "apps", x: [1] },
+      { action: "apps", x: 1.5 },
+      { action: "apps", element: "0" },
+      { action: "apps", deep },
+      { toolSummary: "missing action" },
+    ];
+    for (const indirect of [false, true]) {
+      for (const bad of badArgs) {
+        const invalid = await invoke(bad, indirect);
+        if (!rejected(invalid)) return log("admitted-invalid");
+      }
+    }
+    if (profile === "service") {
+      const badOuter = [
+        { name: "computer_use", arguments: { action: "apps" }, extra: true },
+        { name: "computer_use", arguments: { action: "apps" }, toolSummary: false },
+        { name: "computer_use", arguments: { action: "apps" }, toolSummary: "x".repeat(1025) },
+        { name: "tool_search", arguments: { query: "computer" } },
+        { name: "tool_call", arguments: { name: "computer_use", arguments: { action: "apps" } } },
+        { name: "COMPUTER_USE", arguments: { action: "apps" } },
+        { name: " computer_use ", arguments: { action: "apps" } },
+        { name: "t3_thread_list", arguments: {} },
+        { name: "", arguments: { action: "apps" } },
+      ];
+      for (const outer of badOuter) {
+        const invalid = await request("tools/call", { name: "tool_call", arguments: outer });
+        if (!rejected(invalid)) return log("admitted-invalid");
+      }
+    }
+    log("rejected-invalid");
   } catch (error) {
     log("failed-" + error.name);
   }
@@ -103,9 +191,12 @@ if (message.id===9101 && !message.method && activeTurn) {
   return;
 }`;
 
-export function withComputerFixture(source, path, provider) {
+export function withComputerFixture(source, path, provider, profile = "service") {
+  if (profile !== "service" && profile !== "web") {
+    throw new Error("Unknown computer fixture profile: " + String(profile));
+  }
   const helper = `let serverForTest; let tested=false;\nconst probe=${probeComputer.toString()};\n`;
-  const run = `if(!tested) {tested=true; await probe(serverForTest,${JSON.stringify(path)},${JSON.stringify(provider)});}`;
+  const run = `if(!tested) {tested=true; await probe(serverForTest,${JSON.stringify(path)},${JSON.stringify(provider)},${JSON.stringify(profile)});}`;
   if (provider === "codex") {
     return (
       helper +

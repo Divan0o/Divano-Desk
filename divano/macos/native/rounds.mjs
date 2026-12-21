@@ -1,5 +1,6 @@
 import { connectionStamp, providerOf } from "./catalog.mjs";
-import { uuid, need } from "./store.mjs";
+import { identity, verifyPacketIdentity } from "./context.mjs";
+import { uuid, need, localError } from "./store.mjs";
 import {
   proposeRound,
   prepareDelivery,
@@ -8,8 +9,10 @@ import {
   sendPacket,
 } from "./proposal.mjs";
 import {
+  apiFailureMessage,
   controlStatus,
   finished,
+  normalizeAPIFailure,
   packets,
   responseCommand,
   sameThread,
@@ -27,6 +30,7 @@ export async function begin(c, a) {
     "请核对当前对话，消息最多 24,000 字。",
   );
   need(!c.preparing && !c.batch, "上一条消息仍在核对。");
+  need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
   c.preparing = true;
   try {
     const r = a.id ? c.store.room(a.id) : undefined;
@@ -125,7 +129,12 @@ export function dispatch(c, a) {
   recheckBatch(c, b);
   recordBatch(c, b);
   c.showSelected(b.room.id);
-  c.emit("sent", { id: b.room.id, origin: b.origin, nonce: a.nonce, text: b.userText });
+  c.emit("sent", {
+    id: b.room.id,
+    origin: b.origin,
+    nonce: a.nonce,
+    text: b.consumedText ?? b.userText,
+  });
   for (const j of b.jobs) {
     if (j.packet.to === "api")
       c.emit("api", {
@@ -146,21 +155,33 @@ export function recordAPI(c, a) {
       (p) => p.messageId === a.message && p.threadId === a.thread && p.to === "api",
     );
   need(packet?.state === "pending" && c.active.has(a.message), "这条回复已经处理。");
+  const hasConflict = a.failure !== undefined || a.status !== undefined;
+  const isSuccess = a.ok === true && !hasConflict;
   const valid =
+    isSuccess &&
     typeof a.text === "string" &&
     a.text.trim() &&
     a.text.length <= 200000 &&
     !a.text.includes("\0");
+  if (valid) {
+    update(c, a.id, a.message, {
+      completedAt: Date.now(),
+      state: "sent",
+      apiReply: a.text,
+    });
+    return;
+  }
+  const info = isSuccess
+    ? normalizeAPIFailure("replyInvalid", undefined)
+    : a.ok === false && a.failure !== "replyInvalid"
+      ? normalizeAPIFailure(a.failure, a.status)
+      : normalizeAPIFailure("unknown", undefined);
   update(c, a.id, a.message, {
     completedAt: Date.now(),
-    ...(a.ok && valid
-      ? { state: "sent", apiReply: a.text }
-      : {
-          state: a.ok ? "failed" : "unknown",
-          error: a.ok
-            ? "API 回复超出可用长度或为空。"
-            : String(a.text || "API 请求失败。").slice(0, 1200),
-        }),
+    state: info.state,
+    apiFailure: info.kind,
+    ...(info.status === undefined ? {} : { apiStatus: info.status }),
+    error: apiFailureMessage(info.kind, info.status),
   });
 }
 export async function actOnRequest(c, a) {
@@ -236,11 +257,11 @@ export async function actOnRequest(c, a) {
       p.stop = { commandId, runId: run.id };
       command = { type: "run.interrupt", threadId: p.threadId, runId: run.id, holdQueue: true };
     } else {
-      if (p.connection)
-        need(
-          connectionStamp(c.home, providerOf(c.cfg, p.to)) === p.connection,
-          "原账号已变化，请先核对授权。",
-        );
+      const currentOwner = p.contextOwner ? identity(c, { member: p.to }, undefined) : "";
+      const currentStamp = p.connection ? connectionStamp(c.home, providerOf(c.cfg, p.to)) : "";
+      const identityState = verifyPacketIdentity(p, currentOwner, currentStamp);
+      need(identityState !== "unbound", "原账号未确认，请先核对授权。");
+      need(identityState === "ok", "原账号已变化，请先核对授权。");
       need(
         p.answers?.[a.request]?.retryToken === previous?.retryToken &&
           (!previous || previous.runId === run.id),
@@ -257,7 +278,7 @@ export async function actOnRequest(c, a) {
     await c.rpc.request("orchestration.dispatchCommand", { ...command, commandId });
   } catch (error) {
     if (committed)
-      throw new Error(
+      throw localError(
         stop
           ? "停止待确认。将核对原任务，不会自动重发。"
           : "未收到审批回执，请刷新核实。没有自动重复提交。",

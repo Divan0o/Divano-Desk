@@ -1,11 +1,18 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Sine desktop portrait controls. */
 import { useEffect, useRef, useId } from "react";
-import type { Mood } from "./presence";
-import { faces, look, waves, type Face, type Portrait, type Wave } from "./profiles";
+import type { Mood } from "@t3tools/client-runtime/divano/presence";
+import {
+  faces,
+  look,
+  waves,
+  type Face,
+  type Portrait,
+  type Wave,
+} from "@t3tools/client-runtime/divano/profiles";
 import a from "./avatar.module.css";
 
 export { look };
-export type { Mood } from "./presence";
+export type { Mood } from "@t3tools/client-runtime/divano/presence";
 
 const inks: Record<Face, [string, string, string]> = {
   fern: ["青绿", "#b0ff93", "#183923"],

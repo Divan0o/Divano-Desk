@@ -16,22 +16,32 @@ extension Workbench {
       } catch { session.note(error.localizedDescription) }
     }
   }
-  func runAPI(_ id: String, ticket: String, completion: @escaping (Bool, String) -> Void) {
+  func runAPI(_ id: String, ticket: String, completion: @escaping (APIOutcome) -> Void) {
     guard paired, session.online, apiTasks[id] == nil else {
-      completion(false, "连接或本次授权已经失效。")
+      completion(.fail(APIFailure(.local, message: "连接或本次授权已经失效。")))
       return
     }
+    let job: ConfirmedAPI
     do {
-      let job = try tickets.consume(ticket, id: id, profiles: APIConnections.load())
-      let task = Task { @MainActor in try await self.complete(job) }
-      apiTasks[id] = task
-      Task { @MainActor in
-        defer { self.apiTasks[id] = nil }
-        do { completion(true, try await task.value) } catch let issue as DeskIssue {
-          completion(false, issue.message)
-        } catch { completion(false, task.isCancelled ? "请求已停止，服务商可能已计费。" : "API 连接中断或超时。没有自动重发。") }
+      job = try tickets.consume(ticket, id: id, profiles: APIConnections.load())
+    } catch {
+      completion(.fail(APIFailure(.local, message: "本次授权已经失效，请重新发送。")))
+      return
+    }
+    let task = Task { @MainActor in try await self.complete(job) }
+    apiTasks[id] = task
+    Task { @MainActor in
+      defer { self.apiTasks[id] = nil }
+      do {
+        completion(.success(try await task.value))
+      } catch let failure as APIFailure {
+        completion(.fail(failure))
+      } catch is CancellationError {
+        completion(.fail(APIFailure(.cancelled)))
+      } catch {
+        completion(.fail(APIFailure(task.isCancelled ? .cancelled : .unknown)))
       }
-    } catch { completion(false, error.localizedDescription) }
+    }
   }
   private func editConnection(_ action: String, _ fields: DeskObject) async throws -> DeskObject {
     var profiles = try APIConnections.load()
@@ -95,45 +105,108 @@ extension Workbench {
 
   private func complete(_ job: ConfirmedAPI) async throws -> String {
     let file = DeskPaths.resources.appendingPathComponent(
-      "apps/server/src/mcp/deskComputer.schema.json")
-    guard let schema = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? DeskObject
-    else { throw DeskIssue.invalid }
-    let key = try await Task.detached { try APIKeychain.read(job.profile) }.value
-    var chat = try APIExchange(job, schema: schema)
+      "divano/macos/deskComputer.schema.json")
+    guard let schemaData = try? Data(contentsOf: file),
+      let schema = (try? JSONSerialization.jsonObject(with: schemaData)) as? DeskObject
+    else { throw APIFailure(.local, message: "本机工具描述文件不可用，请求未发出。") }
+    let key: String
+    do {
+      key = try await Task.detached { try APIKeychain.read(job.profile) }.value
+    } catch {
+      throw APIFailure(.local, message: "无法读取此连接的密钥，请重新设置密钥。请求未发出。")
+    }
+    var chat: APIExchange
+    do {
+      chat = try APIExchange(job, schema: schema)
+    } catch {
+      throw APIFailure(.local, message: "本机请求参数无效，请求未发出。")
+    }
     let run = job.turn.id
     let caption = "API · \(job.profile.name) · \(job.profile.model)\n\(job.profile.base)"
     defer { computer.cancelRun(run) }
+    var hadToolSideEffect = false
     for step in 0...12 {
-      try Task.checkCancellation()
-      let request = try APITransport.request(job.profile, key: key, body: chat.body())
-      let data = try await APITransport.send(request)
-      try Task.checkCancellation()
-      let outcome = try chat.read(data)
+      let multiStep = step > 0 || hadToolSideEffect
+      do {
+        try Task.checkCancellation()
+      } catch {
+        throw APIFailure(
+          multiStep ? .partial : .local,
+          message: multiStep
+            ? "后续步骤已停止，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
+            : "请求在发出前已停止，未发送。")
+      }
+      let request: URLRequest
+      do {
+        request = try APITransport.request(job.profile, key: key, body: chat.body())
+      } catch let failure as APIFailure {
+        if multiStep { throw APIFailure(.partial, status: failure.status) }
+        throw failure
+      } catch {
+        throw APIFailure(multiStep ? .partial : .local)
+      }
+      let data: DeskObject
+      do {
+        data = try await APITransport.send(request)
+      } catch let failure as APIFailure {
+        if multiStep { throw APIFailure(.partial, status: failure.status) }
+        throw failure
+      } catch is CancellationError {
+        throw APIFailure(multiStep ? .partial : .cancelled)
+      } catch {
+        throw APIFailure(multiStep ? .partial : .unknown)
+      }
+      do {
+        try Task.checkCancellation()
+      } catch {
+        throw APIFailure(multiStep ? .partial : .cancelled)
+      }
+      let outcome: APIExchange.Step
+      do {
+        outcome = try chat.read(data)
+      } catch {
+        throw APIFailure(
+          multiStep ? .partial : .unknown,
+          message: multiStep ? nil : "服务商返回了不支持的回复，请核对协议、工具选项与计费，未自动重发。")
+      }
       computer.acknowledgeAPI(run)
       switch outcome {
       case .answer(let answer):
         return key.count >= 8 ? answer.replacingOccurrences(of: key, with: "[已隐藏]") : answer
       case .calls(let calls):
-        guard step < 12 else { throw DeskIssue("已达到本轮电脑操作上限，请核对进度后继续。") }
+        guard step < 12 else {
+          throw APIFailure(.partial, message: "已达到本轮电脑操作上限，先前步骤可能已生效，请核对计费与进度。")
+        }
+        hadToolSideEffect = true
         var results: [(APIExchange.Call, ComputerResult)] = []
         for call in calls {
-          try Task.checkCancellation()
+          do {
+            try Task.checkCancellation()
+          } catch {
+            throw APIFailure(.partial)
+          }
           let output = await computer.request(
             run: run, thread: job.turn.threadId, actor: caption, fields: call.input)
-          if !output.ok { throw DeskIssue(output.text) }
+          if !output.ok {
+            throw APIFailure(.partial, message: "电脑操作已停止，先前请求或操作可能已开始执行并产生费用，请核对计费与结果。")
+          }
           results.append((call, output))
         }
-        try chat.results(results)
+        do {
+          try chat.results(results)
+        } catch {
+          throw APIFailure(.partial)
+        }
       }
     }
-    throw DeskIssue.invalid
+    throw APIFailure(.partial)
   }
 
-  func releaseIntegrations() {
+  func releaseIntegrations(keepingDenials: Bool = false) {
     privateForm?.reset()
     privateForm?.close()
     tickets.revoke()
     for task in apiTasks.values { task.cancel() }
-    computer.reset()
+    computer.reset(keepingDenials: keepingDenials)
   }
 }

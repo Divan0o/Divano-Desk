@@ -7,18 +7,26 @@ final class SineTextView: NSTextView {
   var onSkillKey: ((UInt16) -> Bool)?
   private(set) var pasting = false
   override func paste(_ sender: Any?) {
+    guard isEditable else { return }
     pasting = true
     defer { pasting = false }
     super.paste(sender)
   }
+  override func pasteAsPlainText(_ sender: Any?) {
+    guard isEditable else { return }
+    pasting = true
+    defer { pasting = false }
+    super.pasteAsPlainText(sender)
+  }
   override func keyDown(with event: NSEvent) {
-    if !hasMarkedText(),
+    if isEditable && !hasMarkedText(),
       event.modifierFlags.intersection([.shift, .option, .control, .command]).isEmpty,
       onSkillKey?(event.keyCode) == true
     {
       return
     }
     if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
+      if !isEditable { return }
       if event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option) {
         insertNewlineIgnoringFieldEditor(nil)
         return
@@ -77,22 +85,42 @@ struct SineEditor: NSViewRepresentable {
     let c = context.coordinator
     c.parent = self
     let current = model.state.id
+    let isStaged = model.staged != nil
     let change = c.lastRoom != current
-    if change {
+    let bufferSwitch = c.lastStaged != isStaged
+    if change || bufferSwitch {
       c.lastRoom = current
+      c.lastStaged = isStaged
+      c.savedSelection = nil
+      c.endTransientSearch()
       text.unmarkText()
+      c.draftUndoManager.removeAllActions()
       text.undoManager?.removeAllActions(withTarget: text)
     }
-    if !text.hasMarkedText() && text.string != model.composerText {
-      text.string = model.composerText
-      text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
-      c.measure(text)
+    if !text.hasMarkedText() {
+      let searching = model.skillMenu?.command != nil
+      let restored = searching ? nil : c.consumeSavedSelection(for: model)
+      if text.string != model.composerText {
+        c.setStringSilently(model.composerText, on: text)
+        let target = restored ?? NSRange(location: text.string.utf16.count, length: 0)
+        c.applySelection(target, on: text)
+        c.measure(text)
+      } else if let restored {
+        c.applySelection(restored, on: text)
+      }
+      if !searching {
+        c.endTransientSearch()
+      }
+    } else if model.skillMenu?.command == nil {
+      c.savedSelection = nil
     }
     if text.font?.pointSize != fontSize {
       text.font = NSFont.systemFont(ofSize: fontSize)
       c.measure(text)
     }
-    text.isEditable = model.nonce.isEmpty
+    text.isEditable =
+      model.online && model.nonce.isEmpty && !model.isSwitching
+      && !model.state.flag("archived") && !model.state.flag("readonly")
     if c.focus != model.focus && model.panel == nil && model.online && text.isEditable {
       c.focus = model.focus
       DispatchQueue.main.async { [weak text] in
@@ -102,14 +130,97 @@ struct SineEditor: NSViewRepresentable {
     }
   }
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    struct SavedSelection {
+      let room: String
+      let isStaged: Bool
+      let text: String
+      let range: NSRange
+    }
     var parent: SineEditor
     var lastRoom: String?
+    var lastStaged = false
     var focus = -1
+    let draftUndoManager = UndoManager()
+    let transientUndoManager = UndoManager()
+    var inTransientSearch = false
+    var savedSelection: SavedSelection?
     init(_ value: SineEditor) { parent = value }
+    func endTransientSearch() {
+      inTransientSearch = false
+      transientUndoManager.removeAllActions()
+    }
+    func consumeSavedSelection(for model: SineSession) -> NSRange? {
+      defer { savedSelection = nil }
+      guard let saved = savedSelection, saved.room == model.state.id,
+        saved.isStaged == (model.staged != nil), saved.text == model.composerText
+      else { return nil }
+      return saved.range
+    }
+    func setStringSilently(_ value: String, on text: NSTextView) {
+      text.breakUndoCoalescing()
+      let active = inTransientSearch ? transientUndoManager : draftUndoManager
+      active.disableUndoRegistration()
+      defer { active.enableUndoRegistration() }
+      text.string = value
+    }
+    func applySelection(_ range: NSRange, on text: NSTextView) {
+      let maxLen = text.string.utf16.count
+      let loc = min(max(0, range.location), maxLen)
+      let len = min(max(0, range.length), maxLen - loc)
+      text.setSelectedRange(NSRange(location: loc, length: len))
+    }
+    func undoManager(for view: NSTextView) -> UndoManager? {
+      inTransientSearch ? transientUndoManager : draftUndoManager
+    }
+    func textView(
+      _ textView: NSTextView,
+      shouldChangeTextIn affectedCharRange: NSRange,
+      replacementString: String?
+    ) -> Bool {
+      guard let text = textView as? SineTextView else { return true }
+      let model = parent.model
+      guard lastRoom == model.state.id, model.online, !model.isSwitching,
+        model.nonce.isEmpty, !model.state.flag("archived"),
+        !model.state.flag("readonly")
+      else { return false }
+      guard let replacementString else { return true }
+      if !inTransientSearch && !text.hasMarkedText() && !text.pasting
+        && model.canBrowseSkills && model.skillMenu?.command == nil
+      {
+        let nsText = text.string as NSString
+        let start = affectedCharRange.location
+        if start != NSNotFound && start >= 0 && affectedCharRange.length >= 0
+          && affectedCharRange.length <= nsText.length - start
+        {
+          let candidate = nsText.replacingCharacters(
+            in: affectedCharRange, with: replacementString)
+          let base = model.staged?.text ?? model.draft
+          if BuiltInSkill.isCommand(candidate) && text.string == base {
+            text.breakUndoCoalescing()
+            savedSelection = SavedSelection(
+              room: model.state.id, isStaged: model.staged != nil,
+              text: text.string, range: text.selectedRange())
+            inTransientSearch = true
+          }
+        }
+      }
+      return true
+    }
     func textDidChange(_ notification: Notification) {
       guard let text = notification.object as? SineTextView else { return }
       measure(text)
-      if !text.hasMarkedText() { parent.model.editComposer(text.string, typed: !text.pasting) }
+      let model = parent.model
+      guard lastRoom == model.state.id, model.online, !model.isSwitching,
+        model.nonce.isEmpty, !model.state.flag("archived"),
+        !model.state.flag("readonly")
+      else { return }
+      if !text.hasMarkedText() {
+        model.editComposer(text.string, typed: !text.pasting)
+        if model.skillMenu?.command == nil && text.string == model.composerText {
+          savedSelection = nil
+          endTransientSearch()
+        }
+      }
     }
     func measure(_ text: NSTextView) {
       guard let manager = text.layoutManager, let container = text.textContainer else { return }

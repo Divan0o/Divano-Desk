@@ -1,10 +1,10 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Local Chinese Mac workspace. */
 import { useSyncExternalStore } from "react";
-import { copyThinking } from "./effort";
-import { validModelId } from "./profiles";
-import type { Builtin, Chair } from "./team";
+import { copyThinking } from "@t3tools/client-runtime/divano/effort";
+import { validModelId } from "@t3tools/client-runtime/divano/profiles";
+import type { Builtin, Chair } from "@t3tools/client-runtime/divano/team";
 
-export { presets } from "./presets";
+export { presets } from "@t3tools/client-runtime/divano/presets";
 
 export type ApiProfile = {
   id: string;

@@ -56,6 +56,19 @@ export type Entry = {
   text: string;
   packets: Packet[];
 };
+export type Message = Pick<
+  Packet,
+  | "to"
+  | "from"
+  | "body"
+  | "retryOf"
+  | "agentId"
+  | "fromAgentId"
+  | "chairModel"
+  | "chatModel"
+  | "effort"
+>;
+export type Proposal = { kind: Action; text: string; messages: Message[] };
 export type Room = {
   id: string;
   revision: string;
@@ -342,7 +355,7 @@ function mentionText(body: string) {
 function addresses(body: string, agents: readonly Assistant[] = []) {
   const prose = mentionText(body);
   const { bots, ambiguous } = resolveMentions(prose, [...roster, ...agents]);
-  const longestFirst = bots.toSorted((a, b) => b.name.length - a.name.length);
+  const longestFirst = [...bots].sort((a, b) => b.name.length - a.name.length);
   let unknown = ambiguous.length > 0;
   let separated = false;
   let end: number | undefined;
