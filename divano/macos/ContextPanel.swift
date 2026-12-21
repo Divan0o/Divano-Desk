@@ -7,37 +7,47 @@ private func shortUsage(_ info: SineItem) -> String {
   return info["kind"] == "unknown" ? "未知" : ""
 }
 
-func historyLabel(_ usage: SineItem) -> String {
-  let kept = usage.count("included")
-  let lost = usage.count("omitted")
+func historyLabel(_ usage: SineItem, limit: Int = 12) -> String {
+  let kept = min(limit, usage.count("included"))
+  let lost = usage.count("included") + usage.count("omitted") - kept
   return "带入 \(kept) 轮" + (lost == 0 ? "" : " · 省略 \(lost) 轮")
 }
 
 struct ContextButton: View {
   @ObservedObject var model: SineSession
-  let compact: Bool
   var body: some View {
     let badge = model.contextBadge()
     let usage = badge.child("usage")
     let pinned = badge.count("count") > 0
-    let value = shortUsage(usage)
-    let label = value.isEmpty ? "上下文" : "上下文 " + value
-    let warning = usage.count("omitted") > 0 || usage.count("percent") >= 90
+    let measured = usage.raw["percent"] is NSNumber
+    let limit = model.context.direct.count("limit")
+    let history = historyLabel(usage, limit: limit > 0 ? limit : model.skillPreferences.history)
+    let previous = usage["kind"] == "api" ? history : shortUsage(usage).or("暂无用量回报")
+    let value =
+      ["empty", "fresh"].contains(model.context.direct["mode"]) ? "本轮准备新开 · 跳过旧历史" : previous
+    let label = "上下文 · " + value + (pinned ? " · 已固定 \(badge.count("count")) 条" : "")
+    let tint = model.skillPreferences.warns(usage) ? Ink.warning : Ink.green
     Button {
       model.openContext()
     } label: {
-      HStack(spacing: 5) {
-        Image(systemName: pinned ? "pin.fill" : "rectangle.stack")
-        if !compact || value.isEmpty || !model.state.id.isEmpty { Text("上下文") }
-        if !value.isEmpty { Text(value).monospacedDigit() }
-      }
-      .font(.system(size: 14, weight: .medium))
-      .foregroundStyle(warning ? Ink.warning : pinned ? Ink.green : Ink.sub)
-      .lineLimit(1).padding(.horizontal, 8).padding(.vertical, 5)
-      .background(pinned ? Ink.selected : Ink.chip, in: Capsule())
-    }.buttonStyle(.plain)
-      .help(usage["kind"] == "api" ? historyLabel(usage) : label + " · 固定内容与交接")
-      .accessibilityLabel(label)
+      ZStack {
+        if measured {
+          Circle().stroke(Ink.border, lineWidth: 3)
+          Circle().trim(from: 0, to: min(1, max(0, usage.number("percent") / 100)))
+            .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(
+              .degrees(-90))
+        } else {
+          Circle().strokeBorder(
+            Ink.sub.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+        }
+        if pinned {
+          Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(tint)
+        } else if !measured {
+          Image(systemName: usage["kind"] == "api" ? "text.alignleft" : "minus")
+            .font(.system(size: 10, weight: .medium)).foregroundStyle(Ink.sub)
+        }
+      }.frame(width: 24, height: 24).frame(width: 32, height: 32).contentShape(Circle())
+    }.buttonStyle(.plain).help(label + "  /context").accessibilityLabel(label)
       .disabled(!model.nonce.isEmpty || !model.online || model.model.empty)
   }
 }
@@ -86,11 +96,19 @@ private struct ContextEditor: View {
   @SineState private var browsing = false
   @SineState private var initialized = false
   @SineState private var rebind = false
+  @FocusState private var editingPin: UUID?
+  var action: BuiltInSkill? { model.context.skill }
+  var compact: Bool { action == .compact }
+  var options: [SineItem] {
+    let all = report.items("items")
+    return compact ? all.filter { !$0["short"].isEmpty } : all
+  }
   var report: SineItem { model.context.report }
   var usage: SineItem { report.child("usage") }
   var muted: Bool { model.context.loading || model.context.saving }
   var canApply: Bool {
     !muted && (mode != "fresh" || !selection.isEmpty)
+      && ((action != .handoff && !compact) || (mode != "empty" && !selection.isEmpty))
       && (mode != "continue" || !report.flag("accountChanged"))
       && (!report.flag("rebind") || rebind || pins.isEmpty)
       && !pins.contains { $0.text.trimmed.isEmpty || $0.text.utf16.count > 2000 }
@@ -104,6 +122,7 @@ private struct ContextEditor: View {
         if browsing {
           Text("已选 \(selection.count) 段").foregroundStyle(Ink.sub)
           Spacer()
+          Button("取消") { model.endContext() }.buttonStyle(QuietButton())
           Button("返回核对") { browsing = false }
             .buttonStyle(QuietButton(prominent: true, pad: 18))
         } else {
@@ -138,6 +157,29 @@ private struct ContextEditor: View {
         return part
       }
     }
+    switch action {
+    case .fresh: mode = "empty"
+    case .pin:
+      if pins.count < 8 {
+        let new = Boundary(text: "")
+        pins.append(new)
+        editingPin = new.id
+      } else {
+        model.note("已固定八条，请先移除一条。")
+      }
+    case .handoff, .compact:
+      if mode == "empty" { mode = "fresh" }
+      browsing = selection.isEmpty && !report.flag("blocked") && !model.state.id.isEmpty
+      if compact {
+        for i in selection.indices {
+          let source = selection[i].source
+          if !source["short"].isEmpty && selection[i].text == source["text"] {
+            selection[i].text = source["short"]
+          }
+        }
+      }
+    default: break
+    }
     if !model.context.seed.isEmpty {
       if pins.count < 8 {
         pins.append(Boundary(text: model.context.seed))
@@ -170,7 +212,8 @@ private struct ContextEditor: View {
   private var overview: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 19) {
-        ContextStatus(report: report)
+        ContextStatus(report: report, warning: model.skillPreferences.warns(usage))
+        if action == .pin { boundaries }
         VStack(alignment: .leading, spacing: 8) {
           Picker("接续方式", selection: $mode) {
             Text(usage["kind"] == "new" ? "直接对话" : "继续原会话").tag("continue")
@@ -183,7 +226,7 @@ private struct ContextEditor: View {
           .fixedSize(horizontal: false, vertical: true)
         }
         if mode == "continue" && usage["kind"] == "api" { history }
-        boundaries
+        if action != .pin { boundaries }
         if mode != "empty" { handoff }
         if mode == "continue" && (!report.strings("notes").isEmpty || report.flag("noteChange")) {
           DisclosureGroup("助手记忆 · \(report.strings("notes").count) 条") {
@@ -217,12 +260,13 @@ private struct ContextEditor: View {
   }
   private var history: some View {
     let total = usage.count("included") + usage.count("omitted")
-    let kept = min(limit > 0 ? limit : 12, usage.count("included"))
+    let normal = model.skillPreferences.history
+    let kept = min(limit > 0 ? limit : normal, usage.count("included"))
     return HStack {
       Text("带入 \(kept) 轮 · 省略 \(total-kept) 轮").foregroundStyle(kept == 0 ? Ink.warning : Ink.text)
       Spacer()
       Picker("本轮历史", selection: $limit) {
-        Text("自动 · 最多 12 轮").tag(0)
+        Text("默认 · 最多 \(normal) 轮").tag(0)
         ForEach(1..<13) { n in Text("最多 \(n) 轮").tag(n) }
       }.labelsHidden().fixedSize()
     }.font(.system(size: 15))
@@ -239,7 +283,7 @@ private struct ContextEditor: View {
       ForEach($pins) { $pin in
         HStack(alignment: .top, spacing: 5) {
           TextField("例如，只做评审，不改文件", text: $pin.text, axis: .vertical)
-            .lineLimit(1...8).sineField()
+            .lineLimit(1...8).sineField().focused($editingPin, equals: pin.id)
           SineGlyph("minus.circle", "取消固定") { pins.removeAll { $0.id == pin.id } }
         }
         if pin.text.utf16.count > 2000 {
@@ -289,13 +333,13 @@ private struct ContextEditor: View {
   private var library: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("只把勾选的材料带给 " + report["name"]).fontWeight(.medium)
+        Text((compact ? "勾选长文，在本机精简后核对 · " : "只把勾选的材料带给 ") + report["name"]).fontWeight(.medium)
         Spacer()
         if muted { ProgressView().controlSize(.small) }
       }.padding(.horizontal, 22).padding(.top, 15)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 12) {
-          ForEach(report.items("items")) { item in
+          ForEach(options) { item in
             let selected = selection.contains { $0.id == item.id }
             VStack(alignment: .leading, spacing: 7) {
               HStack {
@@ -304,7 +348,9 @@ private struct ContextEditor: View {
                     get: { selected },
                     set: { checked in
                       if checked {
-                        selection.append(Fragment(item))
+                        var fragment = Fragment(item)
+                        if compact { fragment.text = item["short"] }
+                        selection.append(fragment)
                       } else {
                         selection.removeAll { $0.id == item.id }
                       }
@@ -322,7 +368,9 @@ private struct ContextEditor: View {
               ExpandableQuote(item: item)
             }.card(selected ? Ink.selected : Ink.chip)
           }
-          if report.items("items").isEmpty { Text("这几轮暂无可交接的内容。").foregroundStyle(Ink.sub) }
+          if options.isEmpty {
+            Text(compact ? "这几轮没有可精简的长文。原文保持不变。" : "这几轮暂无可交接的内容。").foregroundStyle(Ink.sub)
+          }
           HStack {
             if report.count("earlier") > 0 {
               Button("更早的材料") { model.readContext(offset: report.count("nextOffset")) }.buttonStyle(
@@ -362,6 +410,7 @@ private struct ExpandableQuote: View {
 
 private struct ContextStatus: View {
   let report: SineItem
+  let warning: Bool
   var usage: SineItem { report.child("usage") }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -378,7 +427,7 @@ private struct ContextStatus: View {
       }
       if usage.raw["percent"] is NSNumber {
         ProgressView(value: min(1, usage.number("percent") / 100)).tint(
-          usage.number("percent") >= 90 ? Ink.warning : Ink.green)
+          warning ? Ink.warning : Ink.green)
       }
       HStack {
         Text(status)

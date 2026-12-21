@@ -4,7 +4,20 @@ import SwiftUI
 // Keep IME composition, undo, selection and native line wrapping intact while streaming.
 final class SineTextView: NSTextView {
   var onCommit: (() -> Void)?
+  var onSkillKey: ((UInt16) -> Bool)?
+  private(set) var pasting = false
+  override func paste(_ sender: Any?) {
+    pasting = true
+    defer { pasting = false }
+    super.paste(sender)
+  }
   override func keyDown(with event: NSEvent) {
+    if !hasMarkedText(),
+      event.modifierFlags.intersection([.shift, .option, .control, .command]).isEmpty,
+      onSkillKey?(event.keyCode) == true
+    {
+      return
+    }
     if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
       if event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option) {
         insertNewlineIgnoringFieldEditor(nil)
@@ -55,6 +68,7 @@ struct SineEditor: NSViewRepresentable {
     text.isContinuousSpellCheckingEnabled = false
     text.delegate = context.coordinator
     text.onCommit = { [weak model] in model?.sendMessage() }
+    text.onSkillKey = { [weak model] code in model?.handleSkillKey(code) ?? false }
     scroll.documentView = text
     return scroll
   }
@@ -69,8 +83,8 @@ struct SineEditor: NSViewRepresentable {
       text.unmarkText()
       text.undoManager?.removeAllActions(withTarget: text)
     }
-    if !text.hasMarkedText() && text.string != model.draft {
-      text.string = model.draft
+    if !text.hasMarkedText() && text.string != model.composerText {
+      text.string = model.composerText
       text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
       c.measure(text)
     }
@@ -95,7 +109,7 @@ struct SineEditor: NSViewRepresentable {
     func textDidChange(_ notification: Notification) {
       guard let text = notification.object as? SineTextView else { return }
       measure(text)
-      if !text.hasMarkedText() { parent.model.refreshDraft(text.string) }
+      if !text.hasMarkedText() { parent.model.editComposer(text.string, typed: !text.pasting) }
     }
     func measure(_ text: NSTextView) {
       guard let manager = text.layoutManager, let container = text.textContainer else { return }

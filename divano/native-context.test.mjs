@@ -251,6 +251,100 @@ async function plan(f, changes = {}, choice) {
   await handle(f.c, a);
   return f.c.batch;
 }
+test("built-in skills never fall through to an assistant, but paths and quoted text stay messages", async (t) => {
+  const f = fixture(t);
+  f.add();
+  for (const key of [
+    "context",
+    "handoff",
+    "kb",
+    "team",
+    "review",
+    "goal",
+    "pin",
+    "compact",
+    "fresh",
+    "未知技能",
+  ]) {
+    await assert.rejects(plan(f, { text: "  /" + key + " 核对" }), /技能|目标/);
+    assert.equal(f.c.batch == null, true);
+  }
+  for (const text of [
+    "/Library/Example/one",
+    "说明 /context",
+    "/tmp/log",
+    "// a comment",
+    "https://example.org/x",
+  ]) {
+    const b = await plan(f, { text });
+    assert.equal(b.entry.text, text);
+    f.c.batch = null;
+  }
+});
+
+test("a handoff from an existing direct chat exposes only checked excerpts to the named teammate", async (t) => {
+  const f = fixture(t);
+  f.add(route, "原文保留，不能自动转发");
+  f.add(route, "本轮可引用的结论");
+  const a = {
+    mode: "both",
+    selected: ["antigravity"],
+    roster: ["antigravity"],
+    routes: { antigravity: alternate },
+  };
+  const r = await f.context(a);
+  const item = r.items.find((x) => x.kind === "reply" && x.text.includes("本轮可引用"));
+  assert.ok(item);
+  const draft = await choose(f, a, { items: [item] }, r);
+  assert.equal(f.c.batch == null, true);
+  const b = await plan(f, { ...a, contexts: { antigravity: draft } });
+  const [event, preview] = f.events.at(-1);
+  assert.equal(event, "preview");
+  assert.equal(preview.cards.length, 1);
+  assert.equal(b.jobs[0].packet.to, "antigravity");
+  assert.match(preview.cards[0].body, /本轮可引用的结论/);
+  assert.doesNotMatch(preview.cards[0].body, /不能自动转发/);
+  assert.equal(f.room().entries.length, 2);
+  f.c.batch = null;
+  await assert.rejects(
+    plan(f, { ...a, selected: ["codex"], contexts: { codex: draft } }),
+    /重新核对/,
+  );
+});
+
+test("the local API history preference applies to preview and delivery without triggering extra approvals", async (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 14; i++) f.add(api, "answer" + i);
+  for (const historyLimit of [3, 6, 12]) {
+    const b = await plan(f, { route: api, historyLimit });
+    assert.equal(b.jobs[0].usage.included, historyLimit);
+    assert.equal(b.jobs[0].usage.omitted, 14 - historyLimit);
+    assert.equal(f.events.at(-1)[0], "prepared");
+    const history = f.events.at(-1)[1].turns[0].history;
+    assert.equal(history.length, historyLimit);
+    assert.equal(history[0].assistant, "answer" + (14 - historyLimit));
+    f.c.batch = null;
+  }
+  for (const historyLimit of [0, -1, 4, 13, "3", true, null]) {
+    await assert.rejects(plan(f, { route: api, historyLimit }), /历史/);
+  }
+});
+
+test("only an explicit one-turn override changes the approved default, including for a longer window", async (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 13; i++) f.add(api, "answer" + i);
+  for (const limit of [1, 12]) {
+    const a = { route: api, historyLimit: 3 };
+    const choice = await choose(f, a, { limit });
+    const b = await plan(f, a, choice);
+    assert.equal(f.events.at(-1)[0], "preview");
+    assert.equal(f.events.at(-1)[1].cards[0].usage.included, limit);
+    await handle(f.c, { op: "confirm", nonce: b.nonce, token: b.token, picks: {} });
+    assert.equal(f.events.at(-1)[1].turns[0].history.length, limit);
+    f.c.batch = null;
+  }
+});
+
 test("fixed boundaries survive a restart and remain local to a room, assistant, account and model", async (t) => {
   const f = fixture(t);
   const { c, context, home, room, calls } = f;

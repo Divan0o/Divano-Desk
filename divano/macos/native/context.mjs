@@ -366,8 +366,10 @@ export function prepareContext(c, room, j, origin, choice) {
     j.packet.threadId = uuid();
     j.packet.branch = mode;
   }
+  // Freeze the effective window for both the confirmation card and delivery.
+  if (choice?.limit) j.historyLimit = choice.limit;
   if (j.packet.to === "api" || pins.length || choice) {
-    j.usage = fresh ? { kind: "new" } : contextUsage(c, room, j.prior, choice?.limit);
+    j.usage = fresh ? { kind: "new" } : contextUsage(c, room, j.prior, j.historyLimit);
   }
   if (!pins.length && !choice) return;
   j.context = { scope, choice, pins, manual: fresh || !!items.length || !!choice?.limit };

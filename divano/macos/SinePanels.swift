@@ -4,7 +4,7 @@ import SwiftUI
 struct SinePanels: View {
   @ObservedObject var model: SineSession
   private let titles = [
-    "context": "上下文",
+    "context": "上下文", "skills": "内置技能",
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
     "teams": "团队与流程", "team": "编辑团队", "grants": "项目授权", "archive": "七天归档", "memory": "助手记忆",
@@ -15,7 +15,7 @@ struct SinePanels: View {
   var back: String? {
     [
       "connections": "settings", "api": "connections", "people": "settings", "assistant": "people",
-      "teams": "settings",
+      "teams": "settings", "skills": "settings",
       "oldDrafts": "settings", "team": "teams", "grants": "settings", "archive": "settings",
     ][id]
   }
@@ -24,7 +24,11 @@ struct SinePanels: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 7) {
         if let back { SineGlyph("chevron.left", "返回") { model.show(back) } }
-        Text(titles[id] ?? "Sine").font(.system(size: 21, weight: .semibold))
+        Text(
+          (id == "round"
+            ? model.roundSkill?.title : id == "context" ? model.context.skill?.title : nil)
+            ?? titles[id] ?? "Sine"
+        ).font(.system(size: 21, weight: .semibold))
         Spacer()
         SineGlyph("xmark", "关闭") { model.closePanel() }.keyboardShortcut(.cancelAction)
       }.padding(.horizontal, 21).padding(.vertical, 15)
@@ -49,6 +53,7 @@ struct SinePanels: View {
     case "goal": GoalEditor(model: model)
     case "repair": RepairEditor(model: model)
     case "settings": settings
+    case "skills": SkillSettings(model: model)
     case "connections": ConnectionList(model: model)
     case "api": ConnectionEditor(model: model)
     case "round": CollaborationPanel(model: model)
@@ -98,6 +103,7 @@ struct SinePanels: View {
       panelLink("person.crop.circle", "我的助手", "people")
       panelLink("point.3.connected.trianglepath.dotted", "模型连接", "connections")
       panelLink("person.2", "团队与流程", "teams")
+      panelLink("square.grid.2x2", "内置技能", "skills", "输入 / 打开")
       panelLink("checkmark.shield", "项目授权", "grants", String(model.state.items("grants").count))
       panelLink("archivebox", "七天归档", "archive", model.archiveConsent == nil ? "关闭" : "已开启")
       Divider().padding(.vertical, 4)

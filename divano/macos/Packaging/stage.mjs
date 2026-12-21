@@ -117,6 +117,11 @@ copy(NodePath.join(root, native), NodePath.join(resources, native), (name) => na
 await bundleNative(root, NodePath.join(resources, native, "rpc.mjs"));
 for (const file of [
   "LICENSE",
+  "LICENSES/MITNC-1.0.txt",
+  "LICENSES/T3-Code-MIT.txt",
+  "TRADEMARK.md",
+  "apps/web/public/divano-credits/LICENSE.txt",
+  "apps/web/public/divano-credits/NOTICE.txt",
   "使用说明.md",
   "divano/start.mjs",
   "apps/web/src/divano/apiHistory.ts",

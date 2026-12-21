@@ -113,8 +113,10 @@ function propose(c, room, a) {
   if (a.mode === "split")
     for (const id of a.selected ?? []) requests.push(a.assignments?.[id] ?? "");
   need(
-    requests.every((x) => typeof x === "string" && !/^\/goal(?:\s|$)/iu.test(x.trimStart())),
-    "请点「＋ → 持续目标」核对后设置，目标指令不会当作聊天发送。",
+    requests.every(
+      (x) => typeof x === "string" && !/^\/[\p{L}\p{N}_-]*(?:\s|$)/u.test(x.trimStart()),
+    ),
+    "请在输入框选择内置技能或持续目标。引用指令时请用反引号包裹。",
   );
   if (a.mode === "direct") {
     need(room.direct && room.agents?.[0] && (!a.assistant || a.assistant === room.agents[0].id));
@@ -241,6 +243,13 @@ function job(c, room, a, m, reading = false) {
   };
   const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
   const j = { packet, route, model, notes, prior, stamp, person };
+  if (m.to === "api") {
+    need(
+      a.historyLimit === undefined || [3, 6, 12].includes(a.historyLimit),
+      "请重新选择 API 默认历史轮数。",
+    );
+    j.historyLimit = a.historyLimit ?? 12;
+  }
   if (stamp) packet.connection = stamp;
   if (!reading && !m.chairModel && !["goal", "resume"].includes(a.mode))
     prepareContext(c, room, j, a.id, a.contexts?.[id]);
@@ -490,7 +499,7 @@ export function prepareDelivery(c, batch, picks) {
             ? []
             : apiHistory(batch.room, p.threadId, {
                 includeCounts: true,
-                limit: j.context?.choice?.limit,
+                limit: j.historyLimit,
               }).history,
         chair: !!p.chairModel,
       });

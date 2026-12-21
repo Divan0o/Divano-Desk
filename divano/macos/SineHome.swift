@@ -16,13 +16,33 @@ struct SineHome: View {
               Button("重新连接") { model.app.restart() }.buttonStyle(QuietButton(hot: true))
             }.font(.system(size: 14)).foregroundStyle(Ink.warning).padding(.top, 8)
           }
-          if model.rows.isEmpty {
-            welcome
-          } else {
-            ConversationStream(model: model).id(model.state.id)
-          }
-          VStack(spacing: 12) {
-            NoticeBar(model: model)
+          VStack(spacing: 0) {
+            if model.rows.isEmpty {
+              welcome
+            } else {
+              ConversationStream(model: model).id(model.state.id)
+            }
+            VStack(spacing: 12) {
+              NoticeBar(model: model)
+              if !model.state.flag("archived") && !model.state.flag("readonly") {
+                TaskStrip(model: model)
+              }
+            }.frame(maxWidth: 792).padding(.horizontal, box.size.width < 1020 ? 23 : 39)
+              .padding(.top, 12)
+          }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+              if let menu = model.skillMenu, model.canBrowseSkills {
+                GeometryReader { area in
+                  ZStack(alignment: .bottom) {
+                    Color.clear.contentShape(Rectangle()).onTapGesture { model.cancelSkills() }
+                    SkillPalette(model: model, menu: menu, available: area.size.height - 10)
+                      .frame(maxWidth: 792, alignment: .leading)
+                      .padding(.horizontal, box.size.width < 1020 ? 23 : 39)
+                  }.padding(.bottom, 2)
+                }
+              }
+            }
+          VStack(spacing: 0) {
             if model.state.flag("archived") {
               HStack {
                 Image(systemName: "archivebox")
@@ -38,7 +58,6 @@ struct SineHome: View {
                 Button("新对话") { model.newRoom() }
               }.card()
             } else {
-              TaskStrip(model: model)
               Composer(model: model, compact: box.size.width < 1050)
             }
           }.frame(maxWidth: 792).padding(.horizontal, box.size.width < 1020 ? 23 : 39)

@@ -58,9 +58,10 @@ extension SineSession {
     guard online, state.id == room, nonce.isEmpty,
       !state.flag("archived"), !state.flag("readonly"), !excerpt.isEmpty
     else { return false }
-    let next = (draft.isEmpty ? "" : draft + "\n\n") + excerpt + "\n"
+    let text = staged?.text ?? draft
+    let next = (text.isEmpty ? "" : text + "\n\n") + excerpt + "\n"
     guard next.utf16.count <= 24000 else { return false }
-    refreshDraft(next)
+    editComposer(next, typed: false)
     note("已加入草稿，发送前请核对选段和接收人。", temporary: true)
     focus += 1
     return true

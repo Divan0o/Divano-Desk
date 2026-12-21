@@ -1,0 +1,238 @@
+import Foundation
+
+// A fixed set of local entry points. No prompt templating, plug-in execution or automatic dispatch.
+enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
+  case context, handoff, kb, team, review, goal, pin, compact, fresh
+  var id: String { rawValue }
+  var command: String { "/" + id }
+
+  private var metadata: (String, String, String) {
+    switch self {
+    case .context: return ("上下文管理", "square.3.layers.3d", "上下文 用量 shangxiawen sxw ctx")
+    case .handoff: return ("交接给助手", "arrow.left.arrow.right", "转交 交接 jiaojie jj zhushou")
+    case .kb: return ("引用笔记", "book", "知识库 笔记 引用 搜索 biji bj zhishiku zsk")
+    case .team: return ("多人分工", "person.2", "协作 分开写 团队 分工 fengong fg tuandui")
+    case .review:
+      return ("交叉评审", "bubble.left.and.bubble.right", "互评 评审 复核 检查 pingshen ps huping hp")
+    case .goal: return ("持续目标", "target", "目标 验收 mubiao mb")
+    case .pin: return ("固定边界", "pin", "固定 约束 guding gd")
+    case .compact: return ("精简选段", "text.badge.minus", "精简 引文 压缩 jingjian jjx")
+    case .fresh: return ("不带历史新开", "plus.square", "干净 新开 xinkai xk")
+    }
+  }
+  var title: String { metadata.0 }
+  var icon: String { metadata.1 }
+  var terms: [String] { [id, title] + metadata.2.split(separator: " ").map(String.init) }
+  static let groups: [(String, [Self])] = [
+    ("对话与资料", [.context, .kb]), ("协作与目标", [.handoff, .team, .review, .goal]),
+    ("上下文快捷操作", [.pin, .compact, .fresh]),
+  ]
+
+  static func search(_ query: String) -> [Self] {
+    let word = query.lowercased()
+    func rank(_ skill: Self) -> Int {
+      if skill.terms.contains(word) { return 0 }
+      if skill.id.hasPrefix(word) { return 1 }
+      return skill.terms.contains { $0.hasPrefix(word) } ? 2 : 3
+    }
+    return allCases.filter { $0.terms.contains { $0.contains(word) } }.sorted {
+      rank($0) < rank($1)
+    }
+  }
+
+  // The complete editor value must be a single command. Exclude paths, URLs and code.
+  static func isCommand(_ text: String) -> Bool {
+    text.first == "/"
+      && text.dropFirst().allSatisfy {
+        $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+      }
+  }
+}
+
+struct SkillPreferences: Codable, Equatable {
+  static let defaults = Array(BuiltInSkill.allCases.prefix(6))
+  private static let key = "sine.builtInSkills.v1"
+  static var standard: UserDefaults? {
+    #if SINE_CHECKS || DESK_QA
+      return nil
+    #else
+      return .standard
+    #endif
+  }
+
+  private(set) var favorites = defaults
+  var history = 12
+  var reminder = 90
+  var showMeter = true
+
+  static func read(_ store: UserDefaults?) -> Self {
+    guard let data = store?.data(forKey: key),
+      let value = try? JSONDecoder().decode(Self.self, from: data),
+      (1...6).contains(value.favorites.count), Set(value.favorites).count == value.favorites.count,
+      [3, 6, 12].contains(value.history), [0, 80, 90].contains(value.reminder)
+    else { return Self() }
+    return value
+  }
+  func save(_ store: UserDefaults?) {
+    guard let store, let data = try? JSONEncoder().encode(self) else { return }
+    store.set(data, forKey: Self.key)
+  }
+  func warns(_ usage: SineItem) -> Bool {
+    reminder != 0 && usage.raw["percent"] is NSNumber && usage.number("percent") >= Double(reminder)
+  }
+  mutating func set(_ item: BuiltInSkill, enabled: Bool) {
+    if enabled {
+      if favorites.count < 6 && !favorites.contains(item) { favorites.append(item) }
+    } else if favorites.count > 1 {
+      favorites.removeAll { $0 == item }
+    }
+  }
+  mutating func move(_ item: BuiltInSkill, by offset: Int) {
+    guard let i = favorites.firstIndex(of: item), favorites.indices.contains(i + offset) else {
+      return
+    }
+    favorites.swapAt(i, i + offset)
+  }
+  mutating func resetFavorites() { favorites = Self.defaults }
+}
+
+// Transient search text never overwrites a saved message, including when opened over a selection.
+struct SkillMenu {
+  var command: String?
+  var catalog = false
+  var index = 0
+  var query: String { String((command ?? "").dropFirst()) }
+  func results(_ preferences: SkillPreferences) -> [BuiltInSkill] {
+    if catalog { return BuiltInSkill.groups.flatMap { $0.1 } }
+    if query.isEmpty { return preferences.favorites }
+    return BuiltInSkill.search(query)
+  }
+}
+
+extension SineSession {
+  var canBrowseSkills: Bool {
+    online && !isSwitching && panel == nil && nonce.isEmpty && !state.flag("archived")
+      && !state.flag("readonly")
+  }
+  var composerText: String { skillMenu?.command ?? staged?.text ?? draft }
+  var skillResults: [BuiltInSkill] { skillMenu?.results(skillPreferences) ?? [] }
+  var activeSkill: BuiltInSkill? {
+    guard let menu = skillMenu else { return nil }
+    let list = menu.results(skillPreferences)
+    return list.indices.contains(menu.index) ? list[menu.index] : nil
+  }
+  func editComposer(_ value: String, typed: Bool = true) {
+    if value.isEmpty && skillMenu?.command != nil {
+      cancelSkills()
+    } else if typed && canBrowseSkills && BuiltInSkill.isCommand(value) {
+      skillMenu = SkillMenu(command: value)
+    } else if staged != nil {
+      skillMenu = nil
+      staged?.text = value
+    } else {
+      refreshDraft(value)
+    }
+  }
+  func toggleSkills() {
+    guard canBrowseSkills else { return }
+    skillMenu = skillMenu == nil ? SkillMenu() : nil
+    focus += 1
+  }
+  func cancelSkills() {
+    guard skillMenu != nil else { return }
+    skillMenu = nil
+    focus += 1
+  }
+  func toggleCatalog() {
+    guard var menu = skillMenu else { return }
+    menu.catalog.toggle()
+    menu.index = 0
+    skillMenu = menu
+    focus += 1
+  }
+  func handleSkillKey(_ code: UInt16) -> Bool {
+    guard let menu = skillMenu else { return false }
+    if code == 53 {
+      cancelSkills()
+      return true
+    }
+    guard code == 125 || code == 126 else { return false }
+    let count = menu.results(skillPreferences).count
+    if count > 0 { skillMenu?.index = (menu.index + (code == 125 ? 1 : -1) + count) % count }
+    return true
+  }
+
+  // Paste and restored drafts don't open a picker by themselves. Enter still cannot send
+  // a command as a prompt. Only an exact command can open a panel without the picker.
+  func interceptSkill() -> Bool {
+    if skillMenu != nil {
+      if let activeSkill { openSkill(activeSkill) }
+      return true
+    }
+    guard let head = draft.trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first,
+      BuiltInSkill.isCommand(String(head))
+    else { return false }
+    let name = head.dropFirst().lowercased()
+    if name == "goal" { return false }  // Existing /goal controls and objectives.
+    if draft.trimmed == head, !name.isEmpty,
+      let match = BuiltInSkill.allCases.first(where: { $0.terms.contains(name) })
+    {
+      refreshDraft("")
+      openSkill(match)
+    } else {
+      note("指令未发送。输入 / 查找技能，引用指令时可用反引号包裹。", temporary: true)
+    }
+    return true
+  }
+
+  func openSkill(_ skill: BuiltInSkill) {
+    guard canBrowseSkills else { return }
+    cancelSkills()
+    if let staged, skill != .kb {
+      if staged.skill == skill { editStage() } else { note("请先核对或移除当前技能草稿。", temporary: true) }
+      return
+    }
+    if !context.direct.empty && [.team, .review, .handoff, .goal].contains(skill) {
+      note("请先核对或移除这轮的上下文，避免把材料带给其他助手。", temporary: true)
+      return
+    }
+    switch skill {
+    case .kb: app.showKnowledge()
+    case .goal:
+      goalSeed = draft
+      show("goal")
+    case .team: round("both", skill: .team)
+    case .review:
+      guard rows.contains(where: { $0.canReview }) else {
+        note("有助手完成回复后，就可以选择评审对象。", temporary: true)
+        return
+      }
+      round("review", skill: .review)
+    case .handoff:
+      guard !state.id.isEmpty else {
+        note("请在已有回复的对话中选择交接材料。", temporary: true)
+        return
+      }
+      round("both", skill: skill)
+    case .context, .pin, .compact, .fresh:
+      if skill == .compact && state.id.isEmpty {
+        note("当前没有可精简的长文，请在已有回复的对话中使用。", temporary: true)
+        return
+      }
+      if state.flag("group") {
+        round("both", skill: skill)
+      } else if model.empty {
+        note("请先选择可用模型。", temporary: true)
+      } else {
+        openContext(skill: skill)
+      }
+    }
+  }
+}
+
+extension SineItem {
+  var canReview: Bool {
+    self["role"] == "assistant" && self["state"] == "completed" && !flag("localOnly")
+      && !self["body"].isEmpty
+  }
+}

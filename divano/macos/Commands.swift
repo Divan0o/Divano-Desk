@@ -116,7 +116,10 @@ extension Workbench {
   @objc func about() {
     NSApp.orderFrontStandardAboutPanel(options: [
       .applicationName: "Sine",
-      .credits: NSAttributedString(string: "原生 Mac 对话工作台\n使用 T3 Code 的会话与工具组件\n点名识别来自 OpenMausBot"),
+      .credits: NSAttributedString(
+        string:
+          "原生 Mac 对话工作台 · 原创部分采用 MITNC-1.0\n基于 T3 Code 的非官方改版 · 上游采用 MIT\n点名识别来自 OpenMausBot · Apache-2.0"
+      ),
     ])
   }
   @objc func manual() {
@@ -128,9 +131,9 @@ extension Workbench {
       """
       选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
 
-      点「＋」选择多人分工、主持建议、内置安装检查或工具。点回复下方的「…」请其他助手评审。每次由你选收件人。
+      输入 / 或点「＋」打开内置技能。用 ↑↓ 选择，回车打开，Esc 收起。安装检查、主持等在「更多工具」。收件人由你选择。
 
-      左下角的圆环显示剩余额度。点设置可管理项目授权与七天归档。
+      输入框的圆环显示上下文用量。左下角的圆环显示剩余额度。点「设置 → 内置技能」调整常用顺序和历史轮数。
 
       ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
       ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库

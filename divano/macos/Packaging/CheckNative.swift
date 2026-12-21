@@ -4,6 +4,167 @@ import SwiftUI
 
 // A real AppKit hosting surface with synthetic values. No live data or service launches.
 @main @MainActor struct CheckNative {
+
+  static func checkSkills(_ host: Workbench, state: DeskObject) {
+    let domain = "sine.check." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: domain)!
+    defer { preferences.removePersistentDomain(forName: domain) }
+    let model = SineSession(host, skillStore: preferences)
+    var calls = [SineItem]()
+    model.post = {
+      calls.append(SineItem($0))
+      return true
+    }
+    model.online = true
+    model.setState(SineItem(state))
+    let route = model.modelID
+    let previous = "已有草稿 🌿\n第二行 "
+    model.refreshDraft(previous)
+    model.toggleSkills()
+    precondition(model.skillResults == [.context, .handoff, .kb, .team, .review, .goal])
+    precondition(model.handleSkillKey(126) && model.activeSkill == .goal)
+    precondition(model.handleSkillKey(125) && model.activeSkill == .context)
+    model.toggleCatalog()
+    precondition(model.skillResults.count == 9 && Set(model.skillResults).count == 9)
+    precondition(model.handleSkillKey(53) && model.skillMenu == nil && model.draft == previous)
+    model.editComposer("/")
+    model.editComposer("/sxw")
+    precondition(model.activeSkill == .context && model.composerText == "/sxw")
+    model.saveDraft()
+    precondition(calls.last?["text"] == previous)
+    model.cancelSkills()
+    precondition(model.composerText == previous)
+    model.editComposer("/")
+    model.editComposer("")
+    precondition(model.skillMenu == nil && model.composerText == previous)
+    for plain in [
+      "/Library/Example/src", "//files", "https://example.org/a", "解释 /kb", "> /fresh",
+      String(repeating: "\u{60}", count: 3) + "\n/team", "/goal 记录结果",
+    ] {
+      model.editComposer(plain)
+      precondition(model.skillMenu == nil && model.composerText == plain)
+    }
+    model.editComposer("/team", typed: false)
+    precondition(model.skillMenu == nil)
+    model.sendMessage()
+    precondition(model.panel?.id == "round" && model.intent == "both")
+    model.closePanel()
+    model.refreshDraft(previous)
+    for (query, skill) in [
+      ("ctx", BuiltInSkill.context), ("交接", .handoff), ("zsk", .kb), ("团队", .team), ("HP", .review),
+      ("mubiao", .goal), ("固定", .pin), ("精简", .compact), ("xk", .fresh),
+    ] {
+      model.editComposer("/" + query)
+      precondition(model.activeSkill == skill)
+      model.cancelSkills()
+    }
+    model.editComposer("/nosuchskill")
+    model.sendMessage()
+    precondition(model.skillResults.isEmpty && model.skillMenu != nil && model.draft == previous)
+    model.cancelSkills()
+    for entry in [BuiltInSkill.context, .pin, .fresh, .compact] {
+      model.editComposer("/" + entry.rawValue)
+      model.sendMessage()
+      precondition(model.panel?.id == "context" && model.context.skill == entry)
+      precondition(calls.last?["op"] == "context" && calls.last?["text"] == previous)
+      model.closePanel()
+    }
+    model.editComposer("/handoff")
+    model.sendMessage()
+    precondition(
+      model.panel?.id == "round" && model.roundSkill == .handoff && model.roundDraft == nil)
+    model.closePanel()
+    model.editComposer("/review")
+    model.sendMessage()
+    precondition(model.panel == nil && !model.notice.isEmpty)
+    var team = state
+    team["group"] = true
+    team["rows"] = [["id": "result", "role": "assistant", "state": "completed", "body": "完成"]]
+    model.setState(SineItem(team))
+    model.editComposer("/review")
+    model.sendMessage()
+    precondition(model.panel?.id == "round" && model.intent == "review")
+    model.closePanel()
+    model.editComposer("/fresh")
+    model.sendMessage()
+    precondition(model.panel?.id == "round" && model.roundSkill == .fresh)
+    model.closePanel()
+    model.toggleSkills()
+    model.openSkill(.goal)
+    precondition(model.panel?.id == "goal" && model.goalSeed == previous)
+    model.closePanel()
+    precondition(model.modelID == route && model.draft == previous && model.nonce.isEmpty)
+    let staged = SineRoundDraft(
+      room: model.state.id, mode: "both", goal: "", template: "", chair: "", thinking: "",
+      selected: ["codex"], tasks: [:], sources: [:], routes: [:], efforts: [:])
+    model.round("both", skill: .handoff)
+    model.roundDraft = staged
+    precondition(!model.canStageHandoff(staged.selected))
+    model.stageRound()
+    precondition(model.staged == nil && model.panel?.id == "round")
+    model.context.choices["codex"] = SineItem(["items": [["id": "s1"]]])
+    precondition(model.canStageHandoff(staged.selected))
+    precondition(!model.canStageHandoff([]) && !model.canStageHandoff(["antigravity"]))
+    precondition(!model.canStageHandoff(["codex", "antigravity"]))
+    model.stageRound()
+    precondition(model.panel == nil && model.staged?.skill == .handoff)
+    precondition(model.draft == previous && model.composerText.isEmpty)
+    precondition(model.staged?.label == "交接给 Codex · 1 段")
+    model.editComposer("修订交接")
+    model.sendMessage()
+    precondition(model.panel?.id == "round" && model.roundDraft?.goal == "修订交接")
+    precondition(model.context.choices["codex"]?.items("items").count == 1)
+    model.closePanel()
+    model.clearStage()
+    precondition(model.staged == nil && model.draft == previous && model.context.choices.isEmpty)
+    model.openSkill(.goal)
+    model.stageGoal("核对发布", actor: "codex", checks: "无重复", budget: "3000")
+    model.sendMessage()
+    precondition(model.panel?.id == "goal" && model.goalSeed == "核对发布")
+    model.closePanel()
+    precondition(model.staged?.skill == .goal)
+    model.project = "changed"
+    model.sendMessage()
+    precondition(model.panel == nil && model.staged == nil && model.draft == previous)
+    model.project = "scratch"
+    model.openSkill(.goal)
+    model.stageGoal("核对发布", actor: "codex", checks: "无重复", budget: "3000")
+    model.chooseModel("codex:demo")
+    model.sendMessage()
+    precondition(model.panel == nil && model.staged == nil && model.draft == previous)
+    model.openSkill(.goal)
+    model.stageGoal("核对发布", actor: "codex", checks: "无重复", budget: "3000")
+    model.editComposer("/team")
+    team["id"] = "other"
+    team["draft"] = "另一个对话"
+    model.setState(SineItem(team))
+    precondition(model.skillMenu == nil && model.staged == nil && model.composerText == "另一个对话")
+    precondition(calls.allSatisfy { ["draft", "context"].contains($0["op"]) })
+    print(
+      "PASS built-in skills, keyboard wrap, paths, aliases, guarded routing, room isolation and no delivery"
+    )
+    model.skillPreferences.set(.pin, enabled: true)
+    precondition(!model.skillPreferences.favorites.contains(.pin))
+    model.skillPreferences.set(.goal, enabled: false)
+    model.skillPreferences.set(.pin, enabled: true)
+    model.skillPreferences.move(.pin, by: -1)
+    model.skillPreferences.history = 3
+    model.skillPreferences.reminder = 80
+    model.skillPreferences.showMeter = false
+    let reopen = SineSession(host, skillStore: preferences)
+    precondition(
+      reopen.skillPreferences.favorites == [.context, .handoff, .kb, .team, .pin, .review])
+    precondition(!reopen.skillPreferences.showMeter && reopen.skillPreferences.history == 3)
+    precondition(!reopen.skillPreferences.warns(SineItem(["used": 99])))
+    precondition(reopen.skillPreferences.warns(SineItem(["percent": 80])))
+    for item in BuiltInSkill.allCases { model.skillPreferences.set(item, enabled: false) }
+    precondition(model.skillPreferences.favorites.count == 1)
+    model.refreshDraft("测试历史偏好")
+    model.begin(["mode": "both", "text": model.draft])
+    precondition(calls.last?["op"] == "begin" && calls.last?.count("historyLimit") == 3)
+    print("PASS local skill preferences, persisted ordering, limits and unknown quota")
+  }
+
   static func main() throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -106,6 +267,7 @@ import SwiftUI
       "title": "检查开发环境", "project": "scratch",
       "projects": [["id": "scratch", "name": "临时工作区", "scratch": true]], "activity": "waiting",
     ]
+    checkSkills(host, state: state)
     var sent = [DeskObject]()
     client.post = {
       sent.append($0)
@@ -236,6 +398,69 @@ import SwiftUI
     ]
     client.setState(SineItem(state))
     try draw("light")
+
+    func editor(in target: NSView) -> SineTextView? {
+      if let found = target as? SineTextView { return found }
+      for child in target.subviews {
+        if let result = editor(in: child) { return result }
+      }
+      return nil
+    }
+    guard let text = editor(in: view) else { throw DeskIssue.invalid }
+    let firstCall = sent.count
+    let notFoundRange = NSRange(location: NSNotFound, length: 0)
+    func key(_ code: UInt16, _ chars: String, repeatKey: Bool = false) {
+      let event = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: chars,
+        charactersIgnoringModifiers: chars,
+        isARepeat: repeatKey, keyCode: code)!
+      text.keyDown(with: event)
+    }
+    text.insertText("/", replacementRange: notFoundRange)
+    precondition(client.activeSkill == .context && client.draft.isEmpty)
+    key(125, "\u{F701}")
+    precondition(client.activeSkill == .handoff)
+    key(126, "\u{F700}")
+    precondition(client.activeSkill == .context)
+    text.setMarkedText(
+      "ping", selectedRange: NSRange(location: 4, length: 0), replacementRange: notFoundRange)
+    precondition(text.hasMarkedText() && client.activeSkill == .context)
+    text.insertText("评审", replacementRange: notFoundRange)
+    precondition(!text.hasMarkedText() && client.activeSkill == .review)
+    key(36, "\r", repeatKey: true)
+    precondition(client.activeSkill == .review)
+    key(36, "\r")
+    precondition(client.skillMenu == nil && client.panel == nil && !client.notice.isEmpty)
+    client.notice = ""
+    text.insertText("/", replacementRange: NSRange(location: 0, length: text.string.utf16.count))
+    key(53, "\u{1b}")
+    precondition(client.skillMenu == nil && client.draft.isEmpty)
+    precondition(
+      !sent[firstCall...].contains {
+        ["begin", "dispatch", "confirm"].contains($0["op"] as? String ?? "")
+      })
+    print("PASS AppKit slash, IME marked text, arrows, Return repeat, no fallback and Escape")
+    client.editComposer("/")
+    try draw("skills")
+    client.toggleCatalog()
+    try draw("catalog", 1030, 720, dark: true)
+    client.toggleCatalog()
+    client.scale = 1.4
+    try draw("skills-narrow", 854, 575)
+    client.editComposer("/评审")
+    try draw("skills-search", 854, 575, dark: true)
+    client.cancelSkills()
+    client.round("both", skill: .handoff)
+    client.roundDraft = SineRoundDraft(
+      room: client.state.id, mode: "both", goal: "", template: "", chair: "", thinking: "",
+      selected: ["antigravity"], tasks: [:], sources: [:], routes: [:], efforts: [:])
+    client.context.choices["antigravity"] = SineItem(["items": [["id": "s1"], ["id": "s2"]]])
+    client.stageRound()
+    precondition(client.staged?.label == "交接给 Antigravity · 2 段")
+    try draw("skill-draft", 854, 575)
+    client.clearStage()
+    client.scale = 1
     try draw("dark", 1030, 680, dark: true)
     client.scale = 1.4
     try draw("narrow", 854, 575)
@@ -334,13 +559,16 @@ import SwiftUI
     window.setContentSize(NSSize(width: 670, height: 650))
     for sample in [
       "assistant", "settings", "round", "connections", "goal", "repair", "tasks", "renewal",
-      "context", "materials", "context-api", "context-group",
+      "context", "materials", "context-api", "context-group", "skills", "skill-handoff",
+      "skill-fresh", "skill-compact", "skill-pin",
     ] {
       let key =
         sample == "renewal"
         ? "tasks"
-        : sample == "context-group"
-          ? "round" : sample == "materials" || sample == "context-api" ? "context" : sample
+        : sample == "context-group" || sample == "skill-handoff"
+          ? "round"
+          : sample == "materials" || sample == "context-api" || sample.hasPrefix("skill-")
+            ? "context" : sample
       if key == "context" {
         client.setState(SineItem(progress))
         report["token"] = sample
@@ -353,6 +581,13 @@ import SwiftUI
           ] as DeskObject,
         ]
         client.context.anchor = sample == "materials" ? "b" : ""
+        if sample.hasPrefix("skill-") {
+          client.context = ContextSession()
+          client.context.skill = BuiltInSkill(rawValue: String(sample.dropFirst(6)))
+          report["items"] = [item.merging(["short": "输出中…无重复。"]) { _, value in value }]
+          report["usage"] = usage
+          report["service"] = "Codex"
+        }
         if sample == "context-api" {
           report["usage"] =
             ["kind": "api", "included": 12, "omitted": 8, "last": checked] as DeskObject
@@ -369,6 +604,12 @@ import SwiftUI
           selected: ["codex", "antigravity"], tasks: ["codex": "核对记录", "antigravity": "仅做复审"],
           sources: [:], routes: [:], efforts: [:])
         client.context.choices["codex"] = SineItem(choice)
+      }
+      if sample == "skill-handoff" {
+        client.roundSkill = .handoff
+        client.roundDraft = SineRoundDraft(
+          room: client.state.id, mode: "both", goal: "请根据选段复核，保持原文不变。", template: "", chair: "",
+          thinking: "", selected: ["codex"], tasks: [:], sources: [:], routes: [:], efforts: [:])
       }
       if key == "goal" { client.chooseModel("codex:demo") }
       if key == "repair" || key == "tasks" {
@@ -393,7 +634,8 @@ import SwiftUI
       }
       panels.cacheDisplay(in: area, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])?.write(
-        to: output.appendingPathComponent(sample + ".png"))
+        to: output.appendingPathComponent((sample == "skills" ? "skill-settings" : sample) + ".png")
+      )
     }
     window.close()
   }

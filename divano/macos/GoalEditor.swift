@@ -130,17 +130,23 @@ struct GoalEditor: View {
         }
         Text("仅授权这位助手推进当前目标。需要审批时会等你确认。")
           .foregroundStyle(Ink.sub)
-        Button("核对目标") {
-          let amount = route["member"] == "codex" ? Int(budget.trimmed) ?? 0 : 0
-          model.begin([
-            "mode": "goal", "goalAction": "set", "assistant": group ? selection : model.assistant,
-            "route": route.goalRoute, "text": objective, "acceptance": checks, "budget": amount,
-          ])
-        }.buttonStyle(QuietButton(prominent: true, pad: 16))
-          .disabled(
-            objective.trimmed.isEmpty || checks.trimmed.isEmpty
-              || (!validBudget && route["member"] == "codex") || !model.nonce.isEmpty
-              || !model.online)
+        HStack {
+          if model.context.direct.empty {
+            Button("放入草稿") {
+              model.stageGoal(objective, actor: selection, checks: checks, budget: budget)
+            }.buttonStyle(QuietButton(hot: true, pad: 16))
+          }
+          Button("核对目标") {
+            let amount = route["member"] == "codex" ? Int(budget.trimmed) ?? 0 : 0
+            model.begin([
+              "mode": "goal", "goalAction": "set", "assistant": group ? selection : model.assistant,
+              "route": route.goalRoute, "text": objective, "acceptance": checks, "budget": amount,
+            ])
+          }.buttonStyle(QuietButton(prominent: true, pad: 16))
+        }.disabled(
+          objective.trimmed.isEmpty || checks.trimmed.isEmpty
+            || (!validBudget && route["member"] == "codex") || !model.nonce.isEmpty
+            || !model.online)
       } else if !group || !selection.isEmpty || actors.isEmpty {
         Text("当前连接未报告持续目标能力。可继续普通对话，或重新核对模型连接。")
           .foregroundStyle(Ink.sub)
@@ -150,6 +156,13 @@ struct GoalEditor: View {
         Divider()
         Button("查看已有目标…") { model.show("tasks") }.buttonStyle(QuietButton(hot: true))
       }
-    }.onAppear { objective = model.goalSeed }
+    }.onAppear {
+      objective = model.goalSeed
+      if case .goal(let actor, let savedChecks, let savedBudget) = model.staged?.payload {
+        selection = actor
+        checks = savedChecks
+        budget = savedBudget
+      }
+    }
   }
 }

@@ -123,7 +123,9 @@ struct TeamEditor: View {
 }
 
 struct SineRoundDraft {
-  let room, mode, goal, template, chair, thinking: String
+  let room, mode: String
+  var goal: String
+  let template, chair, thinking: String
   let selected: Set<String>
   let tasks, sources, routes, efforts: [String: String]
 }
@@ -142,10 +144,15 @@ struct CollaborationPanel: View {
   @SineState private var template = ""
   var hosting: Bool { mode == "outline" || mode == "digest" }
   var forwarding: Bool { ["review", "ask", "answer"].contains(mode) }
-  var replies: [SineItem] {
-    model.rows.filter {
-      $0["role"] == "assistant" && $0["state"] == "completed" && !$0.flag("localOnly")
-        && !$0["body"].isEmpty
+  var replies: [SineItem] { model.rows.filter(\.canReview) }
+  var guided: BuiltInSkill? {
+    guard let skill = model.roundSkill, skill != .team && skill != .review else { return nil }
+    return skill
+  }
+  var canStage: Bool {
+    switch (model.roundSkill, mode) {
+    case (.team, "both"), (.team, "split"), (.handoff, "both"), (.review, "review"): return true
+    default: return false
     }
   }
   var selectedTeam: SineItem {
@@ -167,11 +174,31 @@ struct CollaborationPanel: View {
     for p in extras where !result.contains(where: { $0.id == p.id }) { result.append(p) }
     return result
   }
+  var readyToStage: Bool {
+    if guided == .handoff {
+      return selected.isSubset(of: Set(roster.map(\.id))) && model.canStageHandoff(selected)
+    }
+    return valid
+  }
   var valid: Bool {
     if hosting { return !chair.isEmpty && (mode == "digest" || !goal.trimmed.isEmpty) }
-    if selected.isEmpty { return false }
+    if selected.isEmpty || !selected.isSubset(of: Set(roster.map(\.id))) { return false }
+    if let guided {
+      guard selected.count == 1, let id = selected.first else { return false }
+      let pending = model.context.choices[id]
+      if guided == .handoff && !model.canStageHandoff(selected) { return false }
+      if guided == .compact && (pending?.items("items").isEmpty ?? true) {
+        return false
+      }
+      if guided == .fresh && pending?["mode"] != "empty" { return false }
+    }
     if mode == "split" { return selected.allSatisfy { !(tasks[$0] ?? "").trimmed.isEmpty } }
-    if forwarding { return selected.allSatisfy { !(sources[$0] ?? "").isEmpty } }
+    if forwarding {
+      return selected.allSatisfy { id in
+        guard let source = sources[id], !source.isEmpty else { return false }
+        return replies.contains { $0.id == source && $0["owner"] != id }
+      }
+    }
     return !goal.trimmed.isEmpty
   }
   func options(_ person: SineItem) -> [SineItem] {
@@ -190,17 +217,24 @@ struct CollaborationPanel: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 17) {
-      Picker("本轮", selection: $mode) {
-        Text("共同任务").tag("both")
-        Text("分开写").tag("split")
-        Text("主持拆分").tag("outline")
-        if !model.state.id.isEmpty {
-          Text("汇总").tag("digest")
-          Text("互评").tag("review")
-          Text("转问").tag("ask")
-          Text("答复").tag("answer")
-        }
-      }.labelsHidden().pickerStyle(.segmented)
+      if let guided {
+        Label(
+          guided == .handoff ? "先选接收人，再选本轮材料" : "选择一位助手设置" + guided.title,
+          systemImage: guided.icon
+        ).font(.system(size: 17, weight: .medium))
+      } else {
+        Picker("本轮", selection: $mode) {
+          Text("共同任务").tag("both")
+          Text("分开写").tag("split")
+          Text("主持拆分").tag("outline")
+          if !model.state.id.isEmpty {
+            Text("汇总").tag("digest")
+            Text("互评").tag("review")
+            Text("转问").tag("ask")
+            Text("答复").tag("answer")
+          }
+        }.labelsHidden().pickerStyle(.segmented)
+      }
       if model.state.id.isEmpty && !model.state.items("teams").isEmpty {
         Picker(
           "复用团队",
@@ -238,10 +272,17 @@ struct CollaborationPanel: View {
         ModelPicker(models: model.models, selected: $chair, effort: $thinking)
         Text("只生成建议，不执行任务或代发消息。").foregroundStyle(Ink.sub)
       } else {
-        Text("由你选择本轮收件人").fontWeight(.medium)
+        if guided == nil { Text("由你选择本轮收件人").fontWeight(.medium) }
         ForEach(roster) { person in member(person) }
       }
       HStack {
+        if canStage {
+          Button("放入草稿") {
+            rememberDraft()
+            model.stageRound()
+          }.buttonStyle(QuietButton(hot: true, pad: 16)).disabled(
+            !readyToStage || !model.nonce.isEmpty)
+        }
         Button(hosting ? "预览主持请求" : "核对整单") { submit() }.buttonStyle(
           QuietButton(prominent: true, pad: 16)
         )
@@ -263,7 +304,7 @@ struct CollaborationPanel: View {
         return
       }
       mode = model.intent
-      goal = forwarding ? "" : model.draft
+      goal = forwarding && model.roundSkill != .review ? "" : model.draft
       template = model.teamID
       chair = model.modelID
       thinking = model.effort
@@ -278,6 +319,10 @@ struct CollaborationPanel: View {
             get: { selected.contains(id) },
             set: { value in
               if value {
+                if guided != nil {
+                  for previous in selected where previous != id { model.dropContext(previous) }
+                  selected = []
+                }
                 selected.insert(id)
                 if model.source["owner"] != id && !model.source.id.isEmpty {
                   sources[id] = model.source.id
@@ -333,9 +378,11 @@ struct CollaborationPanel: View {
                   "mode": "both", "selected": [id], "routes": routes, "team": template,
                   "roster": [id],
                   "text": mode == "split" ? tasks[id] ?? "" : goal,
-                ])
+                ], skill: guided)
             } label: {
-              Label("上下文", systemImage: "rectangle.stack")
+              Label(
+                guided == .handoff ? "选择材料" : guided?.title ?? "上下文",
+                systemImage: guided?.icon ?? "rectangle.stack")
             }.buttonStyle(QuietButton(hot: true))
             if let choice = model.context.choices[id] {
               Text(contextSummary(choice)).font(.system(size: 14)).foregroundStyle(Ink.green)
@@ -349,7 +396,9 @@ struct CollaborationPanel: View {
               }
               let status = badge.child("usage")
               if status["kind"] == "api" {
-                Text(historyLabel(status)).font(.system(size: 14)).foregroundStyle(Ink.sub)
+                Text(historyLabel(status, limit: model.skillPreferences.history)).font(
+                  .system(size: 14)
+                ).foregroundStyle(Ink.sub)
               } else if status.raw["percent"] is NSNumber {
                 Text("上次回报 " + String(status.count("percent")) + "%").font(.system(size: 14))
                   .foregroundStyle(Ink.sub)
@@ -384,6 +433,7 @@ struct CollaborationPanel: View {
     return [id: ["member": m["member"], "model": m["model"], "effort": efforts[id] ?? ""]]
   }
   func submit() {
+    guard valid, model.nonce.isEmpty else { return }
     let ids = roster.map(\.id).filter { selected.contains($0) }
     var per = [String: DeskObject]()
     for p in roster where p.id == p["member"] && selected.contains(p.id) {

@@ -29,6 +29,13 @@ struct SinePanel: Identifiable { let id: String }
   @Published var state = SineItem()
   @Published var online = false
   @Published var draft = ""
+  @Published var skillMenu: SkillMenu?
+  @Published var staged: SkillDraft?
+  @Published var skillPreferences: SkillPreferences {
+    didSet { skillPreferences.save(skillStore) }
+  }
+  private let skillStore: UserDefaults?
+  var roundSkill: BuiltInSkill?
   @Published var project = ""
   @Published var assistant = ""
   @Published var modelID = ""
@@ -84,6 +91,7 @@ struct SinePanel: Identifiable { let id: String }
   var ticketByJob = [String: String]()
   private var updating = false
   private var choosing: String?
+  var isSwitching: Bool { choosing != nil }
   private var sentDraft = ""
   private var dispatched = false
   private var prepared = false
@@ -115,8 +123,10 @@ struct SinePanel: Identifiable { let id: String }
     online && !draft.trimmed.isEmpty && nonce.isEmpty && !state.flag("archived")
       && !state.flag("readonly") && !projectInfo.empty && (state.flag("group") || !model.empty)
   }
-  init(_ owner: Workbench) {
+  init(_ owner: Workbench, skillStore: UserDefaults? = SkillPreferences.standard) {
     app = owner
+    self.skillStore = skillStore
+    skillPreferences = .read(skillStore)
     let v = UserDefaults.standard.double(forKey: "deskTextScale")
     scale = min(1.5, max(1, v))
   }
@@ -146,7 +156,8 @@ struct SinePanel: Identifiable { let id: String }
     }
   }
   func show(_ id: String) {
-    guard online || id == "settings" || id == "connections" else { return }
+    guard online || ["settings", "skills", "connections"].contains(id) else { return }
+    cancelSkills()
     if id == "archive" { loadArchive() }
     panel = SinePanel(id: id)
   }
@@ -158,10 +169,12 @@ struct SinePanel: Identifiable { let id: String }
     if panel?.id == "round" || panel?.id == "confirm" { context.discardGroup() }
     if panel?.id == "confirm" || !preview.empty { abandon() }
     roundDraft = nil
+    roundSkill = nil
     oldDraft = SineItem()
     panel = nil
   }
   func refreshDraft(_ value: String) {
+    skillMenu = nil
     draft = value
     if !updating { saveDraft() }
   }
@@ -173,6 +186,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   func select(_ id: String) {
     guard online, nonce.isEmpty, choosing == nil else { return }
+    cancelSkills()
     saveDraft()
     panel = nil
     choosing = id
@@ -208,6 +222,7 @@ struct SinePanel: Identifiable { let id: String }
     focus += 1
   }
   func useTeam(_ id: String) {
+    roundSkill = nil
     roundDraft = nil
     source = SineItem()
     teamID = id
@@ -219,7 +234,12 @@ struct SinePanel: Identifiable { let id: String }
       show("round")
     }
   }
-  func round(_ mode: String, source row: SineItem = SineItem()) {
+  func round(_ mode: String, source row: SineItem = SineItem(), skill: BuiltInSkill? = nil) {
+    guard staged == nil else {
+      note("请先核对或移除当前技能草稿。", temporary: true)
+      return
+    }
+    roundSkill = skill
     roundDraft = nil
     source = row
     teamID = ""
@@ -231,7 +251,12 @@ struct SinePanel: Identifiable { let id: String }
     let fromSend = !nonce.isEmpty && (dispatched || !prepared) && state.id != s.id
     updating = true
     state = s
+    if changed || s.flag("readonly") || s.flag("archived") {
+      skillMenu = nil
+      staged = nil
+    }
     if changed {
+      roundSkill = nil
       context = ContextSession()
       if roundDraft?.room != s.id { roundDraft = nil }
       choosing = nil
@@ -276,14 +301,23 @@ struct SinePanel: Identifiable { let id: String }
     if app.waitingForView { app.connected() }
   }
   func sendMessage(preview: Bool = false) {
-    guard canSend else { return }
+    guard canBrowseSkills else { return }
+    if staged != nil, skillMenu == nil {
+      editStage()
+      return
+    }
+    guard !interceptSkill(), canSend else { return }
     let parts = draft.trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
     if parts.first?.lowercased() == "/goal" {
       let value = parts.count == 2 ? String(parts[1]).trimmed : ""
       if value.isEmpty
         || ["pause", "clear", "resume", "status", "show"].contains(value.lowercased())
       {
-        if state.items("goals").isEmpty { note("当前没有可查看的目标。请从「＋」设置持续目标。") } else { show("tasks") }
+        if state.items("goals").isEmpty {
+          note("当前没有可查看的目标。请在输入框选择 /goal 设置持续目标。")
+        } else {
+          show("tasks")
+        }
       } else {
         goalSeed = value
         show("goal")
@@ -308,6 +342,10 @@ struct SinePanel: Identifiable { let id: String }
   }
   func begin(_ fields: DeskObject) {
     guard online, nonce.isEmpty, choosing == nil else { return }
+    if (panel?.id == "round" || (fields["goalAction"] as? String) == "set") && !validateStage() {
+      return
+    }
+    cancelSkills()
     message = ""
     saveDraft()
     dispatched = false
@@ -318,6 +356,7 @@ struct SinePanel: Identifiable { let id: String }
       "nonce": nonce, "id": state.id, "route": route, "project": project, "assistant": assistant,
     ]
     for (k, v) in fields { a[k] = v }
+    a["historyLimit"] = skillPreferences.history
     let choices = context.forTurn(fields, owner: assistant)
     if !choices.isEmpty { a["contexts"] = choices }
     send("begin", a)
@@ -366,6 +405,9 @@ struct SinePanel: Identifiable { let id: String }
   }
   func disconnect() {
     online = false
+    skillMenu = nil
+    staged = nil
+    roundSkill = nil
     context = ContextSession()
     epoch = UUID()
     roundDraft = nil
@@ -432,6 +474,8 @@ struct SinePanel: Identifiable { let id: String }
     case "sent":
       guard s["nonce"] == nonce else { return }
       roundDraft = nil
+      staged = nil
+      roundSkill = nil
       context = ContextSession()
       if s["text"] == sentDraft && draft == sentDraft { draft = "" }
       nonce = ""

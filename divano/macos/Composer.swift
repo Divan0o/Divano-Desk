@@ -5,13 +5,34 @@ struct Composer: View {
   let compact: Bool
   @SineState private var height: CGFloat = 48
   private var font: CGFloat { 17 * model.scale }
+  var picking: Bool { model.skillMenu != nil }
+  var ready: Bool {
+    if picking { return model.activeSkill != nil }
+    return model.staged == nil ? model.canSend : model.canBrowseSkills
+  }
+  var sendTitle: String {
+    if picking { return "打开" + (model.activeSkill?.title ?? "技能") }
+    if model.staged != nil { return "重新核对技能草稿" }
+    return model.state.flag("group") ? "核对本轮分工" : "发送"
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if !model.state.id.isEmpty && !model.projectInfo.flag("scratch") {
         Label(model.projectInfo["name"].or("项目不可用"), systemImage: "folder")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).help(model.projectInfo["workspaceRoot"])
       }
-      if !model.state.flag("group") && !model.context.direct.empty {
+      if let staged = model.staged {
+        HStack(spacing: 6) {
+          Button {
+            model.editStage()
+          } label: {
+            Label(staged.label, systemImage: staged.skill.icon).lineLimit(1).help(staged.label)
+          }.buttonStyle(QuietButton(hot: true))
+          SineGlyph("xmark", "移除本轮技能，恢复原草稿") { model.clearStage() }
+          Spacer()
+          Text("仅本次 · 待核对").font(.system(size: 14)).foregroundStyle(Ink.sub)
+        }.disabled(!model.nonce.isEmpty || picking)
+      } else if !model.state.flag("group") && !model.context.direct.empty {
         HStack(spacing: 6) {
           Button {
             model.openContext()
@@ -22,16 +43,41 @@ struct Composer: View {
         }.disabled(!model.nonce.isEmpty)
       }
       ZStack(alignment: .topLeading) {
-        if model.draft.isEmpty {
-          Text(model.state.flag("group") ? "写下本轮任务…" : "给\(model.person["name"])发消息…")
-            .font(.system(size: font)).foregroundStyle(Ink.sub.opacity(0.78)).padding(.top, 3)
-            .allowsHitTesting(false)
+        if model.composerText.isEmpty {
+          Text(
+            model.staged?.skill == .handoff
+              ? "补充交接任务后再核对…"
+              : model.staged != nil || model.state.flag("group")
+                ? "写下本轮任务…" : "给\(model.person["name"])发消息…"
+          )
+          .font(.system(size: font)).foregroundStyle(Ink.sub.opacity(0.78)).padding(.top, 3)
+          .allowsHitTesting(false)
+        }
+        if model.skillMenu?.command == "/" {
+          Text("搜索技能…").font(.system(size: font)).foregroundStyle(Ink.sub.opacity(0.8))
+            .padding(.leading, font * 0.74).padding(.top, 3).allowsHitTesting(false)
         }
         SineEditor(model: model, height: $height, fontSize: font)
       }.frame(height: height)
       HStack(spacing: compact ? 8 : 13) {
-        actionMenu
-        if model.state.flag("group") {
+        Button {
+          model.toggleSkills()
+        } label: {
+          Image(systemName: picking ? "xmark" : "plus").font(.system(size: 18, weight: .medium))
+            .foregroundStyle(picking ? Ink.green : Ink.text)
+            .frame(width: 32, height: 32).background(
+              picking ? Ink.selected : Ink.chip, in: Circle())
+        }.buttonStyle(.plain).help(picking ? "收起技能  Esc" : "内置技能与更多工具  /")
+          .accessibilityLabel(picking ? "收起技能" : "内置技能与更多工具")
+          .disabled(!model.canBrowseSkills)
+        if model.staged != nil {
+          Button {
+            model.editStage()
+          } label: {
+            Label("核对并编辑", systemImage: "square.and.pencil")
+          }
+          .buttonStyle(QuietButton(hot: true)).disabled(picking || !model.canBrowseSkills)
+        } else if model.state.flag("group") {
           Button {
             model.round("both")
           } label: {
@@ -48,10 +94,9 @@ struct Composer: View {
             model.dropContext(explain: true)
             if !model.draft.isEmpty { model.saveDraft() }
           }
-          ContextButton(model: model, compact: compact)
         }
         Spacer(minLength: 0)
-        if model.state.id.isEmpty {
+        if model.state.id.isEmpty && model.staged == nil {
           Menu {
             ForEach(model.state.items("projects")) { p in
               Button {
@@ -82,17 +127,24 @@ struct Composer: View {
           .help(model.projectInfo.flag("scratch") ? "临时工作区" : model.projectInfo["workspaceRoot"])
           .accessibilityLabel("选择项目")
         }
+        if !model.state.flag("group") && model.skillPreferences.showMeter && model.staged == nil {
+          ContextButton(model: model)
+        }
         Button {
           model.sendMessage()
         } label: {
-          Image(systemName: model.state.flag("group") ? "person.2.fill" : "arrow.up").font(
+          Image(
+            systemName: picking
+              ? "return"
+              : model.staged != nil
+                ? "chevron.right" : model.state.flag("group") ? "person.2.fill" : "arrow.up"
+          ).font(
             .system(size: 18, weight: .semibold)
           )
           .frame(width: 36, height: 36).foregroundStyle(Color.white)
-          .background(model.canSend ? Ink.onGreen : Ink.onGreen.opacity(0.42), in: Circle())
-        }.buttonStyle(.plain).disabled(!model.canSend)
-          .help(model.state.flag("group") ? "核对本轮分工" : "发送  ↩︎").accessibilityLabel(
-            model.state.flag("group") ? "核对本轮分工" : "发送")
+          .background(ready ? Ink.onGreen : Ink.onGreen.opacity(0.42), in: Circle())
+        }.buttonStyle(.plain).disabled(!ready)
+          .help(sendTitle + "  ↩︎").accessibilityLabel(sendTitle)
       }
     }.padding(.horizontal, 18).padding(.top, 17).padding(.bottom, 13)
       .background(Ink.page, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -101,12 +153,17 @@ struct Composer: View {
       )
       .shadow(color: Color.black.opacity(0.045), radius: 10, x: 0, y: 3)
   }
-  private var actionMenu: some View {
+}
+
+struct ComposerActions: View {
+  @ObservedObject var model: SineSession
+  var body: some View {
     Menu {
       if model.state.id.isEmpty {
         Menu("和谁聊") {
           ForEach(model.people) { p in
             Button {
+              model.cancelSkills()
               model.choosePerson(p)
             } label: {
               if model.assistant == p.id {
@@ -117,7 +174,10 @@ struct Composer: View {
             }
           }
         }
-        Button("选择项目文件夹…") { model.selectProject() }
+        Button("选择项目文件夹…") {
+          model.cancelSkills()
+          model.selectProject()
+        }
       }
       if !model.state.flag("group") {
         Menu("内置安装检查") {
@@ -125,7 +185,10 @@ struct Composer: View {
           Button("Codex CLI") { model.inspect("codex") }
         }
         Button("上下文与交接…") { model.openContext() }
-        Button("预览消息与记忆") { model.sendMessage(preview: true) }.disabled(!model.canSend)
+        Button("预览消息与记忆") {
+          model.cancelSkills()
+          model.sendMessage(preview: true)
+        }.disabled(!model.canSend)
         Button("助手记忆…") { model.saveMemory(model.assistant) }
       }
       Divider()
@@ -142,14 +205,28 @@ struct Composer: View {
       Button("团队与流程…") { model.show("teams") }
       Button("管理助手…") { model.show("people") }
       Divider()
-      Button("本地知识库…") { model.app.showKnowledge() }
-      Button("安全表单…") { model.app.showPrivateForm() }
-      Button("电脑操作与权限…") { model.app.showComputer() }
-      Button("应用体检与升级…") { model.app.showMaintenance() }
+      Button("本地知识库…") {
+        model.cancelSkills()
+        model.app.showKnowledge()
+      }
+      Button("安全表单…") {
+        model.cancelSkills()
+        model.app.showPrivateForm()
+      }
+      Button("电脑操作与权限…") {
+        model.cancelSkills()
+        model.app.showComputer()
+      }
+      Button("应用体检与升级…") {
+        model.cancelSkills()
+        model.app.showMaintenance()
+      }
     } label: {
-      Image(systemName: "plus").font(.system(size: 19, weight: .medium)).foregroundStyle(Ink.text)
-        .frame(width: 32, height: 32).background(Ink.chip, in: Circle())
+      HStack(spacing: 3) {
+        Text("更多工具").font(.system(size: 14, weight: .medium))
+        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+      }.foregroundStyle(Ink.sub)
     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("助手、协作和工具")
-      .accessibilityLabel("添加与工具").disabled(!model.online || !model.nonce.isEmpty)
+      .accessibilityLabel("更多工具").disabled(!model.online || !model.nonce.isEmpty)
   }
 }

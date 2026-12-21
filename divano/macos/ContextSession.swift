@@ -9,6 +9,7 @@ struct ContextSession {
   var slot = "direct"
   var query: DeskObject = [:]
   var report = SineItem()
+  var skill: BuiltInSkill?
   var seed = ""
   var anchor = ""
   var loading = false
@@ -40,15 +41,21 @@ struct ContextSession {
 
 extension SineSession {
   func openContext(
-    owner: String = "direct", fields: DeskObject = [:], seed: String = "", anchor: String = ""
+    owner: String = "direct", fields: DeskObject = [:], seed: String = "", anchor: String = "",
+    skill: BuiltInSkill? = nil
   ) {
     guard online, nonce.isEmpty, !state.flag("archived"), !state.flag("readonly") else { return }
+    if owner == "direct" && staged != nil {
+      note("请先核对或移除当前技能草稿。", temporary: true)
+      return
+    }
     if owner == "direct" && state.flag("group") {
       round("both")
       return
     }
     context.resetEditor()
     context.slot = owner
+    context.skill = skill
     context.seed = seed
     context.anchor = anchor
     context.query = [

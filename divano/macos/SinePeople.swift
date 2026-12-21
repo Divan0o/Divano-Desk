@@ -150,7 +150,7 @@ struct MemoryEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       Text(name + " · 仅这位助手").font(.system(size: 18, weight: .medium))
-      Text("只保存你选择的内容。换模型时需再次核对，发送前可从输入框的「＋」预览。")
+      Text("只保存你选择的内容。换模型时需再次核对，发送前可从「＋ → 更多工具」预览。")
         .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
       TextField("写下要保存的记忆", text: $text, axis: .vertical).lineLimit(3...8).sineField()
       HStack {
