@@ -1,6 +1,7 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
 import { resolveIssue } from "./timeline.mjs";
+import { rebindGoal } from "./goals.mjs";
 import { need, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
 import { finishCheck, acceptCheck } from "./checks.mjs";
@@ -232,6 +233,8 @@ export async function handle(c, a) {
     case "resolve":
       resolveIssue(c, a);
       break;
+    case "rebindGoal":
+      return rebindGoal(c, a);
     case "response":
     case "stop":
       return actOnRequest(c, a);

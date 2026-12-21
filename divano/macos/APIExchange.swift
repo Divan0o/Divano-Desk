@@ -151,6 +151,17 @@ struct APIExchange {
         json["output_config"] = ["effort": effort]
       }
     }
+    // Only request provider-specific serialization on endpoints that support
+    // it. Compatible gateways may reject either extension.
+    if allowed {
+      switch (target.protocol, target.endpoint?.host?.lowercased()) {
+      case (.chat, "api.openai.com"), (.responses, "api.openai.com"):
+        json["parallel_tool_calls"] = false
+      case (.messages, "api.anthropic.com"):
+        json["tool_choice"] = ["type": "auto", "disable_parallel_tool_use": true] as DeskObject
+      default: break
+      }
+    }
     return json
   }
 
@@ -232,8 +243,14 @@ struct APIExchange {
     }
     if !calls.isEmpty {
       guard calls.count <= 4 else { throw invalid }
-      for call in calls {
+      // A write needs the next API reply to acknowledge its result. Check
+      // the entire batch before handing any action to the desktop controller.
+      for (index, call) in calls.enumerated() {
         guard callIds.insert(call.id).inserted else { throw DeskIssue("服务商重复调用同一动作，已停止。") }
+        let action = try ComputerActionRequest.parse(call.input).action
+        guard action.reads || index == calls.count - 1 else {
+          throw DeskIssue("这组操作需要分步确认，整组未执行。请让助手每次只请求一步电脑操作。")
+        }
       }
       return .calls(calls)
     }

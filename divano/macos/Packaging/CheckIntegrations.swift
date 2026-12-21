@@ -9,6 +9,50 @@ import Foundation
       fatalError("expected a refusal")
     } catch {}
   }
+  static func toolBatch(_ wire: APIWire, _ inputs: [DeskObject]) throws -> DeskObject {
+    let blocks: [DeskObject] = try inputs.enumerated().map { index, input in
+      let id = "step-\(index)"
+      let args = String(decoding: try JSONSerialization.data(withJSONObject: input), as: UTF8.self)
+      switch wire {
+      case .chat:
+        return [
+          "id": id, "type": "function",
+          "function": ["name": "computer_use", "arguments": args],
+        ]
+      case .responses:
+        return ["type": "function_call", "name": "computer_use", "call_id": id, "arguments": args]
+      case .messages:
+        return ["type": "tool_use", "name": "computer_use", "id": id, "input": input]
+      }
+    }
+    switch wire {
+    case .chat: return ["choices": [["message": ["tool_calls": blocks]]]]
+    case .responses: return ["output": blocks]
+    case .messages: return ["content": blocks]
+    }
+  }
+  static func verifyBatch(_ api: APIExchange) throws {
+    let inspect: DeskObject = ["action": "inspect", "app": "Demo"]
+    let open: DeskObject = ["action": "open", "app": "Demo"]
+    let press: DeskObject = ["action": "press", "element": 1, "observation": UUID().uuidString]
+    let wire = api.target.protocol
+    for batch in [[open, inspect], [open, press], [inspect, press, inspect]] {
+      var copy = api
+      let raw = try toolBatch(wire, batch)
+      rejects { _ = try copy.read(raw) }
+    }
+    for batch in [[inspect, ["action": "press"]], Array(repeating: inspect, count: 5)] {
+      var copy = api
+      let raw = try toolBatch(wire, batch)
+      rejects { _ = try copy.read(raw) }
+    }
+    for batch in [[inspect, inspect], [open], [inspect, open], [press]] {
+      var copy = api
+      guard case .calls(let calls) = try copy.read(toolBatch(wire, batch)),
+        calls.count == batch.count
+      else { fatalError("lost valid tool request") }
+    }
+  }
   static func verifyActivity(permission: ComputerPermission) async throws {
     let thread = UUID().uuidString
     var people = ComputerOperators()
@@ -358,6 +402,31 @@ import Foundation
     rejects { _ = try tickets.stage([turn(p, effort: "invalid")], profiles: [p]) }
     let head = try APIExchange(ConfirmedAPI(profile: p, turn: turn(p, chair: true)), schema: schema)
     precondition(head.body()["tools"] == nil)
+    for wire in [APIWire.chat, .responses, .messages] {
+      let model = try profile(wire.rawValue, base)
+      let local = try APIExchange(ConfirmedAPI(profile: model, turn: turn(model)), schema: schema)
+      try verifyBatch(local)
+      precondition(local.body()["tool_choice"] == nil && local.body()["parallel_tool_calls"] == nil)
+      let host = wire == .messages ? "api.anthropic.com" : "api.openai.com"
+      let direct = try profile(wire.rawValue, "https://\(host)/v1")
+      for chair in [false, true] {
+        let job = ConfirmedAPI(profile: direct, turn: turn(direct, chair: chair))
+        let body = try APIExchange(job, schema: schema).body()
+        if chair {
+          precondition(body["tool_choice"] == nil && body["parallel_tool_calls"] == nil)
+        } else if wire == .messages {
+          let choice = body["tool_choice"] as? DeskObject
+          precondition(
+            choice?["type"] as? String == "auto"
+              && choice?["disable_parallel_tool_use"] as? Bool == true)
+        } else {
+          precondition(body["parallel_tool_calls"] as? Bool == false)
+        }
+      }
+      print(
+        "PASS \(wire) preflight blocks unsafe batches before execution, keeps safe calls and custom request fields"
+      )
+    }
     for (wire, thinking, effort) in [
       ("chat", "qwen", "enabled"), ("chat", "deepseek", "high"), ("responses", "openai", "high"),
       ("messages", "anthropic", "medium"),

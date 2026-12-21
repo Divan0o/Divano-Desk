@@ -27,6 +27,8 @@ import {
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2Command,
+  type OrchestrationV2ControlCheck,
+  type OrchestrationV2ControlReceipt,
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ConversationMessage,
@@ -566,6 +568,10 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
+  readonly getControlReceipts: (
+    threadId: ThreadId,
+    checks: ReadonlyArray<OrchestrationV2ControlCheck>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ControlReceipt>>;
   readonly waitForThread: (
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
@@ -741,6 +747,32 @@ const make = Effect.gen(function* () {
     receipts.getByCommandId(commandId).pipe(
       Effect.orElseSucceed(() => Option.none()),
       Effect.map(Option.isSome),
+    );
+
+  // Serialize with dispatch. A failed lookup cannot prove non-delivery. Never
+  // return command contents, server errors or another thread's receipt.
+  const getControlReceipts: ThreadManagementServiceShape["getControlReceipts"] = (
+    threadId,
+    checks,
+  ) =>
+    threadDispatch.withLock(
+      threadId,
+      Effect.forEach(checks, (check) =>
+        receipts.getByCommandId(check.commandId).pipe(
+          Effect.map((result): OrchestrationV2ControlReceipt => {
+            if (Option.isNone(result)) return { ...check, status: "missing" };
+            const receipt = result.value;
+            return {
+              ...check,
+              status:
+                receipt.threadId === threadId && receipt.commandType === check.type
+                  ? receipt.status
+                  : "unknown",
+            };
+          }),
+          Effect.orElseSucceed(() => ({ ...check, status: "unknown" as const })),
+        ),
+      ),
     );
 
   const ensureLegacyTranscript = Effect.fn(
@@ -2402,6 +2434,7 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
+    getControlReceipts,
     waitForThread,
     settleAfterRun,
     settleThread,

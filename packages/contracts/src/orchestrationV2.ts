@@ -4584,8 +4584,25 @@ const OrchestrationV2ProjectionRecordField = Schema.Literals([
   "contextTransfers",
 ]);
 
+// A local desk may ask for delivery evidence without replaying a command.
+// Keep this out of stored projections, subscriptions and the event stream.
+const controlCheck = {
+  commandId: CommandId,
+  type: Schema.Literals(["run.interrupt", "runtime-request.respond"]),
+};
+const OrchestrationV2ControlCheck = Schema.Struct(controlCheck);
+export type OrchestrationV2ControlCheck = typeof OrchestrationV2ControlCheck.Type;
+const OrchestrationV2ControlReceipt = Schema.Struct({
+  ...controlCheck,
+  status: Schema.Literals(["accepted", "rejected", "missing", "unknown"]),
+});
+export type OrchestrationV2ControlReceipt = typeof OrchestrationV2ControlReceipt.Type;
+
 export const OrchestrationV2GetThreadProjectionInput = Schema.Struct({
   threadId: ThreadId,
+  controlChecks: Schema.optionalKey(
+    Schema.Array(OrchestrationV2ControlCheck).check(Schema.isMaxLength(16)),
+  ),
   acceptPrunedOffWindowMessages: Schema.optionalKey(Schema.Boolean),
   /** Optional record slices to load alongside `thread`; omitted loads the bounded snapshot. */
   fields: Schema.optionalKey(Schema.Array(OrchestrationV2ProjectionRecordField)),
@@ -5302,7 +5319,10 @@ export const OrchestrationV2RpcSchemas = {
   },
   getThreadProjection: {
     input: OrchestrationV2GetThreadProjectionInput,
-    output: OrchestrationV2ThreadProjection,
+    output: OrchestrationV2ThreadProjection.mapFields((fields) => ({
+      ...fields,
+      controlReceipts: Schema.optionalKey(Schema.Array(OrchestrationV2ControlReceipt)),
+    })),
   },
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,

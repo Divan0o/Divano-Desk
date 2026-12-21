@@ -109,6 +109,33 @@ function setup() {
   };
 }
 const receipt = (x) => ({ ...x, file: x.month + "/" + x.id + "-" + x.contentId + ".md", ok: true });
+test("private assignments block both archive formats even if the visible reply omits the citation", async () => {
+  for (const summary of [false, true]) {
+    const { q, c, change, work } = setup();
+    c.archive.summary = summary;
+    const entries = [
+      {
+        text: "共同目标",
+        packets: [
+          { body: "普通任务" },
+          { body: "核对资料\n笔记引用　演示.md · 第 3 行\n> 已经完成。" },
+        ],
+      },
+      { text: "下一步", packets: [{ body: "汇总" }] },
+    ];
+    // Previously saved conversations have no room-level restriction flag.
+    change({ entries });
+    await q.scan();
+    assert.equal(work.length, 0);
+    assert.equal(q.candidates()[0]?.blocked, true);
+    entries[0].packets[1].body = "验证码";
+    await q.scan();
+    assert.equal(work.length, 0);
+    entries[0].packets[1].body = "核对普通资料";
+    await q.scan();
+    assert.equal(work.length, 1);
+  }
+});
 test("no move before verified receipt, failed writes may be retried", async () => {
   const { q, read, work, change } = setup();
   await q.scan();

@@ -65,6 +65,9 @@ export function noteFor(room, v, summary = false) {
     !content.length ||
     room.containsAttachment ||
     room.restricted ||
+    // Older split rounds show only the shared goal in the timeline. A later
+    // reply can echo an excerpt without its original citation marker.
+    room.entries?.some((entry) => entry.packets?.some((p) => sensitive(p.body))) ||
     content.some((r) => r.sensitive || sensitive(r.name) || sensitive(r.body)) ||
     sensitive(title)
   )

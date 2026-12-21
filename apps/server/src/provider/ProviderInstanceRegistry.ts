@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Mac from "effect/crypto/Mac";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -30,6 +31,8 @@ import * as Stream from "effect/Stream";
 
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
+import * as PayloadSigner from "../auth/PayloadSigner.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -111,17 +114,20 @@ const withLivePresentation = (
   created: ProviderInstanceConfig,
   defaultSnapshotDisplayName: string | undefined,
   deskQuota: boolean,
+  accountSigner: PayloadSigner.PayloadSigner<ServerSecretStore.SecretStoreError> | undefined,
 ) => {
   let current = created;
-  const restamp = <S extends ServerProvider>(snapshot: S): S => {
+  const restamp = <S extends ServerProvider>(snapshot: S): Effect.Effect<S> => {
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,
       investigatesCheckout: instance.investigatesCheckout === true,
     };
+    let account: string | undefined;
     if (deskQuota) {
       // Drivers still compare logins internally, but no address belongs in the Desk client.
-      const { email: _email, ...auth } = next.auth;
+      const { email, deskAccountTag: _untrusted, ...auth } = next.auth;
       next.auth = auth;
+      if (auth.type === "chatgpt" && auth.status === "authenticated") account = email?.trim();
       if (!current.quotaAccess || current.driver !== String(snapshot.instanceId)) {
         delete next.usageLimits;
       }
@@ -133,7 +139,14 @@ const withLivePresentation = (
       if (stamped) next[key] = stamped;
       else delete next[key];
     }
-    return next;
+    if (!accountSigner || !account) return Effect.succeed(next);
+    return accountSigner.sign(account).pipe(
+      Effect.map((deskAccountTag) => ({
+        ...next,
+        auth: { ...next.auth, deskAccountTag },
+      })),
+      Effect.orElseSucceed(() => next),
+    );
   };
   const { snapshot, snapshotForCwd } = instance;
   const wrapped: ProviderInstance = {
@@ -146,12 +159,12 @@ const withLivePresentation = (
     },
     snapshot: {
       ...snapshot,
-      getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
-      refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.map(restamp)),
-      streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.map(restamp)),
+      getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.flatMap(restamp)),
+      refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.flatMap(restamp)),
+      streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.mapEffect(restamp)),
     },
     ...(snapshotForCwd
-      ? { snapshotForCwd: (cwd: string) => snapshotForCwd(cwd).pipe(Effect.map(restamp)) }
+      ? { snapshotForCwd: (cwd: string) => snapshotForCwd(cwd).pipe(Effect.flatMap(restamp)) }
       : {}),
   };
   const setPresentation = (entry: ProviderInstanceConfig) => {
@@ -476,6 +489,19 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
         return Scope.close(childScope, Exit.void);
       }),
   );
+  // A fresh key is isolated to this installation. Never expose an address or an
+  // unsalted identifier. Storage failures simply make goal re-binding unavailable.
+  let accountSigner: PayloadSigner.PayloadSigner<ServerSecretStore.SecretStoreError> | undefined;
+  if (deskQuota && entry.driver === "codex" && rawInstanceId === "codex") {
+    const secrets = yield* Effect.serviceOption(ServerSecretStore.ServerSecretStore);
+    const mac = yield* Effect.serviceOption(Mac.Mac);
+    if (Option.isSome(secrets) && Option.isSome(mac)) {
+      accountSigner = yield* PayloadSigner.make("sine-codex-goal-v1").pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets.value),
+        Effect.provideService(Mac.Mac, mac.value),
+      );
+    }
+  }
   const { instance, setPresentation } = withLivePresentation(
     {
       ...created,
@@ -500,6 +526,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     entry,
     driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
     deskQuota,
+    accountSigner,
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);

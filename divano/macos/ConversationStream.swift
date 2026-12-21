@@ -103,9 +103,13 @@ private struct ChatRow: View {
             if row.flag("canStop") {
               Button {
                 model.send(
-                  "stop", ["id": model.state.id, "message": row.id, "runId": row["runId"]])
+                  "stop",
+                  [
+                    "id": model.state.id, "message": row.id, "runId": row["runId"],
+                    "stopToken": row["stopToken"],
+                  ])
               } label: {
-                Label("停止", systemImage: "stop.fill")
+                Label(row["stopToken"].isEmpty ? "停止" : "再次停止", systemImage: "stop.fill")
               }.buttonStyle(QuietButton())
             }
           }.frame(minHeight: 29)

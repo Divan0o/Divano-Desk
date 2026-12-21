@@ -447,6 +447,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     () =>
       Effect.gen(function* () {
         const instanceId = ProviderInstanceId.make("codex");
+        let email: string | undefined = "private@example.invalid";
         const entry = {
           driver: CodexDriver.driverKind,
           enabled: false,
@@ -467,7 +468,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
               const snapshot = yield* instance.snapshot.getSnapshot;
               return {
                 ...snapshot,
-                auth: { ...snapshot.auth, email: "private@example.invalid" },
+                auth: { status: "authenticated" as const, type: "chatgpt", email },
                 usageLimits: { checkedAt: snapshot.checkedAt, windows: [] },
                 displayName: (yield* input.quotaAccess!) ? "reading" : "stopped",
               };
@@ -482,12 +483,20 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         const instance = (yield* registry.getInstance(instanceId))!;
         const before = yield* instance.snapshot.getSnapshot;
         expect(before.auth.email).toBeUndefined();
+        expect(before.auth.deskAccountTag).toMatch(/^[A-Za-z0-9_-]{43}$/);
         expect(before.displayName).toBe("reading");
         expect(before.usageLimits).toBeDefined();
         yield* mutator.reconcile({ [instanceId]: { ...entry, quotaAccess: false } });
         expect(yield* registry.getInstance(instanceId)).toBe(instance);
         const after = yield* instance.snapshot.getSnapshot;
         expect(after.auth.email).toBeUndefined();
+        expect(after.auth.deskAccountTag).toBe(before.auth.deskAccountTag);
+        email = "different@example.invalid";
+        const changed = yield* instance.snapshot.getSnapshot;
+        expect(changed.auth.deskAccountTag).not.toBe(before.auth.deskAccountTag);
+        expect(changed.auth.email).toBeUndefined();
+        email = undefined;
+        expect((yield* instance.snapshot.getSnapshot).auth.deskAccountTag).toBeUndefined();
         expect(after.usageLimits).toBeUndefined();
         expect(after.displayName).toBe("stopped");
         yield* mutator.reconcile({ [instanceId]: entry });

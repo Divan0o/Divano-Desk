@@ -7,7 +7,14 @@ import {
   recordBatch,
   sendPacket,
 } from "./proposal.mjs";
-import { finished, packets, responseCommand, sameThread, runFor } from "./timeline.mjs";
+import {
+  controlStatus,
+  finished,
+  packets,
+  responseCommand,
+  sameThread,
+  runFor,
+} from "./timeline.mjs";
 import { startCheck, installationIntent } from "./checks.mjs";
 
 export async function begin(c, a) {
@@ -146,10 +153,13 @@ export async function actOnRequest(c, a) {
   const stop = a.op === "stop";
   const ticket = stop ? p.messageId : a.token;
   need(ticket && !c.handled.has(ticket) && !p.stop, "本次操作已经处理。");
+  const previous = stop ? p.retryStop : p.answers?.[a.request];
+  need(!previous || previous.retryToken, "已提交过这项答复，请核对状态。");
+  const commandId = previous?.commandId ?? uuid();
   c.handled.add(ticket);
+  c.submitting.add(commandId);
   let committed = false;
   try {
-    const commandId = uuid();
     if (stop && p.to === "api") {
       need(c.active.has(p.messageId));
       p.stop = { commandId };
@@ -158,17 +168,49 @@ export async function actOnRequest(c, a) {
       c.emit("cancelAPI", { message: p.messageId });
       return;
     }
+    if (stop) {
+      const shown = c.projected.get(p.threadId);
+      const target = runFor(p, shown);
+      need(
+        sameThread(room, p, shown) &&
+          shown.thread.runtimeMode === "approval-required" &&
+          target &&
+          target.id === a.runId &&
+          !finished.has(target.status) &&
+          (a.stopToken ?? "") === (p.retryStop?.retryToken ?? ""),
+        "这一轮已变化，请重新核对。",
+      );
+      // Persist the owner's choice before a slow/offline read. A crash in this
+      // phase proves no interrupt was sent. Recovery can offer a manual retry.
+      p.stop = { commandId, runId: target.id, checking: !previous?.commandId };
+      delete p.retryStop;
+      c.store.save(room);
+      c.controlRooms.set(p.threadId, room.id);
+      committed = true;
+      c.publish();
+    }
     const pr = await c.fetchThread(p.threadId, true);
-    need(!c.closed && a.id === c.selected);
+    need(!c.closed && (stop || a.id === c.selected));
     const current = c.store.room(a.id);
     need(current && !current.archived && !current.imported && !current.historyOnly);
     c.checkProject(current);
     p = packets(current).find((x) => x.messageId === a.message);
     need(
-      p && !p.stop && sameThread(current, p, pr) && pr.thread.runtimeMode === "approval-required",
+      p &&
+        (stop ? p.stop?.commandId === commandId : !p.stop) &&
+        sameThread(current, p, pr) &&
+        pr.thread.runtimeMode === "approval-required",
     );
     const run = runFor(p, pr);
+    if (stop && run?.id === a.runId && finished.has(run.status)) return;
     need(run && !finished.has(run.status), "这一轮已结束。");
+    // A missing receipt can arrive after the retry button was rendered.
+    if (previous?.commandId)
+      need(
+        controlStatus(pr, commandId, stop ? "run.interrupt" : "runtime-request.respond") ===
+          "missing",
+        "原请求状态已变化，请重新核对。",
+      );
     let command;
     if (stop) {
       need(run.id === a.runId, "这一轮已变化。");
@@ -180,26 +222,32 @@ export async function actOnRequest(c, a) {
           connectionStamp(c.home, providerOf(c.cfg, p.to)) === p.connection,
           "原账号已变化，请先核对授权。",
         );
-      need(!p.answers?.[a.request], "已提交过这项答复，请核对状态。");
+      need(
+        p.answers?.[a.request]?.retryToken === previous?.retryToken &&
+          (!previous || previous.runId === run.id),
+        "审批状态已更新，请重新核对。",
+      );
       command = responseCommand(pr, current, p, a);
       p.answers = { ...p.answers, [a.request]: { commandId, runId: run.id } };
     }
     // Commit intent before dispatch, including the crash gap before the first byte leaves.
     c.store.save(current);
+    c.controlRooms.set(p.threadId, current.id);
     committed = true;
     c.publish();
     await c.rpc.request("orchestration.dispatchCommand", { ...command, commandId });
   } catch (error) {
-    if (!committed) c.handled.delete(ticket);
-    else
+    if (committed)
       throw new Error(
         stop
-          ? "停止待确认。将核对原任务，不会再次中断。"
+          ? "停止待确认。将核对原任务，不会自动重发。"
           : "未收到审批回执，请刷新核实。没有自动重复提交。",
         { cause: error },
       );
     throw error;
   } finally {
+    c.handled.delete(ticket);
+    c.submitting.delete(commandId);
     if (p && p.to !== "api") {
       if (committed) c.recover([p.threadId]);
       else c.dirty(p.threadId);

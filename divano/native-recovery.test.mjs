@@ -8,6 +8,7 @@ import { DesktopStore, digest } from "./macos/native/store.mjs";
 import { viewOf } from "./macos/native/timeline.mjs";
 import { actOnRequest } from "./macos/native/rounds.mjs";
 import { handle } from "./macos/native/actions.mjs";
+import { connectionStamp } from "./macos/native/catalog.mjs";
 import { eligible, noteFor, retention } from "./macos/native/archive.mjs";
 
 const { test } = NodeTest;
@@ -178,8 +179,54 @@ test("a previous failure blocks archiving until explicitly closed, including aft
   await c.refreshRoom(room());
   assert.equal(view().unresolved, 1);
 });
+test("stop is durable before the first read and stays with its run when selection changes", async (t) => {
+  const { c, room, view, calls, home, drain } = isolated(t, "codex");
+  const stop = { op: "stop", id: "r", message: "m-codex", runId: "r-codex" };
+  await c.refreshRoom(room());
+  await assert.rejects(actOnRequest(c, { ...stop, runId: "wrong" }));
+  const original = c.rpc.request;
+  const read = Promise.withResolvers();
+  c.rpc.request = async (...args) => {
+    await read.promise;
+    return original(...args);
+  };
+  const pending = actOnRequest(c, stop);
+  assert.equal(view().rows[1].state, "stopping");
+  await handle(c, { op: "select", id: "" });
+  read.resolve();
+  await assert.rejects(pending, /停止/u);
+  assert.equal(c.selected, "");
+  const writes = calls.filter(([k]) => k === "orchestration.dispatchCommand");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][1].runId, stop.runId);
+  assert.equal(writes[0][1].threadId, "t-codex");
+  reopened(c, home);
+  c.recover();
+  await drain();
+  assert.equal(view().rows[1].state, "stopping");
+});
+test("stop preflight read failure is remembered and a verified owner can retry after reconnect", async (t) => {
+  const { c, room, view, calls, home, responses, drain } = isolated(t, "antigravity");
+  const stop = { op: "stop", id: "r", message: "m-antigravity", runId: "r-antigravity" };
+  await c.refreshRoom(room());
+  responses.delete("t-antigravity");
+  await assert.rejects(actOnRequest(c, stop), /停止/u);
+  reopened(c, home);
+  assert.equal(view().rows[1].state, "stopping");
+  responses.set("t-antigravity", approval(projection("antigravity", "waiting")));
+  c.recover();
+  await drain();
+  const row = view().rows[1];
+  assert(row.canStop && row.requests[0]?.available && row.stopToken);
+  assert.match(row.error, /停止/u);
+  await assert.rejects(actOnRequest(c, stop));
+  assert(calls.every(([k]) => k === "orchestration.getThreadProjection"));
+  await assert.rejects(actOnRequest(c, { ...stop, stopToken: row.stopToken }), /停止/u);
+  assert.equal(calls.filter(([k]) => k === "orchestration.dispatchCommand").length, 1);
+});
 test("lost stop acknowledgment survives restart, blocks duplicate actions and yields to real completion", async (t) => {
   const { c, room, view, home, calls, responses } = setup(t, "codex");
+  await c.refreshRoom(room());
   const stop = { op: "stop", id: "r", message: "m-codex", runId: "r-codex" };
   await assert.rejects(actOnRequest(c, stop), /停止/u);
   assert.equal(view().rows[1].state, "stopping");
@@ -260,6 +307,117 @@ function isolated(t, member) {
     },
   };
 }
+test("receipt checks distinguish missing, rejected and accepted controls without replay", async (t) => {
+  for (const op of ["response", "stop"]) {
+    for (const status of ["missing", "rejected", "accepted", "unknown"]) {
+      const { c, room, view, home, responses, calls, drain } = isolated(t, "codex");
+      const pr = approval(projection("codex", "waiting"));
+      responses.set("t-codex", pr);
+      await c.refreshRoom(room());
+      const card = view().rows[1].requests[0];
+      const input = {
+        op,
+        id: "r",
+        message: "m-codex",
+        runId: "r-codex",
+        request: card.id,
+        token: card.token,
+        decision: "accept",
+      };
+      const writes = () => calls.filter(([name]) => name === "orchestration.dispatchCommand");
+      await assert.rejects(actOnRequest(c, input));
+      const original = writes()[0][1];
+      reopened(c, home);
+      const rpc = c.rpc.request;
+      c.rpc.request = async (name, data) => {
+        const value = await rpc(name, data);
+        if (
+          !data.controlChecks?.some(
+            (q) => q.commandId === original.commandId && q.type === original.type,
+          )
+        )
+          return value;
+        return {
+          ...value,
+          controlReceipts: [{ commandId: original.commandId, type: original.type, status }],
+        };
+      };
+      c.recover();
+      await drain();
+      await c.reconcile("r");
+      assert.equal(writes().length, 1);
+      await assert.rejects(actOnRequest(c, input));
+      assert.equal(writes().length, 1);
+      const row = view().rows[1];
+      if (status === "accepted" || status === "unknown") {
+        if (op === "stop") assert(row.state === "stopping" && !row.canStop);
+        else assert(row.requests[0].submitted && !row.requests[0].available);
+        continue;
+      }
+      assert(row.canStop && row.requests[0]?.available);
+      if (op === "response") assert.notEqual(row.requests[0].token, card.token);
+      else assert(row.stopToken);
+      await assert.rejects(
+        actOnRequest(c, {
+          ...input,
+          stopToken: row.stopToken,
+          token: row.requests[0].token,
+          decision: "decline",
+        }),
+      );
+      assert.equal(writes().length, 2);
+      const retried = writes()[1][1];
+      assert.equal(retried.commandId === original.commandId, status === "missing");
+      if (op === "response") assert.equal(retried.decision, "decline");
+    }
+  }
+});
+test("a late receipt or an inconclusive new read closes the manual retry before dispatch", async (t) => {
+  for (const op of ["response", "stop"]) {
+    for (const later of ["accepted", "unknown", "absent", "duplicate"]) {
+      const { c, home, room, view, responses, calls } = isolated(t, "codex");
+      responses.set("t-codex", approval(projection("codex", "waiting")));
+      await c.refreshRoom(room());
+      const first = view().rows[1].requests[0];
+      const input = {
+        op,
+        id: "r",
+        message: "m-codex",
+        runId: "r-codex",
+        request: first.id,
+        token: first.token,
+        decision: "accept",
+      };
+      await assert.rejects(actOnRequest(c, input));
+      reopened(c, home);
+      const rpc = c.rpc.request;
+      let state = "missing";
+      c.rpc.request = async (name, data) => {
+        const pr = await rpc(name, data);
+        const check = data.controlChecks?.[0];
+        if (!check || state === "absent") return pr;
+        const receipt = { ...check, status: state === "duplicate" ? "missing" : state };
+        return { ...pr, controlReceipts: state === "duplicate" ? [receipt, receipt] : [receipt] };
+      };
+      await c.reconcile("r");
+      const row = view().rows[1];
+      assert(op === "stop" ? row.stopToken : row.requests[0].retry);
+      state = later;
+      await assert.rejects(
+        actOnRequest(c, {
+          ...input,
+          token: row.requests[0].token,
+          stopToken: row.stopToken,
+          decision: "decline",
+        }),
+      );
+      await c.reconcile("r");
+      assert.equal(calls.filter(([m]) => m === "orchestration.dispatchCommand").length, 1);
+      const blocked = view().rows[1];
+      assert(op === "stop" ? !blocked.canStop : !blocked.requests[0].available);
+    }
+  }
+});
 test("5 crash boundaries x20 with SQLite reopen: only the original owner action can be sent", async (t) => {
   for (let i = 0; i < 20; i++)
     for (const stage of ["persisted", "accepted", "partial", "approval", "stop"]) {
@@ -289,6 +447,7 @@ test("5 crash boundaries x20 with SQLite reopen: only the original owner action 
         partial.turnItems[0].streaming = true;
         responses.set(key, partial);
       } else if (stage === "stop") {
+        await c.refreshRoom(room());
         await assert.rejects(
           actOnRequest(c, { op: "stop", id: "r", message: "m-" + member, runId: "r-" + member }),
           /停止/u,
@@ -479,6 +638,96 @@ test("a mismatched provider, workspace, ambiguous or regressing run never replac
   }
 });
 
+test("a verified Codex goal survives renewal only after fresh same-account confirmation", async (t) => {
+  const { c, room, home, view, responses, calls } = isolated(t, "codex");
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+  const dir = NodePath.join(home, ".codex");
+  NodeFS.mkdirSync(dir, { recursive: true });
+  function renew() {
+    NodeFS.writeFileSync(NodePath.join(dir, "next"), "{}");
+    NodeFS.renameSync(NodePath.join(dir, "next"), NodePath.join(dir, "auth.json"));
+  }
+  renew();
+  const provider = {
+    instanceId: "codex",
+    driver: "codex",
+    enabled: true,
+    installed: true,
+    auth: {
+      status: "authenticated",
+      type: "chatgpt",
+      deskAccountTag: "fixture-owner",
+      workspaceId: "demo",
+    },
+    slashCommands: [{ name: "goal" }],
+  };
+  c.cfg = { providers: [provider], environment: { environmentId: "local" } };
+  const r = room(),
+    p = r.entries[0].packets[0];
+  // Existing goals can acquire a stable binding only before the file changes.
+  p.control = {
+    type: "set",
+    objective: digest("original"),
+    identity: connectionStamp(home, provider),
+  };
+  c.store.save(r);
+  const pr = projection("codex", "completed");
+  pr.thread.activeProviderThreadId = "pt-codex";
+  pr.providerThreads = [
+    {
+      id: "pt-codex",
+      providerInstanceId: "codex",
+      appThreadId: p.threadId,
+      goal: { objective: "original", status: "paused" },
+    },
+  ];
+  responses.set(p.threadId, pr);
+  const rpc = c.rpc.request;
+  let checked = provider;
+  c.rpc.request = async (name, data) => {
+    if (name === "server.refreshProviders") return;
+    if (name === "server.getConfig") return { ...c.cfg, providers: [checked] };
+    return rpc(name, data);
+  };
+  await c.refreshRoom(room());
+  assert(view().goals[0].canControl);
+  c.cfg.providers = [{ ...provider, auth: { ...provider.auth, deskAccountTag: "different" } }];
+  assert(!view().goals[0].canControl && !view().goals[0].rebindToken);
+  c.cfg.providers = [provider];
+  renew();
+  reopened(c, home);
+  await c.reconcile("r");
+  const goal = view().goals[0];
+  assert(!goal.canControl && goal.rebindToken);
+  const confirm = { op: "rebindGoal", id: "r", thread: p.threadId, token: goal.rebindToken };
+  for (const auth of [
+    { deskAccountTag: "other" },
+    { deskAccountTag: undefined },
+    { workspaceId: "other" },
+    { status: "unknown" },
+  ]) {
+    c.cfg.providers = [provider];
+    checked = { ...provider, auth: { ...provider.auth, ...auth } };
+    await assert.rejects(handle(c, confirm));
+    assert(!view().goals[0].canControl);
+  }
+  c.cfg.providers = [provider];
+  checked = provider;
+  await assert.rejects(handle(c, { ...confirm, token: "stale" }));
+  await handle(c, confirm);
+  await assert.rejects(handle(c, confirm));
+  reopened(c, home);
+  await c.reconcile("r");
+  assert(view().goals[0].canControl);
+  assert.equal(view().goals[0].status, "paused");
+  assert(!JSON.stringify(room()).includes("fixture-owner"));
+  assert(calls.every(([method]) => method === "orchestration.getThreadProjection"));
+});
 test("paused goals without a live run are rechecked but never adopted across objective changes", async (t) => {
   const { c, room, view, responses, drain, calls } = isolated(t, "codex");
   const id = "t-codex";

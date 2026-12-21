@@ -1,5 +1,5 @@
 import { digest, need } from "./store.mjs";
-import { connectionStamp, providerOf } from "./catalog.mjs";
+import { accountStamp, connectionStamp, providerOf } from "./catalog.mjs";
 import { finished, packets, personOf, runFor, sameThread } from "./timeline.mjs";
 
 const labels = {
@@ -53,6 +53,7 @@ export function prepareGoal(c, room, j, a, brief) {
   need(j.stamp, "无法核实当前账号，请重新连接。");
   const pr = c.projected.get(p.threadId);
   const g = current(pr);
+  j.goalAccount = accountStamp(providerOf(c.cfg, p.to));
   if (type === "set") {
     need(!g || g.status === "complete", "原目标尚未结束，请先核对或清除。");
     const value = p.body + "\n\n" + brief;
@@ -62,6 +63,7 @@ export function prepareGoal(c, room, j, a, brief) {
       acceptance: a.acceptance.trim(),
       budget: a.budget || 0,
       identity: j.stamp,
+      account: j.goalAccount || undefined,
       objective: digest(value),
     };
     j.controlText = "/goal " + value;
@@ -73,6 +75,7 @@ export function prepareGoal(c, room, j, a, brief) {
       existing &&
         g &&
         existing.control.identity === j.stamp &&
+        (!existing.control.account || existing.control.account === j.goalAccount) &&
         existing.control.objective === digest(g.objective) &&
         a.goalKey === currentKey(g, pr, existing) &&
         a.thread === p.threadId,
@@ -96,6 +99,11 @@ export function prepareGoal(c, room, j, a, brief) {
 export function validateGoal(c, room, j) {
   const p = j.packet;
   const pr = c.projected.get(p.threadId);
+  const provider = providerOf(c.cfg, p.to);
+  need(
+    connectionStamp(c.home, provider) === j.stamp && accountStamp(provider) === j.goalAccount,
+    "账号已更新，请先重新核对。",
+  );
   need(
     !c.stale.has(p.threadId) && key(current(pr), pr) === j.controlKey,
     "目标状态有变化，请先刷新。",
@@ -117,7 +125,6 @@ export function validateGoal(c, room, j) {
           current(pr)?.status === "active")),
     "目标正在变化或有待审批，请先核对原任务。",
   );
-  need(connectionStamp(c.home, providerOf(c.cfg, p.to)) === j.stamp, "账号已更新，请先重新核对。");
 }
 
 // Only people already in this conversation appear here. Built-ins keep their last model.
@@ -139,6 +146,49 @@ export function goalActors(room) {
   }
   return actors;
 }
+// Upgrade an existing goal only while the original, stricter binding is
+// verifiable. Never infer a prior identity from a newly observed account.
+export function rememberGoalAccount(c, p) {
+  if (p.to !== "codex" || p.control?.type !== "set" || p.control.account) return false;
+  const provider = providerOf(c.cfg, p.to);
+  const account = accountStamp(provider);
+  if (!account || connectionStamp(c.home, provider) !== p.control.identity) return false;
+  p.control.account = account;
+  return true;
+}
+
+export async function rebindGoal(c, a) {
+  const checked = () => {
+    need(!c.closed && c.selected === a.id && a.token, "请在原对话核对目标。");
+    const room = c.store.room(a.id);
+    need(room && !room.imported && !room.archived && !room.historyOnly);
+    c.checkProject(room);
+    const goal = goalsFor(c, room).find((g) => g.id === a.thread);
+    need(goal?.rebindToken === a.token, "账号或目标有变化，未恢复控制。");
+    return room;
+  };
+  checked();
+  const before = connectionStamp(c.home, providerOf(c.cfg, "codex"));
+  await c.refreshModels("codex");
+  await c.fetchThread(a.thread, true);
+  const room = checked();
+  const original = packets(room).findLast(
+    (p) => p.threadId === a.thread && p.control?.type === "set",
+  );
+  const provider = providerOf(c.cfg, "codex");
+  const identity = connectionStamp(c.home, provider);
+  need(
+    original &&
+      identity &&
+      identity === before &&
+      original.control.account === accountStamp(provider),
+  );
+  original.control.identity = identity;
+  c.store.save(room);
+  c.emit("notice", { text: "已恢复原目标的控制，任务状态未改变。" });
+  c.publish();
+}
+
 export function goalsFor(c, room) {
   if (!room) return [];
   const result = [];
@@ -166,15 +216,15 @@ export function goalsFor(c, room) {
         });
       continue;
     }
-    const stamp = connectionStamp(c.home, providerOf(c.cfg, p.to));
-    const verified =
+    const provider = providerOf(c.cfg, p.to);
+    const stamp = connectionStamp(c.home, provider);
+    const ready =
       !!stamp &&
-      stamp === p.control.identity &&
       pr.thread.runtimeMode === "approval-required" &&
       !pr.thread.archivedAt &&
       !pr.thread.deletedAt &&
       pr.thread.modelSelection.model === p.model &&
-      providerOf(c.cfg, p.to)?.slashCommands?.some((x) => x.name === "goal") === true &&
+      provider?.slashCommands?.some((x) => x.name === "goal") === true &&
       !c.stale.has(p.threadId) &&
       !pr.runtimeRequests.some((r) => r.status === "pending") &&
       !packets(room).some(
@@ -183,9 +233,21 @@ export function goalsFor(c, room) {
           (c.active.has(other.messageId) ||
             (other.stop && !finished.has(runFor(other, pr)?.status))),
       );
+    const sameOwner = !!p.control.account && p.control.account === accountStamp(provider);
+    const verified = ready && stamp === p.control.identity && (!p.control.account || sameOwner);
+    const goalKey = currentKey(g, pr, p);
+    const canRebind =
+      ready &&
+      !verified &&
+      p.to === "codex" &&
+      sameOwner &&
+      runFor(p, pr)?.providerThreadId === pr.thread.activeProviderThreadId;
     result.push({
       id: p.threadId,
-      key: currentKey(g, pr, p),
+      key: goalKey,
+      rebindToken: canRebind
+        ? digest(JSON.stringify([room.id, room.workspace, goalKey, p.control.identity, stamp]))
+        : undefined,
       member: p.to,
       model: p.model,
       effort: p.effort,

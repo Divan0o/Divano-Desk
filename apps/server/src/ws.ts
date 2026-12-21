@@ -3111,6 +3111,13 @@ export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
                     }),
                   )
             ).pipe(
+              Effect.filterOrElse(
+                () => !personalDesk || !input.controlChecks?.length,
+                (projection) =>
+                  threadManagement
+                    .getControlReceipts(input.threadId, input.controlChecks ?? [])
+                    .pipe(Effect.map((controlReceipts) => ({ ...projection, controlReceipts }))),
+              ),
               Effect.mapError(
                 (cause) =>
                   new OrchestrationV2GetThreadProjectionError({

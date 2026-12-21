@@ -146,9 +146,36 @@ try {
     decision: "accept",
   };
   await assert.rejects(act({ ...decision, token: "expired" }));
-  await act(decision);
+  // Lose the local transport after saving the answer but before the first
+  // byte reaches the server. The read on reopen must not submit anything.
+  const request = desk.rpc.request;
+  let unsent;
+  desk.rpc.request = (method, data) => {
+    if (method !== "orchestration.dispatchCommand") return request(method, data);
+    unsent = data;
+    throw Error("offline fixture");
+  };
+  await assert.rejects(act(decision), /回执/u);
+  await desk.close();
+  await open(connect, quotaSummary);
+  const refreshed = state.rows.at(-1).requests[0];
+  assert(refreshed.retry && refreshed.available && refreshed.token !== pending.token);
+  await assert.rejects(act(decision));
+  await act({ ...decision, token: refreshed.token });
   await assert.rejects(act(decision));
   await waitFor(done, "ACP answer");
+  const lookup = { commandId: unsent.commandId, type: unsent.type };
+  const status = async (threadId, check) =>
+    (
+      await desk.rpc.request("orchestration.getThreadProjection", {
+        threadId,
+        controlChecks: [check],
+      })
+    ).controlReceipts[0].status;
+  assert.equal(await status(unsent.threadId, lookup), "accepted");
+  assert.equal(await status(first.thread, lookup), "unknown");
+  assert.equal(await status(unsent.threadId, { ...lookup, type: "run.interrupt" }), "unknown");
+  console.log("PASS missing ACP answer reopened once, scoped receipt confirms same command ID");
   assert.equal(state.id, direct);
   assert(state.rows.at(-1).body.trim());
   await send("切回原助手");
@@ -587,6 +614,17 @@ try {
   await pauseWorking();
   const afterPause = count();
   assert.equal(afterPause, beforeGoal + 1);
+  NodeFS.writeFileSync(NodePath.join(home, ".codex/renewal"), "{}");
+  NodeFS.renameSync(NodePath.join(home, ".codex/renewal"), NodePath.join(home, ".codex/auth.json"));
+  await act({ op: "reconcile", id: state.id });
+  const renewed = state.goals[0];
+  const currentLogin = desk.cfg.providers.find((x) => x.instanceId === "codex").auth;
+  assert(!currentLogin.email && currentLogin.deskAccountTag);
+  assert(renewed.rebindToken && !renewed.canControl);
+  await act({ op: "rebindGoal", id: state.id, thread: renewed.id, token: renewed.rebindToken });
+  assert(state.goals[0].canControl && state.goals[0].status === "paused");
+  assert.equal(count(), afterPause);
+  console.log("PASS same-account renewal rechecks the paused goal without executing another turn");
   await control("resume");
   await waitFor(() => state.goals[0]?.status === "active", "resumed goal");
   await pauseWorking();
@@ -706,9 +744,25 @@ try {
     );
     const progress = state.rows.at(-1);
     const stop = { op: "stop", id: state.id, message: progress.id, runId: progress.runId };
-    await act(stop);
+    const sendRequest = desk.rpc.request;
+    let dropped;
+    desk.rpc.request = (method, data) => {
+      if (method !== "orchestration.dispatchCommand") return sendRequest(method, data);
+      dropped = data;
+      throw Error("offline fixture");
+    };
+    await assert.rejects(act(stop), /停止/u);
+    desk.rpc.request = sendRequest;
+    await act({ op: "reconcile", id: state.id });
+    const retry = state.rows.at(-1);
+    assert(retry.canStop && retry.stopToken);
+    await act({ ...stop, stopToken: retry.stopToken });
     await assert.rejects(act(stop));
     await waitFor(() => state.rows.at(-1)?.state === "interrupted", "manual interrupt");
+    assert.equal(
+      await status(progress.thread, { commandId: dropped.commandId, type: dropped.type }),
+      "accepted",
+    );
     const task = state.rows.at(-1);
     assert(task.canRepair && task.issueToken);
     await act({

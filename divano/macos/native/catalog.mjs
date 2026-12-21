@@ -21,11 +21,19 @@ export function accountOK(p) {
 }
 export const providerOf = (cfg, id) =>
   cfg.providers.find((p) => p.instanceId === id && p.driver === id);
+function accountFields(p) {
+  const a = p.auth;
+  return [p.instanceId, a.type, a.profileId, a.workspaceId, a.email, a.endpoint];
+}
+// Stable across a file renewal, but insufficient by itself to grant control.
+export function accountStamp(p) {
+  if (!accountOK(p) || p.driver !== "codex" || !p.auth.deskAccountTag) return "";
+  return digest(JSON.stringify([...accountFields(p), p.auth.deskAccountTag]));
+}
 // Identity only. Never open a credential or return account identifiers to the view.
 export function connectionStamp(home, p) {
   if (!accountOK(p)) return "";
-  const a = p.auth;
-  const ids = [p.instanceId, a.type, a.profileId, a.workspaceId, a.email, a.endpoint];
+  const ids = accountFields(p);
   {
     try {
       const f =
@@ -45,7 +53,7 @@ export function connectionStamp(home, p) {
       /* no stable local profile */
     }
   }
-  return a.email || a.profileId ? digest(JSON.stringify(ids)) : "";
+  return p.auth.email || p.auth.profileId ? digest(JSON.stringify(ids)) : "";
 }
 function levels(values) {
   return values.map((v) => ({ id: v.id, name: levelName(v.id, v.label) }));

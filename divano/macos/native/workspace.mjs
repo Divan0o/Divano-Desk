@@ -1,4 +1,4 @@
-import { DesktopStore, safeIssue, need, digest } from "./store.mjs";
+import { DesktopStore, safeIssue, need, digest, uuid } from "./store.mjs";
 import { catalog, peers, quotas, preferred, authLink } from "./catalog.mjs";
 import {
   titleOf,
@@ -7,6 +7,7 @@ import {
   packets,
   portrait,
   sameThread,
+  controlStatus,
   runFor,
   finished,
 } from "./timeline.mjs";
@@ -16,8 +17,85 @@ import { presets } from "../../../apps/web/src/divano/presets.ts";
 import { examples } from "../../../apps/web/src/divano/playbooks.ts";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
-import { goalActors, goalsFor } from "./goals.mjs";
+import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
 import { handle } from "./actions.mjs";
+
+function controlChecks(c, threadId) {
+  // Normal reads should never rescan the whole history looking for a receipt.
+  const id = c.controlRooms.get(threadId);
+  const room = id && c.store.room(id);
+  if (!room || room.environmentId !== c.store.environment || room.imported || room.historyOnly)
+    return [];
+  const checks = [];
+  function include(control, type) {
+    if (!control?.commandId || control.confirmed || control.checking || checks.length >= 16) return;
+    checks.push({ commandId: control.commandId, type });
+  }
+  const projected = c.projected.get(threadId);
+  for (const p of packets(room)) {
+    if (p.threadId !== threadId || finished.has(p.receipt?.status)) continue;
+    include(p.stop ?? p.retryStop, "run.interrupt");
+    for (const [request, answer] of Object.entries(p.answers ?? {}).reverse()) {
+      if (
+        projected &&
+        !projected.runtimeRequests.some((r) => r.id === request && r.status === "pending")
+      )
+        continue;
+      include(answer, "runtime-request.respond");
+    }
+  }
+  return checks;
+}
+
+function reconcileControls(c, p, run, checks, projection) {
+  let changed = false;
+  function retry(control, type) {
+    if (
+      !control?.commandId ||
+      control.runId !== run.id ||
+      control.confirmed ||
+      c.submitting.has(control.commandId)
+    )
+      return;
+    const matches = (r) => r.commandId === control.commandId && r.type === type;
+    const status = control.checking
+      ? "missing"
+      : checks.some(matches)
+        ? controlStatus(projection, control.commandId, type)
+        : "unknown";
+    if (status === "missing" && control.retryToken) return;
+    if (control.retryToken) {
+      delete control.retryToken;
+      changed = true;
+    }
+    if (status === "accepted") {
+      control.confirmed = true;
+      changed = true;
+    }
+    if (status !== "missing" && status !== "rejected") return;
+    // Preserve the idempotency key if delivery could race the read. Rejected
+    // commands have a terminal receipt, so a new decision needs its own ID.
+    changed = true;
+    return {
+      runId: run.id,
+      retryToken: uuid(),
+      ...(status === "missing" && !control.checking ? { commandId: control.commandId } : {}),
+    };
+  }
+  const stop = retry(p.stop ?? p.retryStop, "run.interrupt");
+  if (stop) {
+    p.retryStop = stop;
+    delete p.stop;
+  } else if (p.retryStop && !p.retryStop.retryToken) {
+    p.stop = p.retryStop;
+    delete p.retryStop;
+  }
+  for (const [id, answer] of Object.entries(p.answers ?? {})) {
+    const restored = retry(answer, "runtime-request.respond");
+    if (restored) p.answers[id] = restored;
+  }
+  return changed;
+}
 
 export class Workspace {
   selected = "";
@@ -30,6 +108,8 @@ export class Workspace {
   active = new Set();
   reads = new Map();
   handled = new Set();
+  submitting = new Set();
+  controlRooms = new Map();
   watched = new Map();
   auth = new Map();
   timeouts = new Map();
@@ -171,9 +251,17 @@ export class Workspace {
     return this;
   }
   restoreInterrupted() {
+    this.controlRooms.clear();
     for (const r of this.rooms()) {
       let changed = false;
       for (const p of packets(r)) {
+        if (
+          !r.imported &&
+          !r.historyOnly &&
+          (p.stop || p.retryStop || p.answers) &&
+          !finished.has(p.receipt?.status)
+        )
+          this.controlRooms.set(p.threadId, r.id);
         if (p.state === "pending" && !r.imported && !r.historyOnly) {
           p.state = "unknown";
           changed = true;
@@ -369,7 +457,11 @@ export class Workspace {
     }
   }
   async loadThread(threadId) {
-    const projection = await this.rpc.request("orchestration.getThreadProjection", { threadId });
+    const checks = controlChecks(this, threadId);
+    const projection = await this.rpc.request("orchestration.getThreadProjection", {
+      threadId,
+      ...(checks.length ? { controlChecks: checks } : {}),
+    });
     need(!this.closed && projection.thread?.id === threadId);
     const earlier = this.projected.get(threadId);
     const timestamp = (x) => Date.parse(x?.updatedAt?.toJSON?.() ?? x?.updatedAt ?? "");
@@ -398,6 +490,13 @@ export class Workspace {
             "回执倒退，已保留上次结果。",
           );
         const status = finished.has(run.status) ? run.status : "active";
+        if (p.control && rememberGoalAccount(this, p)) changed = true;
+        if (
+          status === "active" &&
+          (p.stop || p.retryStop || p.answers) &&
+          reconcileControls(this, p, run, checks, projection)
+        )
+          changed = true;
         if (p.receipt && finished.has(p.receipt.status)) {
           need(
             status === p.receipt.status || status === "rolled_back",
@@ -430,6 +529,7 @@ export class Workspace {
         for (const r of changes) this.store.save(r);
       });
     this.projected.set(threadId, projection);
+    if (!projection.runs.some((r) => !finished.has(r.status))) this.controlRooms.delete(threadId);
     return projection;
   }
   pendingThreads() {

@@ -27,6 +27,7 @@ extension SineItem {
 struct GoalCard: View {
   @ObservedObject var model: SineSession
   let goal: SineItem
+  @SineState private var reconfirm: String?
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Label(goal.goalSummary, systemImage: "target")
@@ -47,6 +48,22 @@ struct GoalCard: View {
       }
       if goal["status"] == "changed" {
         Text("服务中的目标与原记录不一致。请到原服务核对，Sine 已停用控制。").foregroundStyle(Ink.warning)
+      } else if !goal["rebindToken"].isEmpty {
+        Text("Codex 登录已更新，请核对原目标。").foregroundStyle(Ink.warning)
+        Button("核对并恢复控制…") { reconfirm = goal["rebindToken"] }
+          .buttonStyle(QuietButton(hot: true)).disabled(!model.online || !model.nonce.isEmpty)
+          .alert(
+            "恢复这项目标的控制？",
+            isPresented: Binding(get: { reconfirm != nil }, set: { if !$0 { reconfirm = nil } }),
+            presenting: reconfirm
+          ) { token in
+            Button("取消", role: .cancel) {}
+            Button("确认恢复控制") {
+              model.send("rebindGoal", ["id": model.state.id, "thread": goal.id, "token": token])
+            }
+          } message: { _ in
+            Text("将重新核对原 Codex 账号和工作区。不会继续任务或更改已授予的权限。")
+          }
       } else if !goal.flag("verified") {
         Text("请先核对原账号、模型和待审批项。").foregroundStyle(Ink.warning)
       } else if goal.flag("canControl") {

@@ -215,6 +215,24 @@ import SwiftUI
     state["rows"] = [question, response]
     client.setState(SineItem(state))
     try draw("approval", 920, 640)
+    var retry = state
+    var pending = response
+    pending["body"] = "读取项目配置需要你的确认。"
+    pending["canStop"] = true
+    pending["runId"] = "mock-run"
+    pending["stopToken"] = "retry-stop"
+    pending["error"] = "上次停止未生效，请核对任务后再次停止。"
+    pending["requests"] = [
+      [
+        "id": "request", "token": "retry", "title": "命令审批", "available": true, "retry": true,
+        "text": "cat server/package.json",
+        "options": [["id": "accept", "label": "允许一次"], ["id": "decline", "label": "拒绝"]],
+      ] as DeskObject
+    ]
+    retry["rows"] = [["id": "a", "role": "user", "body": "帮我检查一下开发环境。"], pending]
+    client.setState(SineItem(retry))
+    try draw("retry", 982, 810)
+    try draw("retry-narrow", 860, 630, dark: true)
     var progress = state
     let result: DeskObject = [
       "id": "first", "role": "assistant", "batch": "batch", "name": "若水", "face": "tide",
@@ -270,10 +288,21 @@ import SwiftUI
     panels.sizingOptions = []
     window.contentView = panels
     window.setContentSize(NSSize(width: 670, height: 650))
-    for key in ["assistant", "settings", "round", "connections", "goal", "repair", "tasks"] {
+    for sample in [
+      "assistant", "settings", "round", "connections", "goal", "repair", "tasks", "renewal",
+    ] {
+      let key = sample == "renewal" ? "tasks" : sample
       if key == "goal" { client.chooseModel("codex:demo") }
       if key == "repair" || key == "tasks" {
-        client.setState(SineItem(progress))
+        var preview = progress
+        if sample == "renewal" {
+          var goal = (progress["goals"] as! [DeskObject])[0]
+          goal["verified"] = false
+          goal["canControl"] = false
+          goal["rebindToken"] = "mock-renewal"
+          preview["goals"] = [goal]
+        }
+        client.setState(SineItem(preview))
         client.recoverySource = SineItem(missing)
       }
       client.panel = SinePanel(id: key)
@@ -286,7 +315,7 @@ import SwiftUI
       }
       panels.cacheDisplay(in: area, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])?.write(
-        to: output.appendingPathComponent(key + ".png"))
+        to: output.appendingPathComponent(sample + ".png"))
     }
     window.close()
   }

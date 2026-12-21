@@ -1,4 +1,5 @@
 import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
+import { sensitive } from "./archive.mjs";
 import { directProposal, primaryBot } from "../../../apps/web/src/divano/direct.ts";
 import { primaryBotId, copyAssistants } from "../../../apps/web/src/divano/profiles.ts";
 import { proposalFor, people } from "../../../apps/web/src/divano/compose.ts";
@@ -451,6 +452,9 @@ export function recordBatch(c, batch) {
         } else c.store.removeItem(key);
       }
     entry.time = Date.now();
+    // Check the final private prompts, including attached memory, before any
+    // send. Retain the exclusion, never an extra copy of the prompt.
+    if (batch.jobs.some((j) => sensitive(j.text))) room.restricted = true;
     room.entries.push(entry);
     room.archived = false;
     c.store.save(room);

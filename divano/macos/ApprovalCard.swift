@@ -113,8 +113,12 @@ struct ApprovalCard: View {
             horizontal: false, vertical: true)
         }
       }
+      if request.flag("retry") && request.flag("available") {
+        Text("上次答复未受理，请重新核对后选择。").foregroundStyle(Ink.warning)
+      }
       if request.flag("submitted") {
-        Text("已提交答复，等待原服务确认。").foregroundStyle(Ink.sub)
+        Text(request.flag("confirmed") ? "服务已受理答复，等待任务更新。" : "答复送达待核实，不会自动重发。")
+          .foregroundStyle(Ink.sub)
         Button("核对进度") { model.send("reconcile", ["id": model.state.id]) }
       } else if !request.flag("available") {
         Text("原请求已失效，等待服务更新。").foregroundStyle(Ink.warning)

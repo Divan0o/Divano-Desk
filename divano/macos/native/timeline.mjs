@@ -137,7 +137,15 @@ function requestFor(projection, p, run, item, r) {
   return {
     id: r.id,
     token: digest(
-      JSON.stringify([p.threadId, p.messageId, run.id, r.id, r.responseCapability, item]),
+      JSON.stringify([
+        p.threadId,
+        p.messageId,
+        run.id,
+        r.id,
+        r.responseCapability,
+        item,
+        p.answers?.[r.id]?.retryToken,
+      ]),
     ),
     available: capable,
     title: input
@@ -172,6 +180,12 @@ export function requests(pr, p, run) {
       const result = requestFor(pr, p, run, card, r);
       return result ? [result] : [];
     });
+}
+export function controlStatus(projection, commandId, type) {
+  const entries = projection.controlReceipts?.filter(
+    (r) => r.commandId === commandId && r.type === type,
+  );
+  return entries?.length === 1 ? entries[0].status : "unknown";
 }
 export function responseCommand(projection, room, packet, action) {
   need(
@@ -431,9 +445,13 @@ export function viewOf(
       const cards =
         stopped || stale.has(p.threadId)
           ? []
-          : requests(pr, p, run).map((card) =>
-              p.answers?.[card.id] ? { ...card, available: false, submitted: true } : card,
-            );
+          : requests(pr, p, run).map((card) => {
+              const answer = p.answers?.[card.id];
+              if (answer?.retryToken) return { ...card, retry: true };
+              return answer
+                ? { ...card, available: false, submitted: true, confirmed: !!answer.confirmed }
+                : card;
+            });
       const trace = traceInfo(pr, run);
       let state =
         resp?.status ??
@@ -490,22 +508,28 @@ export function viewOf(
       time = Math.max(time, completed);
       const failure =
         state === "stopping"
-          ? "已请求停止，等待原任务确认。不会重复中断。"
-          : byRequest
-            ? "已按要求中断本轮。"
-            : state === "rolled_back"
-              ? "本轮已回退。"
-              : state === "failed"
-                ? p.error || trace.error || "执行未完成，可核对后重新发送。"
-                : state === "unverified"
-                  ? p.to === "api"
-                    ? "无法核实 API 是否已收到请求。请检查服务商记录，重发可能再次计费。"
-                    : "暂时无法核实原任务。没有自动重发。"
-                  : state === "interrupted"
-                    ? "已停止本轮。"
-                    : state === "cancelled"
-                      ? "本轮已取消。"
-                      : "";
+          ? p.stop.checking
+            ? "已保存停止请求，正在核对原任务。"
+            : p.stop.confirmed
+              ? "服务已受理停止请求，等待原任务结束。"
+              : "停止请求送达待核实，不会自动重发。"
+          : p.retryStop && isBusy
+            ? "上次停止未生效，请核对任务后再次停止。"
+            : byRequest
+              ? "已按要求中断本轮。"
+              : state === "rolled_back"
+                ? "本轮已回退。"
+                : state === "failed"
+                  ? p.error || trace.error || "执行未完成，可核对后重新发送。"
+                  : state === "unverified"
+                    ? p.to === "api"
+                      ? "无法核实 API 是否已收到请求。请检查服务商记录，重发可能再次计费。"
+                      : "暂时无法核实原任务。没有自动重发。"
+                    : state === "interrupted"
+                      ? "已停止本轮。"
+                      : state === "cancelled"
+                        ? "本轮已取消。"
+                        : "";
       rows.push({
         id: p.messageId,
         role: "assistant",
@@ -554,6 +578,7 @@ export function viewOf(
         requests: cards,
         thread: p.threadId,
         canStop: !stopped && isBusy && !!(api || run),
+        stopToken: p.retryStop?.retryToken,
         runId: run?.id,
       });
       latest.push(rows.at(-1));
