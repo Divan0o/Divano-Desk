@@ -108,7 +108,9 @@ extension Workbench {
       let request = try APITransport.request(job.profile, key: key, body: chat.body())
       let data = try await APITransport.send(request)
       try Task.checkCancellation()
-      switch try chat.read(data) {
+      let outcome = try chat.read(data)
+      computer.acknowledgeAPI(run)
+      switch outcome {
       case .answer(let answer):
         return key.count >= 8 ? answer.replacingOccurrences(of: key, with: "[已隐藏]") : answer
       case .calls(let calls):

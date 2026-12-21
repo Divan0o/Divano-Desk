@@ -12,9 +12,14 @@ extension Workbench {
     panel.titlebarAppearsTransparent = true
     panel.isReleasedWhenClosed = false
     let available = window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1100, height: 800)
+    let conversation = session.state.id
     let view = KnowledgeReader(
       file: DeskPaths.base.appendingPathComponent("knowledge.json"),
       size: CGSize(width: min(920, available.width - 52), height: min(620, available.height - 112)),
+      append: { [weak self, weak panel] excerpt in
+        guard let self, let panel, self.window.attachedSheet === panel else { return false }
+        return self.session.appendCitation(excerpt, room: conversation)
+      },
       close: { [weak self, weak panel] in
         if let panel { self?.window.endSheet(panel) }
       })
@@ -35,7 +40,7 @@ private struct SearchKey: Equatable {
   let change: Int
 }
 
-private struct PageKey: Equatable {
+private struct PageKey: Hashable {
   let id: UUID?
   let path: String
   let page: Int
@@ -49,7 +54,10 @@ private typealias ReaderState<Value> = SwiftUI.State<Value>
 private struct KnowledgeReader: View {
   let file: URL
   let size: CGSize
+  let append: (String) -> Bool
   let close: () -> Void
+  @ReaderState private var range = NSRange(location: 0, length: 0)
+  @ReaderState private var adding = false
   @ReaderState private var store: KnowledgeStore?
   @ReaderState private var request = LibraryRequest()
   @ReaderState private var connecting = true
@@ -176,6 +184,7 @@ private struct KnowledgeReader: View {
   private func readPage(_ key: PageKey) async {
     guard let store, key.id == store.id, !key.path.isEmpty else { return }
     reading = true
+    range = NSRange(location: 0, length: 0)
     section = nil
     notice = ""
     defer { if key == pageKey { reading = false } }
@@ -189,6 +198,27 @@ private struct KnowledgeReader: View {
     } catch {
       guard !Task.isCancelled, key == pageKey else { return }
       self.error = "这页已不可读。请刷新结果后再试。"
+    }
+  }
+
+  private func quote(_ note: NotePage) {
+    guard let store, let excerpt = note.citation(range), !adding else { return }
+    let key = pageKey
+    adding = true
+    Task { @MainActor in
+      defer { adding = false }
+      do {
+        let current = try await store.authorized(file: file) {
+          try store.read(path: key.path, page: key.page)
+        }
+        guard !Task.isCancelled, key == pageKey, current.text == note.text,
+          current.startLine == note.startLine, current.citation(range) == excerpt,
+          append(excerpt)
+        else { throw NoteError.invalid }
+        close()
+      } catch {
+        self.error = "笔记、选区或对话已有变化，或草稿过长。请重新核对。"
+      }
     }
   }
 
@@ -264,7 +294,7 @@ private struct KnowledgeReader: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("搜索标题、路径或正文", text: $query)
+        TextField("搜索笔记，空格分隔关键词", text: $query)
           .textFieldStyle(.plain).focused($editing)
           .onChange(of: query) { _, newValue in
             if newValue.utf16.count > 128 {
@@ -360,11 +390,15 @@ private struct KnowledgeReader: View {
           }
         }.padding(18)
         Divider()
-        ScrollView {
-          Text(verbatim: note.text.isEmpty ? "空白笔记" : note.text)
-            .font(.body).lineSpacing(5).textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .topLeading).padding(18)
-        }.id(note.path + String(note.page)).frame(maxHeight: .infinity)
+        NoteTextView(page: note, line: hit?.page == note.page ? hit?.line : nil, range: $range)
+          .id(pageKey).frame(maxHeight: .infinity)
+        HStack {
+          Text(range.length > 4000 ? "最多选取 4000 字" : "选中文字和出处，加入本机草稿。")
+            .font(.subheadline).foregroundStyle(.secondary)
+          Spacer()
+          Button("引用选段") { quote(note) }.buttonStyle(.borderedProminent)
+            .disabled(adding || reading || note.citation(range) == nil)
+        }.padding(.horizontal, 18).padding(.vertical, 8)
         Divider()
         HStack {
           Text("第 \(note.startLine)–\(note.endLine) 行").foregroundStyle(.secondary)
@@ -380,7 +414,7 @@ private struct KnowledgeReader: View {
       VStack(spacing: 13) {
         Image(systemName: "doc.text.magnifyingglass").font(.system(size: 33)).foregroundStyle(tint)
         Text("选择左侧笔记预览").font(.headline)
-        Text("按标题或正文搜索，点击结果会打开命中的那一页。\n需要给助手参考时，请选中文字并手动复制。")
+        Text("按标题或正文搜索，点击结果会打开命中的那一页。\n选中文字后点「引用选段」，确认发送前可编辑。")
           .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(4)
       }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -449,7 +483,7 @@ private struct KnowledgeReader: View {
               ? notice : result?.partial == true ? "部分笔记过大或无法读取，结果可能不完整。" : "仅在本机预览，不自动加入对话。"
         ).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
         Spacer()
-        Button("完成", action: close).keyboardShortcut(.cancelAction)
+        Button("完成", action: close).keyboardShortcut(.cancelAction).disabled(adding)
       }.padding(.horizontal, 20).padding(.vertical, 13)
     }.frame(width: size.width, height: size.height)
       .background(Color(nsColor: .windowBackgroundColor))

@@ -113,6 +113,10 @@ struct Composer: View {
         Button("助手记忆…") { model.saveMemory(model.assistant) }
       }
       Divider()
+      Button("持续目标…") {
+        model.goalSeed = ""
+        model.show("goal")
+      }
       Button("选择多人或分开写…") { model.round("both") }
       Button("请主持拆分…") { model.round("outline") }
       if !model.rows.isEmpty {

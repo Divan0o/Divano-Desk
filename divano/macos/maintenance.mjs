@@ -67,7 +67,13 @@ export async function verify() {
   try {
     const { stdout } = await run(
       process.execPath,
-      ["--test", "--test-reporter=tap", "divano/team.test.mjs"],
+      [
+        "--test",
+        "--test-reporter=tap",
+        "divano/team.test.mjs",
+        "divano/native-archive.test.mjs",
+        "divano/native-recovery.test.mjs",
+      ],
       20000,
     );
     output = stdout;
@@ -102,6 +108,14 @@ function summarize(output) {
   const count = (key) =>
     Number(output.match(new RegExp("^# " + key + " (\\d+)$", "mu"))?.[1] ?? -1);
   const regressions = [];
+  if (
+    /^not ok \d+ - (?:5 crash boundaries|a failed progress|an offline cycle|one recovery group)/mu.test(
+      output,
+    )
+  )
+    regressions.push("task-recovery");
+  if (/^not ok \d+ - (?:a previous failure|every pair of run states|paused goals)/mu.test(output))
+    regressions.push("task-visibility");
   if (/^not ok \d+ - single review/mu.test(output)) regressions.push("single-review");
   if (/^not ok \d+ - retry linked/mu.test(output)) regressions.push("retry-link");
   if (/^not ok \d+ - foreground consent/mu.test(output)) regressions.push("manual-consent");

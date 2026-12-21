@@ -175,6 +175,54 @@ import Foundation
     paused.ask()
     precondition(!paused.permitsExecution(revision: paused.revision, confirmedOnce: false))
     precondition(restored().mode == .ask)
+    for _ in 0..<20 {
+      let active = restored()
+      precondition(active.enable(confirmed: true, revision: active.revision))
+      let id = UUID().uuidString
+      precondition(active.beginAction(id, revision: active.revision))
+      precondition(!active.beginAction(id, revision: active.revision))
+      active.acknowledge(UUID().uuidString)
+      precondition(active.pending == id)
+      // Simulate death between executing a click and its receipt in full mode.
+      let restarted = restored()
+      precondition(restarted.needsCheck && restarted.mode == .paused)
+      restarted.ask()
+      restarted.acknowledge(id)
+      precondition(!restarted.permitsExecution(revision: restarted.revision, confirmedOnce: true))
+      precondition(!restarted.enable(confirmed: true, revision: restarted.revision))
+      restarted.ask(checked: true)
+      precondition(restored().mode == .ask)
+      let next = UUID().uuidString
+      precondition(restarted.beginAction(next, revision: restarted.revision))
+      restarted.acknowledge(next)
+      precondition(!restored().needsCheck && restored().mode == .ask)
+    }
+    let run = UUID().uuidString
+    let thread = UUID().uuidString
+    let revision = UUID()
+    // No AX reads. Use our own application element as an opaque identity.
+    let testElement = AXUIElementCreateApplication(getpid())
+    func scope(
+      _ kind: ComputerAction = .inspect, _ window: String = "one", actor: String = run,
+      origin: String = thread, grant: UUID = revision, appID: String = "local.sine.actionlab"
+    ) -> ComputerWindowGrant? {
+      let view = ObservedWindow(
+        run: actor, pid: getpid(), bundleId: appID, panel: testElement,
+        bounds: .zero, elements: [], focus: nil, title: window)
+      return ComputerWindowGrant(kind, view, run: actor, thread: origin, revision: grant, now: 100)
+    }
+    let grant = scope()!
+    precondition(grant.covers(scope()!, now: 699))
+    precondition(!grant.covers(scope()!, now: 700))
+    precondition(!grant.covers(scope(.screenshot)!, now: 101))
+    precondition(!grant.covers(scope(.inspect, "two")!, now: 101))
+    precondition(!grant.covers(scope(actor: UUID().uuidString)!, now: 101))
+    precondition(!grant.covers(scope(origin: UUID().uuidString)!, now: 101))
+    precondition(!grant.covers(scope(grant: UUID())!, now: 101))
+    precondition(!grant.covers(scope(appID: "other")!, now: 101))
+    precondition(scope(.click) == nil && scope(.type) == nil && scope(.key) == nil)
+    precondition(scope(actor: "") == nil && scope(origin: "") == nil)
+    print("PASS 20 uncertain computer restarts, stale receipt, narrow window scope and expiration")
     precondition(ComputerController.permitted("local.sine.actionlab"))
     precondition(!ComputerController.permitted("com.apple.SecurityAgent"))
     precondition(!ComputerController.permitted("com.apple.CoreAuthUI"))

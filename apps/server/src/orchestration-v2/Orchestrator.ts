@@ -8416,8 +8416,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const busy = projection.runs.some((run) =>
         ["starting", "preparing", "running", "waiting", "queued"].includes(run.status),
       );
+      const goalControl = parseGoalCommand(command);
+      // Only a user-issued stop control can join an active goal. No task can queue behind it.
+      const mayStopGoal =
+        instance === "codex" &&
+        (goalControl?.type === "pause" || goalControl?.type === "clear") &&
+        command.createdBy === "user" &&
+        command.creationSource === "web" &&
+        command.dispatchMode.type === "start_immediately" &&
+        command.deliveryIntent === "auto" &&
+        (command.modelSelection ?? projection.thread.modelSelection).model ===
+          projection.thread.modelSelection.model &&
+        projection.providerThreads.some(
+          (t) => t.id === projection.thread.activeProviderThreadId && t.goal?.status === "active",
+        ) &&
+        !projection.runtimeRequests.some((r) => r.status === "pending") &&
+        projection.runs.filter(isLiveRun).length === 1 &&
+        projection.runs.some(
+          (r) =>
+            r.status === "running" &&
+            r.providerThreadId === projection.thread.activeProviderThreadId,
+        ) &&
+        !projection.runs.some((r) => r.status === "queued");
       if (
-        busy ||
+        (busy && !mayStopGoal) ||
         !manualTurns.matches(command.threadId, command.messageId, instance) ||
         (activeProviderInstanceId !== undefined && instance !== activeProviderInstanceId) ||
         instance !== projection.thread.providerInstanceId ||

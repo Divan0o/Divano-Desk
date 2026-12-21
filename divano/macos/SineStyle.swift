@@ -51,7 +51,7 @@ enum SineStyle {
     [
       "pending": "正在准备", "running": "正在工作", "queued": "已排队", "sending": "正在发送", "waiting": "等你确认",
       "preparing": "正在准备", "starting": "正在启动", "unverified": "待核实", "failed": "未完成",
-      "interrupted": "已停止",
+      "interrupted": "已中断", "stopping": "正在停止",
       "cancelled": "已取消", "rolled_back": "已回退", "loading": "正在读取",
     ][key] ?? ""
   }

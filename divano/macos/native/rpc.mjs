@@ -86,7 +86,13 @@ export async function connect(link, port, lost) {
     const rpc = await run(RpcClient.make(WsRpcGroup).pipe(Effect.provideContext(context)));
     const request = (method, data = {}) => {
       if (closed) throw new Error("本机连接已结束。");
-      return run(rpc[method](data).pipe(Effect.timeout("40 seconds")));
+      return run(
+        rpc[method](data).pipe(
+          Effect.timeout(
+            method === "orchestration.getThreadProjection" ? "4 seconds" : "40 seconds",
+          ),
+        ),
+      );
     };
     const subscribe = (method, input, next, fail) => {
       const controller = new AbortController();

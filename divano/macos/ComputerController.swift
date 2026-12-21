@@ -16,7 +16,26 @@ import AppKit
   private weak var owner: Workbench?
   private var operators = ComputerOperators()
   private(set) var activity: ComputerActivity?
-  func replaceOperators(_ rows: [DeskObject]) { operators.replace(rows) }
+  private var grants = [ComputerWindowGrant]()
+  private var apiReceipt: (run: String, id: String)?
+  var needsCheck: Bool { permission.needsCheck }
+  var readingWindow: Bool { !grants.isEmpty }
+  func replaceOperators(_ rows: [DeskObject]) {
+    operators.replace(rows)
+    let runs = Set(rows.compactMap { $0["run"] as? String })
+    let previous = grants.count
+    grants.removeAll { !runs.contains($0.run) || $0.until <= ProcessInfo.processInfo.systemUptime }
+    if previous != grants.count && reviewing == nil { owner?.updateComputerButton() }
+  }
+  func prepareForSleep() {
+    if permission.pending != nil { pause() } else { reset(keepingDenials: true) }
+  }
+  func acknowledgeAPI(_ run: String) {
+    guard let receipt = apiReceipt, receipt.run == run else { return }
+    permission.acknowledge(receipt.id)
+    apiReceipt = nil
+    owner?.updateComputerButton()
+  }
   private func begin(_ id: String, display: String, application: String?, action: ComputerAction) {
     activity = ComputerActivity(
       id: id, actor: display, applicationName: application, action: action)
@@ -97,6 +116,10 @@ import AppKit
   }
 
   func reset(keepingDenials: Bool = false) {
+    grants.removeAll()
+    apiReceipt = nil
+    if permission.pending != nil { permission.pause() }
+    owner?.updateComputerButton()
     if let dialog = reviewing?.dialog, let host = dialog.window.sheetParent {
       host.endSheet(dialog.window, returnCode: .abort)
     }
@@ -122,8 +145,10 @@ import AppKit
     owner?.updateComputerButton()
   }
   var paused: Bool { disabled }
-  func resume() {
-    permission.ask()
+  func resume(checked: Bool = false) {
+    guard inFlight == nil && permission.pending == nil else { return }
+    permission.ask(checked: checked)
+    guard permission.mode == .ask else { return }
     reset(keepingDenials: true)
     owner?.updateComputerButton()
   }
@@ -134,15 +159,19 @@ import AppKit
       permission.enable(confirmed: true, revision: revision)
     else { return }
     observations.removeAll()
+    grants.removeAll()
     owner.updateComputerButton()
   }
   func cancelRun(_ run: String) {
+    if apiReceipt?.run == run { pause() }
+    grants.removeAll { $0.run == run }
     observations[run] = nil
     if preparing?.run == run, let id = preparing?.id { cancel(id) }
     if reviewing?.run == run, let id = reviewing?.id { cancel(id) }
     if active?.run == run, let id = active?.id { cancel(id) }
   }
   private func cancel(_ id: String) {
+    if permission.pending == id { pause() }
     if preparing?.id == id { preparing = nil }
     if let current = reviewing, current.id == id {
       reviewing = nil
@@ -156,6 +185,13 @@ import AppKit
     guard let id = message["id"] as? String, UUID(uuidString: id) != nil,
       let phase = message["phase"] as? String
     else { return }
+    if phase == "receipt" {
+      if owner?.service.ownsServer == true && apiReceipt == nil && inFlight == nil {
+        permission.acknowledge(id)
+        owner?.updateComputerButton()
+      }
+      return
+    }
     if phase == "cancel" {
       cancel(id)
       return
@@ -191,7 +227,9 @@ import AppKit
       cancel(id)
       return .denied("已停止。")
     }
-    return await execute(id)
+    let output = await execute(id)
+    if output.ok && permission.pending == id { apiReceipt = (run, id) }
+    return output
   }
 
   private func review(
@@ -201,7 +239,7 @@ import AppKit
   {
     guard let owner, owner.privateForm == nil, owner.online, owner.paired, owner.window.isVisible,
       !owner.window.isMiniaturized, owner.session.online,
-      !disabled, !denied.contains(run), !Task.isCancelled
+      !disabled, permission.pending == nil, !denied.contains(run), !Task.isCancelled
     else { return .denied("电脑操作已暂停、被拒绝或工作台不可见。请停止。") }
     if let item = active, Date().timeIntervalSince(item.reviewed) > 8 && inFlight == nil {
       active = nil
@@ -296,6 +334,13 @@ import AppKit
         id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
         revision: revision, confirmedOnce: false)
     }
+    let grant = ComputerWindowGrant(
+      action.action, view, run: run, thread: thread, revision: revision)
+    if let grant, grants.contains(where: { $0.covers(grant) }) {
+      return stage(
+        id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
+        revision: revision, confirmedOnce: true)
+    }
     if let title = view?.title, !title.isEmpty { target += "\n窗口　" + title }
     let alert = NSAlert()
     alert.messageText = "允许\(action.action.label)？"
@@ -307,6 +352,10 @@ import AppKit
     alert.addButton(withTitle: "拒绝")
     alert.addButton(withTitle: "仅允许这次")
     alert.addButton(withTitle: "暂停电脑操作")
+    if grant != nil {
+      alert.informativeText += "\n\n本轮授权仅对这位助手、这个窗口和当前读取方式生效，最多 10 分钟。点击和输入另行确认。"
+      alert.addButton(withTitle: action.action == .inspect ? "本轮可读此窗口" : "本轮可截此窗口")
+    }
     reviewing = (id, run, alert)
     show(id, .asking)
     owner.updateComputerButton(pending: true)
@@ -321,15 +370,32 @@ import AppKit
     guard reviewing?.id == id else { return .denied("授权已取消或超时。") }
     reviewing = nil
     if reply == .alertThirdButtonReturn { pause() }
-    guard reply == .alertSecondButtonReturn, !disabled, owner.paired, !Task.isCancelled else {
+    let scoped =
+      reply.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3
+      && grant != nil
+    guard reply == .alertSecondButtonReturn || scoped, !disabled, permission.revision == revision,
+      owner.paired, !Task.isCancelled
+    else {
+      grants.removeAll { $0.run == run }
       if denied.count > 256 { denied.removeAll() }
       denied.insert(run)
       observations[run] = nil
       return .denied("本人拒绝了电脑操作，请停止。")
     }
-    return stage(
+    let answer = stage(
       id: id, run: run, thread: thread, action: action, app: app, launch: launch, view: view,
       revision: revision, confirmedOnce: true)
+    if scoped, let grant, answer.ok {
+      grants.removeAll { $0.run == run && $0.kind == grant.kind }
+      grants.append(grant)
+      owner.updateComputerButton()
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(600))
+        self?.grants.removeAll { $0.until <= ProcessInfo.processInfo.systemUptime }
+        self?.owner?.updateComputerButton()
+      }
+    }
+    return answer
   }
 
   private func stage(
@@ -387,10 +453,26 @@ import AppKit
       if active?.id == id { active = nil }
       if inFlight == id { inFlight = nil }
     }
+    let mutates = !item.action.action.reads
+    if mutates && !permission.beginAction(id, revision: item.permissionRevision) {
+      pause()
+      return .denied("未能保留操作记录，已暂停。")
+    }
     let result = await perform(item)
     guard inFlight == id, active?.id == id, authorized(item) else {
+      if mutates { pause() }
       show(id, .denied)
       return .denied("本次电脑操作已停止。")
+    }
+    if mutates {
+      guard result.ok else {
+        pause()
+        return result
+      }
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(95))
+        if self?.permission.pending == id { self?.pause() }
+      }
     }
     show(id, result.ok ? .done : .denied)
     if result.ok { owner?.computerDidAct(thread: item.thread) }
@@ -484,7 +566,12 @@ import AppKit
 extension Workbench {
   func updateComputerButton(pending: Bool = false) {
     session.computer =
-      pending ? "待确认" : computer.paused ? "已暂停" : computer.continuous ? "电脑 · 完整" : "电脑"
+      pending
+      ? "待确认"
+      : computer.needsCheck
+        ? "操作待核实"
+        : computer.paused
+          ? "已暂停" : computer.continuous ? "电脑 · 完整" : computer.readingWindow ? "电脑 · 本轮读取" : "电脑"
   }
 
   func computerDidAct(thread: String) {
@@ -514,14 +601,21 @@ extension Workbench {
     } else {
       alert.informativeText = explanation
     }
+    let needsCheck = computer.needsCheck
+    if needsCheck {
+      alert.messageText = "上次电脑操作待核实"
+      alert.informativeText = "操作可能已经生效。请先检查目标应用，确认是否已点击、输入或提交。恢复后逐次询问，不会重做上一步。"
+    } else if computer.readingWindow {
+      alert.informativeText += "\n\n本轮窗口读取已授权。暂停会立即撤销所有窗口授权。"
+    }
     alert.addButton(withTitle: "完成")
-    alert.addButton(withTitle: paused ? "恢复询问" : "暂停所有操作")
+    alert.addButton(withTitle: needsCheck ? "已核实，恢复询问" : paused ? "恢复询问" : "暂停所有操作")
     let toggle = paused ? nil : alert.addButton(withTitle: continuous ? "改为逐次询问" : "开启完整电脑操作…")
     alert.accessoryView = MacAccessView(enable: continuous ? nil : toggle)
     alert.beginSheetModal(for: window) { [weak self] result in
       guard let self, revision == self.computer.permissionRevision else { return }
       if result == .alertSecondButtonReturn {
-        if paused { self.computer.resume() } else { self.computer.pause() }
+        if paused { self.computer.resume(checked: needsCheck) } else { self.computer.pause() }
       } else if !paused && result == .alertThirdButtonReturn {
         if continuous {
           self.computer.resume()

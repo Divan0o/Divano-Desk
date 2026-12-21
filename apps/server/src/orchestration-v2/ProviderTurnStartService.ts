@@ -1832,6 +1832,20 @@ export const layer: Layer.Layer<
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
+      if (
+        personalDesk &&
+        session.driver === "antigravity" &&
+        !goalDriver &&
+        parseGoalCommand(providerMessage) !== null
+      ) {
+        const message = "当前连接未提供持续目标，已停止发送。";
+        return yield* settleStartFailure({
+          signal: "native-goal-unavailable",
+          title: message,
+          error: new Error(message),
+          message,
+        });
+      }
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
       const followUp = resumeSource ?? run;
       const opensThread =

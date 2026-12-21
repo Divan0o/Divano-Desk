@@ -66,6 +66,13 @@ struct SinePanel: Identifiable { let id: String }
   @Published var locks = Set<String>()
   @Published var focus = 0
   @Published var scrollRequest = 0
+  @Published var focusReply = ""
+  @Published var recoverySource = SineItem()
+  @Published var goalSeed = ""
+  func locate(_ row: SineItem) {
+    closePanel()
+    focusReply = row.id
+  }
   @Published var showTail = false
   @Published var selectedRoom = SineItem()
   @Published var choosingArchive = false
@@ -218,6 +225,7 @@ struct SinePanel: Identifiable { let id: String }
       if roundDraft?.room != s.id { roundDraft = nil }
       choosing = nil
       showTail = false
+      focusReply = ""
       draft = s["draft"]
       project = s["project"]
       assistant = s["assistant"].or(primary)
@@ -258,6 +266,19 @@ struct SinePanel: Identifiable { let id: String }
   }
   func sendMessage(preview: Bool = false) {
     guard canSend else { return }
+    let parts = draft.trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+    if parts.first?.lowercased() == "/goal" {
+      let value = parts.count == 2 ? String(parts[1]).trimmed : ""
+      if value.isEmpty
+        || ["pause", "clear", "resume", "status", "show"].contains(value.lowercased())
+      {
+        if state.items("goals").isEmpty { note("当前没有可查看的目标。请从「＋」设置持续目标。") } else { show("tasks") }
+      } else {
+        goalSeed = value
+        show("goal")
+      }
+      return
+    }
     if state.flag("group") {
       round("both")
       return

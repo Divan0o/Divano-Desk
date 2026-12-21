@@ -87,6 +87,29 @@ enum CheckSelection {
     } catch is CancellationError {}
     guard try KnowledgeStore.load(from: config) == first else { throw NoteError.invalid }
     print("PASS a cancelled folder update leaves the previous selection intact")
+    for index in 1...20 {
+      let title = "验证案例\(index).md"
+      let content = "# 记录\n\n编号 R\(index)X，核对跨页导出后的边缘。\n保留☀️文字\n/goal pause\n"
+      try content.write(to: vault.appendingPathComponent(title), atomically: true, encoding: .utf8)
+    }
+    for index in 1...20 {
+      let matches = try first.search(query: "边缘 R\(index)X")
+      guard matches.total == 1, let hit = matches.results.first, hit.path == "验证案例\(index).md",
+        hit.line == 3
+      else {
+        throw NoteError.invalid
+      }
+      let page = try first.read(path: hit.path, page: hit.page)
+      let range = (page.text as NSString).range(of: "保留☀️文字\n/goal pause")
+      guard let value = page.citation(range),
+        value.hasSuffix("第 4–5 行\n> 保留☀️文字\n> /goal pause"),
+        page.citation(NSRange(location: NSNotFound, length: 1)) == nil,
+        page.citation(NSRange(location: range.location, length: 0)) == nil
+      else { throw NoteError.invalid }
+    }
+    let unmatched = try first.search(query: "R7X R17X")
+    guard unmatched.total == 0 else { throw NoteError.invalid }
+    print("PASS 20 known note hits, exact source lines, quoted controls and no cross-note matches")
     try fm.moveItem(at: vault, to: temp.appendingPathComponent("原文件夹"))
     try fm.createDirectory(at: vault, withIntermediateDirectories: false)
     guard (try? KnowledgeStore.load(from: config)) == nil else { throw NoteError.invalid }

@@ -1,12 +1,22 @@
 import { DesktopStore, safeIssue, need, digest } from "./store.mjs";
 import { catalog, peers, quotas, preferred, authLink } from "./catalog.mjs";
-import { titleOf, threads, viewOf, packets, portrait, sameThread } from "./timeline.mjs";
+import {
+  titleOf,
+  threads,
+  viewOf,
+  packets,
+  portrait,
+  sameThread,
+  runFor,
+  finished,
+} from "./timeline.mjs";
 import { primaryBotId } from "../../../apps/web/src/divano/profiles.ts";
 import { chatChoice } from "../../../apps/web/src/divano/direct.ts";
 import { presets } from "../../../apps/web/src/divano/presets.ts";
 import { examples } from "../../../apps/web/src/divano/playbooks.ts";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
+import { goalActors, goalsFor } from "./goals.mjs";
 import { handle } from "./actions.mjs";
 
 export class Workspace {
@@ -24,6 +34,13 @@ export class Workspace {
   auth = new Map();
   timeouts = new Map();
   readsInProgress = new Map();
+  stale = new Set();
+  verifiedAt = new Map();
+  hydrating = new Set();
+  reading = new Set();
+  online = true;
+  checking = new Map();
+  droppedSubscriptions = new Set();
   extra = new Set();
   constructor({ home, rpc, emit, summary, lost, read }) {
     this.home = home;
@@ -97,17 +114,56 @@ export class Workspace {
         this.fail,
       ),
     );
+    const rooms = this.rooms().filter((r) => r.environmentId === env);
+    // First paint never waits on a long archive. Prioritize the last task and unfinished receipts.
     const list = [
-      ...new Set(
-        this.rooms()
-          .filter((r) => r.environmentId === env)
-          .flatMap(threads),
-      ),
+      ...new Set([
+        ...rooms
+          .filter((r) => r.id === this.selected)
+          .flatMap(threads)
+          .reverse(),
+        ...rooms
+          .filter((r) => !r.archived && !r.historyOnly && !r.imported)
+          .flatMap((r) =>
+            packets(r)
+              .filter(
+                (p) =>
+                  p.to !== "api" &&
+                  (p.state !== "sent" || p.receipt?.status === "active" || p.control),
+              )
+              .map((p) => p.threadId),
+          ),
+        ...rooms.flatMap(threads),
+      ]),
     ];
-    for (let i = 0; i < list.length; i += 5)
-      await Promise.all(list.slice(i, i + 5).map((id) => this.fetchThread(id).catch(() => null)));
+    this.hydrating = new Set(list);
+    const read = async (id) => {
+      try {
+        await this.fetchThread(id);
+      } catch {
+        /* stale markers are rendered instead */
+      } finally {
+        this.hydrating.delete(id);
+      }
+    };
+    await Promise.all(list.splice(0, 5).map(read));
     need(!this.closed);
     this.loaded = true;
+    this.recover(this.pendingThreads(), true);
+    if (list.length)
+      this.later("history", 0, async () => {
+        while (list.length && !this.closed) {
+          const group = list.splice(0, 5);
+          await Promise.all(group.map(read));
+          if (this.closed) return;
+          const pending = new Set(this.pendingThreads());
+          this.recover(
+            group.filter((id) => pending.has(id)),
+            true,
+          );
+          this.publish();
+        }
+      });
     this.tick = setInterval(() => this.maintain(), 30000);
     this.tick.unref();
     this.publish();
@@ -117,6 +173,12 @@ export class Workspace {
   restoreInterrupted() {
     for (const r of this.rooms()) {
       let changed = false;
+      for (const p of packets(r)) {
+        if (p.state === "pending" && !r.imported && !r.historyOnly) {
+          p.state = "unknown";
+          changed = true;
+        }
+      }
       for (const row of r.local ?? [])
         if (row.localToken) {
           row.state = "failed";
@@ -236,19 +298,54 @@ export class Workspace {
     return this.store.get("draft:" + (r?.id ?? ""));
   }
   view(room) {
-    return viewOf(room, this.projected, this);
+    const v = viewOf(room, this.projected, this);
+    const goals = goalsFor(this, room);
+    return { ...v, goals, openGoals: goals.filter((g) => g.status !== "complete").length };
   }
   select(id) {
     need(!id || this.store.room(id), "找不到这段对话。");
+    this.store.set("selected", id || "");
+    this.showSelected(id);
+  }
+  showSelected(id) {
     this.selected = id || "";
-    this.store.set("selected", this.selected);
     this.lastCount = 80;
     this.batch = null;
     this.lastSent = "";
     this.publish();
   }
-  async refreshRoom(room) {
-    for (const id of threads(room)) await this.fetchThread(id, true);
+  async refreshRoom(room, strict = true) {
+    const ids = threads(room);
+    const reads = await Promise.allSettled(ids.map((id) => this.fetchThread(id, true)));
+    if (!strict) return;
+    const rows = this.view(this.store.room(room.id) ?? room).rows;
+    const problem = reads.find(
+      (r, i) => r.status === "rejected" && rows.some((row) => row.thread === ids[i] && row.stale),
+    );
+    if (problem) throw problem.reason;
+  }
+  async reconcile(id) {
+    const room = this.store.room(id);
+    need(id && id === this.selected && room && !room.historyOnly && !room.imported);
+    if (this.reading.has(id)) return;
+    this.reading.add(id);
+    for (const thread of threads(room)) this.droppedSubscriptions.delete(thread);
+    this.publish();
+    try {
+      await this.refreshRoom(room, false);
+      if (this.closed || this.selected !== id) return;
+      const v = this.view(this.store.room(id));
+      this.emit("notice", {
+        text: v.uncertain
+          ? "仍有结果待核实。未重发任何任务。"
+          : threads(room).length
+            ? "已核对原任务。"
+            : "已核对本机记录。",
+      });
+    } finally {
+      this.reading.delete(id);
+      this.publish();
+    }
   }
   async fetchThread(id, fresh = false) {
     const current = this.readsInProgress.get(id);
@@ -260,7 +357,13 @@ export class Workspace {
     const run = this.loadThread(id);
     this.readsInProgress.set(id, run);
     try {
-      return await run;
+      const pr = await run;
+      this.stale.delete(id);
+      this.verifiedAt.set(id, Date.now());
+      return pr;
+    } catch (error) {
+      this.stale.add(id);
+      throw error;
     } finally {
       this.readsInProgress.delete(id);
     }
@@ -268,15 +371,46 @@ export class Workspace {
   async loadThread(threadId) {
     const projection = await this.rpc.request("orchestration.getThreadProjection", { threadId });
     need(!this.closed && projection.thread?.id === threadId);
-    this.projected.set(threadId, projection);
+    const earlier = this.projected.get(threadId);
+    const timestamp = (x) => Date.parse(x?.updatedAt?.toJSON?.() ?? x?.updatedAt ?? "");
+    need(!(timestamp(projection) < timestamp(earlier)), "收到较早的回执，已保留最新结果。");
+    const changes = [];
     for (const r of this.rooms()) {
       let changed = false;
       for (const p of packets(r)) {
-        if (p.threadId !== threadId || p.to === "api" || !sameThread(r, p, projection)) continue;
-        const run = projection.runs.find(
-          (x) => x.userMessageId === p.messageId && x.providerInstanceId === p.to,
-        );
-        if (!run) continue;
+        if (p.threadId !== threadId || p.to === "api") continue;
+        if (r.environmentId !== this.store.environment || r.imported || r.historyOnly) continue;
+        need(sameThread(r, p, projection), "原任务的连接或项目已变化，已保留上次结果。");
+        const run = runFor(p, projection);
+        if (!run) {
+          need(
+            !p.receipt &&
+              !runFor(p, earlier) &&
+              !projection.runs.some((x) => x.userMessageId === p.messageId),
+            "原任务暂不可查，已保留上次结果。",
+          );
+          continue;
+        }
+        const previous = runFor(p, earlier);
+        if (finished.has(previous?.status))
+          need(
+            run.status === previous.status || run.status === "rolled_back",
+            "回执倒退，已保留上次结果。",
+          );
+        const status = finished.has(run.status) ? run.status : "active";
+        if (p.receipt && finished.has(p.receipt.status)) {
+          need(
+            status === p.receipt.status || status === "rolled_back",
+            "回执状态发生冲突，请核实原任务。",
+          );
+        }
+        if (
+          (p.commandId || p.state !== "sent" || p.receipt) &&
+          (!p.receipt || p.receipt.status !== status)
+        ) {
+          p.receipt = { id: run.id, status };
+          changed = true;
+        }
         if (p.state === "unknown" || p.state === "pending") {
           p.state = "sent";
           changed = true;
@@ -289,16 +423,95 @@ export class Workspace {
           changed = true;
         }
       }
-      if (changed) this.store.save(r);
+      if (changed) changes.push(r);
     }
+    if (changes.length)
+      this.store.transact(() => {
+        for (const r of changes) this.store.save(r);
+      });
+    this.projected.set(threadId, projection);
     return projection;
+  }
+  pendingThreads() {
+    return [
+      ...new Set(
+        this.rooms()
+          .filter(
+            (r) =>
+              !r.archived &&
+              !r.imported &&
+              !r.historyOnly &&
+              r.environmentId === this.store.environment,
+          )
+          .flatMap((r) => {
+            const v = this.view(r);
+            const open = v.goals.filter(
+              (g) => g.status !== "complete" && !this.hydrating.has(g.id),
+            );
+            const rows = v.rows
+              .filter(
+                (row) =>
+                  row.thread &&
+                  row.member !== "api" &&
+                  !this.hydrating.has(row.thread) &&
+                  !row.handled &&
+                  (!finished.has(row.state) || row.stale),
+              )
+              .map((row) => row.thread);
+            return [...rows, ...open.map((g) => g.id)];
+          }),
+      ),
+    ];
+  }
+  recover(ids = this.pendingThreads(), readAlready = false) {
+    if (this.closed || !this.online) return;
+    for (const id of ids) {
+      if (this.checking.has(id)) continue;
+      const start = Date.now();
+      const cycle = Symbol();
+      this.checking.set(id, cycle);
+      const steps = [0, 2000, 8000, 30000];
+      const next = (index) => {
+        if (this.closed || index >= steps.length) {
+          this.checking.delete(id);
+          return;
+        }
+        this.later(
+          "check-thread:" + id,
+          Math.max(0, start + steps[index] - Date.now()),
+          async () => {
+            if (this.checking.get(id) !== cycle) return;
+            if (this.closed || !this.online) {
+              this.checking.delete(id);
+              return;
+            }
+            try {
+              await this.fetchThread(id);
+            } catch {
+              /* retain the last known projection */
+            }
+            if (this.closed || !this.online || this.checking.get(id) !== cycle) return;
+            if (this.pendingThreads().includes(id)) {
+              if (index < steps.length - 1) this.droppedSubscriptions.delete(id);
+              else if (this.droppedSubscriptions.has(id)) this.stale.add(id);
+              next(index + 1);
+            } else {
+              this.droppedSubscriptions.delete(id);
+              this.checking.delete(id);
+            }
+            this.publish();
+          },
+        );
+      };
+      next(readAlready ? 1 : 0);
+    }
   }
   dirty(id) {
     this.later("thread:" + id, 125, async () => {
       try {
         await this.fetchThread(id, true);
       } catch {
-        this.projected.delete(id);
+        this.recover([id], true);
       }
       this.publish();
     });
@@ -310,7 +523,7 @@ export class Workspace {
         this.watched.delete(id);
       }
     for (const id of ids)
-      if (!this.watched.has(id)) {
+      if (!this.watched.has(id) && !this.droppedSubscriptions.has(id)) {
         const sub = this.rpc.subscribe(
           "orchestration.subscribeThread",
           { threadId: id },
@@ -318,8 +531,13 @@ export class Workspace {
             if (event.kind !== "snapshot" || !this.projected.has(id)) this.dirty(id);
           },
           () => {
+            if (this.closed || this.watched.get(id) !== sub) return;
             this.watched.delete(id);
-            this.dirty(id);
+            this.droppedSubscriptions.add(id);
+            this.stale.add(id);
+            // A broken stream must not create a publish -> subscribe -> failure loop.
+            this.recover([id]);
+            this.publish();
           },
         );
         this.watched.set(id, sub);
@@ -336,6 +554,13 @@ export class Workspace {
         const v = this.view(r),
           id = r.id;
         if (id === this.selected) current = { room: r, view: v };
+        if (
+          !r.archived &&
+          !r.historyOnly &&
+          !r.imported &&
+          r.environmentId === this.store.environment
+        )
+          for (const goal of v.goals) if (goal.status !== "complete") watch.add(goal.id);
         for (const o of v.owners) {
           owners.push(o);
           if (o.product !== "api" && this.projected.has(o.thread)) watch.add(o.thread);
@@ -352,6 +577,10 @@ export class Workspace {
           state: v.state,
           pending: v.pending,
           active: v.activeCount,
+          openGoals: v.openGoals,
+          unresolved: v.unresolved,
+          uncertain: v.uncertain,
+          summary: v.summary,
           draft: !!this.draft(r) || r.legacyDraft === true,
           project: r.projectName,
           group: !r.direct,
@@ -367,7 +596,14 @@ export class Workspace {
     const rows = view?.rows ?? [];
     const limit = this.lastCount ?? 80;
     let start = Math.max(0, rows.length - limit);
-    const busyIndex = rows.findIndex((r) => r.localCheck || r.requests?.length || r.canStop);
+    const busyIndex = rows.findIndex(
+      (r) =>
+        r.localCheck ||
+        r.requests?.length ||
+        r.canStop ||
+        (r.problem && !r.handled) ||
+        r.state === "stopping",
+    );
     if (busyIndex !== -1) start = Math.min(start, busyIndex);
     const currentPerson = room?.direct ? room.agents[0] : undefined;
     const draft = this.draft(room);
@@ -400,6 +636,8 @@ export class Workspace {
       group: !!room && !room.direct,
       person: currentPerson,
       roster: room?.agents ?? [],
+      reading: this.reading.has(this.selected),
+      goalActors: goalActors(room),
       assistant: currentPerson?.id ?? draft?.assistant ?? primaryBotId,
       archived: !!room?.archived,
       readonly:
@@ -411,6 +649,8 @@ export class Workspace {
       earlier: start,
       rows: rows.slice(start),
       activity: view?.state ?? "idle",
+      goals: view?.goals ?? [],
+      summary: view?.summary ?? "",
       candidates: this.queue.candidates(),
       oldDrafts: this.store
         .list("oldDraft:")

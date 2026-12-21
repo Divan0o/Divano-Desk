@@ -1,3 +1,4 @@
+import { connectionStamp, providerOf } from "./catalog.mjs";
 import { uuid, need } from "./store.mjs";
 import {
   proposeRound,
@@ -6,7 +7,7 @@ import {
   recordBatch,
   sendPacket,
 } from "./proposal.mjs";
-import { finished, packets, responseCommand, sameThread } from "./timeline.mjs";
+import { finished, packets, responseCommand, sameThread, runFor } from "./timeline.mjs";
 import { startCheck, installationIntent } from "./checks.mjs";
 
 export async function begin(c, a) {
@@ -30,7 +31,8 @@ export async function begin(c, a) {
       startCheck(c, { ...a, target: intent ?? a.target }, project);
       return;
     }
-    if (r) await c.refreshRoom(r);
+    if (["goal", "resume", "repair"].includes(a.mode)) await c.refreshConfig();
+    if (r) await c.refreshRoom(r, false);
     need(a.id === c.selected && !c.closed);
     const { batch, preview } = proposeRound(c, a, project);
     c.batch = batch;
@@ -62,23 +64,29 @@ function update(c, id, message, fields) {
   const p = packets(r).find((x) => x.messageId === message);
   need(p && c.active.has(message));
   // The projection may have acknowledged a send before the command response.
-  if (p.state !== "sent" || fields.state === "sent") {
-    Object.assign(p, fields);
-    c.store.save(r);
+  try {
+    if (p.state !== "sent" || fields.state === "sent") {
+      Object.assign(p, fields);
+      c.store.save(r);
+    }
+  } finally {
+    // A lost write must not pin "sending" or trigger a second delivery.
+    c.active.delete(message);
+    c.publish();
   }
-  c.active.delete(message);
-  c.publish();
 }
 async function deliver(c, b, j) {
   const p = j.packet;
+  let state = "sent";
   try {
     await sendPacket(c, b, j);
-    update(c, b.room.id, p.messageId, { state: "sent" });
   } catch {
-    if (c.active.has(p.messageId)) update(c, b.room.id, p.messageId, { state: "unknown" });
+    state = "unknown";
+  }
+  try {
+    if (c.active.has(p.messageId)) update(c, b.room.id, p.messageId, { state });
   } finally {
-    c.dirty(p.threadId);
-    c.later("settle:" + p.messageId, 2000, () => c.dirty(p.threadId));
+    c.recover([p.threadId]);
   }
 }
 export function dispatch(c, a) {
@@ -90,7 +98,7 @@ export function dispatch(c, a) {
   c.batch = null;
   recheckBatch(c, b);
   recordBatch(c, b);
-  c.select(b.room.id);
+  c.showSelected(b.room.id);
   c.emit("sent", { id: b.room.id, origin: b.origin, nonce: a.nonce, text: b.userText });
   for (const j of b.jobs) {
     if (j.packet.to === "api")
@@ -122,7 +130,7 @@ export function recordAPI(c, a) {
     ...(a.ok && valid
       ? { state: "sent", apiReply: a.text }
       : {
-          state: "failed",
+          state: a.ok ? "failed" : "unknown",
           error: a.ok
             ? "API 回复超出可用长度或为空。"
             : String(a.text || "API 请求失败。").slice(0, 1200),
@@ -133,34 +141,69 @@ export async function actOnRequest(c, a) {
   const room = c.store.room(a.id);
   need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
   c.checkProject(room);
-  const p = packets(room).find((p) => p.messageId === a.message);
+  let p = packets(room).find((p) => p.messageId === a.message);
   need(p);
-  if (a.op === "stop" && p.to === "api") {
-    need(c.active.has(p.messageId));
-    c.emit("cancelAPI", { message: p.messageId });
-    return;
-  }
-  const ticket = a.op === "stop" ? p.messageId : a.token;
-  need(ticket && !c.handled.has(ticket), "本次操作已经处理。");
+  const stop = a.op === "stop";
+  const ticket = stop ? p.messageId : a.token;
+  need(ticket && !c.handled.has(ticket) && !p.stop, "本次操作已经处理。");
   c.handled.add(ticket);
-  let command;
+  let committed = false;
   try {
+    const commandId = uuid();
+    if (stop && p.to === "api") {
+      need(c.active.has(p.messageId));
+      p.stop = { commandId };
+      c.store.save(room);
+      committed = true;
+      c.emit("cancelAPI", { message: p.messageId });
+      return;
+    }
     const pr = await c.fetchThread(p.threadId, true);
-    need(sameThread(room, p, pr) && !c.closed && a.id === c.selected);
-    if (a.op === "stop") {
-      const run = pr.runs.find(
-        (r) => r.id === a.runId && r.userMessageId === p.messageId && r.providerInstanceId === p.to,
-      );
-      need(run && !finished.has(run.status), "这一轮已结束。");
+    need(!c.closed && a.id === c.selected);
+    const current = c.store.room(a.id);
+    need(current && !current.archived && !current.imported && !current.historyOnly);
+    c.checkProject(current);
+    p = packets(current).find((x) => x.messageId === a.message);
+    need(
+      p && !p.stop && sameThread(current, p, pr) && pr.thread.runtimeMode === "approval-required",
+    );
+    const run = runFor(p, pr);
+    need(run && !finished.has(run.status), "这一轮已结束。");
+    let command;
+    if (stop) {
+      need(run.id === a.runId, "这一轮已变化。");
+      p.stop = { commandId, runId: run.id };
       command = { type: "run.interrupt", threadId: p.threadId, runId: run.id, holdQueue: true };
-    } else command = responseCommand(pr, room, p, a);
-    await c.rpc.request("orchestration.dispatchCommand", { ...command, commandId: uuid() });
+    } else {
+      if (p.connection)
+        need(
+          connectionStamp(c.home, providerOf(c.cfg, p.to)) === p.connection,
+          "原账号已变化，请先核对授权。",
+        );
+      need(!p.answers?.[a.request], "已提交过这项答复，请核对状态。");
+      command = responseCommand(pr, current, p, a);
+      p.answers = { ...p.answers, [a.request]: { commandId, runId: run.id } };
+    }
+    // Commit intent before dispatch, including the crash gap before the first byte leaves.
+    c.store.save(current);
+    committed = true;
+    c.publish();
+    await c.rpc.request("orchestration.dispatchCommand", { ...command, commandId });
   } catch (error) {
-    if (!command) c.handled.delete(ticket);
-    else throw new Error("未收到审批回执，请刷新核实。没有自动重复提交。", { cause: error });
+    if (!committed) c.handled.delete(ticket);
+    else
+      throw new Error(
+        stop
+          ? "停止待确认。将核对原任务，不会再次中断。"
+          : "未收到审批回执，请刷新核实。没有自动重复提交。",
+        { cause: error },
+      );
     throw error;
   } finally {
-    c.dirty(p.threadId);
+    if (p && p.to !== "api") {
+      if (committed) c.recover([p.threadId]);
+      else c.dirty(p.threadId);
+    }
     c.publish();
   }
 }

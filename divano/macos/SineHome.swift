@@ -38,6 +38,7 @@ struct SineHome: View {
                 Button("新对话") { model.newRoom() }
               }.card()
             } else {
+              TaskStrip(model: model)
               Composer(model: model, compact: box.size.width < 1050)
             }
           }.frame(maxWidth: 792).padding(.horizontal, box.size.width < 1020 ? 23 : 39)
@@ -82,6 +83,9 @@ struct SineHome: View {
       }
       if !model.state.id.isEmpty {
         Menu {
+          if !model.state.flag("readonly") && !model.state.flag("archived") {
+            Button("任务进度…") { model.show("tasks") }
+          }
           ConversationCommands(model: model, room: model.room)
         } label: {
           Image(systemName: "ellipsis").font(.system(size: 18)).frame(width: 30, height: 30)
@@ -121,7 +125,7 @@ struct ConversationCommands: View {
       Button(room.flag("excluded") ? "恢复自动归档" : "排除自动归档") { change("excluded") }
       Divider()
       Button("移到已归档，仅本机") { change("archived") }.disabled(
-        room.count("active") > 0 || room.count("pending") > 0)
+        room.needsAttention)
     }
     Button("导出对话引用…") { model.send("export", ["id": room.id, "kind": "room"]) }
   }
@@ -220,10 +224,12 @@ struct ConversationLink: View {
         Text(room["title"]).lineLimit(1).font(
           .system(size: 16 * min(1.14, model.scale), weight: selected ? .medium : .regular))
         Spacer(minLength: 0)
-        if room.count("pending") > 0 {
+        if room.count("pending") > 0 || room.count("unresolved") > 0 {
           Circle().fill(Color.orange).frame(width: 8, height: 8).help("等待你确认")
         } else if room.count("active") > 0 {
           ProgressView().controlSize(.small)
+        } else if room.count("openGoals") > 0 {
+          Image(systemName: "target").foregroundStyle(Ink.green)
         } else if room.flag("draft") {
           Image(systemName: "pencil").font(.system(size: 14))
         } else if room["state"] == "failed" || room["state"] == "unverified" {

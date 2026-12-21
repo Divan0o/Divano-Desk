@@ -39,7 +39,18 @@ export const exchange = (id: string, phase: Reply["phase"], details: Record<stri
         text: "Desktop connection closed.",
       });
     const receive = (data: unknown) => {
-      if (isReply(data) && data.id === id && data.phase === phase) done(data);
+      if (!isReply(data) || data.id !== id || data.phase !== phase) return;
+      if (phase === "execute" && data.ok && process.connected) {
+        // Tell only the native host we received its reply. A disconnect or a
+        // timeout skips this receipt and leaves the owner's pause in place.
+        try {
+          process.send?.({ type: "computer", phase: "receipt", id }, () => undefined);
+        } catch {
+          fail();
+          return;
+        }
+      }
+      done(data);
     };
     if (!process.send || !process.connected) {
       fail();

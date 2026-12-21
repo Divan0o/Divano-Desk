@@ -36,9 +36,9 @@ if [[ "${2:-}" == "--reuse-server" ]]; then
 else
   runDeskCheck 本机服务 buildDeskServer
 fi
-runDeskCheck 原生会话 node divano/verify-native.mjs
-# Retest the prior release's shared domain logic before rehearsing rollback.
+# The isolated native server verifies its client entry even on a clean checkout.
 runDeskCheck 兼容资源 buildDeskClient
+runDeskCheck 原生会话 node divano/verify-native.mjs
 runDeskCheck 临时工作区 env FIXTURE=yes TEAM=yes node divano/verify.mjs
 runDeskCheck 共用项目 env FIXTURE=yes TEAM=yes TEAM_PROJECT=yes node divano/verify.mjs
 runDeskCheck 单助手 env FIXTURE=yes REGRESSION=yes node divano/verify.mjs

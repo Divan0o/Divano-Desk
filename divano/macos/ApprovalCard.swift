@@ -113,7 +113,10 @@ struct ApprovalCard: View {
             horizontal: false, vertical: true)
         }
       }
-      if !request.flag("available") {
+      if request.flag("submitted") {
+        Text("已提交答复，等待原服务确认。").foregroundStyle(Ink.sub)
+        Button("核对进度") { model.send("reconcile", ["id": model.state.id]) }
+      } else if !request.flag("available") {
         Text("原请求已失效，等待服务更新。").foregroundStyle(Ink.warning)
       } else if model.locks.contains(request["token"]) {
         Text("已提交，等待服务确认…").foregroundStyle(Ink.sub)

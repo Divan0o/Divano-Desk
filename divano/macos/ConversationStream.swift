@@ -42,6 +42,13 @@ struct ConversationStream: View {
       }.onAppear { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
         .onChange(of: tailKey) { _, _ in
           if following { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
+        }.onChange(of: model.focusReply) { _, id in
+          guard !id.isEmpty else { return }
+          following = false
+          DispatchQueue.main.async {
+            proxy.scrollTo(id, anchor: .top)
+            model.focusReply = ""
+          }
         }.onChange(of: model.scrollRequest) { _, _ in
           following = true
           DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -109,6 +116,9 @@ private struct ChatRow: View {
               ).padding(.top, 6)
             }.font(.system(size: 15)).foregroundStyle(Ink.sub)
           }
+          if row.flag("partial") {
+            Label("仅收到部分内容", systemImage: "text.badge.minus").foregroundStyle(Ink.warning)
+          }
           if !row["body"].isEmpty {
             MessageText(
               value: row["body"], font: size,
@@ -119,6 +129,10 @@ private struct ChatRow: View {
             Text(verbatim: row["error"]).font(.system(size: 16)).foregroundStyle(Ink.warning)
               .textSelection(.enabled)
               .fixedSize(horizontal: false, vertical: true)
+          }
+          if !row.child("evidence").empty { DeliveryEvidence(model: model, row: row) }
+          if !model.state.flag("readonly") && !model.state.flag("archived") {
+            RowRecovery(model: model, row: row)
           }
           if !row.child("localCheck").empty { InstallCard(model: model, row: row) }
           ForEach(row.items("requests")) { req in

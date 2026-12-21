@@ -14,6 +14,25 @@ struct NotePage: Codable, Sendable {
   let text: String
 }
 
+extension NotePage {
+  func citation(_ selected: NSRange) -> String? {
+    let source = text as NSString
+    guard selected.location >= 0, selected.location < source.length, selected.length > 0,
+      selected.length <= min(4000, source.length - selected.location),
+      let interval = Range(selected, in: text)
+    else { return nil }
+    var value = String(text[interval])
+    while value.last?.isNewline == true { value.removeLast() }
+    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let first = startLine + text[..<interval.lowerBound].utf8.lazy.filter { $0 == 10 }.count
+    let last = first + value.utf8.lazy.filter { $0 == 10 }.count
+    let rows = first == last ? "第 \(first) 行" : "第 \(first)–\(last) 行"
+    let quoted = value.replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: "\n", with: "\n> ")
+    return "笔记引用　\(path) · \(rows)\n> " + quoted
+  }
+}
+
 struct NoteMatch: Codable, Sendable, Identifiable {
   var id: String { path }
   let path, title, snippet: String
@@ -219,14 +238,56 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
       text: text.substring(with: section.range))
   }
 
-  private static func match(path: String, text: NSString, query: String) -> (NoteMatch, Int)? {
+  // Preserve literal matching first. For spaced keywords also accept a compact
+  // passage containing them all, even in a different order. No persistent index.
+  private static func passage(path: String, text: NSString, words: [String]) -> NSRange? {
+    guard (2...8).contains(words.count) else { return nil }
+    let required = words.filter { !path.localizedCaseInsensitiveContains($0) }
+    guard let anchor = required.max(by: { $0.utf16.count < $1.utf16.count }),
+      required.allSatisfy({ text.range(of: $0, options: .caseInsensitive).location != NSNotFound })
+    else { return nil }
+    var start = 0
+    while start < text.length {
+      let term = text.range(
+        of: anchor, options: .caseInsensitive,
+        range: NSRange(location: start, length: text.length - start))
+      guard term.location != NSNotFound, term.length > 0 else { return nil }
+      let lower = max(0, term.location - 240)
+      let upper = min(text.length, NSMaxRange(term) + 240)
+      let scope = NSRange(location: lower, length: upper - lower)
+      var match = term
+      var ok = true
+      for word in required where word != anchor {
+        let hit = text.range(of: word, options: .caseInsensitive, range: scope)
+        if hit.location == NSNotFound {
+          ok = false
+          break
+        }
+        match = NSUnionRange(match, hit)
+      }
+      if ok { return match }
+      start = NSMaxRange(term)
+    }
+    return nil
+  }
+
+  private static func match(path: String, text: NSString, query: String, words: [String]) -> (
+    NoteMatch, Int
+  )? {
     let title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     let simple = NoteMatch(path: path, title: title, snippet: "", line: 1, page: 1)
     if query.isEmpty { return (simple, 0) }
     let titleHit = title.localizedCaseInsensitiveContains(query)
-    let found = text.range(of: query, options: .caseInsensitive)
+    var found = text.range(of: query, options: .caseInsensitive)
+    var rank = titleHit ? 0 : 1
     if found.location == NSNotFound {
-      return path.localizedCaseInsensitiveContains(query) ? (simple, titleHit ? 0 : 2) : nil
+      if path.localizedCaseInsensitiveContains(query) { return (simple, titleHit ? 0 : 2) }
+      if words.count > 1 && words.allSatisfy({ path.localizedCaseInsensitiveContains($0) }) {
+        return (simple, 2)
+      }
+      guard let region = passage(path: path, text: text, words: words) else { return nil }
+      found = region
+      rank = 3
     }
     let pages = sections(text, through: found.location)
     let section = pages.last!
@@ -243,7 +304,7 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
     .replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     return (
       NoteMatch(path: path, title: title, snippet: preview, line: line, page: pages.count),
-      titleHit ? 0 : 1
+      rank
     )
   }
 
@@ -252,6 +313,7 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
       (1...25).contains(limit)
     else { throw NoteError.invalid }
     let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let words = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     let rootDirectory = try openRoot()
     defer { close(rootDirectory) }
     var hits = [(note: NoteMatch, rank: Int, time: time_t)]()
@@ -296,7 +358,7 @@ struct KnowledgeStore: Codable, Equatable, Sendable {
             try scan(fd, prefix: path + "/", depth: depth + 1)
           } else {
             let text = try note(fd, budget: &budget)
-            if let (hit, rank) = Self.match(path: path, text: text, query: query) {
+            if let (hit, rank) = Self.match(path: path, text: text, query: query, words: words) {
               hits.append((hit, rank, info.st_mtimespec.tv_sec))
             }
           }

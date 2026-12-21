@@ -5,7 +5,7 @@ struct SinePanels: View {
   @ObservedObject var model: SineSession
   private let titles = [
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
-    "assistant": "助手设置",
+    "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
     "teams": "团队与流程", "team": "编辑团队", "grants": "项目授权", "archive": "七天归档", "memory": "助手记忆",
     "round": "协作", "confirm": "核对本轮", "recent": "最近对话", "archived": "已归档", "running": "进行中",
     "oldDrafts": "旧版未发送的草稿", "steps": "本轮流程", "rename": "重命名",
@@ -40,6 +40,9 @@ struct SinePanels: View {
   }
   @ViewBuilder var content: some View {
     switch id {
+    case "tasks": TaskPanel(model: model)
+    case "goal": GoalEditor(model: model)
+    case "repair": RepairEditor(model: model)
     case "settings": settings
     case "connections": ConnectionList(model: model)
     case "api": ConnectionEditor(model: model)
@@ -177,7 +180,7 @@ struct ConversationList: View {
       TextField("搜索标题", text: $text).sineField()
       let entries = model.rooms.filter { room in
         (mode == "running"
-          ? room.count("pending") + room.count("active") > 0
+          ? room.needsAttention
           : room.flag("archived") == (mode == "archived"))
           && (text.isEmpty || room["title"].localizedCaseInsensitiveContains(text))
       }

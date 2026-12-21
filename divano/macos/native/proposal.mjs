@@ -1,3 +1,4 @@
+import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
 import { directProposal, primaryBot } from "../../../apps/web/src/divano/direct.ts";
 import { primaryBotId, copyAssistants } from "../../../apps/web/src/divano/profiles.ts";
 import { proposalFor, people } from "../../../apps/web/src/divano/compose.ts";
@@ -30,7 +31,15 @@ import {
   providerOf,
   connectionStamp,
 } from "./catalog.mjs";
-import { personOf, packets, sameThread, checkResumption, titleOf } from "./timeline.mjs";
+import {
+  personOf,
+  packets,
+  sameThread,
+  checkResumption,
+  titleOf,
+  runFor,
+  canContinue,
+} from "./timeline.mjs";
 
 export const brief =
   "Sine 沟通规则：先用一句话说结论，通常最多补充三点，尽量在 120 字内。只问最必要的问题，不连发长文。用户要详述、代码或完整成果时按需展开。保留风险和未完成事项。不得自行派单、转发或代为审批。安装状态优先用 Sine 的内置安装检查，未明确要求时不要另跑脚本。";
@@ -43,7 +52,7 @@ export function freshRoom(c, a, project) {
       ? c.assistants().find((x) => x.id === a.assistant)
       : primaryBot(a.route);
   need(person, "请重新选择助手。");
-  const direct = a.mode === "direct" || a.mode === "check";
+  const direct = ["direct", "goal", "check"].includes(a.mode);
   const book = !direct && a.team ? c.store.get("team:" + a.team)?.book : undefined;
   if (!direct && a.team) need(book, "团队已经变更，请重新选择。");
   const saved = c.assistants();
@@ -70,12 +79,40 @@ export function freshRoom(c, a, project) {
 function propose(c, room, a) {
   const goal = a.text.trim();
   need(!room.archived && !room.historyOnly && !room.imported, "这段对话仅供查阅。");
+  if (a.mode === "goal") {
+    const text = objective(a);
+    if (!room.direct) {
+      const actor = goalActors(room).find((x) => x.id === a.assistant);
+      need(
+        actor &&
+          actor.member === a.route.member &&
+          actor.model === a.route.model &&
+          (actor.effort || "") === (a.route.effort || ""),
+        "请先核对目标助手。",
+      );
+      return proposalFor(
+        { mode: "both", text, common: text, selected: [actor.id], assignments: {} },
+        room.playbook,
+        room.agents,
+      );
+    }
+    need(room.agents[0]?.id === a.assistant, "请选择本次目标助手。");
+    return directProposal(text, room.agents[0], resolvedModel(a.route));
+  }
+  const requests = [goal];
+  if (a.mode === "split")
+    for (const id of a.selected ?? []) requests.push(a.assignments?.[id] ?? "");
+  need(
+    requests.every((x) => typeof x === "string" && !/^\/goal(?:\s|$)/iu.test(x.trimStart())),
+    "请点「＋ → 持续目标」核对后设置，目标指令不会当作聊天发送。",
+  );
   if (a.mode === "direct") {
     need(room.direct && room.agents?.[0] && (!a.assistant || a.assistant === room.agents[0].id));
     return directProposal(goal, room.agents[0], resolvedModel(a.route));
   }
   if (a.mode === "outline") return outlineFor(goal, resolvedModel(a.route), room.playbook);
   if (a.mode === "digest") {
+    need(!packets(room).some((p) => c.stale.has(p.threadId)), "请先核对目标对话。");
     const sources = packets(room).filter((p) => sameThread(room, p, c.projected.get(p.threadId)));
     return digestFor(
       room,
@@ -97,6 +134,7 @@ function propose(c, room, a) {
         dest && source && targetId(source) !== id && !source.historical,
         "请为每位接收人选择另一位助手的完整回复。",
       );
+      need(!c.stale.has(source.threadId), "请先核对引用的回复。");
       const projection = c.projected.get(source.threadId);
       need(source.to === "api" || sameThread(room, source, projection));
       const reply = responseFor(source, projection);
@@ -139,7 +177,10 @@ function propose(c, room, a) {
 function job(c, room, a, m) {
   const id = targetId(m),
     person = personOf(room, m);
-  const prior = m.chairModel ? undefined : conversationFor(room, m);
+  let prior = m.chairModel ? undefined : conversationFor(room, m);
+  if (prior?.resolution && !prior.receipt && !runFor(prior, c.projected.get(prior.threadId)))
+    prior = undefined;
+  if (prior) need(!c.stale.has(prior.threadId), "该助手的连接待核实，请先核对进度。");
   const projection = prior ? c.projected.get(prior.threadId) : undefined;
   const fixed = prior?.model ?? projection?.thread.modelSelection.model;
   const custom = room.agents?.find((p) => p.id === id);
@@ -162,13 +203,14 @@ function job(c, room, a, m) {
           route.model === (prior.chatModel ?? prior.model ?? person.model),
         "上一条 API 消息尚未确认，请核对本轮模型。",
       );
-    else checkResumption(room, prior, projection, route.model);
+    else if (a.mode !== "goal") checkResumption(room, prior, projection, route.model);
   }
   const key = memoryOwner(room, m, c.assistants());
   const owner = key && memoryKey(room.environmentId, key);
-  const notes = owner
-    ? previewMemory(readMemory(c.store, owner), memoryRoute(m.to, route.model, model.profile))
-    : undefined;
+  const notes =
+    owner && a.mode !== "goal" && a.mode !== "resume"
+      ? previewMemory(readMemory(c.store, owner), memoryRoute(m.to, route.model, model.profile))
+      : undefined;
   // Declining a hand-off is a per-route decision too. Never reselect old
   // notes. A change to the destination or shelf invalidates that decision.
   if (
@@ -181,21 +223,78 @@ function job(c, room, a, m) {
   const packet = {
     ...m,
     messageId: uuid(),
+    commandId: uuid(),
     threadId: prior?.threadId ?? uuid(),
     state: "pending",
     model: route.model,
     ...(route.effort ? { effort: route.effort } : {}),
   };
   const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
-  return { packet, route, model, notes, prior, stamp, person };
+  const j = { packet, route, model, notes, prior, stamp, person };
+  if (stamp) packet.connection = stamp;
+  if (a.mode === "repair" && prior?.connection)
+    need(prior.connection === stamp, "原账号已变化。请核对后另行发起任务。");
+  if (a.mode === "resume") {
+    const source = prior && runFor(prior, projection);
+    need(
+      source &&
+        prior.messageId === a.message &&
+        canContinue(prior, projection, source) &&
+        stamp &&
+        stamp === prior.connection &&
+        !c.stale.has(prior.threadId),
+      "本轮无法原生继续，请核对后准备新消息。",
+    );
+    packet.continuation = source.id;
+  }
+  if (a.mode === "goal") prepareGoal(c, room, j, a, brief);
+  return j;
 }
 export function proposeRound(c, a, project) {
   const room = a.id ? c.store.room(a.id) : freshRoom(c, a, project);
   need(room && room.environmentId === c.store.environment && room.projectId === project.id);
   c.checkProject(room);
-  const proposal = propose(c, room, a);
+  const rework = ["resume", "repair"].includes(a.mode);
+  let input = a;
+  if (rework) {
+    const source = packets(room).find((p) => p.messageId === a.message);
+    const row = c.view(room).rows.find((r) => r.id === a.message);
+    need(
+      source && row?.canRepair && row.issueToken === a.issueToken && !c.active.has(a.message),
+      "这项任务的状态有变化，请重新核对。",
+    );
+    const id = targetId(source);
+    const addr = {
+      member: source.to,
+      model: row.model,
+      ...(source.effort ? { effort: source.effort } : {}),
+    };
+    input = {
+      ...a,
+      mode: room.direct ? "direct" : "both",
+      text: a.mode === "resume" ? "从本轮中断处继续" : a.text,
+      route: addr,
+      assistant: id,
+      selected: [id],
+      routes: { [id]: addr },
+    };
+  }
+  const proposal = propose(c, room, input);
   need(proposal.messages.length > 0);
-  const jobs = proposal.messages.map((m) => job(c, room, a, m));
+  if (a.mode === "goal") need(proposal.messages.length === 1);
+  const jobs = proposal.messages.map((m) =>
+    job(c, room, rework ? { ...input, mode: a.mode } : a, m),
+  );
+  if (rework) {
+    const [j] = jobs;
+    need(
+      jobs.length === 1 &&
+        j.packet.model === input.route.model &&
+        j.packet.to === input.route.member &&
+        targetId(j.packet) === input.assistant,
+      "助手或模型已变化，请返回重新选择。",
+    );
+  }
   const entry = {
     id: uuid(),
     time: Date.now(),
@@ -213,9 +312,9 @@ export function proposeRound(c, a, project) {
     origin: a.id || "",
     token: uuid(),
     expires: Date.now() + 180_000,
-    userText: a.text,
+    userText: a.mode === "goal" || rework ? null : a.text,
     changing: jobs.some((j) => j.notes && !j.notes.confirmed),
-    direct: a.mode === "direct",
+    direct: a.mode === "direct" || (room.direct && a.mode === "goal"),
     personDigest: digest(JSON.stringify(c.assistants())),
   };
   const cards = jobs.map((j) => ({
@@ -240,8 +339,17 @@ export function proposeRound(c, a, project) {
       project: room.projectName,
       workspace: room.scratch ? "每位助手使用独立临时目录" : room.workspace,
       changing: batch.changing,
-      explain: brief,
-      manual: !batch.direct || batch.changing || !!a.preview,
+      recovery: rework,
+      control: a.mode === "goal" ? a.goalAction : "",
+      explain:
+        a.mode === "resume"
+          ? "仅向原服务发送继续请求，不重复原消息，不附加记忆。可能消耗额度。"
+          : a.mode === "goal"
+            ? a.goalAction === "set"
+              ? brief + " 仅此目标生效，不附加助手记忆。授权后可能持续消耗额度。"
+              : "只操作已核对的目标，不会作为聊天发送。继续目标可能消耗额度。"
+            : brief,
+      manual: rework || a.mode === "goal" || !batch.direct || batch.changing || !!a.preview,
     },
   };
 }
@@ -262,7 +370,20 @@ export function recheckBatch(c, batch) {
         connectionStamp(c.home, providerOf(c.cfg, j.route.member)) === j.stamp,
       "模型或账户发生变化，请重新核对。",
     );
-    if (j.prior && j.packet.to !== "api")
+    if (j.prior) need(!c.stale.has(j.packet.threadId), "该助手的连接待核实，请重新核对。");
+    if (j.packet.continuation) {
+      const pr = c.projected.get(j.packet.threadId);
+      const source = runFor(j.prior, pr);
+      need(
+        source &&
+          source.id === j.packet.continuation &&
+          !c.stale.has(j.packet.threadId) &&
+          canContinue(j.prior, pr, source),
+        "原任务已变化，无法继续。",
+      );
+    }
+    if (j.packet.control) validateGoal(c, room, j);
+    else if (j.prior && j.packet.to !== "api")
       checkResumption(room, j.prior, c.projected.get(j.packet.threadId), j.route.model);
     if (j.notes)
       need(
@@ -293,7 +414,9 @@ export function prepareDelivery(c, batch, picks) {
         readMemory(c.store, plan.shelf.key),
       );
     }
-    j.text = brief + "\n\n" + body;
+    j.text = p.continuation
+      ? "Continue where you left off."
+      : (j.controlText ?? brief + "\n\n" + body);
     need(
       j.text.length <= maxBody && !j.text.includes("\0"),
       "消息和记忆合计过长，请缩短后再发送。",
@@ -331,9 +454,14 @@ export function recordBatch(c, batch) {
     room.entries.push(entry);
     room.archived = false;
     c.store.save(room);
+    c.store.set("selected", room.id);
     if (batch.direct) c.store.set("lastChoice", batch.jobs[0].route);
     const draft = c.store.get("draft:" + batch.origin);
     if (draft?.text === batch.userText) c.store.removeItem("draft:" + batch.origin);
+    if (draft && !batch.origin && batch.userText === null) {
+      c.store.set("draft:" + room.id, draft);
+      c.store.removeItem("draft:");
+    }
   });
   for (const p of entry.packets) c.active.add(p.messageId);
 }
@@ -342,7 +470,7 @@ export async function sendPacket(c, batch, j) {
     { room } = batch;
   const modelSelection = j.model.wire;
   const message = { messageId: p.messageId, text: j.text, attachments: [] };
-  const first = { commandId: uuid(), creationSource: "web", threadId: p.threadId };
+  const first = { commandId: p.commandId, creationSource: "web", threadId: p.threadId };
   if (!j.prior) {
     const r = await c.rpc.request("orchestration.launchThread", {
       ...first,
@@ -363,7 +491,9 @@ export async function sendPacket(c, batch, j) {
       createdBy: "user",
       ...message,
       modelSelection,
-      deliveryIntent: "auto",
+      ...(p.continuation
+        ? { manualContinuationOfRunId: p.continuation }
+        : { deliveryIntent: "auto" }),
       dispatchMode: { type: "start_immediately" },
     });
   }

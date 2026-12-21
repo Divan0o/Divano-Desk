@@ -4,6 +4,38 @@ import * as NodeCrypto from "node:crypto";
 import { withComputerFixture, mockCodexQuota, mockAgyQuota } from "./verify-adapters.mjs";
 import { root } from "./start.mjs";
 
+// Stand-in for the CLI's structured thread goal methods, scoped to one native thread.
+function goalReply({ method, id, params }, script, write) {
+  const threadId = params?.threadId;
+  const previous = script.goal?.threadId === threadId ? script.goal : null;
+  if (method === "thread/goal/get") {
+    write({ id, result: { goal: previous } });
+    return true;
+  }
+  if (method === "thread/goal/clear") {
+    script.goal = null;
+    write({ id, result: { cleared: !!previous } });
+    write({ jsonrpc: "2.0", method: "thread/goal/cleared", params: { threadId } });
+    return true;
+  }
+  if (method !== "thread/goal/set") return false;
+  const now = Math.floor(Date.now() / 1000);
+  const goal = {
+    threadId,
+    objective: params.objective ?? previous?.objective,
+    status: params.status,
+    tokensUsed: 120,
+    tokenBudget: null,
+    timeUsedSeconds: 6,
+    createdAt: now,
+    updatedAt: now,
+  };
+  script.goal = goal;
+  write({ id, result: { goal } });
+  write({ jsonrpc: "2.0", method: "thread/goal/updated", params: { goal, threadId } });
+  return true;
+}
+
 export function providerFixtures(work, team = false) {
   const { join } = NodePath;
   const { readFileSync, writeFileSync, chmodSync, mkdirSync } = NodeFS;
@@ -83,6 +115,21 @@ export function providerFixtures(work, team = false) {
           ',JSON.stringify(message.params.input)+"\\n");',
       );
     const instrumented = peer
+      // Stop has two separate events. A JSON-RPC acknowledgement alone is not terminal.
+      .replace(
+        'if (method === "turn/interrupt") {',
+        'if (method === "turn/interrupt" && script.held && script.held.id===message.params.turnId) {const turn=script.held;script.held=null;write({id,result:{}});setTimeout(()=>write({jsonrpc:"2.0",method:"turn/completed",params:{threadId:script.rootThreadId,turn:{...turn,status:"interrupted"}}}),250);return;} if (method === "turn/interrupt") {',
+      )
+      .replace(
+        "for (const notification of script.notifications) {",
+        'if(JSON.stringify(message.params.input).includes("fixture-hold-manual")) {script.held=JSON.stringify(message.params.input).includes("fixture-hold-manual-delivered")? {...turn,items:[{id:"fixture-message",type:"userMessage",content:message.params.input}]}:turn;return;} for (const notification of script.notifications) {',
+      )
+      .replace(
+        'if (method === "thread/start") {',
+        "if ((" +
+          goalReply.toString() +
+          ')(message,script,write)) return; if (method === "thread/start") {',
+      )
       .replace(
         'if (method === "account/rateLimits/read" && script.failRateLimitsRead) {',
         mockCodexQuota + " if (false) {",
@@ -135,7 +182,7 @@ export function providerFixtures(work, team = false) {
       [
         "#!/bin/zsh",
         mockAgyQuota(),
-        "export T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL=1 T3_ACP_MCP_HTTP=1",
+        "export T3_ACP_AVAILABLE_COMMANDS=goal T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL=1 T3_ACP_MCP_HTTP=1",
         'if [[ "$1" == "--version" ]]; then echo "1.6.1";exit;fi',
         'if [[ "$2" == "--help" ]]; then exit 0;fi',
         'if [[ "$*" == *"--login"* ]]; then exit 0;fi',

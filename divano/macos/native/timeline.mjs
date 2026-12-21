@@ -112,7 +112,7 @@ function requestFor(projection, p, run, item, r) {
   const full = [
     item.prompt,
     item.reason,
-    command?.command,
+    command?.command ?? command?.input,
     item.pushHooks ? JSON.stringify(item.pushHooks) : null,
   ]
     .filter((v, i, list) => typeof v === "string" && v.trim() && list.indexOf(v) === i)
@@ -177,9 +177,7 @@ export function responseCommand(projection, room, packet, action) {
   need(
     sameThread(room, packet, projection) && projection.thread.runtimeMode === "approval-required",
   );
-  const run = projection.runs.find(
-    (r) => r.userMessageId === packet.messageId && r.providerInstanceId === packet.to,
-  );
+  const run = runFor(packet, projection);
   const req = requests(projection, packet, run).find(
     (r) => r.id === action.request && r.token === action.token,
   );
@@ -217,11 +215,20 @@ function traceInfo(pr, run) {
     error = "";
   for (const item of pr.turnItems) {
     if (item.runId !== run.id) continue;
-    if (item.type === "command_execution" && item.command) actions.push("命令\n" + item.command);
+    if (item.type === "command_execution" && (item.command || item.input))
+      actions.push("命令\n" + (item.command || item.input));
     else if (item.type === "file_change")
       actions.push([item.fileName, item.diffStr?.slice(0, 12000)].filter(Boolean).join("\n"));
     else if (item.type === "mcp_tool_call" && item.tool) actions.push("工具 · " + item.tool);
-    else if (item.type === "assistant_message" && item.phase === "commentary" && !item.parentItemId)
+    else if (
+      item.type === "assistant_message" &&
+      item.phase === "commentary" &&
+      !item.parentItemId &&
+      item.delivery !== "async" &&
+      (run.providerThreadId
+        ? item.providerThreadId === run.providerThreadId
+        : !!run.rootNodeId && item.nodeId === run.rootNodeId)
+    )
       progress = item.text ?? "";
     else if (item.type === "error") error = item.message ?? item.text ?? "";
   }
@@ -231,26 +238,202 @@ function traceInfo(pr, run) {
     error: error || run.error?.message || "",
   };
 }
-export function viewOf(room, projected, { active = new Set(), loaded = false } = {}) {
+const attention = new Set(["failed", "cancelled", "interrupted", "rolled_back", "unverified"]);
+const problemNames = {
+  failed: "失败",
+  cancelled: "已取消",
+  interrupted: "中断",
+  rolled_back: "已回退",
+  unverified: "待核实",
+};
+
+export function runFor(p, pr) {
+  if (!pr) return;
+  const runs = pr.runs.filter(
+    (r) => r.userMessageId === p.messageId && r.providerInstanceId === p.to,
+  );
+  if (runs.length !== 1) return;
+  const [r] = runs;
+  if (
+    (r.threadId && r.threadId !== p.threadId) ||
+    (p.receipt && p.receipt.id !== r.id) ||
+    (p.model && r.modelSelection?.model && p.model !== r.modelSelection.model)
+  )
+    return;
+  return r;
+}
+
+// A disposition acknowledges precisely one outcome. Later evidence can reopen it.
+function resolution(p, state, run) {
+  if (!attention.has(state)) return {};
+  const token = digest(
+    JSON.stringify([p.messageId, p.threadId, p.to, run?.id, state, p.commandId]),
+  );
+  const handled = p.resolution === token;
+  return {
+    handled,
+    problem: problemNames[state],
+    issueToken:
+      handled || (state === "unverified" && (p.receipt || (p.stop && p.to !== "api"))) ? "" : token,
+  };
+}
+export function resolveIssue(c, a) {
+  const room = c.store.room(a.id);
+  need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
+  c.checkProject(room);
+  const p = packets(room).find((p) => p.messageId === a.message);
+  const row = c.view(room).rows.find((r) => r.id === a.message);
+  need(
+    p && row?.issueToken && row.issueToken === a.token && !c.active.has(a.message),
+    "结果有变化，请重新查看。",
+  );
+  p.resolution = a.token;
+  c.store.save(room);
+}
+function summaryOf(rows) {
+  const counts = new Map();
+  for (const r of rows) {
+    const type = r.handled
+      ? "已处理"
+      : r.state === "completed"
+        ? "完成"
+        : r.state === "stopping"
+          ? "停止待确认"
+          : r.state === "waiting"
+            ? "待答复"
+            : (problemNames[r.state] ?? (r.state === "loading" ? "核对中" : "执行中"));
+    counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  return [
+    "待答复",
+    "停止待确认",
+    "待核实",
+    "失败",
+    "中断",
+    "已取消",
+    "已回退",
+    "执行中",
+    "核对中",
+    "完成",
+    "已处理",
+  ]
+    .filter((t) => counts.has(t))
+    .map((t) => counts.get(t) + " " + t)
+    .join(" · ");
+}
+export function canContinue(p, pr, run) {
+  if (
+    !run ||
+    p.control ||
+    run.status !== "interrupted" ||
+    pr.runs.at(-1)?.id !== run.id ||
+    pr.runtimeRequests.some((r) => r.status === "pending") ||
+    pr.runs.some((r) => !finished.has(r.status))
+  )
+    return false;
+  const thread = pr.providerThreads?.find(
+    (t) => t.id === run.providerThreadId && t.providerInstanceId === p.to,
+  );
+  const session = pr.providerSessions?.find(
+    (s) => s.id === thread?.providerSessionId && s.providerInstanceId === p.to,
+  );
+  // A manual continuation of an *undelivered* attempt may resend its prompt in T3.
+  // Offer native continuation only after an explicit delivery receipt for the latest attempt.
+  const attempt = pr.attempts
+    ?.filter((a) => a.runId === run.id)
+    .sort((a, b) => b.attemptOrdinal - a.attemptOrdinal)[0];
+  return (
+    !!attempt &&
+    !!pr.providerTurns?.some((t) => t.runAttemptId === attempt.id && t.promptDropped !== true) &&
+    !!thread &&
+    thread.id === pr.thread.activeProviderThreadId &&
+    session?.capabilities?.turns?.supportsNativeResume === true &&
+    !thread.goal &&
+    !pr.turnItems.some(
+      (it) =>
+        it.runId === run.id && ["mcp_tool_call", "dynamic_tool", "computer_use"].includes(it.type),
+    )
+  );
+}
+function evidenceFor(pr, run) {
+  if (!run) return;
+  const files = new Set();
+  const checks = [];
+  let unavailable = 0;
+  for (const it of pr.turnItems) {
+    if (it.runId !== run.id) continue;
+    if (it.type === "file_change" && it.status === "completed" && it.fileName)
+      files.add(it.fileName);
+    if (it.type !== "command_execution") continue;
+    if (!Number.isInteger(it.exitCode)) {
+      unavailable++;
+      continue;
+    }
+    checks.push({
+      id: it.id,
+      name: String(it.command || it.input || "命令")
+        .split("\n")[0]
+        .slice(0, 190),
+      code: it.exitCode,
+      ok: it.exitCode === 0 && !it.outputIndicatesFailure,
+    });
+  }
+  if (!files.size && !checks.length && !unavailable) return;
+  return {
+    files: [...files].slice(0, 60),
+    changed: files.size,
+    checks: checks.slice(-20),
+    total: checks.length,
+    failed: checks.filter((x) => !x.ok).length,
+    unavailable,
+  };
+}
+export function viewOf(
+  room,
+  projected,
+  {
+    active = new Set(),
+    loaded = false,
+    stale = new Set(),
+    verifiedAt = new Map(),
+    hydrating = new Set(),
+  } = {},
+) {
   const rows = [];
+  const intentionallyPaused = new Set(
+    packets(room).flatMap((p) => {
+      if (!p.control?.stops) return [];
+      const pr = projected.get(p.threadId);
+      return sameThread(room, p, pr) && runFor(p, pr)?.status === "completed"
+        ? [p.control.stops]
+        : [];
+    }),
+  );
   let time = room.created,
     activeCount = 0,
     pending = 0,
     uncertain = false;
   const owners = [];
+  let latest = [];
+  let checking = false;
   for (const entry of room.entries) {
     time = Math.max(time, entry.time);
+    latest = [];
     rows.push({ id: entry.id, role: "user", body: entry.text, time: entry.time, kind: entry.kind });
     for (const p of entry.packets) {
       const person = personOf(room, p);
       const api = p.to === "api";
       const raw = projected.get(p.threadId);
       const pr = sameThread(room, p, raw) ? raw : null;
-      const run = pr?.runs.find(
-        (r) => r.userMessageId === p.messageId && r.providerInstanceId === p.to,
-      );
-      const resp = responseFor(p, pr);
-      const cards = requests(pr, p, run);
+      const run = runFor(p, pr);
+      const resp = responseFor(p, run ? pr : undefined);
+      const stopped = !!p.stop && (api ? active.has(p.messageId) : !finished.has(run?.status));
+      const cards =
+        stopped || stale.has(p.threadId)
+          ? []
+          : requests(pr, p, run).map((card) =>
+              p.answers?.[card.id] ? { ...card, available: false, submitted: true } : card,
+            );
       const trace = traceInfo(pr, run);
       let state =
         resp?.status ??
@@ -258,30 +441,71 @@ export function viewOf(room, projected, { active = new Set(), loaded = false } =
           ? "failed"
           : active.has(p.messageId)
             ? "sending"
-            : !loaded && !api
+            : (!loaded || hydrating.has(p.threadId)) && !api
               ? "loading"
               : "unverified");
       if (cards.length) state = "waiting";
-      if (state === "unverified" || state === "loading") uncertain = true;
+      if (stopped) state = "stopping";
+      const byRequest = state === "interrupted" && intentionallyPaused.has(p.messageId);
+      const issue = byRequest ? {} : resolution(p, state, run);
+      if ((state === "unverified" && !issue.handled) || state === "loading" || state === "stopping")
+        uncertain = true;
+      const staleRow = stale.has(p.threadId) && !(issue.handled && !p.receipt && !run);
+      if (staleRow) {
+        checking = true;
+        uncertain = true;
+      }
       const isBusy = !finished.has(state) && state !== "loading" && state !== "unverified";
       if (isBusy) activeCount++;
       if (cards.length || state === "waiting") pending++;
-      if (isBusy) owners.push({ thread: p.threadId, product: p.to, alias: person.name });
+      if (isBusy)
+        owners.push({
+          thread: p.threadId,
+          product: p.to,
+          alias: person.name,
+          run: api ? p.messageId : run?.id,
+        });
+      const partial = state !== "completed" && finished.has(state);
+      const reply = resp?.text || (isBusy || partial ? trace.progress : "") || "";
+      const followUp = finished.has(state)
+        ? [
+            ...new Set(
+              reply
+                .slice(-6000)
+                .split(/\r?\n/u)
+                .map((t) => t.trim())
+                .filter((t) =>
+                  /^(?:[*#>\s•-]|\d+[.)、]|\[ \])*(?:待办|待验收|下一步|还需|尚需|待确认|未完成|需核实|需要你|TODO\b|Next steps\b|Remaining\b)/iu.test(
+                    t,
+                  ),
+                )
+                .map((t) => t.slice(0, 240)),
+            ),
+          ].slice(-4)
+        : [];
       const completed =
         Date.parse(run?.completedAt?.toJSON?.() ?? run?.completedAt ?? "") ||
         p.completedAt ||
         entry.time;
       time = Math.max(time, completed);
       const failure =
-        state === "failed"
-          ? p.error || trace.error || "执行未完成，可核对后重新发送。"
-          : state === "unverified"
-            ? "送达状态待核实，未自动重发。"
-            : state === "interrupted"
-              ? "已停止本轮。"
-              : state === "cancelled"
-                ? "本轮已取消。"
-                : "";
+        state === "stopping"
+          ? "已请求停止，等待原任务确认。不会重复中断。"
+          : byRequest
+            ? "已按要求中断本轮。"
+            : state === "rolled_back"
+              ? "本轮已回退。"
+              : state === "failed"
+                ? p.error || trace.error || "执行未完成，可核对后重新发送。"
+                : state === "unverified"
+                  ? p.to === "api"
+                    ? "无法核实 API 是否已收到请求。请检查服务商记录，重发可能再次计费。"
+                    : "暂时无法核实原任务。没有自动重发。"
+                  : state === "interrupted"
+                    ? "已停止本轮。"
+                    : state === "cancelled"
+                      ? "本轮已取消。"
+                      : "";
       rows.push({
         id: p.messageId,
         role: "assistant",
@@ -300,16 +524,39 @@ export function viewOf(room, projected, { active = new Set(), loaded = false } =
           person.model ??
           "",
         state,
+        ...issue,
+        stale: staleRow,
+        checkedAt: run ? verifiedAt.get(p.threadId) : p.to === "api" ? p.completedAt : undefined,
+        batch: entry.id,
+        control: p.control?.type,
+        evidence: evidenceFor(pr, run),
+        effort: p.effort,
+        resumable: !!p.connection && !staleRow && canContinue(p, pr, run),
+        canRepair:
+          !!issue.issueToken &&
+          !staleRow &&
+          finished.has(state) &&
+          !p.control &&
+          !p.chairModel &&
+          !p.historical,
+        partial: partial && !!reply,
+        followUp,
+        stopNote: p.stop && state === "completed" ? "停止前已完成，已保留结果。" : "",
         time: completed,
-        body: resp?.text || (isBusy ? trace.progress : "") || "",
+        body:
+          reply ||
+          (state === "completed" && ["pause", "clear"].includes(p.control?.type)
+            ? "已收到控制回执，请以目标栏状态为准。"
+            : ""),
         error: failure,
         detail: trace.detail ?? "",
         task: p.chatModel ? "" : p.body,
         requests: cards,
         thread: p.threadId,
-        canStop: isBusy && !!(api || run),
+        canStop: !stopped && isBusy && !!(api || run),
         runId: run?.id,
       });
+      latest.push(rows.at(-1));
     }
   }
   for (const row of room.local ?? []) {
@@ -319,14 +566,46 @@ export function viewOf(room, projected, { active = new Set(), loaded = false } =
     time = Math.max(time, row.time);
   }
   if (room.local?.length) rows.sort((a, b) => a.time - b.time);
+  const problems = rows.filter((r) => r.problem && !r.handled);
+  const unresolved = problems.length;
+  const previous = problems.filter((r) => !latest.includes(r)).length;
   const state = pending
     ? "waiting"
     : activeCount
       ? "running"
       : uncertain
         ? "unverified"
-        : rows.at(-1)?.state === "failed"
+        : unresolved > 0
           ? "failed"
           : "idle";
-  return { rows, time, state, activeCount, pending, uncertain, owners };
+  const activeEarlier = rows.filter(
+    (r) =>
+      r.role === "assistant" &&
+      !latest.includes(r) &&
+      (r.canStop || r.state === "waiting" || r.state === "stopping"),
+  );
+  const summary = [
+    activeEarlier.length > 0 ||
+    pending > 0 ||
+    latest.length > 1 ||
+    latest.some((r) => (r.problem && !r.handled) || r.state === "stopping")
+      ? summaryOf([...activeEarlier, ...latest])
+      : "",
+    previous ? "此前 " + previous + " 项待处理" : "",
+    checking ? "连接待核实" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    rows,
+    time,
+    state,
+    activeCount,
+    pending,
+    uncertain,
+    owners,
+    unresolved,
+    summary,
+    checking,
+  };
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import SwiftUI
 
 #if !SINE_CHECKS
@@ -30,6 +31,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var desk: NSHostingView<SineHome>!
   var busy = 0
   var paired = false
+  private let network = NWPathMonitor()
+  private var reachable: Bool?
   var waitingForView = false
   var online = true
   var startupCheck: DispatchWorkItem?
@@ -64,6 +67,19 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     desk.sizingOptions = []
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+    network.pathUpdateHandler = { [weak self] path in
+      let online = path.status == .satisfied
+      Task { @MainActor in
+        guard let self else { return }
+        if self.paired && self.reachable != online {
+          self.service.send(["op": "network", "online": online])
+        }
+        self.reachable = online
+      }
+    }
+    network.start(queue: .main)
     layout()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
@@ -133,6 +149,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     service.launch()
   }
 
+  @objc func willSleep() { computer.prepareForSleep() }
   @objc func wake() { if paired { service.send(["op": "wake"]) } }
 
   func openLocal() {
@@ -166,6 +183,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     waitingForView = false
     paired = true
     online = true
+    if reachable == false { service.send(["op": "network", "online": false]) }
     overlay.isHidden = true
     spinner.stopAnimation(nil)
     updateGuide()
@@ -194,6 +212,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    network.cancel()
     session.saveDraft()
     NSWorkspace.shared.notificationCenter.removeObserver(self)
     releaseIntegrations()

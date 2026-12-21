@@ -35,8 +35,19 @@ mkdirSync(shots, { recursive: true });
 let ctx, server, p;
 const computerLog = join(work, "computer.log");
 const attempts = new Map();
+const waitingForReceipt = new Set();
+let receipts = 0;
 const fakeDesktop = (msg) => {
+  if (msg.phase === "receipt") {
+    NodeAssert.ok(waitingForReceipt.delete(msg.id));
+    receipts++;
+    return;
+  }
   if (msg.phase === "cancel") {
+    NodeAssert.ok(
+      !waitingForReceipt.has(msg.id),
+      "The operation ended without host acknowledgment",
+    );
     attempts.delete(msg.id);
     return;
   }
@@ -52,6 +63,7 @@ const fakeDesktop = (msg) => {
     });
   } else if (msg.phase === "execute") {
     NodeAssert.ok(attempts.delete(msg.id), "No execution without a matching approval");
+    waitingForReceipt.add(msg.id);
     server.send({
       type: "computerReply",
       id: msg.id,
@@ -322,6 +334,10 @@ try {
     console.log("PASS server reboot + re-pair, stored replies intact, no resends");
   }
   if (team) {
+    NodeAssert.ok(
+      receipts >= 2 && waitingForReceipt.size === 0,
+      "Both native tool replies acknowledged",
+    );
     const markers = readFileSync(computerLog, "utf8").trim().split("\n");
     for (const name of ["codex", "antigravity"])
       for (const step of ["listed", "refused", "executed"])

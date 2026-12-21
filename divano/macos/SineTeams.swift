@@ -391,11 +391,20 @@ struct RoundReview: View {
           }
         }.frame(maxWidth: .infinity, alignment: .leading).card()
       }
-      DisclosureGroup("统一沟通规则") {
-        Text(model.preview["explain"]).font(.system(size: 14)).foregroundStyle(Ink.sub)
+      if !model.preview["control"].isEmpty || model.preview.flag("recovery") {
+        Text(model.preview["explain"]).font(.system(size: 15)).foregroundStyle(Ink.sub)
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        DisclosureGroup("统一沟通规则") {
+          Text(model.preview["explain"]).font(.system(size: 14)).foregroundStyle(Ink.sub)
+        }
       }
       HStack {
-        Button(model.preview.items("cards").count > 1 ? "整单发送" : "确认发送") {
+        Button(
+          model.preview["control"].isEmpty
+            ? (model.preview.items("cards").count > 1 ? "整单发送" : "确认发送")
+            : "确认" + goalActionTitle(model.preview["control"])
+        ) {
           model.acceptPreview(picks)
         }
         .buttonStyle(QuietButton(prominent: true, pad: 17))

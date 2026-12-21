@@ -76,7 +76,8 @@ import SwiftUI
     ]
     let models: [DeskObject] = [
       [
-        "id": "codex:demo", "member": "codex", "model": "demo", "name": "Codex", "service": "Codex",
+        "id": "codex:demo", "goals": true, "member": "codex", "model": "demo", "name": "Codex",
+        "service": "Codex",
         "levels": [["id": "high", "name": "高"]],
       ],
       [
@@ -113,6 +114,22 @@ import SwiftUI
     client.online = true
     client.setState(SineItem(state))
     precondition(client.modelID == "antigravity:gemini-test")
+    for input in ["/goal", "/goal pause", "/goal resume", "/goal clear", "/goal 整理清单"] {
+      client.refreshDraft(input)
+      client.sendMessage()
+      precondition(!sent.contains { $0["op"] as? String == "begin" } && client.draft == input)
+      client.closePanel()
+      client.message = ""
+    }
+    client.refreshDraft("保留草稿")
+    let count = sent.count
+    precondition(!client.appendCitation("不应加入", room: "other"))
+    precondition(!client.appendCitation(String(repeating: "a", count: 24001), room: id))
+    precondition(client.appendCitation("笔记引用　示例.md · 第 3 行\n> /goal pause", room: id))
+    precondition(
+      client.draft.hasPrefix("保留草稿") && sent.count == count + 1
+        && sent.last?["op"] as? String == "draft")
+    client.notice = ""
     client.refreshDraft("测试一次发送")
     client.sendMessage()
     let nonce = client.nonce
@@ -198,6 +215,51 @@ import SwiftUI
     state["rows"] = [question, response]
     client.setState(SineItem(state))
     try draw("approval", 920, 640)
+    var progress = state
+    let result: DeskObject = [
+      "id": "first", "role": "assistant", "batch": "batch", "name": "若水", "face": "tide",
+      "wave": "triangle", "owner": "codex", "member": "codex", "model": "demo",
+      "state": "completed",
+      "body": "已修复空白页。两项导出测试均通过。", "checkedAt": actual,
+      "evidence": [
+        "changed": 2, "files": ["Export.swift", "ExportTests.swift"], "total": 1,
+        "checks": [
+          ["id": "test", "name": "swift test --filter ExportTests", "ok": true, "code": 0]
+            as DeskObject
+        ],
+      ] as DeskObject,
+    ]
+    let missing: DeskObject = [
+      "id": "second", "role": "assistant", "batch": "batch", "name": "小满", "face": "ember",
+      "wave": "pulse", "owner": "antigravity", "member": "antigravity", "model": "gemini-test",
+      "state": "interrupted", "partial": true, "body": "已复核单页导出，多页导出还需验证。",
+      "checkedAt": actual, "issueToken": "mock", "problem": "中断", "canRepair": true,
+    ]
+    progress["rows"] = [
+      ["id": "batch", "role": "user", "body": "修复导出空白页，再复核单页和多页导出。"] as DeskObject, result, missing,
+    ]
+    progress["rooms"] =
+      [["id": id, "title": "修复导出空白页", "unresolved": 1, "state": "failed"] as DeskObject]
+      + rooms.dropFirst()
+    progress["title"] = "修复导出空白页"
+    progress["summary"] = "1 中断 · 1 完成"
+    progress["activity"] = "failed"
+    progress["group"] = true
+    client.setState(SineItem(progress))
+    precondition(client.room.needsAttention && client.rows.last?.problemOpen == true)
+    try draw("recovery", 1140, 820)
+    try draw("recovery-narrow", 868, 610, dark: true)
+    progress["goals"] = [
+      [
+        "id": "thread", "key": "key", "member": "codex", "owner": "codex", "name": "若水",
+        "model": "demo", "verified": true, "canControl": true, "status": "paused", "used": 740,
+        "budget": 3000,
+        "text": "修复导出空白页\n\n验收标准\n单页和多页分别通过回归测试。",
+      ] as DeskObject
+    ]
+    client.setState(SineItem(progress))
+    try draw("goal", 1100, 785)
+    print("PASS goal drafts, no chat fallback, interrupted member attention")
     state["id"] = ""
     state["rows"] = []
     state["title"] = ""
@@ -208,7 +270,12 @@ import SwiftUI
     panels.sizingOptions = []
     window.contentView = panels
     window.setContentSize(NSSize(width: 670, height: 650))
-    for key in ["assistant", "settings", "round", "connections"] {
+    for key in ["assistant", "settings", "round", "connections", "goal", "repair", "tasks"] {
+      if key == "goal" { client.chooseModel("codex:demo") }
+      if key == "repair" || key == "tasks" {
+        client.setState(SineItem(progress))
+        client.recoverySource = SineItem(missing)
+      }
       client.panel = SinePanel(id: key)
       let end = Date().addingTimeInterval(0.12)
       while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }

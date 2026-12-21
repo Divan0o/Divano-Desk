@@ -71,6 +71,7 @@ export function catalog(cfg, profiles) {
         name: m.name || m.slug,
         service: titles[id],
         recommended: m.isDefault === true,
+        goals: p.slashCommands?.some((command) => command.name === "goal") === true,
         levels: levels(ctl.choices),
         automatic: ctl.defaultLabel,
       });

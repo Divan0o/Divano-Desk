@@ -27,7 +27,7 @@ if (await live(port)) throw new Error("Isolation port busy");
 const home = NodeFS.realpathSync(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sine-native-")),
 );
-const { fake, testAgy, calls } = providerFixtures(home);
+const { fake, testAgy, calls, trace } = providerFixtures(home);
 const bundle = NodePath.join(home, "rpc.mjs");
 let service, desk, state;
 const events = [];
@@ -470,6 +470,281 @@ try {
   await act({ op: "quota", member: "codex", enabled: true });
   assert(state.quotas.find((x) => x.id === "codex").enabled);
   console.log("PASS account quota toggles and fresh data");
+  await act({ op: "select", id: "" });
+  const goalText = "核对虚构清单";
+  const who = state.primary;
+  const beforeGoal = count();
+  const raw = (text, route, fields = {}) =>
+    act({
+      op: "begin",
+      id: state.id,
+      nonce: crypto.randomUUID(),
+      project: state.project,
+      assistant: who,
+      mode: "direct",
+      route,
+      text,
+      ...fields,
+    });
+  for (const route of [codex, agy])
+    for (const command of [
+      "/goal verify local fixture",
+      "/goal pause",
+      "/goal resume",
+      "/goal clear",
+    ])
+      await assert.rejects(raw(command, route), /持续目标/u);
+  await assert.rejects(raw("检查", api, { mode: "goal", goalAction: "set", acceptance: "报告" }));
+  await assert.rejects(raw("检查", codex, { mode: "goal", goalAction: "set", acceptance: "" }));
+  await assert.rejects(raw("", agy, { mode: "goal", goalAction: "pause" }));
+  assert.equal(count(), beforeGoal);
+  assert(!take("preview") && !take("prepared"));
+  console.log(
+    "PASS all eight raw goal inputs, missing criteria, unsupported API and ACP pause blocked",
+  );
+  await act({
+    op: "draft",
+    id: "",
+    text: "普通草稿，正文引用 /goal clear",
+    route: codex,
+    assistant: who,
+    project: state.project,
+  });
+  {
+    const set = desk.store.set;
+    const n = desk.rooms().length;
+    desk.store.set = function (key, value) {
+      if (key === "selected") throw Error("simulated drive full");
+      return set.call(this, key, value);
+    };
+    try {
+      await assert.rejects(
+        send(
+          goalText,
+          { mode: "goal", goalAction: "set", acceptance: "不会发出", assistant: who },
+          () => {},
+        ),
+        /drive full/u,
+      );
+    } finally {
+      desk.store.set = set;
+    }
+    assert.equal(desk.rooms().length, n);
+    assert.equal(desk.store.get("draft:").text, "普通草稿，正文引用 /goal clear");
+    assert.equal(desk.active.size, 0);
+    assert.equal(count(), beforeGoal);
+    assert(!take("sent"));
+    console.log(
+      "PASS selection write rolls back job, draft and receipt together, zero provider calls",
+    );
+  }
+  await send(
+    goalText,
+    { mode: "goal", goalAction: "set", acceptance: "交付一项结果", budget: 100, assistant: who },
+    (p) => {
+      assert.equal(p.cards.length, 1);
+      assert.deepEqual(p.cards[0].notes, []);
+    },
+  );
+  await waitFor(() => state.goals[0]?.status === "active", "active goal");
+  assert(state.goals[0].canControl);
+  assert.equal(state.goals[0].budget, 100);
+  assert.equal(state.goals[0].used, 120);
+  assert.equal(state.draft, "普通草稿，正文引用 /goal clear");
+  await assert.rejects(
+    raw("", codex, {
+      mode: "goal",
+      goalAction: "clear",
+      thread: state.goals[0].id,
+      goalKey: "stale",
+    }),
+  );
+  await assert.rejects(
+    raw("", agy, {
+      mode: "goal",
+      goalAction: "pause",
+      thread: state.goals[0].id,
+      goalKey: state.goals[0].key,
+    }),
+  );
+  const control = async (action) => {
+    const g = state.goals[0];
+    await send(
+      "",
+      { mode: "goal", assistant: who, goalAction: action, goalKey: g.key, thread: g.id },
+      (p) => {
+        assert.equal(p.cards.length, 1);
+      },
+    );
+  };
+  const pauseWorking = async () => {
+    await control("pause");
+    await waitFor(
+      () => state.goals[0]?.status === "paused" && !state.goals[0].working,
+      "paused goal",
+    );
+  };
+  await pauseWorking();
+  const afterPause = count();
+  assert.equal(afterPause, beforeGoal + 1);
+  await control("resume");
+  await waitFor(() => state.goals[0]?.status === "active", "resumed goal");
+  await pauseWorking();
+  await control("clear");
+  await waitFor(() => !state.goals.length && done(), "cleared goal");
+  const inputs = NodeFS.readFileSync(calls + ".inputs", "utf8");
+  assert.equal(count(), beforeGoal + 2);
+  assert(
+    !inputs.includes("/goal pause") &&
+      !inputs.includes("/goal clear") &&
+      !inputs.includes("/goal resume"),
+  );
+  console.log(
+    "PASS native goal set, read, pause, resume and clear on the original thread. Only set and resume start a turn",
+  );
+  await act({ op: "select", id: "" });
+  await waitFor(
+    () => state.models.some((m) => m.model === agy.model && m.goals),
+    "ACP advertises goal",
+  );
+  await send(
+    "只核对本轮虚构记录",
+    { mode: "goal", goalAction: "set", acceptance: "提供一项记录", assistant: who, route: agy },
+    () => {},
+  );
+  const ask = await waitFor(() => state.rows.at(-1)?.requests?.[0], "ACP goal approval");
+  assert.equal(state.goals[0]?.member, "antigravity");
+  assert(!state.goals[0].canControl);
+  await act({
+    op: "response",
+    id: state.id,
+    message: state.rows.at(-1).id,
+    request: ask.id,
+    token: ask.token,
+    decision: "accept",
+  });
+  await waitFor(() => done() && state.goals.length === 0, "ACP goal finished");
+  assert.match(NodeFS.readFileSync(trace, "utf8"), /\/goal /u);
+  console.log(
+    "PASS ACP goal only when advertised, ordinary approval retained and goal ends with its turn",
+  );
+  // The owner can set a goal for one team member without adding a recipient.
+  await act({ op: "select", id: group });
+  const originalWorker = workers[1];
+  const target = state.goalActors.find((actor) => actor.id === ids[1]);
+  assert.equal(target.model, codex.model);
+  const groupCount = count();
+  const choice = { member: target.member, model: target.model, effort: target.effort };
+  await assert.rejects(
+    raw("  /goal pause", choice, { mode: "both", selected: [target.id] }),
+    /持续目标/u,
+  );
+  await assert.rejects(
+    raw("请分工", choice, {
+      mode: "split",
+      selected: [target.id],
+      assignments: { [target.id]: "\n /goal resume" },
+    }),
+    /持续目标/u,
+  );
+  assert.equal(count(), groupCount);
+  await send(
+    "检查这一项",
+    {
+      mode: "goal",
+      goalAction: "set",
+      route: choice,
+      assistant: target.id,
+      acceptance: "文字一行",
+    },
+    (preview) => {
+      assert.equal(preview.cards.length, 1);
+      assert.equal(preview.cards[0].name, target.name);
+    },
+  );
+  await waitFor(() => state.goals[0]?.status === "active", "one team goal");
+  assert.equal(state.goals[0].id, originalWorker.thread);
+  const elected = state.goals[0];
+  await send(
+    "",
+    {
+      mode: "goal",
+      goalAction: "clear",
+      assistant: target.id,
+      route: choice,
+      thread: elected.id,
+      goalKey: elected.key,
+    },
+    () => {},
+  );
+  await waitFor(() => !state.goals.length && done(), "clear only selected goal");
+  assert.equal(count(), groupCount + 1);
+  console.log("PASS same-account team goal addresses only the selected worker");
+
+  await act({ op: "select", id: "" });
+  for (const delivered of [true, false]) {
+    await act({ op: "select", id: "" });
+    const held = delivered ? "fixture-hold-manual-delivered" : "fixture-hold-manual-dropped";
+    const base = count();
+    await send(held, { preview: true }, () => {});
+    await waitFor(() => state.rows.at(-1)?.state === "running", "manual stop fixture running");
+    const delays = [];
+    for (let i = 0; i < 40; i++) {
+      const started = performance.now();
+      await act({ op: "reconcile", id: state.id });
+      delays.push(performance.now() - started);
+      assert.equal(state.rows.at(-1)?.state, "running");
+      assert.equal(state.reading, false);
+    }
+    const p95 = delays.toSorted((a, b) => a - b)[Math.ceil(delays.length * 0.95) - 1];
+    assert(p95 < 5000);
+    assert.equal(count(), base + 1);
+    console.log(
+      "PASS 40 active local service reconciliations without dispatch, p95",
+      Math.ceil(p95),
+      "ms",
+    );
+    const progress = state.rows.at(-1);
+    const stop = { op: "stop", id: state.id, message: progress.id, runId: progress.runId };
+    await act(stop);
+    await assert.rejects(act(stop));
+    await waitFor(() => state.rows.at(-1)?.state === "interrupted", "manual interrupt");
+    const task = state.rows.at(-1);
+    assert(task.canRepair && task.issueToken);
+    await act({
+      op: "draft",
+      id: state.id,
+      text: "本机未发送的草稿",
+      route: codex,
+      assistant: who,
+      project: state.project,
+    });
+    assert.equal(task.resumable, delivered);
+    const strategy = task.resumable ? "resume" : "repair";
+    await send(
+      "只补剩余一项",
+      { mode: strategy, message: task.id, issueToken: task.issueToken },
+      (p) => {
+        assert.equal(p.cards.length, 1);
+        assert.equal(p.cards[0].name, task.name);
+        assert(!p.cards[0].body.includes(held));
+        assert.equal(count(), base + 1);
+      },
+    );
+    await waitFor(done, "manual follow up");
+    assert.equal(state.draft, "本机未发送的草稿");
+    assert.equal(state.rows.at(-1).thread, progress.thread);
+    assert.equal(NodeFS.readFileSync(calls + ".inputs", "utf8").split(held).length, 2);
+    assert.equal(count(), base + 2);
+    assert.equal(state.rooms.find((r) => r.id === state.id).unresolved, 1);
+    await act({ op: "resolve", id: state.id, message: progress.id, token: task.issueToken });
+    assert.equal(state.rooms.find((r) => r.id === state.id).unresolved, 0);
+    console.log(
+      "PASS local run interruption, manual",
+      strategy,
+      "no replay, draft retained, explicit closure",
+    );
+  }
 } finally {
   await desk?.close();
   if (service?.exitCode === null && !service.killed) {

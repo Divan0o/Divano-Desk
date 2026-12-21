@@ -1,5 +1,6 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
+import { resolveIssue } from "./timeline.mjs";
 import { need, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
 import { finishCheck, acceptCheck } from "./checks.mjs";
@@ -118,7 +119,10 @@ function flags(c, a) {
     need(["pinned", "private", "excluded", "archived"].includes(a.key));
     if (a.key === "archived") {
       const v = c.view(r);
-      need(a.value && !v.activeCount && !v.pending, "请先处理等待中的操作。");
+      need(
+        a.value && !v.activeCount && !v.pending && !v.unresolved && !v.uncertain && !v.openGoals,
+        "请先处理等待中的操作。",
+      );
     }
     r[a.key] = a.value === true;
   }
@@ -225,6 +229,9 @@ export async function handle(c, a) {
       return;
     case "apiResult":
       return recordAPI(c, a);
+    case "resolve":
+      resolveIssue(c, a);
+      break;
     case "response":
     case "stop":
       return actOnRequest(c, a);
@@ -313,7 +320,22 @@ export async function handle(c, a) {
       return c.queue.receipt(a);
     case "scan":
       return c.queue.scan();
+    case "reconcile":
+      return c.reconcile(a.id);
+    case "network":
+      c.online = a.online === true;
+      if (c.online) c.recover();
+      else {
+        for (const id of c.checking.keys()) {
+          const key = "check-thread:" + id;
+          clearTimeout(c.timeouts.get(key));
+          c.timeouts.delete(key);
+        }
+        c.checking.clear();
+      }
+      return;
     case "wake":
+      c.recover();
       c.maintain();
       c.later("resume", 200, () => c.queue.scan());
       return c.refreshConfig();

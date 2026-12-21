@@ -8,7 +8,7 @@ const cleanText = (s) =>
     .replace(/\r\n?/gu, "\n")
     .replace(/[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, "");
 const never =
-  /安全表单|验证码|动态码|一次性(?:口令|密码)|手机号码?|密码|口令|密钥|私钥|银行卡|身份证|(?:password|passcode|secret|authorization|bearer|cookie|one[- ]time|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|OTP|TOTP|2FA|BEGIN [A-Z ]*PRIVATE KEY|otpauth:|ssh-(?:rsa|ed25519))|(?:^|\W)(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w-]{5,}|(?:\d[ ()+.-]*){7,}|[^\s@]+@[^\s@]+\.[a-z]{2,}|data:[\w/+.-]+;base64|!\[|<img\b|file:\/\/|\/Users\/|[A-Za-z\d_-]{32,}|[?&][\w-]*(?:token|auth|key)=|^\s*(?:\$\s|sudo\s|\x60{3}|-----BEGIN)/imu;
+  /笔记引用\s|安全表单|验证码|动态码|一次性(?:口令|密码)|手机号码?|密码|口令|密钥|私钥|银行卡|身份证|(?:password|passcode|secret|authorization|bearer|cookie|one[- ]time|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|OTP|TOTP|2FA|BEGIN [A-Z ]*PRIVATE KEY|otpauth:|ssh-(?:rsa|ed25519))|(?:^|\W)(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w-]{5,}|(?:\d[ ()+.-]*){7,}|[^\s@]+@[^\s@]+\.[a-z]{2,}|data:[\w/+.-]+;base64|!\[|<img\b|file:\/\/|\/Users\/|[A-Za-z\d_-]{32,}|[?&][\w-]*(?:token|auth|key)=|^\s*(?:\$\s|sudo\s|\x60{3}|-----BEGIN)/imu;
 export function sensitive(text) {
   const plain = cleanText(text);
   return (
@@ -36,6 +36,8 @@ export function eligible(room, v, now, draft) {
     room.historyOnly ||
     room.imported ||
     v.uncertain ||
+    v.unresolved ||
+    v.openGoals ||
     v.pending ||
     v.activeCount ||
     draft ||
@@ -98,6 +100,8 @@ export function noteFor(room, v, summary = false) {
     "",
     indent(todo.join("\n") || "未提及"),
   ];
+  const closed = v.rows.filter((r) => r.handled && r.problem).map((r) => r.problem + " · 已处理");
+  if (closed.length) lines.push("", "## 已关闭的异常", "", indent(closed.join("\n")));
   if (!summary) {
     lines.push("", "## 对话");
     for (const r of content)
@@ -115,7 +119,13 @@ export function noteFor(room, v, summary = false) {
   const text = lines.join("\n") + "\n";
   if (Buffer.byteLength(text) > 3_000_000) return;
   const contentId = digest(
-    JSON.stringify([room.id, title, v.time, content.map((r) => [r.id, r.body, r.name])]),
+    JSON.stringify([
+      room.id,
+      title,
+      v.time,
+      content.map((r) => [r.id, r.body, r.name]),
+      ...(closed.length ? [closed] : []),
+    ]),
   );
   return { id: room.id, month: period(v.time), contentId, checksum: digest(text), text };
 }
