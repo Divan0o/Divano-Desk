@@ -60,6 +60,7 @@ try {
     ready = false,
     nonce = crypto.randomUUID(),
     started = false,
+    readContext = false,
     finished = false;
   const post = (action) => child.stdin.write(JSON.stringify({ type: "native", action }) + "\n");
   const timeout = setTimeout(() => child.stdin.end(), 45_000);
@@ -90,12 +91,41 @@ try {
           route: { member: "codex", model: "gpt-test" },
         });
       }
-      if (started && state.rows.at(-1)?.state === "completed") {
+      if (started && !readContext && state.rows.at(-1)?.state === "completed") {
         assert.equal(state.rows.length, 2);
         assert.match(state.rows[1].body, /隔离回放已完成/u);
-        finished = true;
-        break;
+        readContext = true;
+        post({
+          op: "context",
+          id: state.id,
+          mode: "direct",
+          project: state.project,
+          route: { member: "codex", model: "gpt-test" },
+          assistant: state.primary,
+          nonce,
+        });
       }
+    }
+    if (packet.event === "context") {
+      const report = packet.data;
+      assert.equal(report.id, state.id);
+      assert(report.items.some((i) => i.kind === "reply" && i.anchor === state.rows[1].id));
+      assert(report.token);
+      post({
+        op: "applyContext",
+        id: state.id,
+        mode: "direct",
+        project: state.project,
+        route: { member: "codex", model: "gpt-test" },
+        assistant: state.primary,
+        nonce,
+        choice: { token: report.token, mode: "empty", pins: [], items: [] },
+      });
+    }
+    if (packet.event === "contextApplied") {
+      assert.equal(packet.data.choice.mode, "empty");
+      finished = true;
+      break;
     }
     if (packet.event === "prepared") {
       assert.equal(packet.data.nonce, nonce);
@@ -106,7 +136,7 @@ try {
   assert(finished, "No signed round trip");
   assert.equal(NodeFS.readFileSync(calls, "utf8").split("turn/start").length, 2);
   console.log(
-    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + exactly one dispatch",
+    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + exactly one dispatch",
   );
 } finally {
   if (child?.exitCode === null) {

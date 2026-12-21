@@ -11,6 +11,16 @@ struct Composer: View {
         Label(model.projectInfo["name"].or("项目不可用"), systemImage: "folder")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).help(model.projectInfo["workspaceRoot"])
       }
+      if !model.state.flag("group") && !model.context.direct.empty {
+        HStack(spacing: 6) {
+          Button {
+            model.openContext()
+          } label: {
+            Label(contextSummary(model.context.direct), systemImage: "rectangle.stack.badge.plus")
+          }.buttonStyle(QuietButton(hot: true))
+          SineGlyph("xmark", "取消本轮交接，已保存的固定内容仍然保留") { model.dropContext() }
+        }.disabled(!model.nonce.isEmpty)
+      }
       ZStack(alignment: .topLeading) {
         if model.draft.isEmpty {
           Text(model.state.flag("group") ? "写下本轮任务…" : "给\(model.person["name"])发消息…")
@@ -34,13 +44,18 @@ struct Composer: View {
             selected: Binding(get: { model.modelID }, set: { model.chooseModel($0) }),
             effort: $model.effort, compact: compact
           )
-          .onChange(of: model.effort) { _, _ in if !model.draft.isEmpty { model.saveDraft() } }
+          .onChange(of: model.effort) { _, _ in
+            model.dropContext(explain: true)
+            if !model.draft.isEmpty { model.saveDraft() }
+          }
+          ContextButton(model: model, compact: compact)
         }
         Spacer(minLength: 0)
         if model.state.id.isEmpty {
           Menu {
             ForEach(model.state.items("projects")) { p in
               Button {
+                if model.project != p.id { model.dropContext(explain: true) }
                 model.project = p.id
                 model.saveDraft()
               } label: {
@@ -109,6 +124,7 @@ struct Composer: View {
           Button("Antigravity") { model.inspect("antigravity") }
           Button("Codex CLI") { model.inspect("codex") }
         }
+        Button("上下文与交接…") { model.openContext() }
         Button("预览消息与记忆") { model.sendMessage(preview: true) }.disabled(!model.canSend)
         Button("助手记忆…") { model.saveMemory(model.assistant) }
       }

@@ -861,3 +861,43 @@ test("recording errors prevent stop and approval side effects", async (t) => {
   );
   assert(calls.every(([k]) => k === "orchestration.getThreadProjection"));
 });
+
+test("a long thread visits each tool record a bounded number of times without mixing run receipts", () => {
+  const room = roomOf("codex");
+  const pr = projection("codex", "completed");
+  const [first] = pr.runs;
+  const [answer] = pr.turnItems;
+  let visits = 0;
+  for (let i = 1; i <= 96; i++) {
+    const id = "a-" + i;
+    const messageId = "m-" + i;
+    room.entries.push({ ...room.entries[0], id, packets: [{ ...packet("codex"), messageId }] });
+    pr.runs.push({ ...first, id, userMessageId: messageId });
+    pr.messages.unshift({ id: messageId, runId: id, role: "assistant", text: "result " + i });
+    pr.turnItems.unshift({ ...answer, id: messageId, runId: id, text: "", messageId });
+    pr.turnItems.push({
+      id: "check-" + i,
+      type: "command_execution",
+      command: "check " + i,
+      exitCode: i % 2,
+      get runId() {
+        visits++;
+        return id;
+      },
+    });
+  }
+  const snapshots = new Map([["t-codex", pr]]);
+  const rows = viewOf(room, snapshots, { loaded: true }).rows;
+  assert.equal(rows.length, 194);
+  for (let i = 1; i <= 96; i++) {
+    assert.equal(rows[2 * i + 1].body, "result " + i);
+    assert.equal(rows[2 * i + 1].evidence.failed, i % 2);
+    assert.equal(rows[2 * i + 1].detail, "命令\ncheck " + i);
+  }
+  assert.ok(visits < 96 * 12, "work should scale with records, not rounds times records");
+  pr.runs.push({ ...first, id: "ambiguous" });
+  pr.messages[0].text = "revised";
+  const updated = viewOf(room, snapshots, { loaded: true }).rows;
+  assert.equal(updated[1].state, "unverified");
+  assert.equal(updated.at(-1).body, "revised");
+});

@@ -1,11 +1,20 @@
 import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
+import {
+  bindNotes,
+  checkMemoryAccount,
+  contextDetails,
+  previousPacket,
+  applyContext,
+  prepareContext,
+  recheckContext,
+  commitContext,
+} from "./context.mjs";
 import { sensitive } from "./archive.mjs";
 import { directProposal, primaryBot } from "../../../apps/web/src/divano/direct.ts";
 import { primaryBotId, copyAssistants } from "../../../apps/web/src/divano/profiles.ts";
 import { proposalFor, people } from "../../../apps/web/src/divano/compose.ts";
 import {
   relay,
-  conversationFor,
   responseFor,
   targetId,
   maxBody,
@@ -175,13 +184,11 @@ function propose(c, room, a) {
     room.agents,
   );
 }
-function job(c, room, a, m) {
+function job(c, room, a, m, reading = false) {
   const id = targetId(m),
     person = personOf(room, m);
-  let prior = m.chairModel ? undefined : conversationFor(room, m);
-  if (prior?.resolution && !prior.receipt && !runFor(prior, c.projected.get(prior.threadId)))
-    prior = undefined;
-  if (prior) need(!c.stale.has(prior.threadId), "该助手的连接待核实，请先核对进度。");
+  const prior = previousPacket(c, room, m);
+  if (!reading && prior) need(!c.stale.has(prior.threadId), "该助手的连接待核实，请先核对进度。");
   const projection = prior ? c.projected.get(prior.threadId) : undefined;
   const fixed = prior?.model ?? projection?.thread.modelSelection.model;
   const custom = room.agents?.find((p) => p.id === id);
@@ -195,7 +202,7 @@ function job(c, room, a, m) {
   need(source?.model && source.member === m.to, "请选择 " + person.name + " 的可用模型。");
   const route = resolvedModel(source);
   const model = selection(c.cfg, c.profiles, route);
-  if (prior) {
+  if (!reading && prior) {
     need(!c.active.has(prior.messageId), "这位助手还在执行上一轮。");
     if (m.to === "api")
       need(
@@ -212,11 +219,13 @@ function job(c, room, a, m) {
     owner && a.mode !== "goal" && a.mode !== "resume"
       ? previewMemory(readMemory(c.store, owner), memoryRoute(m.to, route.model, model.profile))
       : undefined;
+  checkMemoryAccount(c, notes, route, model.profile);
   // Declining a hand-off is a per-route decision too. Never reselect old
   // notes. A change to the destination or shelf invalidates that decision.
   if (
     notes &&
     !notes.confirmed &&
+    !notes.otherAccount?.length &&
     c.store.get("emptyChoice:" + owner) ===
       digest(JSON.stringify([notes.route, notes.shelf.snapshot]))
   )
@@ -233,6 +242,8 @@ function job(c, room, a, m) {
   const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
   const j = { packet, route, model, notes, prior, stamp, person };
   if (stamp) packet.connection = stamp;
+  if (!reading && !m.chairModel && !["goal", "resume"].includes(a.mode))
+    prepareContext(c, room, j, a.id, a.contexts?.[id]);
   if (a.mode === "repair" && prior?.connection)
     need(prior.connection === stamp, "原账号已变化。请核对后另行发起任务。");
   if (a.mode === "resume") {
@@ -251,6 +262,23 @@ function job(c, room, a, m) {
   if (a.mode === "goal") prepareGoal(c, room, j, a, brief);
   return j;
 }
+export function inspectContext(c, a) {
+  need(a.id === c.selected && ["direct", "both"].includes(a.mode) && !c.batch && !c.preparing);
+  const project = c.projects.get(a.project || c.scratch);
+  need(project, "请选择已连接的工作目录。");
+  const input = { ...a, text: "核对上下文" };
+  const room = a.id ? c.store.room(a.id) : freshRoom(c, input, project);
+  need(room && room.projectId === project.id);
+  c.checkProject(room);
+  const { messages } = propose(c, room, input);
+  need(messages.length === 1);
+  const j = job(c, room, input, messages[0], true);
+  if (a.op === "applyContext") {
+    c.emit("contextApplied", applyContext(c, room, j, a));
+    c.publish();
+  } else c.emit("context", contextDetails(c, room, j, a));
+}
+
 export function proposeRound(c, a, project) {
   const room = a.id ? c.store.room(a.id) : freshRoom(c, a, project);
   need(room && room.environmentId === c.store.environment && room.projectId === project.id);
@@ -286,6 +314,14 @@ export function proposeRound(c, a, project) {
   const jobs = proposal.messages.map((m) =>
     job(c, room, rework ? { ...input, mode: a.mode } : a, m),
   );
+  if (a.contexts)
+    need(
+      ["direct", "both", "split"].includes(a.mode) &&
+        Object.keys(a.contexts).every((id) =>
+          jobs.some((j) => targetId(j.packet) === id && !!j.context),
+        ),
+      "上下文与接收人有变化，请重新核对。",
+    );
   if (rework) {
     const [j] = jobs;
     need(
@@ -321,7 +357,9 @@ export function proposeRound(c, a, project) {
   const cards = jobs.map((j) => ({
     id: j.packet.messageId,
     name: j.person.name,
-    body: j.packet.body,
+    body: j.packet.body + (j.attachment ?? ""),
+    usage: j.usage,
+    mode: j.packet.branch ?? "continue",
     service: j.model.picked.service,
     model: j.model.picked.name,
     effort: j.route.effort ?? "",
@@ -350,7 +388,17 @@ export function proposeRound(c, a, project) {
               ? brief + " 仅此目标生效，不附加助手记忆。授权后可能持续消耗额度。"
               : "只操作已核对的目标，不会作为聊天发送。继续目标可能消耗额度。"
             : brief,
-      manual: rework || a.mode === "goal" || !batch.direct || batch.changing || !!a.preview,
+      manual:
+        jobs.some(
+          (j) =>
+            j.context?.manual ||
+            (j.usage?.kind === "api" && j.usage.omitted > 0 && j.usage.included === 0),
+        ) ||
+        rework ||
+        a.mode === "goal" ||
+        !batch.direct ||
+        batch.changing ||
+        !!a.preview,
     },
   };
 }
@@ -371,6 +419,7 @@ export function recheckBatch(c, batch) {
         connectionStamp(c.home, providerOf(c.cfg, j.route.member)) === j.stamp,
       "模型或账户发生变化，请重新核对。",
     );
+    recheckContext(c, room, j, batch.origin);
     if (j.prior) need(!c.stale.has(j.packet.threadId), "该助手的连接待核实，请重新核对。");
     if (j.packet.continuation) {
       const pr = c.projected.get(j.packet.threadId);
@@ -393,13 +442,23 @@ export function recheckBatch(c, batch) {
       );
   }
 }
+function checkSize(text) {
+  need(
+    text.length <= maxBody,
+    "本轮超过本地上限 " +
+      (text.length - maxBody) +
+      " 个 UTF-16 单元。请缩短输入、固定内容或交接材料。",
+  );
+  need(!text.includes("\0"), "消息含有无法发送的字符。");
+}
 export function prepareDelivery(c, batch, picks) {
   recheckBatch(c, batch);
   const turns = [];
   for (const j of batch.jobs) {
     const p = j.packet,
       plan = j.notes;
-    let body = p.body;
+    let body = p.body + (j.attachment ?? "");
+    if (!j.controlText && !p.continuation) checkSize(brief + "\n\n" + body);
     if (plan) {
       if (picks) {
         const ids = picks[p.messageId] ?? [];
@@ -418,10 +477,7 @@ export function prepareDelivery(c, batch, picks) {
     j.text = p.continuation
       ? "Continue where you left off."
       : (j.controlText ?? brief + "\n\n" + body);
-    need(
-      j.text.length <= maxBody && !j.text.includes("\0"),
-      "消息和记忆合计过长，请缩短后再发送。",
-    );
+    checkSize(j.text);
     if (p.to === "api")
       turns.push({
         id: p.messageId,
@@ -429,7 +485,13 @@ export function prepareDelivery(c, batch, picks) {
         profile: j.model.profile.id,
         effort: j.route.effort,
         body: j.text,
-        history: p.chairModel ? [] : apiHistory(batch.room, p.threadId),
+        history:
+          p.chairModel || p.branch
+            ? []
+            : apiHistory(batch.room, p.threadId, {
+                includeCounts: true,
+                limit: j.context?.choice?.limit,
+              }).history,
         chair: !!p.chairModel,
       });
   }
@@ -444,13 +506,24 @@ export function recordBatch(c, batch) {
     for (const j of batch.jobs)
       if (j.notes) {
         const n = j.notes;
-        const next = rememberChoice(n, n.shelf);
+        const next = rememberChoice(n, n.shelf).map((note) =>
+          n.otherAccount?.includes(note.id) && !n.selected.includes(note.id)
+            ? { ...note, route: null }
+            : note,
+        );
+        if (n.selected.length) bindNotes(c, n.shelf.key, n.selected, j.route, j.model.profile);
         writeMemory(c.store, n.shelf, next);
+        if (n.selected.length)
+          j.packet.memorySource = {
+            key: n.shelf.key,
+            snapshot: digest(c.store.getItem(n.shelf.key) ?? ""),
+          };
         const key = "emptyChoice:" + n.shelf.key;
         if (next.length && !n.selected.length && !next.some((x) => x.route === n.route)) {
           c.store.set(key, digest(JSON.stringify([n.route, c.store.getItem(n.shelf.key)])));
         } else c.store.removeItem(key);
       }
+    for (const j of batch.jobs) commitContext(c, batch, j);
     entry.time = Date.now();
     // Check the final private prompts, including attached memory, before any
     // send. Retain the exclusion, never an extra copy of the prompt.

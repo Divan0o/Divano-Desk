@@ -186,12 +186,67 @@ try {
     "PASS native ACP approval, stale card refused, answer and model switching in original timeline",
   );
   const count = () => NodeFS.readFileSync(calls, "utf8").split("turn/start").length - 1;
+  const beforeContext = count();
+  const query = {
+    id: direct,
+    route: codex,
+    assistant: state.primary,
+    project: state.project,
+    mode: "direct",
+    nonce: crypto.randomUUID(),
+  };
+  await act({ ...query, op: "context" });
+  const context = take("context");
+  const receipt = context.items.find((i) => i.kind === "reply" && i.anchor === decision.message);
+  assert(receipt, "the completed ACP answer must be selectable");
+  await act({
+    ...query,
+    op: "applyContext",
+    choice: {
+      token: context.token,
+      mode: "fresh",
+      pins: [{ text: "仅用模拟数据" }],
+      items: [{ ...receipt, text: "仅引用此前确认的段落" }],
+    },
+  });
+  const preparedContext = take("contextApplied").choice;
+  assert.equal(count(), beforeContext);
+  await send("在新分支核实", { contexts: { [state.primary]: preparedContext } }, (preview) => {
+    assert.equal(preview.cards.length, 1);
+    assert.equal(preview.cards[0].mode, "fresh");
+    assert.match(preview.cards[0].body, /仅用模拟数据/u);
+  });
+  await waitFor(done, "fresh service thread");
+  const fork = state.rows.at(-1);
+  assert.equal(state.id, direct);
+  assert.notEqual(fork.thread, first.thread);
+  assert.equal(fork.references[0].anchor, decision.message);
+  const contextInput = () =>
+    NodeFS.readFileSync(calls + ".inputs", "utf8")
+      .trim()
+      .split("\n")
+      .at(-1);
+  assert.match(contextInput(), /仅引用此前确认的段落/u);
+  await send("在这条分支持续检查");
+  await waitFor(done, "follow up after handoff");
+  assert.equal(state.rows.at(-1).thread, fork.thread);
+  assert.match(contextInput(), /仅用模拟数据/u);
+  assert(!contextInput().includes("仅引用此前确认的段落"));
+  assert.equal(count(), beforeContext + 2);
+  await act({ op: "export", kind: "room", id: direct });
+  const exported = take("export").text;
+  assert(!exported.includes("仅引用此前确认的段落") && !exported.includes("仅用模拟数据"));
+  console.log(
+    "PASS explicit ACP to Codex handoff, new native thread, pinned boundary, one-shot source and export isolation",
+  );
   const before = count();
   await desk.close();
   await open(connect, quotaSummary);
   await waitFor(done, "resume");
   assert.equal(state.id, direct);
-  assert.equal(state.rows.length, 8);
+  assert.equal(state.rows.length, 12);
+  assert.equal(state.rows.at(-1).thread, fork.thread);
+  assert(state.contexts.some((x) => x.count === 1));
   assert.equal(count(), before);
   console.log("PASS durable histories, reconnect without a second dispatch");
   await waitFor(() => state.models.some((m) => m.model === codex.model), "models");

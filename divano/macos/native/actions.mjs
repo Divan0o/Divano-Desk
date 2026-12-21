@@ -4,6 +4,8 @@ import { resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { need, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
+import { bindNotes, memoryBindings } from "./context.mjs";
+import { inspectContext } from "./proposal.mjs";
 import { finishCheck, acceptCheck } from "./checks.mjs";
 import { peers, selection, resolvedModel } from "./catalog.mjs";
 import { primaryBotId, lockedProfiles } from "../../../apps/web/src/divano/profiles.ts";
@@ -48,17 +50,29 @@ function memory(c, a) {
     need(a.version === digest(shelf.snapshot ?? ""), "记忆已更新，请重新查看。");
     const found = shelf.notes.find((n) => n.id === a.note);
     const notes = shelf.notes.filter((n) => n.id !== a.note);
+    let profile;
     if (a.op === "saveMemory") {
       if (a.note) need(found);
       let route = null;
       if (a.remember) {
         const selected = selection(c.cfg, c.profiles, resolvedModel(a.route));
-        route = memoryRoute(a.route.member, a.route.model, selected.profile);
+        profile = selected.profile;
+        route = memoryRoute(a.route.member, a.route.model, profile);
       }
       notes.push({ id: a.note || uuid(), time: Date.now(), text: a.text, route });
     } else need(found);
-    writeMemory(c.store, shelf, notes);
-    c.store.removeItem("emptyChoice:" + key);
+    c.store.transact(() => {
+      writeMemory(c.store, shelf, notes);
+      const save = a.op === "saveMemory";
+      bindNotes(
+        c,
+        key,
+        [save ? notes.at(-1).id : a.note],
+        save && a.remember ? a.route : null,
+        profile,
+      );
+      c.store.removeItem("emptyChoice:" + key);
+    });
     shelf = readMemory(c.store, key);
   }
   c.emit("memory", {
@@ -90,6 +104,7 @@ function person(c, a) {
     c.store.set("assistants", lockedProfiles(saved, others));
     if (a.op === "deletePerson") {
       c.store.removeItem(memoryKey(c.store.environment, id));
+      c.store.removeItem(memoryBindings(memoryKey(c.store.environment, id)));
       c.store.removeItem("emptyChoice:" + memoryKey(c.store.environment, id));
       for (const g of c.store.list("grant:"))
         if (g.owner === id) c.store.removeItem("grant:" + g.id);
@@ -219,6 +234,20 @@ export async function handle(c, a) {
       c.later("draft", 700, () => c.publish());
       return;
     }
+    case "locateContext": {
+      const room = c.store.room(a.id);
+      need(room && c.selected === a.id);
+      const rows = c.view(room).rows;
+      const index = rows.findIndex((row) => row.id === a.anchor);
+      need(index >= 0, "这条原消息已不存在。");
+      c.lastCount = Math.max(c.lastCount ?? 80, rows.length - index);
+      c.publish();
+      c.emit("contextLocated", { id: a.id, anchor: a.anchor, nonce: a.nonce });
+      return;
+    }
+    case "applyContext":
+    case "context":
+      return inspectContext(c, a);
     case "begin":
       return begin(c, a);
     case "confirm":

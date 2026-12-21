@@ -43,6 +43,7 @@ struct SinePanel: Identifiable { let id: String }
   @Published var profiles = [APIProfile]()
   @Published var previous = SineItem()
   @Published var oldDraft = SineItem()
+  @Published var context = ContextSession()
   @Published var preview = SineItem()
   @Published var memory = SineItem()
   @Published var source = SineItem()
@@ -136,6 +137,8 @@ struct SinePanel: Identifiable { let id: String }
     body["op"] = op
     let ok = post?(body) ?? app.service.send(body)
     if !ok && op != "draft" {
+      context.saving = false
+      context.loading = false
       message = "未连接本机服务，请重新连接。"
       nonce = ""
       prepared = false
@@ -148,6 +151,11 @@ struct SinePanel: Identifiable { let id: String }
     panel = SinePanel(id: id)
   }
   func closePanel() {
+    if panel?.id == "context" {
+      endContext()
+      return
+    }
+    if panel?.id == "round" || panel?.id == "confirm" { context.discardGroup() }
     if panel?.id == "confirm" || !preview.empty { abandon() }
     roundDraft = nil
     oldDraft = SineItem()
@@ -182,6 +190,7 @@ struct SinePanel: Identifiable { let id: String }
       select("")
       return
     }
+    if assistant != p.id { dropContext(explain: true) }
     assistant = p.id
     if p.id != primary {
       modelID = p.routeID
@@ -192,6 +201,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   func chooseModel(_ id: String) {
     guard nonce.isEmpty else { return }
+    if modelID != id { dropContext(explain: true) }
     modelID = id
     effort = ""
     saveDraft()
@@ -222,6 +232,7 @@ struct SinePanel: Identifiable { let id: String }
     updating = true
     state = s
     if changed {
+      context = ContextSession()
       if roundDraft?.room != s.id { roundDraft = nil }
       choosing = nil
       showTail = false
@@ -307,6 +318,8 @@ struct SinePanel: Identifiable { let id: String }
       "nonce": nonce, "id": state.id, "route": route, "project": project, "assistant": assistant,
     ]
     for (k, v) in fields { a[k] = v }
+    let choices = context.forTurn(fields, owner: assistant)
+    if !choices.isEmpty { a["contexts"] = choices }
     send("begin", a)
     let id = nonce
     Task { [weak self] in
@@ -353,6 +366,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   func disconnect() {
     online = false
+    context = ContextSession()
     epoch = UUID()
     roundDraft = nil
     nonce = ""
@@ -383,7 +397,19 @@ struct SinePanel: Identifiable { let id: String }
     let s = SineItem(data)
     switch event {
     case "state": setState(s)
+    case "context", "contextApplied": receiveContext(event, s)
+    case "contextLocated":
+      if s["nonce"] == context.request && s.id == state.id
+        && (panel == nil || panel?.id == "context")
+      {
+        locate(SineItem(["id": s["anchor"]]))
+      }
     case "issue":
+      if ["context", "applyContext", "locateContext"].contains(s["op"]) {
+        guard s["nonce"] == context.request else { return }
+        context.loading = false
+        context.saving = false
+      }
       if s["nonce"] == nonce && !nonce.isEmpty { abandon() }
       choosing = nil
       if ["response", "checkDecision"].contains(s["op"]) { locks = [] }
@@ -391,6 +417,7 @@ struct SinePanel: Identifiable { let id: String }
     case "notice": note(s["text"], temporary: true)
     case "oldDraft": if panel?.id == "oldDrafts" { oldDraft = s }
     case "folder":
+      if project != s.id { dropContext(explain: true) }
       project = s.id
       saveDraft()
     case "prepared":
@@ -405,6 +432,7 @@ struct SinePanel: Identifiable { let id: String }
     case "sent":
       guard s["nonce"] == nonce else { return }
       roundDraft = nil
+      context = ContextSession()
       if s["text"] == sentDraft && draft == sentDraft { draft = "" }
       nonce = ""
       preview = SineItem()

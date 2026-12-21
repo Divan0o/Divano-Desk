@@ -208,6 +208,7 @@ struct CollaborationPanel: View {
             get: { template },
             set: { value in
               guard template != value else { return }
+              model.context.discardGroup()
               template = value
               selected = []
               sources = [:]
@@ -282,6 +283,7 @@ struct CollaborationPanel: View {
                   sources[id] = model.source.id
                 }
               } else {
+                model.dropContext(id, explain: true)
                 selected.remove(id)
               }
             })
@@ -294,8 +296,19 @@ struct CollaborationPanel: View {
         Spacer()
         if id == p["member"] && selected.contains(id) {
           ModelPicker(
-            models: options(p), selected: Binding(get: { pick(p) }, set: { routes[id] = $0 }),
-            effort: Binding(get: { efforts[id] ?? "" }, set: { efforts[id] = $0 }), compact: true
+            models: options(p),
+            selected: Binding(
+              get: { pick(p) },
+              set: { value in
+                if value != pick(p) { model.dropContext(id, explain: true) }
+                routes[id] = value
+              }),
+            effort: Binding(
+              get: { efforts[id] ?? "" },
+              set: { value in
+                if value != efforts[id] { model.dropContext(id, explain: true) }
+                efforts[id] = value
+              }), compact: true
           )
           .disabled(current(id) != nil)
         } else if id != p["member"] {
@@ -308,6 +321,41 @@ struct CollaborationPanel: View {
         if !duty.isEmpty {
           Text(duty).font(.system(size: 14)).foregroundStyle(Ink.sub).fixedSize(
             horizontal: false, vertical: true)
+        }
+        if mode == "both" || mode == "split" {
+          HStack {
+            Button {
+              rememberDraft()
+              let routes = fieldsFor(p)
+              model.openContext(
+                owner: id,
+                fields: [
+                  "mode": "both", "selected": [id], "routes": routes, "team": template,
+                  "roster": [id],
+                  "text": mode == "split" ? tasks[id] ?? "" : goal,
+                ])
+            } label: {
+              Label("上下文", systemImage: "rectangle.stack")
+            }.buttonStyle(QuietButton(hot: true))
+            if let choice = model.context.choices[id] {
+              Text(contextSummary(choice)).font(.system(size: 14)).foregroundStyle(Ink.green)
+              SineGlyph("xmark", "取消本轮选择") { model.dropContext(id) }
+            } else {
+              let badge = model.contextBadge(
+                owner: id, routeID: id == p["member"] ? pick(p) : p.routeID)
+              if badge.count("count") > 0 {
+                Text("固定 " + String(badge.count("count")) + " 条").font(.system(size: 14))
+                  .foregroundStyle(Ink.sub)
+              }
+              let status = badge.child("usage")
+              if status["kind"] == "api" {
+                Text(historyLabel(status)).font(.system(size: 14)).foregroundStyle(Ink.sub)
+              } else if status.raw["percent"] is NSNumber {
+                Text("上次回报 " + String(status.count("percent")) + "%").font(.system(size: 14))
+                  .foregroundStyle(Ink.sub)
+              }
+            }
+          }
         }
         if mode == "split" {
           TextField(
@@ -329,13 +377,17 @@ struct CollaborationPanel: View {
       }
     }.card()
   }
+  func fieldsFor(_ person: SineItem) -> [String: DeskObject] {
+    let id = person.id
+    guard id == person["member"], let m = options(person).first(where: { $0.id == pick(person) })
+    else { return [:] }
+    return [id: ["member": m["member"], "model": m["model"], "effort": efforts[id] ?? ""]]
+  }
   func submit() {
     let ids = roster.map(\.id).filter { selected.contains($0) }
     var per = [String: DeskObject]()
     for p in roster where p.id == p["member"] && selected.contains(p.id) {
-      if let m = options(p).first(where: { $0.id == pick(p) }) {
-        per[p.id] = ["member": m["member"], "model": m["model"], "effort": efforts[p.id] ?? ""]
-      }
+      per.merge(fieldsFor(p)) { _, new in new }
     }
     var fields: DeskObject = [
       "mode": mode, "text": goal, "selected": ids, "assignments": tasks, "sources": sources,
@@ -344,11 +396,14 @@ struct CollaborationPanel: View {
     if hosting, let m = model.models.first(where: { $0.id == chair }) {
       fields["route"] = ["member": m["member"], "model": m["model"], "effort": thinking]
     }
+    rememberDraft()
+    model.begin(fields)
+  }
+  func rememberDraft() {
     model.roundDraft = SineRoundDraft(
       room: model.state.id, mode: mode, goal: goal, template: template, chair: chair,
       thinking: thinking,
       selected: selected, tasks: tasks, sources: sources, routes: routes, efforts: efforts)
-    model.begin(fields)
   }
 }
 
@@ -361,11 +416,25 @@ struct RoundReview: View {
       Text(model.preview["workspace"]).font(.system(size: 15)).foregroundStyle(Ink.sub)
         .textSelection(.enabled)
       if model.preview.flag("changing") {
-        Text("已切换模型。原记忆未默认勾选，请明确选择要带入的内容。").foregroundStyle(Ink.warning)
+        Text("连接或模型已变化，请核对要带入的记忆。").foregroundStyle(Ink.warning)
       }
       ForEach(model.preview.items("cards")) { card in
         VStack(alignment: .leading, spacing: 8) {
           Text(card["name"] + " · " + card["service"] + " · " + card["model"]).fontWeight(.medium)
+          let usage = card.child("usage")
+          if card["mode"] == "empty" || card["mode"] == "fresh" {
+            Label(contextMode(card["mode"]) + " · 不带旧历史和可选记忆", systemImage: "arrow.triangle.branch")
+              .font(.system(size: 14)).foregroundStyle(Ink.green)
+          } else if usage["kind"] == "api" {
+            if usage.count("omitted") > 0 && usage.count("included") == 0 {
+              Text("最近一轮超过历史上限。本次无法带入旧问答，可返回选择交接材料。").foregroundStyle(Ink.warning)
+            }
+            Text(historyLabel(usage)).font(.system(size: 14)).foregroundStyle(
+              usage.count("omitted") > 0 ? Ink.warning : Ink.sub)
+          } else if usage.raw["percent"] is NSNumber {
+            Text("上次回报 " + String(usage.count("percent")) + "%").font(.system(size: 14))
+              .foregroundStyle(Ink.sub)
+          }
           if !card["endpoint"].isEmpty {
             Text(card["endpoint"]).textSelection(.enabled).foregroundStyle(Ink.warning)
           }

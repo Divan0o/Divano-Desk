@@ -35,6 +35,7 @@ export async function begin(c, a) {
     if (r) need(!r.archived && !r.imported && !r.historyOnly);
     const intent = a.mode === "direct" && !a.preview ? installationIntent(a.text) : null;
     if (a.mode === "check" || intent) {
+      need(!a.contexts, "本地检查不会附带上下文。请先取消本轮交接或点预览消息与记忆。");
       startCheck(c, { ...a, target: intent ?? a.target }, project);
       return;
     }
@@ -52,16 +53,34 @@ export async function begin(c, a) {
     c.preparing = false;
   }
 }
-export function confirm(c, a) {
+export async function confirm(c, a) {
   const b = c.batch;
   need(
-    b && b.nonce === a.nonce && b.origin === c.selected && a.token === b.token && !b.delivery,
+    b &&
+      b.nonce === a.nonce &&
+      b.origin === c.selected &&
+      a.token === b.token &&
+      !b.delivery &&
+      !b.confirming,
     "本轮核对已经过期。",
   );
+  b.confirming = true;
   try {
+    // Completed source threads are not normally subscribed. Refresh just the
+    // quoted receipts before accepting a handoff, never replay a provider turn.
+    const refs = new Set(b.jobs.flatMap((j) => (j.packet.references ?? []).map((r) => r.anchor)));
+    if (refs.size) {
+      const sources = new Set(
+        packets(b.room)
+          .filter((p) => p.to !== "api" && refs.has(p.messageId))
+          .map((p) => p.threadId),
+      );
+      await Promise.all([...sources].map((id) => c.fetchThread(id, true)));
+      need(c.batch === b && b.origin === c.selected, "本轮核对已过期。");
+    }
     c.emit("prepared", prepareDelivery(c, b, a.picks));
   } catch (e) {
-    c.batch = null;
+    if (c.batch === b) c.batch = null;
     throw e;
   }
 }

@@ -155,6 +155,46 @@ import SwiftUI
     client.receive("prepared", ["origin": id, "nonce": reviewNonce, "token": "split", "turns": []])
     precondition(sent.filter { $0["op"] as? String == "dispatch" }.count == 1)
     client.closePanel()
+    let start = sent.count
+    client.openContext()
+    let request = client.context.request
+    precondition(sent.last?["op"] as? String == "context" && client.panel?.id == "context")
+    client.receive("context", ["nonce": "stale", "id": id, "token": "ignore"])
+    precondition(client.context.report.empty)
+    let item: DeskObject = [
+      "id": "source", "kind": "reply", "anchor": "b", "version": "v",
+      "label": "第 1 轮 · 小弦 · 助手判断", "text": "输出中没有发现重复发送。",
+    ]
+    let usage: DeskObject = [
+      "kind": "service", "used": 62400, "max": 80000, "percent": 78, "time": checked,
+      "last": checked,
+    ]
+    var report: DeskObject = [
+      "nonce": request, "id": id, "token": "checked", "service": "Codex", "model": "demo",
+      "name": "小弦", "project": "临时工作区", "usage": usage, "pins": [["text": "只做评审，不改文件。"]],
+      "items": [item], "earlier": 0, "notes": ["回复使用中文。"],
+    ]
+    client.receive("context", report)
+    precondition(client.context.report["token"] == "checked")
+    let choice: DeskObject = ["token": "checked", "mode": "fresh", "items": [item], "count": 1]
+    client.applyContext(choice)
+    precondition(sent.last?["op"] as? String == "applyContext")
+    precondition(
+      !sent[start...].contains { ["begin", "dispatch"].contains($0["op"] as? String ?? "") })
+    client.receive("contextApplied", ["nonce": client.context.request, "id": id, "choice": choice])
+    precondition(client.context.direct["mode"] == "fresh" && client.panel == nil)
+    client.refreshDraft("验收交接")
+    client.sendMessage()
+    precondition(SineItem(sent.last!).child("contexts").child(client.assistant)["mode"] == "fresh")
+    client.abandon()
+    let other = client.modelID == "codex:demo" ? "antigravity:gemini-test" : "codex:demo"
+    client.chooseModel(other)
+    precondition(client.context.direct.empty && client.draft == "验收交接")
+    client.refreshDraft("")
+    client.notice = ""
+    print(
+      "PASS pending context, stale report, explicit handoff, no dispatch on apply, discard on model switch"
+    )
     client.saveMemory(client.primary, text: "样例", route: "codex:old-model")
     precondition(client.memoryRoute == "codex:old-model" && client.memoryRoute != client.modelID)
     client.closePanel()
@@ -191,6 +231,10 @@ import SwiftUI
       try image.write(to: output.appendingPathComponent(file + ".png"))
       print("PASS native render", file, width, height)
     }
+    state["contexts"] = [
+      ["id": assistant + ":" + client.modelID, "usage": usage, "count": 1] as DeskObject
+    ]
+    client.setState(SineItem(state))
     try draw("light")
     try draw("dark", 1030, 680, dark: true)
     client.scale = 1.4
@@ -290,8 +334,42 @@ import SwiftUI
     window.setContentSize(NSSize(width: 670, height: 650))
     for sample in [
       "assistant", "settings", "round", "connections", "goal", "repair", "tasks", "renewal",
+      "context", "materials", "context-api", "context-group",
     ] {
-      let key = sample == "renewal" ? "tasks" : sample
+      let key =
+        sample == "renewal"
+        ? "tasks"
+        : sample == "context-group"
+          ? "round" : sample == "materials" || sample == "context-api" ? "context" : sample
+      if key == "context" {
+        client.setState(SineItem(progress))
+        report["token"] = sample
+        report["items"] = [
+          item,
+          [
+            "id": "exit", "anchor": "b", "kind": "evidence", "label": "第 1 轮 · 小弦 · 回执摘录",
+            "text": "检查 1 · 退出码 1 · 首错第 2 行\nFAIL expected one got two\n…\n9 passed, 1 failed",
+            "time": checked,
+          ] as DeskObject,
+        ]
+        client.context.anchor = sample == "materials" ? "b" : ""
+        if sample == "context-api" {
+          report["usage"] =
+            ["kind": "api", "included": 12, "omitted": 8, "last": checked] as DeskObject
+          report["service"] = "第三方 API"
+          window.appearance = NSAppearance(named: .darkAqua)
+        }
+        client.context.report = SineItem(report)
+      }
+      if sample == "context-group" {
+        window.appearance = NSAppearance(named: .aqua)
+        client.roundDraft = SineRoundDraft(
+          room: client.state.id, mode: "split", goal: "验收并交接", template: "", chair: "",
+          thinking: "",
+          selected: ["codex", "antigravity"], tasks: ["codex": "核对记录", "antigravity": "仅做复审"],
+          sources: [:], routes: [:], efforts: [:])
+        client.context.choices["codex"] = SineItem(choice)
+      }
       if key == "goal" { client.chooseModel("codex:demo") }
       if key == "repair" || key == "tasks" {
         var preview = progress

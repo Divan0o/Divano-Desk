@@ -187,3 +187,11 @@ test("writes cannot hide a new message, draft or a newly private room", async ()
     assert(!s.read().archived);
   }
 });
+
+test("unbroken prose, line breaks and a trailing private address keep the same archive boundary", () => {
+  const prose = "测".repeat(56000);
+  assert.equal(sensitive(prose), false);
+  assert.ok(sensitive(prose + "@example.test"));
+  assert.ok(sensitive(" ".repeat(1000) + "\n  $ command"));
+  assert.ok(!sensitive(" @example.test"));
+});

@@ -128,6 +128,7 @@ for (const file of [
   "divano/team.test.mjs",
   "divano/native-archive.test.mjs",
   "divano/native-recovery.test.mjs",
+  "divano/native-context.test.mjs",
   "apps/web/src/divano/team.ts",
   "apps/web/src/divano/compose.ts",
   "apps/web/src/divano/direct.ts",

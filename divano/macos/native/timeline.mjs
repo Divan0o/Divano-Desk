@@ -261,9 +261,21 @@ const problemNames = {
   unverified: "待核实",
 };
 
-export function runFor(p, pr) {
+// A projection can change in place between reads. Share the indexes only within
+// this render or receipt reconciliation, never across snapshots.
+export function indexProjection(pr) {
   if (!pr) return;
-  const runs = pr.runs.filter(
+  return {
+    runs: Map.groupBy(pr.runs, (r) => r.userMessageId),
+    items: Map.groupBy(pr.turnItems, (i) => i.runId),
+    messages: Map.groupBy(pr.messages ?? [], (m) => m.runId),
+  };
+}
+
+export function runFor(p, pr, index) {
+  if (!pr) return;
+  const matches = index ? (index.runs.get(p.messageId) ?? []) : pr.runs;
+  const runs = matches.filter(
     (r) => r.userMessageId === p.messageId && r.providerInstanceId === p.to,
   );
   if (runs.length !== 1) return;
@@ -414,11 +426,17 @@ export function viewOf(
   } = {},
 ) {
   const rows = [];
+  const indexes = new Map();
+  function indexOf(pr) {
+    if (!pr) return;
+    if (!indexes.has(pr)) indexes.set(pr, indexProjection(pr));
+    return indexes.get(pr);
+  }
   const intentionallyPaused = new Set(
     packets(room).flatMap((p) => {
       if (!p.control?.stops) return [];
       const pr = projected.get(p.threadId);
-      return sameThread(room, p, pr) && runFor(p, pr)?.status === "completed"
+      return sameThread(room, p, pr) && runFor(p, pr, indexOf(pr))?.status === "completed"
         ? [p.control.stops]
         : [];
     }),
@@ -439,8 +457,19 @@ export function viewOf(
       const api = p.to === "api";
       const raw = projected.get(p.threadId);
       const pr = sameThread(room, p, raw) ? raw : null;
-      const run = runFor(p, pr);
-      const resp = responseFor(p, run ? pr : undefined);
+      const index = indexOf(pr);
+      const run = runFor(p, pr, index);
+      // Display needs just this run. Approval and continuation checks below
+      // must still see the whole thread, including other pending requests.
+      const slice = run
+        ? {
+            thread: pr.thread,
+            runs: [run],
+            turnItems: index.items.get(run.id) ?? [],
+            messages: index.messages.get(run.id) ?? [],
+          }
+        : undefined;
+      const resp = responseFor(p, slice);
       const stopped = !!p.stop && (api ? active.has(p.messageId) : !finished.has(run?.status));
       const cards =
         stopped || stale.has(p.threadId)
@@ -452,7 +481,7 @@ export function viewOf(
                 ? { ...card, available: false, submitted: true, confirmed: !!answer.confirmed }
                 : card;
             });
-      const trace = traceInfo(pr, run);
+      const trace = traceInfo(slice, run);
       let state =
         resp?.status ??
         (p.state === "failed"
@@ -553,7 +582,9 @@ export function viewOf(
         checkedAt: run ? verifiedAt.get(p.threadId) : p.to === "api" ? p.completedAt : undefined,
         batch: entry.id,
         control: p.control?.type,
-        evidence: evidenceFor(pr, run),
+        ...(p.branch ? { branch: p.branch } : {}),
+        ...(p.references ? { references: p.references } : {}),
+        evidence: evidenceFor(slice, run),
         effort: p.effort,
         resumable: !!p.connection && !staleRow && canContinue(p, pr, run),
         canRepair:

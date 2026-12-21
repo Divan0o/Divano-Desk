@@ -83,7 +83,14 @@ private struct ChatRow: View {
         MessageText(value: row["body"], font: size, expand: true)
           .padding(.vertical, 12).padding(.horizontal, 17)
           .background(Ink.chip, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-          .contextMenu { Button("复制") { copy(row["body"]) } }
+          .contextMenu {
+            Button("复制") { copy(row["body"]) }
+            if !model.state.flag("readonly") && !model.state.flag("archived")
+              && !model.state.flag("group")
+            {
+              Button("固定到本任务…") { model.openContext(seed: row["body"]) }
+            }
+          }
       }.frame(maxWidth: .infinity, alignment: .trailing)
     } else {
       HStack(alignment: .top, spacing: 13) {
@@ -150,6 +157,23 @@ private struct ChatRow: View {
               Button("刷新") { model.send("refresh") }
             }.foregroundStyle(Ink.warning)
           }
+          if !row["branch"].isEmpty || !row.items("references").isEmpty {
+            HStack(spacing: 6) {
+              if !row["branch"].isEmpty { Text(contextMode(row["branch"])) }
+              let refs = row.items("references")
+              if !refs.isEmpty {
+                Menu("查看交接来源") {
+                  ForEach(Array(refs.enumerated()), id: \.offset) { i, ref in
+                    Button(
+                      "第 " + String(i + 1) + " 段 · "
+                        + (["user": "我的原话", "reply": "助手判断", "next": "待办", "evidence": "回执摘录"][
+                          ref["kind"]] ?? "原消息")
+                    ) { model.goToSource(ref["anchor"]) }
+                  }
+                }.menuStyle(.borderlessButton).fixedSize()
+              }
+            }.font(.system(size: 14)).foregroundStyle(Ink.sub)
+          }
           if !row["detail"].isEmpty {
             DisclosureGroup("执行详情", isExpanded: $trace) {
               Text(verbatim: row["detail"]).font(.system(size: 14, design: .monospaced))
@@ -166,6 +190,9 @@ private struct ChatRow: View {
                 if row["state"] == "completed" && !row.flag("localOnly")
                   && !model.state.flag("archived") && !model.state.flag("readonly")
                 {
+                  if !model.state.flag("group") && !["outline", "digest"].contains(row["kind"]) {
+                    Button("带入本轮交接…") { model.openContext(anchor: row.id) }
+                  }
                   Button("请人评审…") { model.round("review", source: row) }
                   Button("转问其他助手…") { model.round("ask", source: row) }
                   Button("转达答复…") { model.round("answer", source: row) }

@@ -4,6 +4,7 @@ import SwiftUI
 struct SinePanels: View {
   @ObservedObject var model: SineSession
   private let titles = [
+    "context": "上下文",
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
     "teams": "团队与流程", "team": "编辑团队", "grants": "项目授权", "archive": "七天归档", "memory": "助手记忆",
@@ -31,12 +32,16 @@ struct SinePanels: View {
       if !model.message.isEmpty || !model.notice.isEmpty {
         NoticeBar(model: model).padding(.horizontal, 24).padding(.top, 12)
       }
-      ScrollView {
-        content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
-      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+      if id == "context" {
+        ContextPanel(model: model)
+      } else {
+        ScrollView {
+          content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
     }.font(.system(size: 16)).foregroundStyle(Ink.text).background(Ink.page).tint(Ink.green)
       .frame(width: min(670, usable.width - 100), height: min(650, usable.height - 120))
-      .interactiveDismissDisabled(id == "confirm" || !model.nonce.isEmpty)
+      .interactiveDismissDisabled(id == "confirm" || id == "context" || !model.nonce.isEmpty)
   }
   @ViewBuilder var content: some View {
     switch id {

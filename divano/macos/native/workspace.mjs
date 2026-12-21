@@ -9,12 +9,14 @@ import {
   sameThread,
   controlStatus,
   runFor,
+  indexProjection,
   finished,
 } from "./timeline.mjs";
 import { primaryBotId } from "../../../apps/web/src/divano/profiles.ts";
 import { chatChoice } from "../../../apps/web/src/divano/direct.ts";
 import { presets } from "../../../apps/web/src/divano/presets.ts";
 import { examples } from "../../../apps/web/src/divano/playbooks.ts";
+import { contextBadges } from "./context.mjs";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
 import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
@@ -464,6 +466,8 @@ export class Workspace {
     });
     need(!this.closed && projection.thread?.id === threadId);
     const earlier = this.projected.get(threadId);
+    const index = indexProjection(projection);
+    const previousIndex = indexProjection(earlier);
     const timestamp = (x) => Date.parse(x?.updatedAt?.toJSON?.() ?? x?.updatedAt ?? "");
     need(!(timestamp(projection) < timestamp(earlier)), "收到较早的回执，已保留最新结果。");
     const changes = [];
@@ -473,17 +477,15 @@ export class Workspace {
         if (p.threadId !== threadId || p.to === "api") continue;
         if (r.environmentId !== this.store.environment || r.imported || r.historyOnly) continue;
         need(sameThread(r, p, projection), "原任务的连接或项目已变化，已保留上次结果。");
-        const run = runFor(p, projection);
+        const run = runFor(p, projection, index);
         if (!run) {
           need(
-            !p.receipt &&
-              !runFor(p, earlier) &&
-              !projection.runs.some((x) => x.userMessageId === p.messageId),
+            !p.receipt && !runFor(p, earlier, previousIndex) && !index.runs.has(p.messageId),
             "原任务暂不可查，已保留上次结果。",
           );
           continue;
         }
-        const previous = runFor(p, earlier);
+        const previous = runFor(p, earlier, previousIndex);
         if (finished.has(previous?.status))
           need(
             run.status === previous.status || run.status === "rolled_back",
@@ -516,7 +518,7 @@ export class Workspace {
         }
         if (
           !r.containsAttachment &&
-          projection.messages.some((m) => m.runId === run.id && m.attachments?.length)
+          index.messages.get(run.id)?.some((m) => m.attachments?.length)
         ) {
           r.containsAttachment = true;
           changed = true;
@@ -649,10 +651,12 @@ export class Workspace {
     const owners = [],
       watch = new Set();
     let current;
+    const views = new Map();
     const summaries = rooms
       .map((r) => {
         const v = this.view(r),
           id = r.id;
+        views.set(id, v);
         if (id === this.selected) current = { room: r, view: v };
         if (
           !r.archived &&
@@ -748,10 +752,11 @@ export class Workspace {
       archiveFile: room?.archiveFile,
       earlier: start,
       rows: rows.slice(start),
+      contexts: contextBadges(this, room),
       activity: view?.state ?? "idle",
       goals: view?.goals ?? [],
       summary: view?.summary ?? "",
-      candidates: this.queue.candidates(),
+      candidates: this.queue.candidates(undefined, rooms, views),
       oldDrafts: this.store
         .list("oldDraft:")
         .filter((d) => !d.reviewed)

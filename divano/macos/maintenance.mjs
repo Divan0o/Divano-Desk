@@ -73,6 +73,7 @@ export async function verify() {
         "divano/team.test.mjs",
         "divano/native-archive.test.mjs",
         "divano/native-recovery.test.mjs",
+        "divano/native-context.test.mjs",
       ],
       20000,
     );
