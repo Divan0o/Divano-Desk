@@ -2,7 +2,9 @@
 
 在同一段对话里使用 Codex、Antigravity 和第三方 API。输入 `/` 选择内置技能，核对上下文、引用笔记、分工、交接和互评。由你指定助手并确认派单。
 
-**新版在[草稿 PR #1](https://github.com/Divan0o/Divano-Desk/pull/1)，尚未合并到 main。** 查看 [Sine 0.12.1 源码及构建说明](https://github.com/Divan0o/Divano-Desk/tree/codex/divano-desk-0.6.0#readme) 或[新版使用说明](https://github.com/Divan0o/Divano-Desk/blob/codex/divano-desk-0.6.0/使用说明.md)。分支名沿用早期名称，版本以应用内标注为准。
+**Sine 与 T3 Code 的关系**　Sine 有自己的 SwiftUI 和 AppKit 界面、助手协作流程与本机服务。当前草稿版可单独构建和运行，无需安装 T3 Code、启动通用 T3 服务或打开浏览器。会话编排、部分模型适配、通信协议和 SQLite 存储沿用并改造了 T3 Code 的代码。Sine 独立维护，来源和授权见下文。
+
+**新版在[草稿 PR #1](https://github.com/Divan0o/Divano-Desk/pull/1)，尚未合并到 main。** 查看 [Sine 最新源码及构建说明](https://github.com/Divan0o/Divano-Desk/tree/codex/divano-desk-0.6.0#readme) 或[新版使用说明](https://github.com/Divan0o/Divano-Desk/blob/codex/divano-desk-0.6.0/使用说明.md)。分支名沿用早期名称，版本以应用内标注为准。
 
 本分支保留 **Divano Desk 0.4.0** 的旧实现。以下命令可直接检出新版源码。
 
