@@ -1,6 +1,6 @@
 # Contributing to Sine
 
-Sine is maintained independently at [Divan0o/Divano-Desk](https://github.com/Divan0o/Divano-Desk). The [current Mac work](https://github.com/Divan0o/Divano-Desk/pull/1) lives on the draft branch. See the [build and verification steps](README.md#本机构建) and [licensing split](LICENSE). For Sine issues, include the app version, expected behavior and a minimal example using fictional data. See [security reporting](SECURITY.md) for sensitive issues.
+Sine is maintained independently at [Divan0o/Sine](https://github.com/Divan0o/Sine). See the [Mac build and verification steps](README.md#本机构建) and [licensing terms](LICENSE). For Sine issues, include the app version, expected behavior and a minimal example using fictional data. See [security reporting](SECURITY.md) for sensitive issues.
 
 ## Upstream T3 Code contribution guide
 
