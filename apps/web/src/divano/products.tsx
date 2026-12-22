@@ -1,41 +1,48 @@
-import { AntigravityIcon, OpenAI } from "../components/Icons";
+import { Avatar, type Mood } from "./Avatar";
+import type { Portrait } from "@t3tools/client-runtime/divano/profiles";
+import type { Member } from "@t3tools/client-runtime/divano/team";
+import styles from "./team.module.css";
+
 export const products = {
-  gemini: {
-    name: "Gemini",
-    purpose: "官网聊天",
-    tone: "bg-blue-50 text-blue-600 dark:bg-blue-950 dark:text-blue-300",
-  },
-  agy: {
-    name: "Antigravity",
-    purpose: "辅助开发",
-    tone: "bg-violet-50 text-violet-700 dark:bg-violet-950 dark:text-violet-300",
-  },
-  codex: {
-    name: "Codex",
-    purpose: "编程与调试",
-    tone: "bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-  },
-};
+  api: { name: "第三方 API", member: "api" },
+  agy: { name: "Antigravity", member: "antigravity" },
+  codex: { name: "Codex", member: "codex" },
+} as const;
 export type Product = keyof typeof products;
-export function Mark({ kind, small = false }: { kind: Product; small?: boolean }) {
-  const size = small ? "size-4" : "size-6";
+export const iconFor = (id: Member): Product => (id === "antigravity" ? "agy" : id);
+
+export function Mark({
+  kind,
+  face,
+  mood = "idle",
+  small = false,
+  bare = false,
+  beat,
+  thread,
+}: {
+  kind: Product;
+  face?: Portrait | undefined;
+  mood?: Mood;
+  beat?: number;
+  thread?: string | undefined;
+  small?: boolean;
+  bare?: boolean;
+}) {
+  const identity = face ?? (kind === "agy" ? "tide" : kind === "api" ? "iris" : "fern");
   return (
     <span
-      className={
-        "inline-grid shrink-0 place-items-center " +
-        (small ? "size-7 rounded-lg " : "size-11 rounded-2xl ") +
-        products[kind].tone
-      }
+      aria-hidden="true"
+      className={styles.mark}
+      data-size={bare ? "bare" : small ? "small" : "normal"}
+      data-character={typeof identity === "string" ? identity : identity.face}
     >
-      {kind === "gemini" ? (
-        <svg viewBox="0 0 24 24" fill="currentColor" className={size}>
-          <path d="M12 0C13.5 8 16 10.5 24 12C16 13.5 13.5 16 12 24C10.5 16 8 13.5 0 12C8 10.5 10.5 8 12 0Z" />
-        </svg>
-      ) : kind === "agy" ? (
-        <AntigravityIcon className={size} />
-      ) : (
-        <OpenAI className={size} />
-      )}
+      <Avatar
+        face={identity}
+        size={bare ? 22 : small ? 34 : 44}
+        mood={mood}
+        beat={beat}
+        thread={thread}
+      />
     </span>
   );
 }

@@ -63,6 +63,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import { jsonEqual } from "./policy/managedSettings.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
@@ -337,6 +338,94 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+const DEFAULT_INTERNAL_SETTINGS_CLIENT: SettingsClient = {
+  secretReferences: true,
+  httpUsageLimitSources: true,
+};
+
+const instanceFieldsMatch = (
+  submitted: ProviderInstanceConfig,
+  candidate: ProviderInstanceConfig | undefined,
+): boolean => {
+  if (candidate === undefined) return false;
+  const candidateRecord = candidate as Record<string, unknown>;
+  for (const [key, value] of Object.entries(submitted)) {
+    if (key === "quotaAccess" || value === undefined) continue;
+    if (!Object.hasOwn(candidateRecord, key)) return false;
+    if (!jsonEqual(value, candidateRecord[key])) return false;
+  }
+  return true;
+};
+
+const applyQuotaAccessOnlyUpdate = (
+  current: ServerSettings,
+  effective: ServerSettings,
+  mutation: ProviderInstanceMutation,
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+  settingsClient: SettingsClient | undefined,
+): Effect.Effect<ServerSettings, ServerSettingsError> => {
+  const reject = (detail: string, providerInstanceId?: string) =>
+    Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
+        cause: new Error(detail),
+      }),
+    );
+
+  if (Object.keys(patch).length > 0) {
+    return reject("Quota access update cannot include settings patch fields.");
+  }
+  if (mutation.operation !== "upsert") {
+    return reject("Quota access update requires an upsert mutation.", mutation.instanceId);
+  }
+  if (typeof mutation.instance.quotaAccess !== "boolean") {
+    return reject("Quota access update requires a boolean quotaAccess value.", mutation.instanceId);
+  }
+  const existing = Object.hasOwn(current.providerInstances, mutation.instanceId)
+    ? current.providerInstances[mutation.instanceId]
+    : undefined;
+  if (existing === undefined) {
+    return reject("Quota access update target instance does not exist.", mutation.instanceId);
+  }
+  if (existing.driver !== mutation.instance.driver) {
+    return reject(
+      "Quota access update driver does not match the existing instance.",
+      mutation.instanceId,
+    );
+  }
+  const redactedInstances = redactServerSettingsForClient(
+    effective,
+    settingsClient ?? DEFAULT_INTERNAL_SETTINGS_CLIENT,
+  ).providerInstances;
+  const redactedCandidate = Object.hasOwn(redactedInstances, mutation.instanceId)
+    ? redactedInstances[mutation.instanceId]
+    : undefined;
+  if (!instanceFieldsMatch(mutation.instance, redactedCandidate)) {
+    return reject(
+      "Quota access update cannot modify fields other than quotaAccess.",
+      mutation.instanceId,
+    );
+  }
+  return Effect.succeed({
+    ...current,
+    providerInstances: {
+      ...current.providerInstances,
+      [mutation.instanceId]: {
+        ...existing,
+        quotaAccess: mutation.instance.quotaAccess,
+      },
+    },
+  });
+};
+
+export interface UpdateProviderInstanceOptions {
+  readonly quotaAccessOnly?: boolean;
+  readonly settingsClient?: SettingsClient;
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -356,6 +445,7 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+      options?: UpdateProviderInstanceOptions,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
@@ -424,9 +514,19 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, options) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
+          if (options?.quotaAccessOnly === true) {
+            return yield* applyQuotaAccessOnlyUpdate(
+              currentSettings,
+              resolveTextGenerationProvider(currentSettings),
+              mutation,
+              patch,
+              "test settings",
+              options.settingsClient,
+            );
+          }
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
@@ -1747,9 +1847,19 @@ const make = Effect.gen(function* () {
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, options) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
+          if (options?.quotaAccessOnly === true) {
+            return yield* applyQuotaAccessOnlyUpdate(
+              current,
+              toEffective(current),
+              mutation,
+              patch,
+              settingsPath,
+              options.settingsClient,
+            );
+          }
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);

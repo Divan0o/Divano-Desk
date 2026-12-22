@@ -1344,6 +1344,201 @@ importers:
         specifier: 1.9.0
         version: 1.9.0(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0)
 
+  apps/sine:
+    dependencies:
+      '@effect/platform-node':
+        specifier: 4.2.0
+        version: 4.2.0(effect@4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca))(redis@6.2.1)
+      '@effect/platform-node-shared':
+        specifier: 4.2.0
+        version: 4.2.0(patch_hash=393050df0c8016bd28dd54bd330bd658ad48bc1a7b0fc25c007d772fc430f987)(effect@4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca))
+      '@modelcontextprotocol/sdk':
+        specifier: 1.32.2
+        version: 1.32.2(supports-color@8.1.1)(zod@4.6.7)
+      '@noble/curves':
+        specifier: 'catalog:'
+        version: 1.9.1
+      '@noble/hashes':
+        specifier: 'catalog:'
+        version: 1.8.0
+      '@t3tools/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@t3tools/provider-acp':
+        specifier: workspace:*
+        version: link:../../packages/provider-acp
+      '@t3tools/provider-acp-registry':
+        specifier: workspace:*
+        version: link:../../packages/provider-acp-registry
+      '@t3tools/provider-core':
+        specifier: workspace:*
+        version: link:../../packages/provider-core
+      '@t3tools/provider-cursor':
+        specifier: workspace:*
+        version: link:../../packages/provider-cursor
+      '@t3tools/provider-fx':
+        specifier: workspace:*
+        version: link:../../packages/provider-fx
+      '@t3tools/provider-kiro':
+        specifier: workspace:*
+        version: link:../../packages/provider-kiro
+      '@t3tools/provider-muse':
+        specifier: workspace:*
+        version: link:../../packages/provider-muse
+      '@t3tools/provider-opencode':
+        specifier: workspace:*
+        version: link:../../packages/provider-opencode
+      '@t3tools/provider-pi':
+        specifier: workspace:*
+        version: link:../../packages/provider-pi
+      '@t3tools/secret-provider-core':
+        specifier: workspace:*
+        version: link:../../packages/secret-provider-core
+      '@t3tools/secret-provider-definitions':
+        specifier: workspace:*
+        version: link:../../packages/secret-provider-definitions
+      '@t3tools/secret-provider-onepassword':
+        specifier: workspace:*
+        version: link:../../packages/secret-provider-onepassword
+      '@t3tools/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@t3tools/source-control-azure-devops':
+        specifier: workspace:*
+        version: link:../../packages/source-control-azure-devops
+      '@t3tools/source-control-bitbucket':
+        specifier: workspace:*
+        version: link:../../packages/source-control-bitbucket
+      '@t3tools/source-control-core':
+        specifier: workspace:*
+        version: link:../../packages/source-control-core
+      '@t3tools/source-control-cursor-origin':
+        specifier: workspace:*
+        version: link:../../packages/source-control-cursor-origin
+      '@t3tools/source-control-definitions':
+        specifier: workspace:*
+        version: link:../../packages/source-control-definitions
+      '@t3tools/source-control-forgejo':
+        specifier: workspace:*
+        version: link:../../packages/source-control-forgejo
+      '@t3tools/source-control-gitcafe':
+        specifier: workspace:*
+        version: link:../../packages/source-control-gitcafe
+      '@t3tools/source-control-github':
+        specifier: workspace:*
+        version: link:../../packages/source-control-github
+      '@t3tools/source-control-gitlab':
+        specifier: workspace:*
+        version: link:../../packages/source-control-gitlab
+      '@t3tools/source-control-tanstack-source':
+        specifier: workspace:*
+        version: link:../../packages/source-control-tanstack-source
+      '@t3tools/tailscale':
+        specifier: workspace:*
+        version: link:../../packages/tailscale
+      character-entities:
+        specifier: 2.0.2
+        version: 2.0.2
+      character-entities-legacy:
+        specifier: 3.0.0
+        version: 3.0.0
+      diff:
+        specifier: 8.0.3
+        version: 8.0.3
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca)
+      effect-acp:
+        specifier: workspace:*
+        version: link:../../packages/effect-acp
+      effect-codex-app-server:
+        specifier: workspace:*
+        version: link:../../packages/effect-codex-app-server
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+      get-east-asian-width:
+        specifier: ^1.6.0
+        version: 1.6.0
+      hast-util-sanitize:
+        specifier: ^5.0.2
+        version: 5.0.2
+      jsonc-parser:
+        specifier: 'catalog:'
+        version: 3.3.1
+      mdast-util-directive:
+        specifier: 'catalog:'
+        version: 3.1.0(supports-color@8.1.1)
+      mdast-util-to-hast:
+        specifier: 13.2.1
+        version: 13.2.1(patch_hash=57ea46c73aea3c876ab8d351fe0482ddd081dcb4a0610576e399dbe5eb59d2b1)
+      micromark-extension-directive:
+        specifier: 'catalog:'
+        version: 4.0.0
+      micromark-util-character:
+        specifier: 'catalog:'
+        version: 2.1.1
+      micromark-util-decode-string:
+        specifier: 'catalog:'
+        version: 2.0.1
+      proper-lockfile:
+        specifier: 4.1.2
+        version: 4.1.2
+      property-information:
+        specifier: ^7.2.0
+        version: 7.2.0
+      rehype-raw:
+        specifier: 'catalog:'
+        version: 7.0.0
+      rehype-sanitize:
+        specifier: 'catalog:'
+        version: 6.0.0
+      remark-breaks:
+        specifier: 'catalog:'
+        version: 4.0.0
+      remark-cjk-friendly:
+        specifier: 'catalog:'
+        version: 2.3.4(@types/mdast@4.0.4)(micromark-util-types@2.0.2)(micromark@4.0.2(patch_hash=cb79edde7eca83bbcaaafb6ceb7b044b81b987314cde4910823b15257ecada67)(supports-color@8.1.1))(unified@11.0.5)
+      remark-cjk-friendly-gfm-strikethrough:
+        specifier: 'catalog:'
+        version: 2.3.3(@types/mdast@4.0.4)(micromark-util-types@2.0.2)(micromark@4.0.2(patch_hash=cb79edde7eca83bbcaaafb6ceb7b044b81b987314cde4910823b15257ecada67)(supports-color@8.1.1))(supports-color@8.1.1)(unified@11.0.5)
+      remark-gfm:
+        specifier: 'catalog:'
+        version: 4.0.1(supports-color@8.1.1)
+      remark-math:
+        specifier: 6.0.0
+        version: 6.0.0(supports-color@8.1.1)
+      remark-parse:
+        specifier: 'catalog:'
+        version: 11.0.0(supports-color@8.1.1)
+      remark-rehype:
+        specifier: 'catalog:'
+        version: 11.1.2
+      saxes:
+        specifier: 6.0.0
+        version: 6.0.0
+      smol-toml:
+        specifier: 1.9.1
+        version: 1.9.1
+      tldts:
+        specifier: 'catalog:'
+        version: 7.4.2
+      undici:
+        specifier: 8.12.4
+        version: 8.12.4
+      unicode-segmenter:
+        specifier: 0.17.3
+        version: 0.17.3
+      unified:
+        specifier: 'catalog:'
+        version: 11.0.5
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
+      yauzl:
+        specifier: ^3.4.0
+        version: 3.4.0
+
   apps/web:
     dependencies:
       '@base-ui/react':

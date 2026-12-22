@@ -43,6 +43,8 @@ import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
 import ThreadSidebar from "./Sidebar";
+import { DeskSidebar } from "../divano/DeskSidebar";
+import { isDeskWindow } from "../divano/window";
 import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
 import type { SidebarRouteReveal } from "./sidebar/routeReveal";
@@ -428,6 +430,7 @@ export function AppSidebarLayout({
   showSidebar?: boolean;
 }) {
   const gt = useGT();
+  const showDesk = useLocation({ select: (state) => state.pathname === "/" }) && isDeskWindow();
   const sidebarArea = workspaceAreaProps("sidebar", 0, gt`Threads`);
   const [sidebarRouteReveal] = useState<SidebarRouteReveal>(() => ({
     observedKey: null,
@@ -505,7 +508,7 @@ export function AppSidebarLayout({
               }}
               style={windowControlsInsetStyle}
             >
-              <ThreadSidebar routeReveal={sidebarRouteReveal} />
+              {showDesk ? <DeskSidebar /> : <ThreadSidebar routeReveal={sidebarRouteReveal} />}
               <SidebarRail onDoubleClick={resetSidebarWidth} />
             </Sidebar>
           </>

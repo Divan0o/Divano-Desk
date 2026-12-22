@@ -1,4 +1,4 @@
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemeSegmenter } from "@t3tools/shared/graphemePrefix";
 import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeZlib from "node:zlib";

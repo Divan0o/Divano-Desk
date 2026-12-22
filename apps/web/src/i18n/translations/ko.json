@@ -12308,8 +12308,6 @@
   "1584ac6104a32261": "플러그인으로 만든 다음 설치하세요.",
   "012db8569358c819": "이 메시지를 Grok Bot 중 하나에 보내세요.",
   "28272d39ee590dff": "모든 Grok Bot과 공유됩니다.",
-  "bfc01d4f6a9097b3": "Gemini에서 Settings를 연 다음 Connected apps를 여세요.",
-  "928f963f58d98b21": "Custom apps를 선택하고 Add를 누른 다음 URL을 붙여 넣으세요.",
   "486501baacfef344": "이 메시지를 Muse에 보내세요.",
   "280589b428f52764": "계정에서 사용할 수 있다면 Instinct에서 Settings를 연 다음 MCP connections를 여세요.",
   "6241613a3f318352": "Control UI를 연 다음 +와 Plugins를 선택하고 Add MCP server를 선택하세요.",
@@ -20419,7 +20417,6 @@
   "5d79960ab601b701": "단축키 선택",
   "2fbd421139ce3c29": "뒤로",
   "c4828c33d09ed09c": "앞으로",
-  "8c46f1a73c1bb2ee": "Divano Desk",
   "aba2fe3ecdb4e1ed": [
     [
       "count",

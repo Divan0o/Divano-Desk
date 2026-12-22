@@ -7,6 +7,9 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { splitsSurrogatePair } from "./utf16.ts";
+
+export { splitsSurrogatePair };
 
 const CITATION_PROTOCOL = "t3-citation:";
 const CITATION_HREF_PREFIX = `${CITATION_PROTOCOL}//v1/`;
@@ -107,13 +110,8 @@ export function parseAssistantCitationHref(href: string): AssistantCitation | nu
 export function assistantCitationLabel(citation: AssistantCitation): string {
   const preview = (citation.comment?.trim() || citation.text).replace(/\s+/g, " ");
   if (preview.length <= 64) return preview;
-  let end = 64;
-  const previous = preview.charCodeAt(end - 1);
-  const next = preview.charCodeAt(end);
-  if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-    end -= 1;
-  }
-  return `${preview.slice(0, end)}…`;
+  const end = 64;
+  return `${preview.slice(0, splitsSurrogatePair(preview, end) ? end - 1 : end)}…`;
 }
 
 export function serializeAssistantCitation(citation: AssistantCitation): string {
@@ -210,12 +208,6 @@ export type AssistantTextSelector = {
 
 function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ");
-}
-
-export function splitsSurrogatePair(text: string, offset: number): boolean {
-  const before = text.charCodeAt(offset - 1);
-  const after = text.charCodeAt(offset);
-  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
 }
 
 export function createAssistantTextSelector(

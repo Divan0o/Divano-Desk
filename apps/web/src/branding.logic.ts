@@ -1,3 +1,5 @@
+// Local web and native builds share the same public name, including the first paint.
+export const WORKBENCH_NAME = "Sine";
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
 
 export function formatAppDisplayName(input: {
@@ -24,7 +26,7 @@ export function resolveWebAppStageLabel(input: {
 }): string {
   return (
     // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
-    resolveHostedAppChannelLabel(input.hostedAppChannel) ?? (input.development ? "Dev" : "Beta")
+    resolveHostedAppChannelLabel(input.hostedAppChannel) ?? (input.development ? "Dev" : "Latest")
   );
 }
 

@@ -50,7 +50,7 @@ import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
-} from "./Adapters/ClaudeAdapterSupport.ts";
+} from "./Adapters/ClaudeIdentity.ts";
 import { withTurnStartLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
@@ -1832,6 +1832,20 @@ export const layer: Layer.Layer<
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
+      if (
+        personalDesk &&
+        session.driver === "antigravity" &&
+        !goalDriver &&
+        parseGoalCommand(providerMessage) !== null
+      ) {
+        const message = "当前连接未提供持续目标，已停止发送。";
+        return yield* settleStartFailure({
+          signal: "native-goal-unavailable",
+          title: message,
+          error: new Error(message),
+          message,
+        });
+      }
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
       const followUp = resumeSource ?? run;
       const opensThread =

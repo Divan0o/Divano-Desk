@@ -13064,8 +13064,6 @@
   "1584ac6104a32261": "Crie-o como plugin e depois instale-o.",
   "012db8569358c819": "Envie esta mensagem para qualquer um dos seus Grok Bots.",
   "28272d39ee590dff": "Compartilhado com todos os seus Grok Bots.",
-  "bfc01d4f6a9097b3": "No Gemini, abra Settings e depois Connected apps.",
-  "928f963f58d98b21": "Escolha Custom apps, depois Add, e cole a URL.",
   "486501baacfef344": "Envie esta mensagem para o Muse.",
   "280589b428f52764": "No Instinct, abra Settings e depois MCP connections, se sua conta tiver essa opção.",
   "6241613a3f318352": "Abra a Control UI, depois + e Plugins, e escolha Add MCP server.",
@@ -21504,7 +21502,6 @@
   "5d79960ab601b701": "Escolher atalho",
   "2fbd421139ce3c29": "Voltar",
   "c4828c33d09ed09c": "Avançar",
-  "8c46f1a73c1bb2ee": "Divano Desk",
   "aba2fe3ecdb4e1ed": [
     [
       "count",

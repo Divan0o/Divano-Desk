@@ -4,6 +4,7 @@ import {
   ServerProvider as ServerProviderSchema,
 } from "@t3tools/contracts";
 import { causeErrorTag } from "@t3tools/shared/observability";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -125,6 +126,7 @@ export const readProviderStatusCache = Effect.fn("providerStatusCache.readProvid
       return undefined;
     }
 
+    const desk = (yield* HostProcess.Environment).DIVANO_DESK === "local";
     return yield* decodeProviderStatusCache(trimmed).pipe(
       Effect.matchCauseEffect({
         onFailure: (cause) =>
@@ -132,7 +134,14 @@ export const readProviderStatusCache = Effect.fn("providerStatusCache.readProvid
             path: filePath,
             errorTag: causeErrorTag(cause),
           }).pipe(Effect.as(undefined)),
-        onSuccess: Effect.succeed,
+        onSuccess: (snapshot) => {
+          if (!desk || (snapshot.driver !== "codex" && snapshot.driver !== "antigravity"))
+            return Effect.succeed(snapshot);
+          // An older build may have saved an address before Desk started filtering snapshots.
+          const { email: _email, ...auth } = snapshot.auth;
+          const { usageLimits: _limits, ...rest } = snapshot;
+          return Effect.succeed<ServerProvider>({ ...rest, auth });
+        },
       }),
     );
   },

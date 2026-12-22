@@ -65,6 +65,7 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   readonly version?: string | null;
   readonly signedIn?: boolean;
   readonly unified?: boolean;
+  readonly quotaAccess?: Effect.Effect<boolean>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -89,6 +90,7 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
     profileDirectory,
     authMethod: "oauth-personal",
     environment: { PATH: "/usr/bin:/bin", HOME: USER_HOME },
+    ...(input.quotaAccess ? { quotaAccess: input.quotaAccess } : {}),
     executable: Effect.succeed({
       executablePath,
       version: input.version === undefined ? "1.5.22" : input.version,
@@ -100,6 +102,84 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
 // The fake agy is a POSIX shell script.
 describe("Antigravity usage limits", () => {
   it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) => {
+    it.effect(
+      "isolates Desk quota reads to a scoped link to the selected profile without its email",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmp = yield* fs.makeTempDirectoryScoped();
+          const trace = path.join(tmp, "home");
+          const usage = yield* probeWith({
+            quotaAccess: Effect.succeed(true),
+            unified: true,
+            script: [
+              `[ "$*" = "--log-file /dev/null usage --json" ] || exit 9`,
+              `[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 10`,
+              `[ "$(find "$HOME" -prune -perm 0700)" = "$HOME" ] || exit 11`,
+              'token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
+              '[ -L "$token-unified" ] && [ -f "$token-unified-session" ] && [ ! -e "$token" ] || exit 12',
+              `printf '%s' "$HOME" > ${shellQuote(trace)}`,
+              `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+            ].join("\n"),
+          });
+          const source = path.join(
+            usage.profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token-unified",
+          );
+          const before = yield* fs.stat(source);
+          const limits = yield* usage.probe;
+          expect(limits.windows.map((row) => row.id).toSorted()).toEqual([
+            "3p-5h",
+            "gemini-5h",
+            "gemini-weekly",
+          ]);
+          expect(limits).not.toHaveProperty("cliEmail");
+          expect(yield* usage.accountEmail).toBeUndefined();
+          expect(yield* fs.exists(yield* fs.readFileString(trace))).toBe(false);
+          expect((yield* fs.stat(source)).ino).toEqual(before.ino);
+        }),
+    );
+
+    it.effect("discards a changed account and respects revocation before the Desk retry", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        let checks = 0;
+        const usage = yield* probeWith({
+          quotaAccess: Effect.sync(() => ++checks === 1),
+          script: [
+            'echo replacement > "$(dirname "$0")/profile/antigravity-acp/antigravity-oauth-token"',
+            `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+          ].join("\n"),
+        });
+        const limits = yield* usage.probe;
+        expect(limits.windows).toEqual([]);
+        expect(limits.needsUsageAccess).toBe(true);
+        expect(checks).toBe(2);
+      }),
+    );
+
+    it.effect("rejects a redirected Desk login before launching the CLI", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const usage = yield* probeWith({
+          quotaAccess: Effect.succeed(true),
+          signedIn: false,
+          script: `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+        });
+        expect((yield* usage.probe).unavailable?.reason).toBe("unsupported");
+        const dir = path.join(usage.profileDirectory, "antigravity-acp");
+        yield* fs.makeDirectory(dir, { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "redirect"), "other");
+        yield* fs.symlink(path.join(dir, "redirect"), path.join(dir, "antigravity-oauth-token"));
+        expect((yield* usage.probe).unavailable?.reason).toBe("probeFailed");
+      }),
+    );
+
     it.effect("reads `agy usage --json` with the instance's sign-in", () =>
       Effect.gen(function* () {
         if (yield* HostProcess.isWindows) return;

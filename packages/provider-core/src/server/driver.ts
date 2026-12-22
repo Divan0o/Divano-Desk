@@ -131,6 +131,8 @@ export interface ProviderDriverCreateInput<Config> {
    * allowed. Read it on each probe: it changes without recreating the instance.
    */
   readonly usageAccess?: Effect.Effect<boolean>;
+  /** Only local Desk supplies this narrower grant. It may change during a session. */
+  readonly quotaAccess?: Effect.Effect<boolean>;
   readonly config: Config;
 }
 

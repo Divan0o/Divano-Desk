@@ -54,6 +54,14 @@
       // The `t3` npm package's files: copied into the package, never imported.
       "ignore": ["npm-launcher/**"],
     },
+    "apps/sine": {
+      // Local macOS service and profile modules selected directly by esbuild.
+      "entry": [
+        "src/{main,adapters,clientIdentity,drivers,localDrivers,noTerminal,optional,undici}.ts!",
+      ],
+      // Includes transitive imports from the shared engine. The bundler checks them.
+      "ignoreIssues": { "package.json": ["dependencies"] },
+    },
     "apps/server": {
       // Vite+ pack entries and the launcher used by installed background services.
       "entry": [

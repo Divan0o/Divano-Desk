@@ -2,11 +2,9 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeModule from "node:module";
 
-// Reuse the pinned SDK already in T3's pnpm graph. Resolve only: no coding
-// agent module is loaded or shipped by this entry point.
+// Resolve build-time tools and the pinned MCP SDK from the minimal Sine manifest.
 export function sdkRequire(root) {
-  const server = NodeModule.createRequire(NodePath.join(root, "apps/server/package.json"));
-  return NodeModule.createRequire(server.resolve("@anthropic-ai/claude-agent-sdk"));
+  return NodeModule.createRequire(NodePath.join(root, "apps/sine/package.json"));
 }
 
 export async function bundleAgent(root, resources) {

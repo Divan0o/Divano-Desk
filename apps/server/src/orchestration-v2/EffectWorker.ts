@@ -21,8 +21,8 @@ import {
   orchestrationEffectClaimsTotal,
   orchestrationEffectQueueWait,
 } from "../observability/Metrics.ts";
-import * as RunFinalizationService from "./RunFinalizationService.ts";
-import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import * as RunFinalizationService from "./SessionFinalization.ts";
+import * as ResourceCleanupService from "./SessionCleanup.ts";
 import { DelegateLaunches, type LaunchSlot } from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";

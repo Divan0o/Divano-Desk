@@ -1,0 +1,17 @@
+export const presets = [
+  ["DeepSeek", "https://api.deepseek.com", "chat", "deepseek"],
+  ["阿里云百炼 · 北京", "https://dashscope.aliyuncs.com/compatible-mode/v1", "chat", "qwen"],
+  ["Kimi · 月之暗面", "https://api.moonshot.cn/v1", "chat", "default"],
+  ["智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "chat", "default"],
+  ["豆包 · 火山方舟", "https://ark.cn-beijing.volces.com/api/v3", "chat", "default"],
+  ["硅基流动", "https://api.siliconflow.cn/v1", "chat", "default"],
+  ["MiniMax · 国际", "https://api.minimax.io/v1", "chat", "default"],
+  ["OpenAI", "https://api.openai.com/v1", "responses", "openai"],
+  ["Anthropic", "https://api.anthropic.com/v1", "messages", "default"],
+  ["OpenRouter", "https://openrouter.ai/api/v1", "chat", "default"],
+  ["xAI · Grok", "https://api.x.ai/v1", "responses", "default"],
+  ["Mistral", "https://api.mistral.ai/v1", "chat", "default"],
+  ["Groq", "https://api.groq.com/openai/v1", "chat", "default"],
+  ["Ollama · 本机", "http://127.0.0.1:11434/v1", "chat", "default"],
+  ["自定义", "", "chat", "default"],
+] as const;

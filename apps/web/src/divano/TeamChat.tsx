@@ -1,858 +1,758 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Local Chinese collaboration UI. */
+/* oxlint-disable t3code/no-untranslated-copy -- Personal Chinese conversations. */
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
-import { ProviderInstanceId } from "@t3tools/contracts";
 import {
-  ArrowUpRight,
-  ArrowUp,
+  Archive,
+  ArchiveRestore,
   ArrowLeftRight,
-  AtSign,
-  ClipboardPaste,
+  ArrowUpRight,
+  Check,
+  Bookmark,
   Copy,
+  Download,
   FileText,
+  ListChecks,
   MessagesSquare,
-  Send,
+  MessageSquareReply,
+  Repeat2,
+  SendHorizontal,
 } from "lucide-react";
-import ChatMarkdown from "../components/ChatMarkdown";
-import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
-import { cn, randomUUID } from "../lib/utils";
-import styles from "./team.module.css";
+import { cn } from "../lib/utils";
+import { displayModel, nativeRequest } from "./connections";
+import { levelName } from "@t3tools/client-runtime/divano/effort";
+import { finishApi, useActiveApi } from "./apiRuns";
 import { observeResize } from "../lib/observeResize";
-import { usePrimaryEnvironmentId } from "../state/environments";
-import { Mark } from "./products";
-import { hostChat, useDesk } from "./session";
-import { addEntry, useSelection, clearSelection } from "./rooms";
+import ChatMarkdown from "../components/ChatMarkdown";
+import { useSidebarVisibility } from "../components/ui/sidebar";
+import { Dialog, DialogPopup, DialogTitle } from "../components/ui/dialog";
+import { computerStep } from "@t3tools/client-runtime/divano/computerStep";
+import { ComputerStepPanel } from "./ComputerStepPanel";
+import { MemoryButton, MemoryLibrary, type MemoryFocus } from "./MemoryLibrary";
+import { useAssistants } from "./assistantStore";
+import { memoryOwner } from "@t3tools/client-runtime/divano/memory";
+import { DirectComposer } from "./DirectComposer";
+import { chatChoice, directProposal } from "@t3tools/client-runtime/divano/direct";
+import { look } from "./Avatar";
+import { Composer, useWriting } from "./Composer";
 import {
-  alreadyInRoom,
-  assignment,
-  hostBrief,
-  maxBody,
-  members,
-  names,
-  other,
+  emptyDraft,
+  preferredDraft,
+  proposalFor,
+  fromDuties,
+  people,
+  selection,
+  taskOf,
+  withTask,
+} from "@t3tools/client-runtime/divano/compose";
+import { RunChecklist, TeamEditor } from "./PlaybookLibrary";
+import { Mark, iconFor } from "./products";
+import { type Playbook } from "@t3tools/client-runtime/divano/playbooks";
+import { progressFor, receiptFor, retryIndex } from "@t3tools/client-runtime/divano/progress";
+import { saveRoom } from "./rooms";
+import { SendPanel, type Preview } from "./SendPanel";
+import { useDesk } from "./session";
+import { revealPacket } from "./reveal";
+import {
   packetOf,
-  parsePlan,
-  planInput,
+  conversationFor,
+  names,
   recap,
-  recipients,
-  relay,
   responseFor,
   roomTitle,
-  type Entry,
-  type Member,
-  type Packet,
+  targetId,
+  workerName,
   type Room,
-} from "./team";
-import { type Proposal, useRound } from "./useRound";
-import { progressFor, receiptFor, retryIndex } from "./progress";
+  type Entry,
+  type Packet,
+  type Chair,
+} from "@t3tools/client-runtime/divano/team";
+import { exportRoom } from "@t3tools/client-runtime/divano/transfer";
+import { AssistantLibrary, ChairPicker } from "./Roster";
+import { HandOff, Suggestions, type Sharing } from "./HandOff";
+import { outlineFor, digestFor } from "@t3tools/client-runtime/divano/chair";
+import { useRoomState, type Proposal } from "./useRound";
+import { HintButton } from "./HintButton";
+import styles from "./team.module.css";
 
-type Panel =
-  | { op: "import"; text: string; fromComposer?: boolean }
-  | { op: "export"; text: string; title: string }
-  | { op: "confirm"; value: Proposal; revision: string };
-const replyMarkdown = { inert: true } as const;
-const captions = {
-  plan: "派单",
-  review: "交叉评审",
-  ask: "提问",
-  answer: "回应",
-  follow: "跟进",
-  retry: "重发",
-};
+const inertMarkdown = { inert: true } as const;
 const clock = (t: number) =>
   new Date(t).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-const iconFor = (id: Member | "gemini") => (id === "antigravity" ? "agy" : id);
-const heading = (packet: Packet) => names[packet.from] + " → " + names[packet.to];
-function initialPanel(key: string): Panel | null {
-  try {
-    const saved: Panel | null = JSON.parse(sessionStorage.getItem(key) ?? "null");
-    return saved?.op === "confirm" && Array.isArray(saved.value?.messages) ? saved : null;
-  } catch {
-    return null;
-  }
+const actions = {
+  plan: "分工",
+  follow: "消息",
+  review: "评审",
+  ask: "转问",
+  answer: "答复",
+  retry: "重新发送",
+  outline: "拆分建议",
+  digest: "主持汇总",
+};
+
+function Sent({ entry, room }: { entry: Entry; room: Room }) {
+  const together = entry.packets.every((p) => p.body === entry.text);
+  const historical = entry.packets.some((p) => p.historical);
+  const to = entry.packets.map((p) => workerName(room, targetId(p))).join("、");
+  return (
+    <div className={styles.sent}>
+      <div className={styles.bubble}>{entry.text}</div>
+      <div className={styles.stamp}>
+        <span>
+          {historical ? "历史分工" : actions[entry.kind]} · {to}
+        </span>
+        <time>{clock(entry.time)}</time>
+      </div>
+      {!together && !historical && (
+        <details className={styles.original}>
+          <summary>查看发送原文</summary>
+          {entry.packets.map((packet) => (
+            <div key={packet.messageId}>
+              <b>给 {workerName(room, targetId(packet))}</b>
+              <p>{packet.body}</p>
+            </div>
+          ))}
+        </details>
+      )}
+    </div>
+  );
+}
+
+function CopyText({ value, label = "复制" }: { value: string; label?: string }) {
+  const [state, setState] = useState("");
+  return (
+    <button
+      onClick={() => {
+        if (!navigator.clipboard) {
+          setState("请手动复制");
+          return;
+        }
+        void navigator.clipboard.writeText(value).then(
+          () => setState("已复制"),
+          () => setState("请手动复制"),
+        );
+      }}
+    >
+      {state === "已复制" ? <Check size={16} /> : <Copy size={16} />}
+      {state || label}
+    </button>
+  );
 }
 
 export function TeamChat({ room }: { room: Room }) {
-  const { go, connected, roomControls } = useDesk();
-  const env = usePrimaryEnvironmentId();
-  const navigate = useNavigate();
-  const { crew, projections, pending, send } = useRound(room);
-  const key = "divano:edit:" + room.id;
-  const [saved, setSaved] = useState<Panel | null>(() => initialPanel(key));
-  const [line, setLine] = useState("");
-  const [error, setError] = useState("");
+  const { go, connected } = useDesk();
+  const sidebar = useSidebarVisibility();
+  const activeApi = useActiveApi();
+  const { lookup, projections } = useRoomState(room);
+  const [memory, setMemory] = useState<MemoryFocus | "library" | null>(null);
+  const savedPeople = useAssistants();
+  const [managing, setManaging] = useState(false);
+  const [sharing, setSharing] = useState<Sharing | null>(null);
+  const roster = people(room.agents);
+  const { writing, change } = useWriting(room.id, preferredDraft(room));
+  const person = room.direct ? room.agents?.[0] : undefined;
+  const choice = person ? (writing.choice ?? chatChoice(person, room)) : undefined;
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [editor, setEditor] = useState<Playbook | null>(null);
+  const [checklist, setChecklist] = useState(false);
+  const [summary, setSummary] = useState("");
   const [notice, setNotice] = useState("");
-  const staged = useSelection(room.id);
-  const expired = saved?.op === "confirm" && saved.revision !== room.revision && !pending;
-  const panel: Panel | null = room.archived
-    ? null
-    : staged
-      ? { op: "import", text: staged.text }
-      : expired
-        ? null
-        : saved;
+  const [problem, setProblem] = useState("");
   const feed = useRef<HTMLDivElement>(null);
-  const bottom = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
-  const input = useRef<HTMLTextAreaElement>(null);
-  const to = recipients(line);
-  const brief = planInput(line);
-  const firstHost = room.entries.some((e) => e.kind === "host");
-  const sent = room.entries.some((e) => e.packets.length > 0);
+  const locked = room.archived || !!room.historyOnly;
+  const book = room.playbook;
   const retries = retryIndex(room.entries);
   const packets = room.entries.flatMap((e) => e.packets);
-  const activeByMember = {
-    antigravity: packetOf(room, "antigravity"),
-    codex: packetOf(room, "codex"),
-  };
-  const results = new Map(packets.map((p) => [p, responseFor(p, projections[p.to])]));
-  const receipt = (p: Packet) => {
+  const workers = packets.filter((p) => !p.chairModel);
+  const active = new Map(roster.map((person) => [person.id, packetOf(room, person.id)]));
+  const results = new Map(packets.map((p) => [p, responseFor(p, lookup(p, p).projection)]));
+  const currentPacket = (p: Packet) =>
+    !!p.chairModel || (room.direct ? conversationFor(room, p) : active.get(targetId(p))) === p;
+  function receipt(p: Packet) {
     const result = results.get(p);
     return receiptFor(
       p,
       result?.status,
       !!result?.text,
-      crew[p.to].waiting && activeByMember[p.to] === p,
-      pending,
+      currentPacket(p) && !!lookup(p, p).waiting,
+      !!preview || activeApi.some((item) => item.id === p.messageId),
     );
-  };
+  }
   const progress = progressFor(room.entries, receipt, room.archived, retries);
-  const latest = (id: Member) => {
-    // Do not silently fall back to a previous reply when the newest request failed.
-    const pkt = packets.findLast((p) => p.to === id);
-    if (!pkt || receipt(pkt) !== "done") return "";
-    const result = results.get(pkt);
-    return result?.status === "completed" ? result.text : "";
-  };
-  const canReview = !!latest("antigravity") && !!latest("codex");
-  const canReport = room.entries.some((e) =>
-    e.packets.some((p) => {
-      const response = results.get(p);
-      return response?.status === "completed" && !!response.text;
-    }),
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follow the end while replies load, leaving a reader who scrolled up in place
+  const hasReport = !room.direct && workers.some((p) => receipt(p) === "done");
+  const completed = new Map<string, string>();
+  for (const person of roster) {
+    const last = workers.findLast((p) => targetId(p) === person.id);
+    if (last && receipt(last) === "done") completed.set(person.id, results.get(last)!.text);
+  }
+  const canReview = completed.size >= 2;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- receive the sidebar manage command only in the current editable chat
+  useEffect(() => {
+    if (locked) return;
+    const manage = () => setManaging(true);
+    window.addEventListener("divano:open-assistants", manage);
+    return () => window.removeEventListener("divano:open-assistants", manage);
+  }, [locked]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follow streaming text only while the reader is near the end
   useEffect(() => {
     const viewport = feed.current;
     const content = transcript.current;
     if (!viewport || !content) return;
     let following = true;
-    const scrolled = () => {
-      following = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 52;
-    };
+    function scroll() {
+      if (viewport)
+        following = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 52;
+    }
     const stop = observeResize([content, viewport], () => {
       if (following) viewport.scrollTop = viewport.scrollHeight;
     });
-    viewport.addEventListener("scroll", scrolled, { passive: true });
+    viewport.addEventListener("scroll", scroll, { passive: true });
     return () => {
       stop();
-      viewport.removeEventListener("scroll", scrolled);
+      viewport.removeEventListener("scroll", scroll);
     };
   }, []);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reveal each newly appended round
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reveal new rounds after an explicit send
   useEffect(() => {
-    if (room.entries.length > 0 && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
+    if (room.entries.length && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
   }, [room.entries.length]);
-  function show(next: Panel | null) {
-    if (staged) clearSelection(room.id);
-    setSaved(next);
-    setError("");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fulfill explicit jumps to a specific assistant reply, including on first mount
+  useEffect(() => {
+    const reveal = () => revealPacket(room.id);
+    reveal();
+    window.addEventListener("sine:reveal", reveal);
+    return () => window.removeEventListener("sine:reveal", reveal);
+  }, [room.id]);
+  function clear() {
+    setProblem("");
     setNotice("");
+  }
+  function propose(proposal: Proposal) {
+    if (locked || preview) return;
+    clear();
+    setPreview({ room, proposal });
+  }
+  function compose(kind: "work" | "outline" | "digest" = "work") {
     try {
-      if (next?.op === "confirm") sessionStorage.setItem(key, JSON.stringify(next));
-      else sessionStorage.removeItem(key);
-    } catch {
-      setError("草稿只在当前页面保留。");
-    }
-  }
-  function propose(value: Proposal, revision?: string) {
-    show({ op: "confirm", value, revision: revision ?? room.revision });
-  }
-  function review() {
-    propose({
-      kind: "review",
-      text: "交叉评审",
-      messages: members.map((id) => ({
-        to: id,
-        from: other(id),
-        body: relay("review", other(id), latest(other(id))),
-      })),
-    });
-  }
-  function plan(text: string, revision?: string) {
-    const parsed = parsePlan(text);
-    propose(
-      {
-        kind: "plan",
-        text: "Gemini 的分工",
-        messages: members.map((id) => ({
-          to: id,
-          from: "gemini",
-          body: parsed ? assignment(room.goal, parsed[id], other(id)) : "",
-        })),
-      },
-      revision,
-    );
-  }
-  function share(id: Member, body: string, kind: "review" | "ask" | "answer") {
-    propose({
-      kind,
-      text: names[id] + " → " + names[other(id)],
-      messages: [{ to: other(id), from: id, body: relay(kind, id, body) }],
-    });
-  }
-  function openHost() {
-    hostChat(room.hostId, "主聊 · " + roomTitle(room));
-  }
-  function invite() {
-    show({ op: "export", title: "请 Gemini 主持分工", text: hostBrief(room.goal, room.scratch) });
-  }
-  function toHost() {
-    show({ op: "export", title: "向 Gemini 汇报", text: recap(room, projections) });
-  }
-  function openSettings(id: Member) {
-    void navigate({
-      to: "/settings/providers",
-      search: { instanceId: ProviderInstanceId.make(id), ...(env ? { environmentId: env } : {}) },
-    });
-  }
-  function submitLine() {
-    if (!line.trim()) return;
-    if (brief) {
-      show({ op: "import", text: line.trim(), fromComposer: true });
-      return;
-    }
-    if (to.includes("gemini") && to.length > 1) {
-      setError("Gemini 通过官网接收消息，请单独发给主持人。");
-      return;
-    }
-    if (!to.length || to.includes("gemini")) {
-      show({ op: "export", title: "向 Gemini 提问", text: line.trim() });
-      return;
-    }
-    propose({
-      kind: "follow",
-      text: "我的跟进",
-      messages: to.flatMap((id) =>
-        id === "gemini" ? [] : [{ to: id, from: "me" as const, body: line.trim() }],
-      ),
-    });
-  }
-  async function submitPanel(active: Panel) {
-    setError("");
-    try {
-      if (active.op === "import") {
-        const text = active.text.trim();
-        if (!text) return;
-        if (alreadyInRoom(room, text)) {
-          setError("这段回复已在群聊中。请回到原消息查看分工，避免重复派单。");
+      if (kind !== "work") {
+        if (!room.chair) {
+          setProblem("请先选择主持。");
           return;
         }
-        const updated = addEntry(room, {
-          id: randomUUID(),
-          kind: "host",
-          text,
-          time: Date.now(),
-          packets: [],
-        });
-        if (active.fromComposer) setLine("");
-        if (parsePlan(text)) plan(text, updated.revision);
-        else show(null);
-      } else if (active.op === "export") {
-        // Write-only clipboard. The website gets the text only when the user pastes it.
-        try {
-          await navigator.clipboard.writeText(active.text);
-        } catch {
-          setError("浏览器未允许复制。请全选上面的内容，手动复制后打开 Gemini。");
-          return;
-        }
-        addEntry(room, {
-          id: randomUUID(),
-          kind: "copied",
-          text: active.text,
-          time: Date.now(),
-          packets: [],
-        });
-        show(null);
-        if (active.title === "向 Gemini 提问") setLine("");
-        setNotice("已复制，请在 Gemini 官网粘贴并发送。回来后点「导入 Gemini 回复」。");
-        openHost();
-      } else if (active.revision !== room.revision) {
-        setError("群聊已发生变化，请重新预览任务。");
-      } else if (await send(active.value)) {
-        if (active.value.kind === "follow") setLine("");
-        show(null);
+        propose(
+          kind === "outline"
+            ? outlineFor(writing.mode === "split" ? writing.common : writing.text, room.chair, book)
+            : digestFor(room, projections, room.chair),
+        );
+        return;
       }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "未能完成操作，请检查本机连接。");
+      propose(
+        person && choice
+          ? directProposal(writing.text, person, choice)
+          : proposalFor(writing, book, room.agents),
+      );
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : "请检查发送内容。");
     }
   }
-  function renderPacket(p: Packet, entry: Entry) {
+  function chair(choice?: Chair) {
+    try {
+      const next = { ...room };
+      if (choice) next.chair = choice;
+      else delete next.chair;
+      saveRoom(next);
+      clear();
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : "无法更换主持。");
+    }
+  }
+  function assign(id: string, task: string) {
+    const before = taskOf(writing, id).trim();
+    if (before && !window.confirm("追加到 " + workerName(room, id) + " 的现有分工草稿？")) return;
+    const chosen = writing.mode === "split" ? selection(writing) : [];
+    const text = before ? before + "\n\n" + task : task;
+    change(
+      withTask({ ...writing, mode: "split", selected: [...new Set([...chosen, id])] }, id, text),
+    );
+    setSharing(null);
+    clear();
+  }
+  function archive() {
+    if (!room.archived && !window.confirm("归档这个对话？\n保留全部记录，进行中的任务不会停止。"))
+      return;
+    try {
+      saveRoom({ ...room, archived: !room.archived });
+      clear();
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : "未能更改对话归档状态。");
+    }
+  }
+  function download() {
+    try {
+      const contents = exportRoom(room);
+      if (
+        !window.confirm(
+          "导出这个对话？\n包含分工、团队、转发内容、本机目录和会话编号。助手的原始回复保留在本机服务中。",
+        )
+      )
+        return;
+      const url = URL.createObjectURL(new Blob([contents], { type: "application/octet-stream" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "Sine-" + room.id.slice(0, 8) + ".divanodesk";
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+      clear();
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : "导出未完成。");
+    }
+  }
+  function reply(p: Packet, entry: Entry) {
+    const member = lookup(p, p);
+    const id = targetId(p);
     const result = results.get(p);
-    const member = crew[p.to];
-    const done = result?.status === "completed";
-    const reply = result?.text ?? "";
-    const active = activeByMember[p.to] === p;
-    const incomplete = !result && (p.state === "unknown" || p.state === "pending");
-    const status = retries.replacements.has(p.messageId)
-      ? "已重发 · 见后续记录"
-      : done
-        ? reply
-          ? "已回复"
-          : "未收到有效回复"
-        : result?.status === "failed"
-          ? "执行失败"
-          : result?.status === "interrupted" ||
-              result?.status === "cancelled" ||
-              result?.status === "rolled_back"
-            ? "已停止"
-            : p.state === "failed"
-              ? "派单失败"
-              : incomplete
-                ? pending
-                  ? "正在发出"
-                  : "待核对"
-                : active
-                  ? member.status
-                  : "读取记录中";
-    const asked = recipients(reply).includes(other(p.to));
+    const body = result?.text ?? "";
+    const complete = result?.status === "completed" && !!body;
+    const current = currentPacket(p);
+    const waiting = !!member.waiting && current;
+    const step = !locked && !preview && waiting ? computerStep(member.projection, p) : undefined;
+    const retried = retries.replacements.has(p.messageId);
+    const check = receipt(p) === "check" && !retried;
+    const status = retried
+      ? "已重新发送"
+      : waiting
+        ? "等待你在原会话审批"
+        : result?.status === "completed"
+          ? body
+            ? "已回复"
+            : "这一轮没有文字回复"
+          : result?.status === "failed"
+            ? "执行失败"
+            : p.to === "api" && p.state === "sent" && !p.apiReply
+              ? "原 API 回复未随文件导入"
+              : p.state === "failed"
+                ? "未能送达"
+                : check
+                  ? "请先核对原会话，工作台不会自动重发。"
+                  : current
+                    ? member.status
+                    : "正在读取回复…";
+    const owner = memoryOwner(room, p, savedPeople.items);
+    const identity = room.agents?.find((a) => a.id === id);
+    const running =
+      current &&
+      (p.to === "api"
+        ? activeApi.some((item) => item.id === p.messageId)
+        : member.busy && !member.mismatch && p.state === "sent");
+    const disconnected = !connected && p.to !== "api" && (running || waiting);
+    const mood = disconnected
+      ? "error"
+      : waiting
+        ? "waiting"
+        : complete
+          ? "done"
+          : check || p.state === "failed"
+            ? "error"
+            : running
+              ? "running"
+              : "idle";
+    const source = roster.find((person) => person.id === id)!;
     return (
       <section
-        className={styles.delivery}
-        data-recipient={p.to}
-        data-complete={done && !!reply}
-        data-waiting={member.waiting && active}
-        data-stop={receipt(p) === "check" && !retries.replacements.has(p.messageId)}
         key={p.messageId}
+        id={"sine-reply-" + p.messageId}
+        tabIndex={-1}
+        aria-label={member.name + "的任务"}
+        data-recipient={id}
+        data-hosting={!!p.chairModel}
+        data-complete={complete}
+        data-waiting={waiting}
+        data-stop={check}
+        className={styles.reply}
       >
-        <details>
-          <summary>
-            <span>{heading(p)}</span>
-            <small>{status}</small>
-          </summary>
-          <p className={styles.copy}>{p.body}</p>
-        </details>
+        <Mark
+          kind={iconFor(p.to)}
+          small
+          mood={mood}
+          beat={body.length}
+          thread={p.threadId}
+          face={identity ? look(identity) : undefined}
+        />
         <div className={styles.response}>
-          <Mark small kind={iconFor(p.to)} />
-          <div className="min-w-0 flex-1">
-            <div className={styles.byline}>
-              <b>{names[p.to]}</b>
-              {member.shell && (
-                <button className={styles.link} onClick={() => go("t:" + p.threadId)}>
-                  {member.waiting && active ? "前往审批" : "原会话"}
-                  <ArrowUpRight size={13} />
-                </button>
-              )}
-            </div>
-            {reply ? (
-              <div
-                className="min-w-0 select-text text-sm leading-6 wrap-anywhere"
-                data-answer={p.to}
-              >
-                <ChatMarkdown
-                  text={reply}
-                  cwd={undefined}
-                  parseRawHtml={false}
-                  renderInsights={false}
-                  extensions={replyMarkdown}
-                  lineBreaks
-                />
-              </div>
-            ) : (
-              <p className={styles.hint}>
-                {p.error ||
-                  (member.waiting && active
-                    ? "等待你在原会话处理审批。"
-                    : done
-                      ? "本轮没有可转发的文字，请查看原会话。"
-                      : incomplete && !pending
-                        ? "请先核对原会话，工作台不会自动重发。"
-                        : status)}
-              </p>
+          <div className={styles.byline}>
+            <strong>{member.name}</strong>
+            {p.chatModel && (
+              <span className={styles.model} data-chat-model={p.chatModel}>
+                {names[p.to]} · {displayModel(p.chatModel)}
+              </span>
             )}
-            {!room.archived && done && reply && (
-              <div className={styles.actions}>
-                <button className={styles.chip} onClick={() => share(p.to, reply, "ask")}>
-                  {asked ? "转交问题给" : "转问 "}
-                  {names[other(p.to)]}
+            {p.chairModel && <span className={styles.model}>{displayModel(p.chairModel)}</span>}
+            {p.effort && <span className={styles.model}>思考 · {levelName(p.effort)}</span>}
+            {p.to === "api" &&
+              p.state === "pending" &&
+              (activeApi.some((item) => item.id === p.messageId) ? (
+                <button
+                  className={styles.textLink}
+                  onClick={() =>
+                    void nativeRequest("cancel", { id: p.messageId }).catch(() =>
+                      setProblem("停止请求失败，请先核对该连接。"),
+                    )
+                  }
+                >
+                  停止请求
                 </button>
-                <button className={styles.chip} onClick={() => share(p.to, reply, "review")}>
-                  请 {names[other(p.to)]} 评审
+              ) : (
+                <button
+                  className={styles.textLink}
+                  onClick={() => {
+                    if (window.confirm("标记为中断？\n请先核对服务商记录。此操作不会重新发送。"))
+                      finishApi(room.id, p.messageId, {
+                        state: "failed",
+                        error: "请求已中断，请先核对服务商记录。",
+                      });
+                  }}
+                >
+                  标记中断
                 </button>
-                {(entry.kind === "ask" || entry.kind === "review") && (
-                  <button className={styles.chip} onClick={() => share(p.to, reply, "answer")}>
-                    把答复转给 {names[other(p.to)]}
-                  </button>
-                )}
-              </div>
-            )}
-            {!room.archived && retries.available.has(p.messageId) && !result && (
+              ))}
+            {member.shell && (!room.historyOnly || waiting) && (
               <button
-                className={styles.link}
-                onClick={() =>
-                  propose({
-                    kind: "retry",
-                    text: "仅重发失败的一条",
-                    messages: [{ to: p.to, from: p.from, body: p.body, retryOf: p.messageId }],
-                  })
-                }
+                className={cn(styles.textLink, waiting && styles.attention)}
+                onClick={() => go("t:" + p.threadId)}
               >
-                仅重发给 {names[p.to]}
+                {waiting && !step ? "前往审批" : "原会话"}
+                <ArrowUpRight size={15} />
               </button>
             )}
           </div>
+          {body && (
+            <div className={styles.answer} data-answer={id}>
+              <ChatMarkdown
+                text={body}
+                cwd={undefined}
+                parseRawHtml={false}
+                renderInsights={false}
+                extensions={inertMarkdown}
+                lineBreaks
+              />
+            </div>
+          )}
+          {step && <ComputerStepPanel key={step.requestId} step={step} packet={p} />}
+          {!step && (!complete || waiting) && (
+            <p className={check ? styles.error : styles.lineStatus} role="status">
+              {disconnected ? "连接中断，请核对进度" : (!retried && p.error) || status}
+            </p>
+          )}
+          {complete && (
+            <div className={styles.actions}>
+              <CopyText value={body} />
+              {owner && !locked && member.model && (
+                <button
+                  aria-label={"存为" + member.name + "的记忆"}
+                  onClick={() => {
+                    if (!member.model) return;
+                    setMemory({
+                      id: owner,
+                      choice: { member: p.to, model: member.model },
+                      draft: { text: body, source: { room: room.id, message: p.messageId } },
+                    });
+                  }}
+                >
+                  <Bookmark size={16} />
+                  存为记忆
+                </button>
+              )}
+              {!locked && !p.chairModel && !room.direct && (
+                <>
+                  <button onClick={() => setSharing({ kind: "ask", source, body })}>
+                    <MessagesSquare size={16} />
+                    转问
+                  </button>
+                  <button onClick={() => setSharing({ kind: "review", source, body })}>
+                    <MessageSquareReply size={16} />
+                    请人评审
+                  </button>
+                  {(entry.kind === "ask" || entry.kind === "review") && (
+                    <button onClick={() => setSharing({ kind: "answer", source, body })}>
+                      <SendHorizontal size={16} />
+                      转交答复
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          {complete && !locked && entry.kind === "outline" && (
+            <Suggestions text={body} pick={(task) => setSharing({ kind: "assign", task })} />
+          )}
+          {!locked && retries.available.has(p.messageId) && !result && (
+            <button
+              className={styles.textLink}
+              onClick={() =>
+                propose({
+                  kind: "retry",
+                  text: "仅重发失败的一条",
+                  messages: [
+                    {
+                      to: p.to,
+                      from: p.from,
+                      body: p.body,
+                      retryOf: p.messageId,
+                      ...(p.chatModel
+                        ? { chatModel: p.chatModel, ...(p.effort ? { effort: p.effort } : {}) }
+                        : {}),
+                      ...(p.agentId ? { agentId: p.agentId } : {}),
+                      ...(p.fromAgentId ? { fromAgentId: p.fromAgentId } : {}),
+                    },
+                  ],
+                })
+              }
+            >
+              仅重发给 {member.name}
+            </button>
+          )}
         </div>
       </section>
     );
   }
-  const menu = (
-    <div className={styles.actions}>
-      <button className={styles.chip} onClick={() => show({ op: "import", text: "" })}>
-        <ClipboardPaste size={14} />
-        导入 Gemini 回复
-      </button>
-      <button className={styles.chip} onClick={review} disabled={!canReview || pending}>
-        <ArrowLeftRight size={14} />
-        交叉评审
-      </button>
-      <button className={styles.chip} onClick={toHost} disabled={!canReport}>
-        <FileText size={14} />
-        汇报给 Gemini
-      </button>
-    </div>
-  );
-  const title =
-    panel?.op === "confirm"
-      ? panel.value.kind === "plan"
-        ? "核对整份计划"
-        : panel.value.kind === "review" && panel.value.messages.length === 1
-          ? "单人评审"
-          : captions[panel.value.kind]
-      : panel?.op === "export"
-        ? panel.title
-        : "导入 Gemini 回复";
   return (
-    <div className={styles.layout}>
-      <div
-        data-team-discussion
-        data-team-host={room.hostId}
-        data-team-archived={room.archived}
-        data-team-stage={progress.stage}
-        data-team-complete={progress.complete}
-        data-team-expected={progress.expected}
-        className={styles.discussion}
-      >
-        <div className={styles.channel}>
-          <h2>{roomTitle(room)}</h2>
-          <button className={styles.link} disabled={room.archived} onClick={openHost}>
-            <Mark small kind="gemini" />
-            Gemini 主聊
-            <ArrowUpRight size={14} />
-          </button>
+    <section
+      className={styles.chat}
+      data-team-discussion
+      data-direct-chat={person?.id}
+      data-team-stage={room.historyOnly ? "history" : progress.stage}
+      data-team-archived={room.archived}
+      data-team-complete={progress.complete}
+      data-team-expected={progress.expected}
+    >
+      {memory && (
+        <MemoryLibrary
+          focus={memory === "library" ? undefined : memory}
+          close={() => setMemory(null)}
+        />
+      )}
+      <header className={cn(styles.top, !sidebar && styles.inset)}>
+        <div className={styles.title}>
+          <h1 aria-description={room.goal}>
+            {person ? person.name + " · " + roomTitle(room) : roomTitle(room)}
+          </h1>
+          <span aria-description={room.workspace}>{room.projectName}</span>
         </div>
-        <div
-          data-team-feed
-          className={cn(styles.feed, "scrollbar-gutter-both")}
-          ref={feed}
-          aria-label="群聊记录"
-        >
-          <div ref={transcript}>
-            <article className={styles.goal}>
-              <div className={styles.byline}>
-                <b>我</b>
-                <small>{clock(room.created)}</small>
-              </div>
-              <p className={styles.copy}>{room.goal}</p>
+        <div className={styles.tools}>
+          {!locked && !room.imported && (
+            <MemoryButton
+              open={() => setMemory(person && choice ? { id: person.id, choice } : "library")}
+            />
+          )}
+          {!locked && person && (
+            <HintButton
+              aria-label="新建多人对话"
+              hint="在新对话中选择团队"
+              onClick={() => go("team-library")}
+            >
+              <MessagesSquare size={18} />
+              <span className={styles.wideText}>团队</span>
+            </HintButton>
+          )}
+          {!locked && !room.direct && <ChairPicker choice={room.chair} save={chair} />}
+          {book && (
+            <HintButton hint={book.name} aria-label="本轮流程" onClick={() => setChecklist(true)}>
+              <ListChecks size={19} />
+              {room.checked?.length ?? 0}/{book.steps.length}
+            </HintButton>
+          )}
+          {hasReport && (
+            <HintButton
+              hint="汇总结果"
+              aria-label="汇总结果"
+              onClick={() => setSummary(recap(room, projections))}
+            >
+              <FileText size={19} />
+              <span className={styles.wideText}>汇总</span>
+            </HintButton>
+          )}
+          <HintButton hint="导出对话" aria-label="导出对话" onClick={download}>
+            <Download size={19} />
+          </HintButton>
+          <HintButton
+            hint={room.archived ? "恢复对话" : "归档对话"}
+            aria-label={room.archived ? "恢复对话" : "归档对话"}
+            onClick={archive}
+          >
+            {room.archived ? <ArchiveRestore size={19} /> : <Archive size={19} />}
+          </HintButton>
+        </div>
+      </header>
+      <div ref={feed} data-team-feed className={styles.feed}>
+        <div className={styles.transcript} ref={transcript}>
+          {room.historyOnly && <p className={styles.historyTitle}>{room.goal}</p>}
+          {room.entries.map((entry) => (
+            <article key={entry.id} data-round={entry.kind}>
+              <Sent entry={entry} room={room} />
+              {entry.packets.map((p) => reply(p, entry))}
             </article>
-            {!room.archived && !firstHost && !sent && (
-              <div className={styles.guide}>
-                <Mark kind="gemini" small />
-                <div>
-                  <strong>请 Gemini 制定分工</strong>
-                  <p>
-                    复制提示到官网输入框，亲自发送。
-                    {roomControls
-                      ? "收到回复后，在官网选中分工带回群聊，或手动粘贴。"
-                      : "收到回复后，复制分工并在这里点「导入 Gemini 回复」。"}
-                  </p>
-                  <button className={cn(styles.button, styles.primary)} onClick={invite}>
-                    <Copy size={15} />
-                    准备分工提示
-                  </button>
-                </div>
-              </div>
-            )}
-            {room.entries.map((entry, i) => (
-              <article key={entry.id} data-round={entry.kind}>
-                {entry.kind === "host" ? (
-                  <div className={styles.host}>
-                    <Mark small kind="gemini" />
-                    <div className="min-w-0 flex-1">
-                      <div className={styles.byline}>
-                        <b>Gemini</b>
-                        <span className={styles.pill}>主持 · 已导入</span>
-                        <small>{clock(entry.time)}</small>
-                      </div>
-                      <p className={styles.copy}>{entry.text}</p>
-                      {!room.archived &&
-                        i === room.entries.findLastIndex((e) => e.kind === "host") &&
-                        !room.entries.slice(i + 1).some((e) => e.kind === "plan") && (
-                          <button
-                            onClick={() => plan(entry.text)}
-                            className={cn(styles.chip, "mt-3")}
-                          >
-                            {parsePlan(entry.text) ? "查看分工并派单" : "手动划分任务"}
-                          </button>
-                        )}
-                    </div>
-                  </div>
-                ) : entry.kind === "copied" ? (
-                  <details className={styles.exported}>
-                    <summary>
-                      我 → Gemini · 已复制，官网手动发送 <small>{clock(entry.time)}</small>
-                    </summary>
-                    <p className={styles.copy}>{entry.text}</p>
-                  </details>
-                ) : (
-                  <>
-                    <div className={styles.round}>
-                      <b>
-                        {entry.kind === "review" && entry.packets.length === 1
-                          ? "单人评审"
-                          : captions[entry.kind]}
-                      </b>
-                      <span>{entry.packets.length} 条</span>
-                      <small>{clock(entry.time)}</small>
-                    </div>
-                    {entry.packets.map((p) => renderPacket(p, entry))}
-                  </>
-                )}
-              </article>
-            ))}
-            <div ref={bottom} />
-          </div>
+          ))}
+          {!room.entries.length && <p className={styles.notice}>这个对话还没有发送过消息。</p>}
         </div>
-        {room.archived ? (
-          <p className={cn(styles.hint, "p-5")}>已归档。恢复群聊后可继续协作。</p>
-        ) : (
-          <div className={styles.compose}>
-            {notice && (
-              <p className={styles.hint} role="status">
-                {notice}
-              </p>
-            )}
-            {expired && !panel && (
-              <p className={styles.hint} role="status">
-                其他窗口已更新群聊，旧预览已失效。请核对最新进展。
-              </p>
-            )}
-            {!panel && error && (
-              <p className={styles.error} role="alert">
-                {error}
-              </p>
-            )}
-            {menu}
-            {brief && (
-              <p className={styles.hint} role="status">
-                {brief === "split"
-                  ? "已识别两份分工。导入后分开预览，每位助手只收自己的任务。"
-                  : "识别到两位助手的段落。请先核对分工标签，避免把全文发给两人。"}
-              </p>
-            )}
-            <div className={styles.field}>
-              <textarea
-                ref={input}
-                value={line}
-                onChange={(e) => {
-                  setLine(e.target.value);
-                  setError("");
-                }}
-                onPaste={(event) => {
-                  if (line.trim() || pending) return;
-                  const value = event.clipboardData?.getData("text/plain")?.trim();
-                  if (!value || !planInput(value)) return;
-                  event.preventDefault();
-                  if (value.length <= maxBody) setLine(value);
-                  show({ op: "import", text: value, fromComposer: true });
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    event.key === "Enter" &&
-                    !event.shiftKey &&
-                    !event.nativeEvent.isComposing &&
-                    event.keyCode !== 229
-                  ) {
-                    event.preventDefault();
-                    if (!pending && !event.repeat) submitLine();
-                  }
-                }}
-                aria-label="群聊消息"
-                maxLength={maxBody}
-                rows={2}
-                placeholder="粘贴 Gemini 分工，或 @ 助手跟进。回车先预览"
-              />
-              <div className={styles.row}>
-                {members.map((id) => (
-                  <button
-                    key={id}
-                    className={styles.plain}
-                    onClick={() => {
-                      setLine((previous) => "@" + names[id] + " " + previous);
-                      input.current?.focus();
-                    }}
-                  >
-                    <AtSign size={13} />
-                    {names[id]}
-                  </button>
-                ))}
-                <div className="grow" />
+      </div>
+      <div className={styles.dock}>
+        {notice && (
+          <p role="status" className={styles.notice}>
+            {notice}
+          </p>
+        )}
+        {locked ? (
+          <>
+            <div className={styles.readOnly}>
+              <span>{room.archived ? "对话已归档" : "旧版对话只读，新任务使用独立上下文"}</span>
+              {room.archived ? (
+                <button className={styles.plain} onClick={archive}>
+                  恢复对话
+                </button>
+              ) : (
                 <button
-                  aria-label={brief ? "导入分工" : "预览群聊消息"}
-                  disabled={!line.trim() || pending}
-                  className={cn(styles.button, styles.primary)}
-                  onClick={submitLine}
+                  className={styles.plain}
+                  onClick={() => go(book ? "team-repeat-" + room.id : "team-new")}
                 >
-                  <span>
-                    {brief
-                      ? "导入分工"
-                      : to.length
-                        ? to.map((id) => names[id]).join(" + ")
-                        : "Gemini"}
-                  </span>
-                  <ArrowUp size={15} />
+                  <Repeat2 size={17} />
+                  {book ? "复用团队" : "新对话"}
+                </button>
+              )}
+            </div>
+            {problem && (
+              <p role="alert" className={styles.error}>
+                {problem}
+              </p>
+            )}
+          </>
+        ) : (
+          <>
+            {canReview && (
+              <div className={styles.reviewActions}>
+                <button
+                  className={styles.pill}
+                  onClick={() => setSharing({ kind: "cross", replies: completed })}
+                  data-cross-review
+                >
+                  <ArrowLeftRight size={17} />
+                  交叉评审
                 </button>
               </div>
-            </div>
-          </div>
+            )}
+            {person && choice ? (
+              <DirectComposer
+                person={person}
+                choice={choice}
+                value={writing}
+                change={change}
+                disabled={!!preview}
+                preview={() => compose()}
+                problem={problem}
+                clearProblem={clear}
+              />
+            ) : (
+              <Composer
+                value={writing}
+                change={change}
+                disabled={!!preview}
+                preview={() => compose()}
+                saveTeam={(v) => setEditor(fromDuties(v, book, room.agents))}
+                problem={problem}
+                clearProblem={clear}
+                agents={room.agents}
+                manage={() => setManaging(true)}
+                chair={room.chair}
+                outline={() => compose("outline")}
+                digest={hasReport ? () => compose("digest") : undefined}
+              />
+            )}
+          </>
         )}
       </div>
-      <aside className={styles.members}>
-        <h3>
-          群聊成员 <small>3</small>
-        </h3>
-        <button className={styles.person} onClick={openHost} disabled={room.archived}>
-          <Mark kind="gemini" small />
-          <span>
-            <b>Gemini</b>
-            <small>主持 · 官网手动发送</small>
-          </span>
-          <ArrowUpRight size={14} />
-        </button>
-        {members.map((id) => {
-          const person = crew[id];
-          return (
-            <button
-              className={styles.person}
-              key={id}
-              data-member={id}
-              disabled={person.ready && !person.shell}
-              onClick={() =>
-                !person.ready ? openSettings(id) : person.shell && go("t:" + person.shell.id)
-              }
-            >
-              <Mark small kind={iconFor(id)} />
-              <span>
-                <b>{names[id]}</b>
-                <small className={!person.ready || person.waiting ? styles.warn : ""}>
-                  {person.status}
-                </small>
-              </span>
-              {(!person.ready || person.shell) && <ArrowUpRight size={14} />}
-            </button>
-          );
-        })}
-        <section>
-          <h3>开发项目</h3>
-          <b>{room.projectName}</b>
-          <p>{room.workspace}</p>
-          <p>{room.scratch ? "每位助手使用独立子目录" : "两位助手共用项目目录"}</p>
-        </section>
-        <section>
-          <h3>协作方式</h3>
-          <p>计划一次确认，工具分开审批。助手只能收到你确认转给它的消息。</p>
-          {!connected && <p>当前浏览器未连接侧栏，请手动粘贴 Gemini 的回复。</p>}
-          {connected && !roomControls && (
-            <p>当前侧栏可切换会话。重启独立浏览器或重载扩展后，可从官网带回选中文字。</p>
-          )}
-          {sent && (
-            <button
-              className={styles.link}
-              onClick={() => bottom.current?.scrollIntoView({ block: "nearest" })}
-            >
-              <MessagesSquare size={14} />
-              查看最新进展
-            </button>
-          )}
-          <a
-            className={styles.credit}
-            href="/divano-credits/NOTICE.txt"
-            target="_blank"
-            rel="noreferrer"
-          >
-            点名识别 · OpenMausBot
-          </a>
-        </section>
-      </aside>
-      <Dialog
-        open={!!panel}
-        onOpenChange={(open) => {
-          if (!open && !pending) show(null);
-        }}
-      >
-        {panel && (
-          <DialogPopup
-            showCloseButton={!pending}
-            className="max-w-3xl overflow-y-auto"
-            initialFocus={false}
-          >
-            <div
-              data-team-panel={
-                panel.op === "confirm"
-                  ? panel.value.kind === "review" && panel.value.messages.length === 1
-                    ? "single-review"
-                    : panel.value.kind
-                  : panel.op
-              }
-              className={cn(styles.room, styles.review)}
-            >
-              <DialogTitle>{title}</DialogTitle>
-              {panel.op === "confirm" ? (
-                <>
-                  <p className={styles.hint}>
-                    {room.projectName} · {room.workspace}
-                  </p>
-                  <p className={styles.hint}>
-                    {panel.value.kind === "follow" && panel.value.messages.length === 2
-                      ? "这是共同跟进，两位助手将收到同一段原文。分工请使用「导入 Gemini 回复」。"
-                      : "请检查收件人和全文。"}
-                    {room.scratch
-                      ? "临时工作区按助手分开目录，需要共享代码时请在同一项目新建群聊。"
-                      : "两位助手共用项目目录，请确保修改范围不重叠。"}
-                  </p>
-                  <div
-                    className={cn(styles.drafts, panel.value.messages.length === 2 && styles.pair)}
-                  >
-                    {panel.value.messages.map((item, i) => {
-                      const member = crew[item.to];
-                      return (
-                        <div className={styles.draft} key={item.to}>
-                          <label htmlFor={"dv-" + item.to}>
-                            <Mark small kind={iconFor(item.to)} />
-                            {heading({ ...item, messageId: "", threadId: "", state: "pending" })}
-                          </label>
-                          <small>
-                            {member.model || "未选择模型"} · {member.status}
-                          </small>
-                          <textarea
-                            id={"dv-" + item.to}
-                            aria-label={"发给 " + names[item.to]}
-                            rows={11}
-                            value={item.body}
-                            disabled={pending}
-                            placeholder="填写这位助手的任务、边界和验收标准"
-                            onChange={(e) =>
-                              show({
-                                ...panel,
-                                value: {
-                                  ...panel.value,
-                                  messages: panel.value.messages.map((p, j) =>
-                                    i === j ? { ...p, body: e.target.value } : p,
-                                  ),
-                                },
-                              })
-                            }
-                          />
-                          {item.body.length > maxBody && (
-                            <p className={styles.error}>请缩短到 24,000 字以内。</p>
-                          )}
-                          {!member.ready && (
-                            <button className={styles.link} onClick={() => openSettings(item.to)}>
-                              去连接 {names[item.to]}
-                              <ArrowUpRight size={13} />
-                            </button>
-                          )}
-                          {member.waiting && member.shell && (
-                            <button
-                              className={styles.link}
-                              onClick={() => go("t:" + member.shell?.id)}
-                            >
-                              前往审批
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p className={styles.hint}>
-                    {panel.op === "import"
-                      ? "只导入你选中的内容。分工使用单独一行的 @Antigravity 和 @Codex 标记，普通回复也可以带回群聊。"
-                      : "可先删去不想分享的内容。复制后在 Gemini 官网粘贴并发送，工作台不会代发。"}
-                  </p>
-                  <textarea
-                    aria-label={panel.op === "import" ? "Gemini 回复" : "给 Gemini 的内容"}
-                    value={panel.text}
-                    onChange={(e) => show({ ...panel, text: e.target.value })}
-                    placeholder={
-                      panel.op === "import"
-                        ? "在此粘贴 Gemini 的回复"
-                        : "编辑准备发给 Gemini 的内容"
-                    }
-                    rows={12}
-                  />
-                  {panel.text.length > 96000 && (
-                    <p className={styles.error}>请缩短至 96,000 字以内。</p>
-                  )}
-                  {panel.op === "import" && panel.text.trim() && (
-                    <p className={styles.hint}>
-                      {parsePlan(panel.text)
-                        ? "已识别两份任务，导入后会先显示预览。"
-                        : "将作为普通发言导入，你也可以随后手动划分任务。"}
-                    </p>
-                  )}
-                </>
-              )}
-              {error && (
-                <p className={styles.error} role="alert">
-                  {error}
-                </p>
-              )}
-              <div className={styles.footer}>
-                <button className={styles.plain} disabled={pending} onClick={() => show(null)}>
-                  取消
-                </button>
-                <button
-                  className={cn(styles.button, styles.primary)}
-                  disabled={
-                    pending ||
-                    (panel.op === "confirm"
-                      ? panel.value.messages.some(
-                          (p) => !p.body.trim() || p.body.length > maxBody || !crew[p.to].available,
-                        )
-                      : !panel.text.trim() || panel.text.length > 96000)
-                  }
-                  onClick={(e) => {
-                    if (e.isTrusted) void submitPanel(panel);
-                  }}
-                >
-                  {panel.op === "export" ? <Copy size={15} /> : <Send size={15} />}
-                  {pending
-                    ? "正在发送…"
-                    : panel.op === "import"
-                      ? "确认导入"
-                      : panel.op === "export"
-                        ? "复制并打开 Gemini"
-                        : panel.value.messages.length === 2
-                          ? "整单发送"
-                          : "发送给 " + names[panel.value.messages[0]!.to]}
-                </button>
+      {managing && !locked && (
+        <AssistantLibrary
+          agents={room.direct ? [] : (room.agents ?? [])}
+          direct={!!room.direct}
+          close={() => setManaging(false)}
+          join={(agent) => {
+            if (room.direct) {
+              go("team-bot-" + agent.id);
+              return;
+            }
+            saveRoom({ ...room, agents: [...(room.agents ?? []), agent] });
+            clear();
+            setNotice("已加入 " + agent.name + "，请勾选本轮收件人。");
+          }}
+        />
+      )}
+      {sharing && !locked && (
+        <HandOff
+          room={room}
+          sharing={sharing}
+          close={() => setSharing(null)}
+          propose={propose}
+          assign={assign}
+        />
+      )}
+      {preview && (
+        <SendPanel
+          preview={preview}
+          close={() => setPreview(null)}
+          done={() => {
+            if (preview.proposal.kind === "follow" || preview.proposal.kind === "plan")
+              change({
+                ...emptyDraft(
+                  preview.proposal.messages.length === 1
+                    ? preview.proposal.messages[0]!.to
+                    : "both",
+                ),
+                selected: selection(writing),
+                ...(choice ? { choice } : {}),
+              });
+            if (preview.proposal.kind === "outline" && writing.mode !== "split")
+              change({ ...writing, text: "", mode: "both", selected: [] });
+            setPreview(null);
+          }}
+        />
+      )}
+      {checklist && (
+        <RunChecklist
+          locked={locked}
+          close={() => setChecklist(false)}
+          room={room}
+          repeat={() => go("team-repeat-" + room.id)}
+        />
+      )}
+      {editor && (
+        <TeamEditor
+          fromPlan
+          initial={editor}
+          close={() => setEditor(null)}
+          saved={() => {
+            setEditor(null);
+            setNotice("分工已保存到团队与流程。");
+          }}
+        />
+      )}
+      {summary && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setSummary("");
+          }}
+        >
+          <DialogPopup className="max-w-2xl">
+            <div className={styles.panel}>
+              <div data-team-panel="summary" className={styles.preview}>
+                <DialogTitle>本机汇总</DialogTitle>
+                <textarea rows={14} aria-label="汇总结果" value={summary} readOnly />
+                <div className={styles.modalFooter}>
+                  <span>仅包含已完成的文字回复</span>
+                  <CopyText label="复制汇总" value={summary} />
+                </div>
               </div>
             </div>
           </DialogPopup>
-        )}
-      </Dialog>
-    </div>
+        </Dialog>
+      )}
+    </section>
   );
 }

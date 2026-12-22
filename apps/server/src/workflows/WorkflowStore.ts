@@ -10,7 +10,6 @@ import {
   type WorkflowRunSubject,
   WorkflowStep,
 } from "@t3tools/contracts";
-import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -23,7 +22,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
-import { graphemePrefix } from "../utils/graphemePrefix.ts";
+import { graphemePrefixNonEmpty as cutGraphemes } from "@t3tools/shared/graphemePrefix";
 
 export { WorkflowRun, WorkflowRunStatus, WorkflowStep };
 
@@ -139,13 +138,6 @@ interface ReferenceRow {
 export const jsonText = (value: Schema.Json): string => JSON.stringify(value);
 export const jsonValue = (text: string): Schema.Json => JSON.parse(text) as Schema.Json;
 
-const cutGraphemes = (text: string, maxLength: number): string => {
-  const prefix = graphemePrefix(text, maxLength);
-  if (prefix || maxLength <= 0 || !text) return prefix;
-  // Keep some text even when the first cluster exceeds the whole budget.
-  return text.slice(0, splitsSurrogatePair(text, maxLength) ? maxLength - 1 : maxLength);
-};
-
 // A list shows a run's result as one line, so a larger one is sent as that line alone.
 const LISTED_RESULT_BYTES = 2_000;
 const LISTED_LINE_KEPT = 300;
@@ -155,7 +147,7 @@ const listedLine = (text: string, kept = LISTED_LINE_KEPT) => {
     .split(/\r\n|\r|\n/, 1)[0]!
     .trim();
   if (line.length <= kept) return line;
-  // One short of `kept`, so the ellipsis keeps it within.
+  // One short of `kept`, so the ellipsis keeps it within; keep text even if the first cluster exceeds it.
   return `${cutGraphemes(line, kept - 1)}…`;
 };
 const shortenResult = (result: Schema.Json): Schema.Json => {

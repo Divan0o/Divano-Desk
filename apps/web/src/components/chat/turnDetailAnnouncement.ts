@@ -202,7 +202,7 @@ export interface TurnDetailMemory {
 }
 
 /** The heading every agent message has in the timeline. */
-const MESSAGE_AUTHOR = isDivanoDesk() ? "Divano Desk" : "T3 Code";
+const MESSAGE_AUTHOR = isDivanoDesk() ? "Sine" : "T3 Code";
 
 /**
  * Decides which of the turn's messages and steps a screen reader hears next.

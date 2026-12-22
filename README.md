@@ -1,60 +1,63 @@
-# Sine · Mac 原生 AI 工作台
+# Sine
 
-在同一段对话里使用 Codex、Antigravity 和第三方 API。输入 `/` 选择内置技能，核对上下文、引用笔记、分工、交接和互评。由你指定助手并确认派单。
+<img align="right" src="./divano/macos/Packaging/sine-v3.png" width="92" height="92" alt="" />
 
-**Sine 与 T3 Code 的关系**　Sine 有自己的 SwiftUI 和 AppKit 界面、助手协作流程与本机服务。当前草稿版可单独构建和运行，无需安装 T3 Code、启动通用 T3 服务或打开浏览器。会话编排、部分模型适配、通信协议和 SQLite 存储沿用并改造了 T3 Code 的代码。Sine 独立维护，来源和授权见下文。
+**在同一段对话里，安排几位 AI 助手一起工作。**
 
-**新版在[草稿 PR #1](https://github.com/Divan0o/Divano-Desk/pull/1)，尚未合并到 main。** 查看 [Sine 最新源码及构建说明](https://github.com/Divan0o/Divano-Desk/tree/codex/divano-desk-0.6.0#readme) 或[新版使用说明](https://github.com/Divan0o/Divano-Desk/blob/codex/divano-desk-0.6.0/使用说明.md)。分支名沿用早期名称，版本以应用内标注为准。
+Sine 是一款原生 macOS 工作台。你可以在输入框里切换 Codex、Antigravity 和通过 API 接入的模型，让一位助手写代码，另一位检查遗漏。回复、工具审批和执行结果都留在原对话里。谁参与、能看到哪些材料、什么时候发送，都由你决定。
 
-本分支保留 **Divano Desk 0.4.0** 的旧实现。以下命令可直接检出新版源码。
+**0.13.1** · Apple 芯片 · macOS 14 及以上
 
-```sh
-git clone --branch codex/divano-desk-0.6.0 https://github.com/Divan0o/Divano-Desk.git Sine
-```
+[本机构建](#本机构建) · [使用说明](./使用说明.md) · [内置技能](./使用说明.md#内置技能) · [快捷键](./使用说明.md#窗口和快捷键) · [许可](#许可与声明)
 
-## 授权与来源
+## 试一次分工和互评
 
-Sine 是基于 [T3 Code 源码](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c) 的非官方独立改版，与 T3 Tools、Google 和 OpenAI 无隶属或背书关系。
+假设你要让用户在文件导出失败后重试。先让两位助手分别设计流程和验收条件，再对照检查。
 
-- Divan0o 有权授权的 Sine 原创部分采用 [MITNC-1.0](./LICENSES/MITNC-1.0.txt)。该许可允许一般商用，并排除 Anthropic 等指定主体。它属于源码可见许可，具体范围见[授权说明](./LICENSE)和[许可原文](https://github.com/the-shop/mitnc/blob/c60939f0d38bcd3368c16680de33d2cf96adb87a/LICENSE)。此前已经授予的权利继续有效。
-- T3 Code 原有代码保留 [MIT 许可](./LICENSES/T3-Code-MIT.txt)和[上游品牌条款](./TRADEMARK.md)。OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方组件、素材和标识沿用各自条款。
+1. **选助手。** 在「设置 → 模型连接」接入服务，在「我的助手」里为两位助手选好模型。按 **⌘N** 新建对话，输入 `/team`，勾选两位助手。
+2. **分开提问。** 请 Codex 设计重试流程，说明如何保留用户已选的文件。请 Antigravity 列出断网、重复点击和磁盘空间不足时的验收条件。核对工作目录和每个人的任务，再点「整单发送」。
+3. **交叉评审。** 等两位回复后，输入 `/review`，让 Antigravity 指出 Codex 方案中遗漏的异常情况。也可以反过来，请 Codex 检查验收条件是否完整。每次发送前都能核对接收人和引用的原文。
+4. **下次接着用。** 按 **⌘5** 保存团队、职责和验收步骤。复用时可以换人、改任务，也可以只选一位助手。
 
-<details>
-<summary>查看历史版 0.4.0 的使用和构建说明</summary>
+只想单聊时，直接在输入框底部选择模型和思考强度。不同模型各自保留上下文。切回原模型可以继续，换人接手时用 `/handoff` 选择要交给对方的消息或执行记录。
 
-## Divano Desk · Mac 个人工作台
+## 把长任务留在原对话里
 
-在同一个 Mac 窗口里用 Gemini 讨论需求，核对分工后交给 Antigravity 和 Codex，再把两份结果交叉评审。
+- **管理上下文。** 输入 `/context` 查看本轮会带上哪些内容，用 `/kb` 搜索本机 Markdown 笔记，只引用选中的段落。你可以把常用约定存进[助手记忆](./使用说明.md#助手记忆)，换模型时再核对。
+- **跟进进度。** 在支持的连接上用 `/goal` 指定一位助手，写下目标和验收条件。断线后点「核对进度」查看原任务和回执。Sine 不会自动重发，是否继续或补做由你确认。[了解任务恢复](./使用说明.md#持续目标和任务恢复)
+- **整理记录。** 开启[七天归档](./使用说明.md#七天归档)后，Sine 会检查超过七天没有新消息或结果的对话。符合条件的记录写入本地知识库并回读成功后才会归档。私密对话、未完成任务和有草稿的对话会跳过。
 
-这是基于 [T3 Code 的个人改版](https://github.com/pingdotgg/t3code/tree/ec823bd68b3a145b954ba5cdf039792a7283e35c)。当前版本为 **0.4.0**，面向 Apple 芯片及 macOS 14 以上系统。与 T3 Tools、Google 和 OpenAI 无官方关联。
+## 连接与权限
 
-[使用说明](./使用说明.md) · [工作台源码](./apps/web/src/divano) · [Mac 客户端](./divano/macos) · [第三方许可](./apps/web/public/divano-credits/NOTICE.txt)
+只接入一种服务就能开始。Codex 和 Antigravity 使用各自的官方命令行工具登录，也可以[添加第三方 API](./使用说明.md#第三方-api)。API 密钥保存在 Mac 钥匙串。左下角的额度环显示服务商提供的周剩余量和五小时剩余量。
 
-## 日常使用
-
-| 入口               | 可以做什么                                                 |
-| ------------------ | ---------------------------------------------------------- |
-| ⌘1 任务看板        | 查看进度和审批，在独立会话间切换                           |
-| ⌘2 协作群聊        | 预览分工，一次确认两条消息，转交提问，单人评审或交叉评审   |
-| ⌘3 Gemini 主聊     | 在官网聊天，选好分工后用 ⌘J 带回群聊，汇报也由你核对后发送 |
-| ⇧⌘U 应用体检与升级 | 查看本机状态、接入只读 MCP、复制维护指令或查找恢复工具     |
-
-工作台只监听本机回环地址。开发任务按次确认，工具操作单独审批。断线时先核对送达状态。只有明确发送失败的消息才能手动重发。维护接口只支持 `desk_inspect` 和 `desk_verify`，不读取聊天内容，不代发消息，也不自动安装。
+- **电脑操作** · 按 **⇧⌘C** 查看权限和最近动作。授权读取窗口或截图后，可见内容可能发给对应的模型服务商。在 Sine 里按 **⌥⌘.** 可暂停所有助手的后续操作。[查看授权范围](./使用说明.md#电脑操作)
+- **安全表单** · 按 **⇧⌘F** 临时填写手机号或验证码，核对目标应用和输入框后直接填入。表单内容不经过聊天或剪贴板，用完清除。[了解安全表单](./使用说明.md#安全表单)
 
 ## 本机构建
 
-源码不包含个人账号、聊天数据库、浏览器配置、模型工具、已签名应用或回退包。更换机器时需要另外准备并登录开发工具。首次构建需要 Xcode 命令行工具、Node.js 和 pnpm。已验证的版本为 Node.js 26.14.0 官方 Apple 芯片发行包和 pnpm 12.26.0。打包脚本会从 Node.js 发行目录复制可执行文件及许可。
+Sine 使用 SwiftUI 和 AppKit。随应用启动的[本机服务](./apps/sine/src/main.ts)只监听回环地址。源码包含[原生客户端](./divano/macos)和[会话逻辑](./packages/client-runtime/src/divano)，不含已签名的应用、模型工具或账号。
 
-在独立源码目录执行以下命令。最后一行只向新路径写入本机签名应用，不会替换正在使用的版本。
+在 Apple 芯片 Mac 上准备带 macOS 27.3 SDK 的 Xcode 命令行工具、官方 arm64 版 Node.js 26.14.0 和 pnpm 12.26.0。请先按[本机维护说明](./使用说明.md#本机维护)放好 Node.js 发行包。需要沿用本机签名身份时，先阅读[签名说明](./使用说明.md#本机签名)。
+
+在独立目录中运行以下命令。目标 `~/Downloads/Sine.app` 必须尚不存在。
 
 ```zsh
-pnpm install --frozen-lockfile
-node --test divano/team.test.mjs
-(cd apps/server && pnpm run build:bundle)
-(cd apps/web && T3CODE_WEB_SOURCEMAP=false NODE_OPTIONS=--max-old-space-size=7400 pnpm exec vp build)
-./divano/macos/package.zsh "$HOME/Downloads/Divano Desk.app"
+git clone https://github.com/Divan0o/Sine.git
+cd Sine
+pnpm --filter @sine/mac-build --filter effect-acp install --prod --frozen-lockfile --ignore-scripts
+node --test divano/team.test.mjs divano/native-*.test.mjs
+./divano/macos/package.zsh "$HOME/Downloads/Sine.app"
+node divano/verify-service.mjs "$HOME/Downloads/Sine.app"
+node divano/verify-native.mjs "$HOME/Downloads/Sine.app"
 ```
 
-启动前请按[本机维护说明](./使用说明.md#本机维护)准备 Codex 与 Antigravity。登录及额度以各自产品为准。开发验收使用独立的 Chrome for Testing 和模拟通道。回退演练需要保留前一版应用。原有授权与来源见本页上方。
+验证通过后，打开「下载」里的 **Sine.app**，到「设置 → 模型连接」选择服务。已有安装的用户请先核对[升级与回退步骤](./使用说明.md#构建与切换)和[记录迁移说明](./使用说明.md#记录与迁移)。
 
-</details>
+## 许可与声明
+
+Sine 由 Divan0o 独立维护，与原项目及模型服务商无隶属或背书关系。
+
+- Divan0o 有权授权的 Sine 原创部分采用 [MITNC-1.0](./LICENSES/MITNC-1.0.txt)。这是一份源码可见许可，排除部分指定主体。适用范围及既有授权见 [LICENSE](./LICENSE)。
+- 沿用的代码保留原始 MIT 许可和版权声明，见[许可原文](./LICENSES)和[商标条款](./TRADEMARK.md)。
+- OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方代码、素材和标识沿用各自条款。

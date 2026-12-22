@@ -4,13 +4,27 @@ set -euo pipefail
 umask 077
 cd "${0:A:h}/../.."
 home="$HOME/Library/Application Support/Divano Desk T3"
-current="$HOME/Applications/Divano Desk.app"
+current="$HOME/Applications/Sine.app"
+[[ -d "$current" ]] || current="$HOME/Applications/Divano Desk.app"
 out="${1:-}"
-if [[ "$PWD" == "$HOME/Documents/ChatGPT/Divano-Desk" || "$out" != /* || -e "$out" || -L "$out" || ! -x node_modules/.bin/vp ]]; then
-  print -u2 '请在安装好依赖的独立工作副本内运行，参数为新的绝对输出目录。'
+mode="${2:-}"
+if [[ $# -gt 2 || ( -n "$mode" && "$mode" != "--compatibility" ) ]]; then
+  print -u2 '用法：candidate.zsh <新的绝对输出目录> [--compatibility]'
   exit 1
 fi
-export PATH="$home/tools/node-v26.14.0-darwin-arm64/bin:$home/tools/node_modules/.bin:$PWD/node_modules/.bin:$PATH"
+if [[ "$PWD" == "$HOME/Documents/ChatGPT/Divano-Desk" || "$out" != /* || -e "$out" || -L "$out" || ! -x "$home/tools/node-v26.14.0-darwin-arm64/bin/node" || ! -d apps/sine/node_modules/esbuild || ! -d apps/sine/node_modules/@modelcontextprotocol/sdk ]]; then
+  print -u2 '请在安装好固定 Node 与 apps/sine 极简依赖的独立工作副本内运行，参数为新的绝对输出目录。'
+  exit 1
+fi
+if [[ "$mode" == "--compatibility" ]]; then
+  if [[ ! -x node_modules/.bin/vp ]]; then
+    print -u2 '兼容模式需要先安装根工作区依赖（node_modules/.bin/vp）。'
+    exit 1
+  fi
+  export PATH="$home/tools/node-v26.14.0-darwin-arm64/bin:$home/tools/node_modules/.bin:$PWD/node_modules/.bin:$PATH"
+else
+  export PATH="$home/tools/node-v26.14.0-darwin-arm64/bin:$PATH"
+fi
 export T3CODE_TELEMETRY_ENABLED=false T3CODE_WEB_SOURCEMAP=false ASTRO_TELEMETRY_DISABLED=1
 export NODE_DISABLE_COMPILE_CACHE=1
 unset PUBLIC TEAM TEAM_PROJECT REGRESSION
@@ -28,17 +42,17 @@ function runDeskCheck() {
 }
 function buildDeskServer() { (cd apps/server && vp pack) }
 function buildDeskClient() { (cd apps/web && NODE_OPTIONS=--max-old-space-size=7200 vp build) }
-runDeskCheck 规则 node --test divano/team.test.mjs
-if [[ "${2:-}" == "--reuse-server" ]]; then
-  # Use only for desktop/client changes. Both paths must already exist.
-  cmp apps/server/dist/bin.mjs "$current/Contents/Resources/apps/server/dist/bin.mjs"
-else
+runDeskCheck 规则 node --test divano/team.test.mjs divano/native-*.test.mjs
+if [[ "$mode" == "--compatibility" ]]; then
   runDeskCheck 本机服务 buildDeskServer
+  runDeskCheck 兼容资源 buildDeskClient
+  runDeskCheck 临时工作区 env FIXTURE=yes TEAM=yes node divano/verify.mjs
+  runDeskCheck 共用项目 env FIXTURE=yes TEAM=yes TEAM_PROJECT=yes node divano/verify.mjs
+  runDeskCheck 单助手 env FIXTURE=yes REGRESSION=yes node divano/verify.mjs
 fi
-runDeskCheck 界面 buildDeskClient
-runDeskCheck 临时工作区 env FIXTURE=yes TEAM=yes node divano/verify.mjs
-runDeskCheck 共用项目 env FIXTURE=yes TEAM=yes TEAM_PROJECT=yes node divano/verify.mjs
-runDeskCheck 单助手 env FIXTURE=yes REGRESSION=yes node divano/verify.mjs
-runDeskCheck 打包与接入 ./divano/macos/package.zsh "$out/Divano Desk.app"
-runDeskCheck 回退演练 node divano/verify-activation.mjs "$current" "$out/Divano Desk.app"
-print "已通过隔离验收。候选版位于 $out/Divano Desk.app，正式应用未替换。"
+runDeskCheck 打包与接入 ./divano/macos/package.zsh "$out/Sine.app"
+runDeskCheck 独立服务 node divano/verify-service.mjs "$out/Sine.app"
+runDeskCheck 原生会话 node divano/verify-native.mjs "$out/Sine.app"
+runDeskCheck 原生签名 node divano/verify-signed-native.mjs "$out/Sine.app"
+runDeskCheck 回退演练 node divano/verify-activation.mjs "$current" "$out/Sine.app"
+print "已通过隔离验收。候选版位于 $out/Sine.app，正式应用未替换。"

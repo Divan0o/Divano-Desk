@@ -1,4 +1,5 @@
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemePrefix } from "@t3tools/shared/graphemePrefix";
+import { endsWithHighSurrogate, splitsSurrogatePair } from "@t3tools/shared/utf16";
 
 import {
   CommandId,
@@ -195,15 +196,7 @@ const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 const THREAD_RESULT_MAX_BYTES = 30_000;
 
 function promptTitle(prompt: string): string {
-  const line = firstLineTitle(prompt) ?? "";
-  if (line.length <= 80) return line;
-  // Cut between grapheme clusters so a flag or joined emoji is never left half drawn.
-  let title = "";
-  for (const { segment } of graphemeSegmenter().segment(line)) {
-    if (title.length + segment.length > 80) break;
-    title += segment;
-  }
-  return title;
+  return graphemePrefix(firstLineTitle(prompt) ?? "", 80);
 }
 
 interface ResolvedTarget {
@@ -1006,20 +999,7 @@ function threadTitle(input: {
       ?.trim();
   if (!detail) return placeholderThreadTitle(input.parentTitle, input.index);
   if (detail.length <= 80) return detail;
-  const kept: string[] = [];
-  let length = 0;
-  let next = "";
-  for (const { segment } of graphemeSegmenter().segment(detail)) {
-    if (length + segment.length > 77) {
-      next = segment;
-      break;
-    }
-    kept.push(segment);
-    length += segment.length;
-  }
-  // Segmenter splits some dependent vowel signs (Myanmar ါ) off their letter; drop the letter too.
-  while (kept.length > 0 && /^\p{M}/u.test(next)) next = kept.pop() ?? "";
-  return `${kept.join("")}...`;
+  return `${graphemePrefix(detail, 77)}...`;
 }
 
 function threadSettlement(
@@ -1409,16 +1389,13 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
 function textPageEnd(text: string | null, offset: number, maxChars: number): number {
   const end = offset + maxChars;
   if (text === null || end >= text.length) return end;
-  const last = text.charCodeAt(end - 1);
-  if (last < 0xd800 || last > 0xdbff) return end;
+  if (!endsWithHighSurrogate(text, end)) return end;
   return end - 1 > offset ? end - 1 : end + 1;
 }
 
 function textPageStart(text: string | null, offset: number): number {
   if (text === null || offset <= 0 || offset >= text.length) return offset;
-  const code = text.charCodeAt(offset);
-  const prev = text.charCodeAt(offset - 1);
-  return code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff ? offset - 1 : offset;
+  return splitsSurrogatePair(text, offset) ? offset - 1 : offset;
 }
 
 function commandPage(

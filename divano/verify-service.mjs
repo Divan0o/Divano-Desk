@@ -1,0 +1,622 @@
+// Offline acceptance of the actual desktop package. Uses only disposable providers and data.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeNet from "node:net";
+import * as NodeModule from "node:module";
+import * as NodeAssert from "node:assert";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
+import { providerFixtures } from "./verify-providers.mjs";
+import { computerProbe } from "./verify-computer.mjs";
+
+const { strict: assert } = NodeAssert;
+const { join } = NodePath;
+const { setTimeout: wait } = NodeTimersPromises;
+const app = process.argv[2];
+assert(app && NodePath.isAbsolute(app) && app.endsWith("/Sine.app"), "Pass a staged Sine.app");
+const root = join(app, "Contents/Resources");
+const load = (name) => import(NodeURL.pathToFileURL(join(root, "divano", name)));
+const read = (f) => NodeFS.readFileSync(f, "utf8");
+const serviceManifestText = read(join(root, "divano/service.json"));
+const manifest = JSON.parse(serviceManifestText);
+assert.equal(manifest.entry, "apps/sine/dist/bin.mjs");
+assert.equal(manifest.format, "esm");
+assert.equal(manifest.target, "node26");
+assert(
+  !/(?:^|["\s])\/(?:Users|home)\//i.test(serviceManifestText),
+  "Unexpected user path in service.json",
+);
+const allowedManifestKeys = new Set([
+  "entry",
+  "format",
+  "target",
+  "bytes",
+  "modules",
+  "sineModules",
+  "drivers",
+  "sessionCoreModules",
+  "packages",
+  "externalBuiltins",
+  "disabledOptionalAccelerators",
+]);
+for (const key of Object.keys(manifest)) {
+  assert(allowedManifestKeys.has(key), "Unexpected service.json field: " + key);
+}
+assert(Number.isInteger(manifest.modules) && manifest.modules > 0);
+const requiredSineModules = [
+  "apps/sine/src/adapters.ts",
+  "apps/sine/src/clientIdentity.ts",
+  "apps/sine/src/drivers.ts",
+  "apps/sine/src/launch.ts",
+  "apps/sine/src/localDrivers.ts",
+  "apps/sine/src/localEnvironment.ts",
+  "apps/sine/src/main.ts",
+  "apps/sine/src/noTerminal.ts",
+  "apps/sine/src/optional.ts",
+  "apps/sine/src/routes.ts",
+  "apps/sine/src/runtime.ts",
+  "apps/sine/src/undici.ts",
+];
+assert(Array.isArray(manifest.sineModules), "service.json must list sineModules");
+assert.deepEqual(
+  manifest.sineModules,
+  [...new Set(manifest.sineModules)].sort(),
+  "service.json sineModules must be unique and sorted",
+);
+for (const mod of manifest.sineModules) {
+  assert(
+    typeof mod === "string" && !NodePath.isAbsolute(mod) && mod.startsWith("apps/sine/src/"),
+    "Unexpected sineModules entry: " + mod,
+  );
+}
+for (const mod of requiredSineModules) {
+  assert(manifest.sineModules.includes(mod), "Missing required Sine module: " + mod);
+}
+assert.deepEqual(manifest.drivers, ["antigravity", "codex"], "Unexpected bundled driver set");
+const requiredSessionCoreModules = [
+  "apps/server/src/SessionLayers.ts",
+  "apps/server/src/SessionRpc.ts",
+  "apps/server/src/mcp/SessionMcp.ts",
+  "apps/server/src/orchestration-v2/SessionCleanup.ts",
+  "apps/server/src/orchestration-v2/SessionFinalization.ts",
+  "apps/server/src/orchestration-v2/sessionRuntime.ts",
+  "apps/server/src/sessionStartup.ts",
+];
+assert.deepEqual(
+  manifest.sessionCoreModules,
+  requiredSessionCoreModules,
+  "Unexpected sessionCoreModules in service.json",
+);
+const entry = join(root, manifest.entry);
+assert.equal(NodeFS.statSync(entry).size, manifest.bytes);
+const MAX_SERVICE_BYTES = 12 * 1024 * 1024;
+assert(
+  manifest.bytes > 0 && manifest.bytes <= MAX_SERVICE_BYTES,
+  "Review service growth before widening the 12 MiB budget",
+);
+assert(manifest.externalBuiltins.length && manifest.externalBuiltins.every(NodeModule.isBuiltin));
+assert(
+  Array.isArray(manifest.disabledOptionalAccelerators) &&
+    manifest.disabledOptionalAccelerators.every(
+      (name) => name === "bufferutil" || name === "utf-8-validate",
+    ),
+  "Unexpected disabledOptionalAccelerators in service.json",
+);
+for (const forbiddenDir of ["apps/server", "apps/web/src", "apps/desktop", "apps/mobile"]) {
+  assert(!NodeFS.existsSync(join(root, forbiddenDir)), "Unexpected directory: " + forbiddenDir);
+}
+assert(
+  !NodeFS.readdirSync(root, { recursive: true }).some((path) =>
+    /(^|\/)node_modules(\/|$)|\.node$/i.test(path),
+  ),
+);
+assert(
+  !manifest.packages.some((p) =>
+    /^(?:@anthropic-ai\/|@cursor\/sdk|@ff-labs\/|@muse-code\/sdk|@opencode-ai\/sdk|bufferutil@|ffi-rs@|koffi@|node-pty@|onnxruntime|playwright|transcribe-cpp@|utf-8-validate@)/.test(
+      p,
+    ),
+  ),
+);
+const licensePackages = JSON.parse(
+  read(join(root, "apps/web/dist/third-party-licenses.json")),
+).packages;
+assert(licensePackages.length > 0);
+assert.deepEqual(
+  manifest.packages,
+  [...new Set(licensePackages.map((pkg) => `${pkg.name}@${pkg.version}`))].sort(),
+  "service.json packages must match third-party-licenses.json",
+);
+console.log(
+  "PASS standalone service structure,",
+  manifest.bytes,
+  "bytes,",
+  manifest.modules,
+  "modules, built-in imports only",
+);
+const work = NodeFS.realpathSync(NodeFS.mkdtempSync(join(NodeOS.tmpdir(), "sine-check-")));
+process.env.HOME = work;
+process.env.CFFIXED_USER_HOME = work;
+const { start, stopChild, session, live } = await load("start.mjs");
+const { digest, probeRuntime } = await load("macos/runtime.mjs");
+const { connect, quotaSummary } = await load("macos/native/rpc.mjs");
+const { Workspace } = await load("macos/native/workspace.mjs");
+const { handle } = await load("macos/native/actions.mjs");
+const release = JSON.parse(read(join(root, "divano/release.json")));
+const plistVersion = NodeChildProcess.execFileSync(
+  "/usr/bin/plutil",
+  ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", join(app, "Contents/Info.plist")],
+  { encoding: "utf8" },
+).trim();
+assert.equal(release.version, plistVersion);
+assert.equal(release.identity.serverVersion, release.version);
+assert.equal(digest(NodeFS.readFileSync(entry)), release.identity.serverEntry);
+const port = 42873;
+async function free() {
+  const listener = NodeNet.createServer();
+  await new Promise((ok, fail) => listener.once("error", fail).listen(port, "127.0.0.1", ok));
+  await new Promise((ok) => listener.close(ok));
+}
+async function until(fn, label) {
+  const start = Date.now();
+  do {
+    if (fn()) return;
+    await wait(100);
+  } while (Date.now() - start < 20000);
+  throw new Error("Timed out during " + label);
+}
+async function verifyLocalIdentityAndHttp(home) {
+  const origin = "http://127.0.0.1:" + port;
+  const runtimeStatePath = join(home, "userdata/server-runtime.json");
+  await until(() => NodeFS.existsSync(runtimeStatePath), "server-runtime.json");
+  const runtimeState = JSON.parse(read(runtimeStatePath));
+  assert.equal(runtimeState.host, "127.0.0.1");
+  assert.equal(runtimeState.origin, origin);
+  assert.equal(runtimeState.port, port);
+  assert.notEqual(runtimeState.privateNetworkOnly, true);
+  assert.equal(runtimeState.serverVersion, release.identity.serverVersion);
+
+  const metaRes = await fetch(origin + "/.well-known/t3/environment", {
+    cache: "no-store",
+    redirect: "manual",
+  });
+  assert.equal(metaRes.status, 200);
+  const meta = await metaRes.json();
+  const persistedEnvironmentId = read(join(home, "userdata/environment-id")).trim();
+  assert(persistedEnvironmentId.length > 0);
+  assert.equal(meta.label, "Sine");
+  assert.equal(meta.serverVersion, release.identity.serverVersion);
+  assert.equal(meta.serverVersion, release.version);
+  assert.equal(meta.environmentId, persistedEnvironmentId);
+  assert.equal(meta.orchestrationProtocolVersion, 2);
+  // The signed Sine release targets Apple Silicon (see package.zsh).
+  assert.equal(meta.platform.os, "darwin");
+  assert.equal(meta.platform.arch, "arm64");
+  assert(!Object.hasOwn(meta.platform, "machine"));
+  assert(!Object.hasOwn(meta, "alwaysOn"));
+  if (Object.hasOwn(meta, "databaseMigration")) {
+    assert(Number.isInteger(meta.databaseMigration));
+  }
+  const allowedMetaKeys = new Set([
+    "environmentId",
+    "label",
+    "platform",
+    "serverVersion",
+    "orchestrationProtocolVersion",
+    "databaseMigration",
+    "capabilities",
+  ]);
+  for (const key of Object.keys(meta)) {
+    assert(allowedMetaKeys.has(key), "Unexpected environment metadata field: " + key);
+  }
+  assert.deepEqual(meta.capabilities, { repositoryIdentity: false });
+
+  assert.equal(await probeRuntime(port, release.identity, true), "ok");
+
+  const indexRes = await fetch(origin + "/", { cache: "no-store", redirect: "manual" });
+  assert.equal(indexRes.status, 200);
+  assert.equal(indexRes.headers.get("location"), null);
+  const indexBuf = Buffer.from(await indexRes.arrayBuffer());
+  assert.equal(digest(indexBuf), release.identity.index);
+  assert.match(indexRes.headers.get("content-type") ?? "", /^text\/html;\s*charset=utf-8$/i);
+  assert.equal(indexRes.headers.get("cache-control"), "no-store");
+  assert.equal(indexRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(indexRes.headers.get("x-frame-options"), "DENY");
+  const indexCsp = indexRes.headers.get("content-security-policy") ?? "";
+  assert.match(indexCsp, /default-src 'none'/i);
+  assert.match(indexCsp, /frame-ancestors 'none'/i);
+  const indexHtml = indexBuf.toString("utf8");
+  assert.match(indexHtml, /<meta name="sine-native" content="[a-f0-9]{64}">/u);
+  assert(!/<script\b|<iframe\b|<object\b|<link\b/iu.test(indexHtml));
+
+  const svgRes = await fetch(origin + "/desk.svg", { cache: "no-store", redirect: "manual" });
+  assert.equal(svgRes.status, 200);
+  assert.equal(svgRes.headers.get("location"), null);
+  const svgBuf = Buffer.from(await svgRes.arrayBuffer());
+  assert.equal(digest(svgBuf), release.identity.assets["desk.svg"]);
+  assert.match(svgRes.headers.get("content-type") ?? "", /^image\/svg\+xml$/i);
+  assert.equal(svgRes.headers.get("cache-control"), "no-store");
+  assert.equal(svgRes.headers.get("x-content-type-options"), "nosniff");
+  const svgCsp = svgRes.headers.get("content-security-policy") ?? "";
+  assert.match(svgCsp, /default-src 'none'/i);
+  assert.match(svgCsp, /sandbox/i);
+  assert(svgBuf.toString("utf8").includes("<svg"));
+
+  for (const [method, path] of [
+    ["POST", "/"],
+    ["POST", "/.well-known/t3/environment"],
+    ["GET", "/index.html"],
+    ["GET", "/assets/index.js"],
+    ["GET", "/preview"],
+    ["GET", "/api/speech"],
+    ["GET", "/manifest.webmanifest"],
+  ]) {
+    const res = await fetch(origin + path, {
+      method,
+      cache: "no-store",
+      redirect: "manual",
+    });
+    assert(
+      res.status === 404 || res.status === 405,
+      "Expected 404/405 for " + method + " " + path + ", got " + res.status,
+    );
+    assert.equal(
+      res.headers.get("location"),
+      null,
+      "Unexpected redirect for " + method + " " + path,
+    );
+    const contentType = res.headers.get("content-type") ?? "";
+    assert(
+      !/text\/html/i.test(contentType),
+      "Unexpected HTML response for " + method + " " + path + ": " + contentType,
+    );
+    const body = await res.text();
+    assert(
+      !/sine-native|<html|<script/i.test(body),
+      "Unexpected web document body for " + method + " " + path,
+    );
+  }
+  console.log(
+    "PASS loopback metadata identity, minimal capabilities, static headers, and non-web routes",
+  );
+}
+async function verifyQuotaSettingsBoundary(rpc, home, expected) {
+  const settingsPath = join(home, "userdata/settings.json");
+  const readSettings = () => JSON.parse(read(settingsPath));
+  const update = (payload) => rpc.request("server.updateSettings", payload);
+  const upsert = (instanceId, instance, patch = {}, operation = "upsert") => ({
+    patch,
+    providerInstanceMutation: { operation, instanceId, instance },
+  });
+  const withQuota = (disk, id, quotaAccess) => ({
+    ...disk,
+    providerInstances: {
+      ...disk.providerInstances,
+      [id]: { ...disk.providerInstances[id], quotaAccess },
+    },
+  });
+
+  const initialDisk = readSettings();
+  const { codex, antigravity, claudeAgent } = (await rpc.request("server.getConfig")).settings
+    .providerInstances;
+  for (const [instance, driver, binary] of [
+    [codex, "codex", expected.codex],
+    [antigravity, "antigravity", expected.agy],
+  ]) {
+    assert.equal(instance.driver, driver);
+    assert.equal(instance.config.binaryPath, binary);
+    assert.equal(instance.quotaAccess, true);
+  }
+
+  const codexOff = await update(upsert("codex", { ...codex, quotaAccess: false }));
+  assert.equal(codexOff.providerInstances.codex.quotaAccess, false);
+  const diskCodexOff = readSettings();
+  assert.equal(diskCodexOff.providerInstances.codex.quotaAccess, false);
+  assert.equal(diskCodexOff.providerInstances.codex.config.binaryPath, expected.codex);
+  assert.equal(
+    diskCodexOff.providerInstances.codex.config.launchArgs,
+    initialDisk.providerInstances.codex.config.launchArgs,
+  );
+  assert.equal(diskCodexOff.providerInstances.antigravity.config.binaryPath, expected.agy);
+  assert.equal(
+    diskCodexOff.providerInstances.antigravity.config.authMethod,
+    initialDisk.providerInstances.antigravity.config.authMethod,
+  );
+  assert.equal(diskCodexOff.providerInstances.claudeAgent.enabled, false);
+  assert.equal(
+    (await rpc.request("server.getConfig")).settings.providerInstances.codex.quotaAccess,
+    false,
+  );
+
+  const codexOn = await update(
+    upsert("codex", { ...codexOff.providerInstances.codex, quotaAccess: true }),
+  );
+  assert.equal(codexOn.providerInstances.codex.quotaAccess, true);
+  const diskCodexOn = withQuota(diskCodexOff, "codex", true);
+  assert.deepEqual(readSettings(), diskCodexOn);
+
+  // Minimal safe upserts preserve existing instance fields on disk.
+  for (const [id, instance, quotaAccess, expectedDisk] of [
+    ["codex", { driver: "codex", quotaAccess: false }, false, diskCodexOff],
+    ["codex", { driver: "codex", quotaAccess: true }, true, diskCodexOn],
+    [
+      "antigravity",
+      { ...antigravity, quotaAccess: false },
+      false,
+      withQuota(diskCodexOn, "antigravity", false),
+    ],
+    ["antigravity", { driver: "antigravity", quotaAccess: true }, true, diskCodexOn],
+  ]) {
+    const res = await update(upsert(id, instance));
+    assert.equal(res.providerInstances[id].quotaAccess, quotaAccess);
+    assert.deepEqual(readSettings(), expectedDisk);
+  }
+
+  const stableDisk = read(settingsPath);
+  const isRejectedQuotaError = (err) => {
+    const message = String(err);
+    return (
+      (err?._tag === "ServerSettingsError" ||
+        err?.cause?._tag === "ServerSettingsError" ||
+        /ServerSettingsError/.test(message)) &&
+      /<sine-quota>/.test(message) &&
+      !message.includes(home)
+    );
+  };
+  const codexOffBase = { ...codex, quotaAccess: false };
+  const rejectedPayloads = [
+    upsert("codex", {
+      ...codexOffBase,
+      config: { ...codex.config, binaryPath: join(home, "other-codex") },
+    }),
+    upsert("codex", { ...codexOffBase, config: { ...codex.config, launchArgs: "--other" } }),
+    upsert("antigravity", {
+      ...antigravity,
+      quotaAccess: false,
+      config: { ...antigravity.config, authMethod: "other" },
+    }),
+    upsert("codex", {
+      ...codexOffBase,
+      environment: [{ name: "TEST_QUOTA_ENV", value: "demo", sensitive: false }],
+    }),
+    upsert("codex", { ...codexOffBase, enabled: false }),
+    upsert("codex", { ...codexOffBase, usageAccess: "allowed" }),
+    upsert("codex", { ...codexOffBase, displayName: "Tampered" }),
+    upsert("codex", { ...codexOffBase, config: { ...codex.config, enabled: false } }),
+    upsert("codex", { ...codexOffBase, config: {} }),
+    { patch: { defaultAutoPull: true } },
+    upsert(
+      "codex",
+      { driver: "codex", quotaAccess: false },
+      { worktreesDirectory: join(home, "other-worktrees") },
+    ),
+    upsert("codex", { ...codexOffBase, driver: "antigravity" }),
+    upsert("claudeAgent", { ...claudeAgent, quotaAccess: true }),
+    upsert("missing", { driver: "codex", quotaAccess: true }),
+    { patch: {}, providerInstanceMutation: { operation: "remove", instanceId: "codex" } },
+    upsert("codex", codexOffBase, {}, "create"),
+    upsert("codex", { driver: "codex" }),
+  ];
+  for (const payload of rejectedPayloads) {
+    await assert.rejects(update(payload), isRejectedQuotaError);
+  }
+  assert.equal(read(settingsPath), stableDisk);
+  const afterInstances = (await rpc.request("server.getConfig")).settings.providerInstances;
+  for (const [id, binary] of [
+    ["codex", expected.codex],
+    ["antigravity", expected.agy],
+  ]) {
+    assert.equal(afterInstances[id].quotaAccess, true);
+    assert.equal(afterInstances[id].config.binaryPath, binary);
+  }
+  console.log("PASS Sine quota-only RPC boundary, disk integrity, and getConfig recovery");
+}
+async function verifyStartup(hasCodex, hasAgy) {
+  const both = hasCodex && hasAgy;
+  const home = NodeFS.mkdtempSync(join(work, "config-"));
+  process.env.HOME = home;
+  process.env.CFFIXED_USER_HOME = home;
+  NodeFS.mkdirSync(join(home, ".codex"));
+  NodeFS.writeFileSync(join(home, ".codex/auth.json"), "{}");
+  const identityLog = join(home, "client-identity.log");
+  const { fake, testAgy } = providerFixtures(home, both, { identityLog });
+  if (!hasCodex) NodeFS.chmodSync(fake, 0o600);
+  if (!hasAgy) NodeFS.unlinkSync(testAgy);
+  let child, desk, rpc, state;
+  const events = [];
+  const act = (a) => handle(desk, a);
+  const emit = (name, value) => {
+    if (name === "state") state = value;
+    else if (name === "issue") throw new Error("Unexpected fixture issue during " + value.op);
+    else events.push({ name, value });
+  };
+  const markers = join(home, "computer.log");
+  const probe = computerProbe(markers, (m) => child.send(m));
+  try {
+    await free();
+    child = await start(
+      home,
+      port,
+      { codex: fake, agy: testAgy },
+      both ? probe.fakeDesktop : undefined,
+    );
+    const cfg = JSON.parse(read(join(home, "userdata/settings.json")));
+    for (const [id, binary, enabled] of [
+      ["codex", fake, hasCodex],
+      ["antigravity", testAgy, hasAgy],
+    ]) {
+      const connection = cfg.providerInstances[id];
+      assert.equal(connection.enabled, enabled);
+      assert.equal(connection.config.binaryPath, enabled ? binary : undefined);
+    }
+    rpc = await connect(await session(home, port), port, () => {});
+    if (both) {
+      await verifyQuotaSettingsBoundary(rpc, home, { codex: fake, agy: testAgy });
+    }
+    if (!hasCodex && !hasAgy) {
+      await verifyLocalIdentityAndHttp(home);
+      // A valid generic client RPC must be absent from the Sine transport.
+      await assert.rejects(rpc.request("server.getSettings"), (err) =>
+        /Unknown request tag: server\.getSettings/.test(String(err)),
+      );
+      assert(Array.isArray((await rpc.request("server.getConfig")).providers));
+      console.log(
+        "PASS local RPC allowlist excludes generic settings and keeps the same connection usable",
+      );
+    }
+    desk = new Workspace({
+      home,
+      rpc,
+      emit,
+      summary: quotaSummary,
+      lost: () => {},
+      read: () => new Map(),
+    });
+    await desk.open();
+    await act({ op: "hello", profiles: [], archive: { enabled: false } });
+    assert(state.projects.some((p) => p.scratch));
+    const routes = [];
+    if (hasCodex) routes.push({ member: "codex", model: "gpt-test", effort: "high" });
+    if (hasAgy) {
+      await act({ op: "login", member: "antigravity" });
+      routes.push({ member: "antigravity", model: "gemini-test-high" });
+    }
+    for (const route of routes) {
+      await until(
+        () => state.models.some((m) => m.model === route.model),
+        "fixture " + route.member,
+      );
+      if (!both) continue;
+      const nonce = crypto.randomUUID();
+      const size = state.rows.length;
+      await act({
+        op: "begin",
+        mode: "direct",
+        route,
+        id: state.id,
+        project: state.project,
+        nonce,
+        text: "qa",
+      });
+      const token = events.find((e) => e.name === "prepared" && e.value.nonce === nonce)?.value
+        .token;
+      if (token) await act({ op: "dispatch", nonce, token });
+      await until(
+        () => state.rows.length > size && state.rows.at(-1).state === "completed",
+        "wire " + route.member,
+      );
+    }
+    if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
+    if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));
+    const identities = NodeFS.existsSync(identityLog)
+      ? read(identityLog)
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+    const codexIdentities = identities.filter((entry) => entry.provider === "codex");
+    const agyIdentities = identities.filter((entry) => entry.provider === "antigravity");
+    if (hasCodex) {
+      assert(codexIdentities.length >= 1, "Expected Codex initialize clientInfo to be captured");
+    } else {
+      assert.equal(codexIdentities.length, 0);
+    }
+    if (hasAgy) {
+      assert(
+        agyIdentities.length >= 1,
+        "Expected Antigravity initialize clientInfo to be captured",
+      );
+    } else {
+      assert.equal(agyIdentities.length, 0);
+    }
+    for (const entry of codexIdentities) {
+      assert.deepEqual(entry, {
+        provider: "codex",
+        name: "Sine",
+        title: "Sine",
+        version: release.version,
+      });
+    }
+    for (const entry of agyIdentities) {
+      assert.deepEqual(entry, {
+        provider: "antigravity",
+        name: "sine",
+        title: "Sine",
+        version: release.version,
+      });
+    }
+    if (both) {
+      probe.verify();
+      console.log(
+        "PASS direct and tool_call MCP, both peers, display metadata, refusal and invalid fields",
+      );
+      console.log("PASS provider initialize clientInfo identity", {
+        version: release.version,
+        codex: codexIdentities.length,
+        antigravity: agyIdentities.length,
+      });
+    }
+    console.log("PASS ready, scratch and provider availability", { hasCodex, hasAgy });
+  } catch (error) {
+    if (NodeFS.existsSync(markers)) console.log("MCP fixture", read(markers).slice(0, 400));
+    throw error;
+  } finally {
+    if (desk) await desk.close();
+    else await rpc?.close();
+    await stopChild(child);
+    assert(!(await live(port)));
+    await free();
+  }
+}
+try {
+  await free();
+  const args = ["--base-dir", work, "--host", "127.0.0.1", "--port", String(port), "--no-browser"];
+  for (const [a, env] of [
+    [["--help"], {}],
+    [args.slice(0, -1), {}],
+    [args, { DIVANO_DESK: "off" }],
+    [args, { T3CODE_LAN: "1" }],
+    [args, { VITE_DEV_SERVER_URL: "http://localhost" }],
+    [args, { T3CODE_TAILSCALE_SERVE: "true" }],
+  ]) {
+    const result = NodeChildProcess.spawnSync(process.execPath, [entry, ...a], {
+      cwd: work,
+      env: { HOME: work, DIVANO_DESK: "local", ...env },
+      encoding: "utf8",
+      timeout: 6000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Sine local service/);
+  }
+  console.log("PASS rejects other commands and remote listener settings");
+  const home = NodeFS.mkdtempSync(join(work, "cancel-"));
+  for (const delay of [0, 10, 125, 300, 525]) {
+    let proc;
+    const cancel = new AbortController();
+    await assert.rejects(
+      start(home, port, { codex: null, agy: null }, undefined, {
+        signal: cancel.signal,
+        onSpawn(p) {
+          proc = p;
+          if (!delay) cancel.abort();
+          else setTimeout(() => cancel.abort(), delay);
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert(proc && (proc.exitCode !== null || proc.signalCode !== null));
+    await free();
+  }
+  console.log("PASS 5 cancelled startups, direct child reaped and same port immediately reusable");
+  for (const [c, a] of [
+    [true, false],
+    [false, true],
+    [false, false],
+    [true, true],
+  ])
+    await verifyStartup(c, a);
+} finally {
+  NodeFS.rmSync(work, { recursive: true, force: true });
+}

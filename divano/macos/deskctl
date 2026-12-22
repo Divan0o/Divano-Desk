@@ -4,6 +4,9 @@ set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 dir=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+if [ "$#" -eq 1 ] && [ "$1" = kb ]; then
+  exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" "$dir/../MacOS/DeskNotes"
+fi
 exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   NODE_DISABLE_COMPILE_CACHE=1 NO_PROXY=127.0.0.1,localhost \
   "$dir/../MacOS/node" "$dir/divano/macos/maintenance.mjs" "$@"

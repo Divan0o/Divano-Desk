@@ -22,7 +22,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveServerInstallation } from "../cli/invocation.ts";
 import { readAlwaysOn } from "../cloud/alwaysOn.ts";
 import { readAgentActivityPublishingActive } from "../cloud/config.ts";
-import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
+import { resolveServerSelfUpdateCapability } from "../cloud/updateCapability.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
@@ -64,7 +64,9 @@ export class ServerEnvironmentIdentity extends Context.Service<
   }
 >()("t3/environment/ServerEnvironment/ServerEnvironmentIdentity") {}
 
-function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
+export function platformOs(
+  platform: NodeJS.Platform,
+): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {
     case "darwin":
       return "darwin";
@@ -77,7 +79,7 @@ function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["
   }
 }
 
-function platformArch(
+export function platformArch(
   architecture: NodeJS.Architecture,
 ): ExecutionEnvironmentDescriptor["platform"]["arch"] {
   switch (architecture) {

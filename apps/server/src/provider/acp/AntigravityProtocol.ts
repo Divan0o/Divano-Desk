@@ -130,7 +130,8 @@ export function antigravityApprovalOptions(
     const warning = antigravitySecurityWarning(always);
     options.push({
       decision: "acceptForSession",
-      label: "Allow for this thread",
+      // ACP owns the remembered scope. Its label can name a project, command or session.
+      label: boundQuestionText(always.name.trim() || "Remember choice", QUESTION_LABEL_LIMIT),
       ...(warning ? { warning } : {}),
     });
   }

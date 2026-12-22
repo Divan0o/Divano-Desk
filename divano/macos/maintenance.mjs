@@ -6,18 +6,23 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { identityFor, probeRuntime, digest } from "./runtime.mjs";
-import { root, base, localPort } from "../start.mjs";
+import { root, base, localPort, codexBinary } from "../start.mjs";
 
 const { join, resolve, basename } = NodePath;
 const bundled = basename(root) === "Resources" && basename(resolve(root, "..")) === "Contents";
 const application = bundled
   ? resolve(root, "../..")
-  : join(NodeOS.homedir(), "Applications/Divano Desk.app");
+  : join(NodeOS.homedir(), "Applications/Sine.app");
+function backupApp(dir) {
+  const renamed = join(dir, "Sine.app");
+  return NodeFS.existsSync(renamed) ? renamed : join(dir, "Divano Desk.app");
+}
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", NODE_DISABLE_COMPILE_CACHE: "1" };
 const run = (file, args, timeout = 12000) =>
   exec(file, args, { timeout, env, cwd: root, maxBuffer: 256 * 1024 });
 const canRun = (file) => {
+  if (typeof file !== "string" || !file || !NodePath.isAbsolute(file)) return false;
   try {
     NodeFS.accessSync(file, NodeFS.constants.X_OK);
     return NodeFS.statSync(file).isFile();
@@ -63,7 +68,14 @@ export async function verify() {
   try {
     const { stdout } = await run(
       process.execPath,
-      ["--test", "--test-reporter=tap", "divano/team.test.mjs"],
+      [
+        "--test",
+        "--test-reporter=tap",
+        "divano/team.test.mjs",
+        "divano/native-archive.test.mjs",
+        "divano/native-recovery.test.mjs",
+        "divano/native-context.test.mjs",
+      ],
       20000,
     );
     output = stdout;
@@ -98,6 +110,14 @@ function summarize(output) {
   const count = (key) =>
     Number(output.match(new RegExp("^# " + key + " (\\d+)$", "mu"))?.[1] ?? -1);
   const regressions = [];
+  if (
+    /^not ok \d+ - (?:5 crash boundaries|a failed progress|an offline cycle|one recovery group)/mu.test(
+      output,
+    )
+  )
+    regressions.push("task-recovery");
+  if (/^not ok \d+ - (?:a previous failure|every pair of run states|paused goals)/mu.test(output))
+    regressions.push("task-visibility");
   if (/^not ok \d+ - single review/mu.test(output)) regressions.push("single-review");
   if (/^not ok \d+ - retry linked/mu.test(output)) regressions.push("retry-link");
   if (/^not ok \d+ - foreground consent/mu.test(output)) regressions.push("manual-consent");
@@ -121,7 +141,7 @@ export function recoveryMatches(path, active, release) {
       canRun(command) &&
       receipt.from === release.previous &&
       receipt.to === release.version &&
-      receipt.previous === checksum(join(path, "Divano Desk.app/Contents/MacOS/DivanoDesk")) &&
+      receipt.previous === checksum(join(backupApp(path), "Contents/MacOS/DivanoDesk")) &&
       receipt.activated === checksum(join(active, "Contents/MacOS/DivanoDesk")) &&
       checksum(command) === release.recovery.command &&
       checksum(join(path, "activate.mjs")) === release.recovery.helper
@@ -162,7 +182,7 @@ export async function inspect() {
     signedBundle(application),
     probeRuntime(localPort, identity, true),
     verify(),
-    oldPath ? signedBundle(join(oldPath, "Divano Desk.app")) : null,
+    oldPath ? signedBundle(backupApp(oldPath)) : null,
   ]);
   const valid =
     version === report.version &&
@@ -176,14 +196,14 @@ export async function inspect() {
       "应用完整性",
       valid ? "ok" : "error",
       valid
-        ? "Divano Desk " + version + " · 本机签名验证通过"
+        ? "Sine " + version + " · 本机签名验证通过"
         : "签名或版本不匹配，请保留当前数据并恢复已验证的应用。",
     ),
   );
   if (!bundled && !canRun(command))
     checks.push(result("agent", "Agent 入口", "warn", "已安装版本尚未提供本机维护命令。"));
   const runtimeText = {
-    ok: "T3 " + identity.serverVersion + " · 界面入口及资源与本版一致",
+    ok: "Sine " + identity.serverVersion + " · 本机服务与本版一致",
     client: "当前服务加载了另一版界面。请先保存工作，再退出旧启动器并重开应用。",
     server: "本机服务版本不符。请先确认没有进行中的任务，再退出旧启动器。",
     unavailable: "本机服务未就绪。打开工作台或重新连接后再检查。",
@@ -196,19 +216,21 @@ export async function inspect() {
       runtimeText[live],
     ),
   );
+  const hasCodex = canRun(codexBinary());
+  const hasAgy = canRun(join(base, "runtime/agy"));
+  const available = [];
   const missing = [];
-  if (!canRun(join(NodeOS.homedir(), ".local/bin/codex"))) missing.push("Codex");
-  if (!canRun(join(base, "runtime/agy"))) missing.push("Antigravity");
-  checks.push(
-    result(
-      "tools",
-      "开发工具",
-      missing.length ? "warn" : "ok",
-      missing.length
-        ? "未找到可运行的 " + missing.join("、") + "，请在连接设置中检查。"
-        : "Antigravity 和 Codex 可执行，未调用模型或检查登录。",
-    ),
-  );
+  if (hasCodex) available.push("Codex");
+  else missing.push("Codex");
+  if (hasAgy) available.push("Antigravity");
+  else missing.push("Antigravity");
+  const toolsDetail =
+    missing.length === 0
+      ? "Antigravity 和 Codex 可执行，未调用模型或检查登录。"
+      : available.length === 1
+        ? `未找到可运行的 ${missing[0]}，该助手已禁用；${available[0]} 与直连 API 仍可正常使用，未调用模型或检查登录。`
+        : "未找到可运行的 Codex 和 Antigravity，两项助手已禁用；本机管理与直连 API 仍可正常使用。";
+  checks.push(result("tools", "开发工具", missing.length ? "warn" : "ok", toolsDetail));
   checks.push(
     result(
       "rules",
@@ -246,6 +268,12 @@ export async function inspect() {
 
 export async function main(argv) {
   const [op = "inspect", option] = argv;
+  if (bundled && argv.length === 2 && op === "kb" && option === "mcp") {
+    const {
+      default: { serveKnowledge },
+    } = await import("./agent.cjs");
+    return serveKnowledge(read(manifest).version);
+  }
   if (argv.length === 1 && op === "mcp") {
     if (!bundled) throw new Error("请从已签名的应用运行 deskctl mcp");
     const {
@@ -255,7 +283,7 @@ export async function main(argv) {
   }
   if (!["inspect", "verify"].includes(op) || argv.length > 2 || (option && option !== "--json")) {
     console.log(
-      "deskctl inspect [--json]    本机体检\ndeskctl verify [--json]     离线协作回放\ndeskctl mcp                 启动只读标准输入输出接口",
+      "deskctl inspect [--json]    本机体检\ndeskctl verify [--json]     离线协作回放\ndeskctl mcp                 启动只读维护接口\ndeskctl kb                  从标准输入接收单次知识库查询（JSON）\ndeskctl kb mcp              启动独立的只读知识库接口",
     );
     if (!["--help", "help"].includes(op)) process.exitCode = 64;
     return;
@@ -265,7 +293,7 @@ export async function main(argv) {
   else if (op === "verify")
     console.log("离线回放", report.passed, "/", report.tests, report.status);
   else {
-    console.log("Divano Desk", report.version, report.checkedAt);
+    console.log("Sine", report.version, report.checkedAt);
     for (const check of report.checks)
       console.log("[" + check.status + "]", check.title, check.detail);
   }

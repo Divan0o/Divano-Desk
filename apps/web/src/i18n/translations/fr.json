@@ -13102,8 +13102,6 @@
   "1584ac6104a32261": "Créez-le en tant que plugin, puis installez-le.",
   "012db8569358c819": "Envoyez ce message à l’un de vos Grok Bots.",
   "28272d39ee590dff": "Partagé avec tous vos Grok Bots.",
-  "bfc01d4f6a9097b3": "Dans Gemini, ouvrez Paramètres, puis Applications connectées.",
-  "928f963f58d98b21": "Choisissez Applications personnalisées, puis Ajouter, et collez l’URL.",
   "486501baacfef344": "Envoyez ce message à Muse.",
   "280589b428f52764": "Dans Instinct, ouvrez Settings, puis MCP connections, si votre compte en dispose.",
   "6241613a3f318352": "Ouvrez la Control UI, puis + et Plugins, et choisissez Add MCP server.",
@@ -21596,7 +21594,6 @@
   "5d79960ab601b701": "Choisir un raccourci",
   "2fbd421139ce3c29": "Revenir en arrière",
   "c4828c33d09ed09c": "Avancer",
-  "8c46f1a73c1bb2ee": "Divano Desk",
   "aba2fe3ecdb4e1ed": [
     [
       "count",

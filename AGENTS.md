@@ -1,3 +1,7 @@
+# Sine
+
+The Mac workbench in this branch has its own [native UI](divano/macos) and [local service](apps/sine/src). See the [Sine build](README.md#本机构建), [local maintenance](使用说明.md#本机维护) and [Mac workflow](#sine-local-mac-workflow). Shared session code still lives under `apps/server/src` and `packages`. The T3 Code overview below describes the upstream project and its other clients.
+
 # T3 Code
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.
@@ -45,13 +49,15 @@ Of note: Most T3 Code contributions will come from T3 Code itself, often control
 - **you** = the agent reading this file. **we / us / maintainers** = Theo, Julius, and the people building T3 Code. **user** = person driving coding agents in T3 Code. **agent** = coding agent running inside T3 Code.
 - Domain terms (environment, project, thread, turn, provider, checkpoint, etc.): [00_glossary.md](docs/internals/00_glossary.md).
 
-## Divano Desk local Mac fork
+## Sine local Mac workflow
 
-The owner approved a user-initiated maintenance cycle. Keep Gemini manual and never dispatch background turns. Use an isolated checkout, synthetic receipts and the local flow in [使用说明.md](使用说明.md). Never print or send credentials or live transcripts. The installed service may belong to the browser launcher.
+The owner approved a user-initiated maintenance cycle. Only the owner addresses Antigravity and Codex. No website handoff, automatic routing or background turns. Use an isolated checkout, synthetic receipts and the local flow in [使用说明.md](使用说明.md). Never print or send credentials or live transcripts. The installed service may belong to the browser launcher.
 
 | Rule                                                                                     | Enforcer                                                                          |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Only inspect a local build and replay offline checks over stdio                          | `divano/macos/Packaging/agent.mjs`, `divano/verify-maintenance.mjs`               |
+| Keep maintenance stdio limited to inspection and offline checks                          | `divano/macos/Packaging/agent.mjs`, `divano/verify-maintenance.mjs`               |
+| Isolate the selected Markdown vault in its own read-only stdio service                   | `divano/macos/KnowledgeStore.swift`, `divano/verify-knowledge.mjs`                |
+| Reuse duties and steps without copying permissions, chats, or automatic dispatch         | `packages/client-runtime/src/divano/playbooks.ts`, `divano/verify-playbooks.mjs`  |
 | Reproduce before fixing, verify both workspaces and a real rollback                      | `divano/macos/candidate.zsh`, `divano/verify-activation.mjs`                      |
 | Install only with the user's approval, after work is idle, and keep the last working app | `divano/macos/Packaging/activate.mjs` and a post-install `deskctl inspect --json` |
 

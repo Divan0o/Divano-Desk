@@ -7,8 +7,8 @@ specified parties, including Anthropic, PBC. See Section 2 for the scope.
 
 This grant covers original contributions to the Sine Mac app, such as the
 native skill center in divano/macos, its local services and tests, Sine
-documentation, and Sine-specific additions in apps/web/src/divano and the
-shared integration code, to the extent the copyright holder has authority
+documentation, and Sine-specific additions in apps/web/src/divano,
+packages/client-runtime/src/divano and the shared integration code, to the extent the copyright holder has authority
 to grant it. In mixed files it applies only to those original contributions.
 It does not revoke rights previously granted in earlier releases.
 
@@ -19,7 +19,7 @@ Sine is an unofficial derivative with no affiliation with or endorsement
 by T3 Tools, Inc.
 
 Third-party code, assets, trademarks, and dependencies retain their own
-terms. The OpenMausBot-derived mention parser in apps/web/src/divano/openmausbot
+terms. The OpenMausBot-derived mention parser in packages/client-runtime/src/divano/openmausbot
 retains its Apache-2.0 terms and attribution, included in
 apps/web/public/divano-credits/LICENSE.txt and NOTICE.txt. Other component
 licenses, notices and source headers continue to apply. No third-party

@@ -1,5 +1,38 @@
 import AppKit
-import WebKit
+
+// Reserve only native panel shortcuts. Text editing stays with the first responder.
+@MainActor final class WorkbenchWindow: NSWindow {
+  enum PanelCommand: String {
+    case form = "f"
+    case computer = "c"
+    case notes = "k"
+    case maintenance = "u"
+    case pause = "."
+    static func match(_ text: String?, flags: NSEvent.ModifierFlags) -> Self? {
+      let mods = flags.intersection([.command, .option, .control, .shift, .function])
+      guard let key = text?.lowercased(), let command = Self(rawValue: key) else { return nil }
+      let expected: NSEvent.ModifierFlags =
+        command == .pause ? [.command, .option] : [.command, .shift]
+      return mods == expected ? command : nil
+    }
+  }
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    guard event.type == .keyDown, let desk = delegate as? Workbench,
+      let command = PanelCommand.match(
+        event.charactersIgnoringModifiers, flags: event.modifierFlags),
+      attachedSheet == nil || command == .pause
+    else { return super.performKeyEquivalent(with: event) }
+    if event.isARepeat { return true }
+    switch command {
+    case .form: desk.showPrivateForm()
+    case .computer: desk.showComputer()
+    case .notes: desk.showKnowledge()
+    case .maintenance: desk.showMaintenance()
+    case .pause: desk.stopComputer()
+    }
+    return true
+  }
+}
 
 extension Workbench {
   func installMenu() {
@@ -10,14 +43,14 @@ extension Workbench {
       item.submenu = sub
       return sub
     }
-    let info = menu("Divano Desk")
-    info.addItem(withTitle: "关于 Divano Desk", action: #selector(about), keyEquivalent: "").target =
+    let info = menu("Sine")
+    info.addItem(withTitle: "关于 Sine", action: #selector(about), keyEquivalent: "").target =
       self
     info.addItem(.separator())
-    info.addItem(withTitle: "连接设置…", action: #selector(settings), keyEquivalent: ",").target = self
+    info.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: ",").target = self
     info.addItem(.separator())
     info.addItem(
-      withTitle: "隐藏 Divano Desk", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+      withTitle: "隐藏 Sine", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     info.addItem(
       withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)),
       keyEquivalent: "h"
@@ -27,19 +60,37 @@ extension Workbench {
       keyEquivalent: "")
     info.addItem(.separator())
     info.addItem(
-      withTitle: "退出 Divano Desk", action: #selector(NSApplication.terminate(_:)),
+      withTitle: "退出 Sine", action: #selector(NSApplication.terminate(_:)),
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新建群聊", #selector(newRoom), "n"), ("任务看板", #selector(board), "1"),
-      ("协作群聊", #selector(team), "2"), ("Gemini 主聊", #selector(gemini), "3"),
-      ("并排查看 Gemini", #selector(toggleSplit), "4"), ("带回选中文字", #selector(selection), "j"),
+      ("新对话", #selector(newRoom), "n"), ("进行中", #selector(board), "1"),
+      ("最近对话", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
+      ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
+      ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
     work.addItem(.separator())
-    let health = work.addItem(withTitle: "应用体检与升级…", action: #selector(showMaintenance), keyEquivalent: "u")
+    let form = work.addItem(
+      withTitle: "安全表单…", action: #selector(showPrivateForm), keyEquivalent: "f")
+    form.keyEquivalentModifierMask = [.command, .shift]
+    form.target = self
+    let cpu = work.addItem(
+      withTitle: "电脑操作与权限…", action: #selector(showComputer), keyEquivalent: "c")
+    cpu.keyEquivalentModifierMask = [.command, .shift]
+    cpu.target = self
+    let stop = work.addItem(
+      withTitle: "暂停所有电脑操作", action: #selector(stopComputer), keyEquivalent: ".")
+    stop.keyEquivalentModifierMask = [.command, .option]
+    stop.target = self
+    let library = work.addItem(
+      withTitle: "本地知识库…", action: #selector(showKnowledge), keyEquivalent: "k")
+    library.keyEquivalentModifierMask = [.command, .shift]
+    library.target = self
+    let health = work.addItem(
+      withTitle: "应用体检与升级…", action: #selector(showMaintenance), keyEquivalent: "u")
     health.keyEquivalentModifierMask = [.command, .shift]
     health.target = self
-    work.addItem(withTitle: "刷新当前页面", action: #selector(refresh), keyEquivalent: "r").target = self
+    work.addItem(withTitle: "刷新当前对话", action: #selector(refresh), keyEquivalent: "r").target = self
     work.addItem(withTitle: "重新连接…", action: #selector(restart), keyEquivalent: "").target = self
     work.addItem(
       withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -52,7 +103,7 @@ extension Workbench {
     windows.addItem(
       withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
     windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-    windows.addItem(withTitle: "显示工作台", action: #selector(reveal), keyEquivalent: "0").target = self
+    windows.addItem(withTitle: "显示工作台", action: #selector(reveal), keyEquivalent: "").target = self
     NSApp.windowsMenu = windows
     let helpMenu = menu("帮助")
     helpMenu.addItem(withTitle: "协作指南", action: #selector(help), keyEquivalent: "?").target = self
@@ -61,47 +112,14 @@ extension Workbench {
     NSApp.mainMenu = main
   }
 
-  func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, .init("tabs"), .init("new"), .init("health"), .init("guide")]
-  }
-
-  func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, .init("tabs"), .flexibleSpace, .init("new"), .init("health"), .init("guide")]
-  }
-
-  func toolbar(
-    _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-    willBeInsertedIntoToolbar flag: Bool
-  ) -> NSToolbarItem? {
-    let item = NSToolbarItem(itemIdentifier: id)
-    switch id.rawValue {
-    case "tabs":
-      tabs.segmentStyle = .rounded
-      tabs.selectedSegment = 1
-      for index in 0..<3 { tabs.setWidth([78, 98, 116][index], forSegment: index) }
-      item.view = tabs
-      item.label = "工作台导航"
-    case "new":
-      item.label = "新建群聊"
-      item.view = iconButton("新群聊", symbol: "plus", target: self, action: #selector(newRoom))
-      item.toolTip = "新建协作群聊  ⌘N"
-    case "health":
-      item.label = "应用体检与升级"
-      item.view = diagnostics
-      item.toolTip = "查看版本、运行体检或接入维护助手  ⇧⌘U"
-    case "guide":
-      item.label = "协作指南"
-      item.view = guide
-    default: return nil
-    }
-    return item
-  }
-
   @objc func reveal() { window.makeKeyAndOrderFront(nil) }
   @objc func about() {
     NSApp.orderFrontStandardAboutPanel(options: [
-      .applicationName: "Divano Desk",
-      .credits: NSAttributedString(string: "个人协作工作台\n基于 T3 Code 的独立个人版本\n点名识别来自 OpenMausBot"),
+      .applicationName: "Sine",
+      .credits: NSAttributedString(
+        string:
+          "原生 Mac 工作台 · 由 Sine 独立维护\nSine 原创部分采用 MITNC-1.0\n复用 T3 Code 会话等源码 · MIT\n点名识别来自 OpenMausBot · Apache-2.0"
+      ),
     ])
   }
   @objc func manual() {
@@ -109,69 +127,53 @@ extension Workbench {
   }
   @objc func help() {
     tell(
-      "协作指南",
+      "在对话里工作",
       """
-      1　新建群聊
-      选择临时工作区试用，或选择真实项目。已有记录可在新群聊页导入。
+      选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
 
-      2　请 Gemini 分工
-      准备提示，复制并打开官网，亲自粘贴和发送。
+      输入 / 或点「＋」打开内置技能。用 ↑↓ 选择，回车打开，Esc 收起。安装检查、主持等在「更多工具」。收件人由你选择。
 
-      3　确认整份计划
-      选中分工带回，或直接粘贴到群聊。确认导入后分别核对两个任务框，再决定是否发送。
+      输入框的圆环显示上下文用量。左下角的圆环显示剩余额度。点「设置 → 内置技能」调整常用顺序和历史轮数。
 
-      4　交叉评审
-      双方回复后点「交叉评审」。每位助手收到另一方的结果，新的轮次要再次确认。
-
-      5　汇总结果
-      点「汇报给 Gemini」查看摘要，选择要带回官网的内容。
-
-      关闭窗口可保留任务。遇到登录限制，可用 Chrome 打开 Gemini，再复制回复回到应用。
+      ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
+      ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
+      ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
       """)
   }
 
-  @objc func switchTab() {
-    switch tabs.selectedSegment {
-    case 0: board()
-    case 1: team()
-    case 2: gemini()
-    default: break
-    }
+  private func scale(_ value: CGFloat) {
+    session.scale = min(1.5, max(1, value))
+    UserDefaults.standard.set(session.scale, forKey: "deskTextScale")
   }
-
-  func go(_ id: String) {
-    guard paired else { return }
+  @objc func magnify() { scale(session.scale + 0.1) }
+  @objc func reduce() { scale(session.scale - 0.1) }
+  @objc func resetScale() { scale(1) }
+  @objc func newRoom() {
     reveal()
-    if !group.panel.isEmpty && id != "gemini" && !(id == "team" && group.isGroup) {
-      tell("请先处理当前预览", "返回原窗口核对内容，或取消预览后再切换。")
-      updateGuide()
-      return
-    }
-    let current = group.isGroup
-    displayDesk()
-    if id != "team" || !current || group.stage == "new" {
-      publish(["type": "go", "id": id])
-    }
+    session.newRoom()
   }
-  @objc func newRoom() { go("team-new") }
-  @objc func settings() { go("settings") }
-  @objc func board() { go("board") }
-  @objc func team() { go("team") }
-  @objc func gemini() {
+  @objc func settings() {
     reveal()
-    guard paired else { return }
-    if site != nil && (!group.isRoom || group.host == siteID) {
-      displaySite()
-    } else {
-      publish(["type": "go", "id": "gemini"])
-    }
+    session.show("settings")
+  }
+  @objc func board() {
+    reveal()
+    session.show("running")
+  }
+  @objc func team() {
+    reveal()
+    session.show("recent")
+  }
+  @objc func teams() {
+    reveal()
+    session.show("teams")
   }
   @objc func refresh() {
-    if showingSite {
-      site?.reload()
-    } else if paired && confirm("刷新工作台？", "未保存的输入可能丢失。已发出的任务不会重发。", choice: "刷新") {
-      desk.reload()
-    } else if !paired {
+    // Avoid disrupting an in-flight automatic handshake; reconnect when offline.
+    if waitingForView { return }
+    if paired && online {
+      if !service.send(["op": "refresh"]) { reconnect() }
+    } else {
       reconnect()
     }
   }
@@ -180,7 +182,7 @@ extension Workbench {
       tell("任务仍在进行", "请先查看和处理原会话，避免中断正在执行的任务。")
       return
     }
-    if confirm("重新连接工作台？", "会重新载入本机页面。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
+    if confirm("重新连接工作台？", "会重新连接本机服务。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
   }
 
   func tell(_ title: String, _ text: String) {

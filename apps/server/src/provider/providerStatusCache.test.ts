@@ -7,7 +7,11 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 
-import { hydrateCachedProvider } from "./providerStatusCache.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+
+import { hydrateCachedProvider, readProviderStatusCache } from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -31,6 +35,27 @@ const makeProvider = (
 });
 
 it.layer(NodeServices.layer)("providerStatusCache", (it) => {
+  it.effect("does not replay a pre-upgrade Desk address or allowance on startup", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* fs.makeTempFileScoped();
+      const cached = makeProvider(CODEX_DRIVER, {
+        auth: { status: "authenticated", email: "private@example.invalid" },
+        usageLimits: { checkedAt: "2026-04-11T00:00:00.000Z", windows: [] },
+      });
+      yield* fs.writeFileString(path, JSON.stringify(cached));
+      const read = readProviderStatusCache(path);
+      const desk = yield* read.pipe(
+        Effect.provideService(HostProcess.Environment, { DIVANO_DESK: "local" }),
+      );
+      assert.deepStrictEqual(desk?.auth, { status: "authenticated" });
+      assert.isUndefined(desk?.usageLimits);
+      const standard = yield* read.pipe(Effect.provideService(HostProcess.Environment, {}));
+      assert.deepStrictEqual(standard?.auth, cached.auth);
+      assert.deepStrictEqual(standard?.usageLimits, cached.usageLimits);
+    }),
+  );
+
   it("hydrates cached provider status while preserving current settings-derived models", () => {
     const cachedCodex = makeProvider(CODEX_DRIVER, {
       checkedAt: "2026-04-10T12:00:00.000Z",

@@ -1,36 +1,66 @@
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeURL from "node:url";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
 import * as NodeUtil from "node:util";
 import * as NodeTimersPromises from "node:timers/promises";
+import { isBundledRoot, serverEntryFor } from "./macos/runtime.mjs";
 
 const { execFile, spawn } = NodeChildProcess;
-const { once } = NodeEvents;
 const { fileURLToPath } = NodeURL;
-const { dirname, join, resolve } = NodePath;
+const { dirname, isAbsolute, join, resolve } = NodePath;
 const { homedir } = NodeOS;
-const { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } = NodeFS;
+const {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+  renameSync,
+} = NodeFS;
 const { promisify } = NodeUtil;
 const { setTimeout: wait } = NodeTimersPromises;
 
 process.umask(0o077);
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const base = join(homedir(), "Library/Application Support/Divano Desk T3");
-export const chrome = join(
-  base,
-  "runtime/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-);
-const cli = join(root, "apps/server/dist/bin.mjs");
 export const localPort = 41873;
+export function isExecutableFile(file) {
+  if (typeof file !== "string" || !file || !isAbsolute(file)) return false;
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+const isRegularFile = (file) => {
+  if (typeof file !== "string" || !file || !isAbsolute(file)) return false;
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const abortError = (signal) => {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(typeof signal?.reason === "string" ? signal.reason : "启动已取消");
+  err.name = "AbortError";
+  return err;
+};
+export function codexBinary() {
+  const local = join(base, "runtime/codex-cli/node_modules/.bin/codex");
+  return isExecutableFile(local) ? local : join(homedir(), ".local/bin/codex");
+}
 export const origin = (port) => "http://127.0.0.1:" + port;
 const exec = promisify(execFile);
 const envFor = (home) => ({
   ...Object.fromEntries(
     Object.entries(process.env).filter(([key]) =>
-      /^(HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_.*|__CF_USER_TEXT_ENCODING|SSH_AUTH_SOCK|TERM|https?_proxy|HTTPS?_PROXY|ALL_PROXY|all_proxy)$/.test(
+      /^(HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_.*|__CF_USER_TEXT_ENCODING|SSH_AUTH_SOCK|TERM|https?_proxy|HTTPS?_PROXY|ALL_PROXY|all_proxy|AGY_UNIFIED_LOGIN)$/.test(
         key,
       ),
     ),
@@ -60,10 +90,14 @@ export function configure(home, binaries = {}) {
   mkdirSync(join(home, "Workspace"), { recursive: true });
   const file = join(dir, "settings.json");
   const cfg = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  const codex = binaries.codex ?? join(homedir(), ".local/bin/codex");
-  const agy = binaries.agy ?? join(base, "runtime/agy");
-  for (const bin of [codex, agy, cli, join(root, "apps/web/dist/index.html")])
-    if (!existsSync(bin)) throw new Error("找不到 " + bin);
+  const cli = serverEntryFor(root);
+  const webIndex = join(root, "apps/web/dist/index.html");
+  for (const required of [cli, webIndex])
+    if (!isRegularFile(required)) throw new Error("找不到 " + required);
+  const codexCandidate = binaries.codex !== undefined ? binaries.codex : codexBinary();
+  const agyCandidate = binaries.agy !== undefined ? binaries.agy : join(base, "runtime/agy");
+  const codex = isExecutableFile(codexCandidate) ? codexCandidate : null;
+  const agy = isExecutableFile(agyCandidate) ? agyCandidate : null;
   // This settings file belongs only to this fork. Keep unrelated project preferences on relaunch.
   const settings = {
     ...cfg,
@@ -85,19 +119,25 @@ export function configure(home, binaries = {}) {
     providerInstances: {
       codex: {
         driver: "codex",
-        enabled: true,
+        enabled: codex !== null,
         usageAccess: "denied",
+        quotaAccess: cfg.providerInstances?.codex?.quotaAccess !== false,
         config: {
-          enabled: true,
-          binaryPath: codex,
+          enabled: codex !== null,
+          ...(codex !== null ? { binaryPath: codex } : {}),
           launchArgs: "-c features.multi_agent=false -c model_provider=openai",
         },
       },
       antigravity: {
         driver: "antigravity",
-        enabled: true,
+        enabled: agy !== null,
         usageAccess: "denied",
-        config: { enabled: true, binaryPath: agy, authMethod: "oauth-personal" },
+        quotaAccess: cfg.providerInstances?.antigravity?.quotaAccess !== false,
+        config: {
+          enabled: agy !== null,
+          ...(agy !== null ? { binaryPath: agy } : {}),
+          authMethod: "oauth-personal",
+        },
       },
       claudeAgent: { driver: "claudeAgent", enabled: false, config: { enabled: false } },
     },
@@ -105,107 +145,190 @@ export function configure(home, binaries = {}) {
   writeFileSync(file + ".new", JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
   renameSync(file + ".new", file);
 }
-export async function live(port) {
-  const res = await fetch(origin(port) + "/desk.svg", { signal: AbortSignal.timeout(1500) }).catch(
-    () => undefined,
-  );
-  return res?.ok && (await res.text()).includes("#006047");
+export async function live(port, signal) {
+  if (signal?.aborted) return false;
+  const timeout = AbortSignal.timeout(1500);
+  const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  const res = await fetch(origin(port) + "/desk.svg", { signal: combined }).catch(() => undefined);
+  if (!res?.ok) return false;
+  const text = await res.text().catch(() => "");
+  return /#(?:bbf576|006047)/iu.test(text);
 }
-export async function session(home, port) {
+export async function session(home, port, signal) {
+  if (signal?.aborted) throw abortError(signal);
+  const cli = serverEntryFor(root);
   const { stdout } = await exec(
     process.execPath,
-    [cli, "pair", "--base-dir", home, "--ttl", "2m", "--label", "Divano Desk"],
+    [cli, "pair", "--base-dir", home, "--ttl", "2m", "--label", "Sine"],
     {
       cwd: join(home, "Workspace"),
       env: envFor(home),
       timeout: 16000,
+      signal,
     },
   );
+  if (signal?.aborted) throw abortError(signal);
   const address = stdout.match(/Pairing URL:\s*(https?:\/\/[^\s]+)/)?.[1];
   if (!address || new URL(address).origin !== origin(port) || !address.includes("#token="))
     throw new Error("没有获取到本机工作台的一次性地址");
   return address;
 }
-export async function start(home, port, binaries = {}) {
+const stoppingChildren = new WeakMap();
+const stoppedOrErrored = new WeakSet();
+
+function isChildAlive(child) {
+  return (
+    !!child &&
+    !stoppedOrErrored.has(child) &&
+    child.pid !== undefined &&
+    child.exitCode === null &&
+    child.signalCode === null &&
+    typeof child.kill === "function"
+  );
+}
+
+export function stopChild(child, timeoutMs = 5000) {
+  if (!isChildAlive(child)) return Promise.resolve();
+  const existing = stoppingChildren.get(child);
+  if (existing) return existing;
+  const stopPromise = (async () => {
+    let onDone;
+    const exited = new Promise((resolve) => {
+      onDone = () => {
+        stoppedOrErrored.add(child);
+        resolve(true);
+      };
+      child.once("exit", onDone);
+      child.once("error", onDone);
+    });
+    const cleanup = () => {
+      child.off("exit", onDone);
+      child.off("error", onDone);
+    };
+    try {
+      if (!isChildAlive(child)) return;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
+      }
+      let timer;
+      const done = await Promise.race([
+        exited,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (!done && isChildAlive(child)) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          return;
+        }
+        let killTimer;
+        await Promise.race([
+          exited,
+          new Promise((resolve) => {
+            killTimer = setTimeout(resolve, 2000);
+            killTimer.unref?.();
+          }),
+        ]);
+        if (killTimer) clearTimeout(killTimer);
+      }
+    } finally {
+      cleanup();
+    }
+  })();
+  stoppingChildren.set(child, stopPromise);
+  stopPromise.finally(() => {
+    if (stoppingChildren.get(child) === stopPromise) stoppingChildren.delete(child);
+  });
+  return stopPromise;
+}
+export async function start(home, port, binaries = {}, computer, lifecycle = {}) {
+  const { onSpawn, signal } = lifecycle ?? {};
+  if (signal?.aborted) throw abortError(signal);
+  const cli = serverEntryFor(root);
   configure(home, binaries);
+  if (signal?.aborted) throw abortError(signal);
+  const serverArgs = isBundledRoot(root) ? ["--max-semi-space-size=4", cli] : [cli];
   const child = spawn(
     process.execPath,
-    [cli, "--base-dir", home, "--host", "127.0.0.1", "--port", String(port), "--no-browser"],
+    [
+      ...serverArgs,
+      "--base-dir",
+      home,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--no-browser",
+    ],
     {
       cwd: join(home, "Workspace"),
       env: envFor(home),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: computer ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     },
   );
-  let exit;
-  child.once("exit", (code) => {
-    exit = code;
-  });
-  for (const out of [child.stdout, child.stderr])
-    out.on("data", (buf) => {
-      const text = String(buf);
-      if (
-        child.exitCode === null &&
-        !child.killed &&
-        /error|fail|exception/i.test(text) &&
-        !/token|pair|credential|authorization|https?:|login/i.test(text)
-      )
-        console.error(text.trim().slice(0, 420));
+  let exited = false;
+  const markExited = () => {
+    exited = true;
+    stoppedOrErrored.add(child);
+  };
+  child.once("exit", markExited);
+  child.once("error", markExited);
+  if (computer)
+    child.on("message", (event) => {
+      if (!signal?.aborted && event?.type === "computer") computer(event);
     });
+  for (const out of [child.stdout, child.stderr])
+    if (out)
+      out.on("data", (buf) => {
+        const text = String(buf);
+        if (
+          !signal?.aborted &&
+          child.exitCode === null &&
+          !child.killed &&
+          /error|fail|exception/i.test(text) &&
+          !/token|pair|credential|authorization|https?:|login/i.test(text)
+        )
+          console.error(text.trim().slice(0, 420));
+      });
+  const onAbort = () => {
+    void stopChild(child);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    if (typeof onSpawn === "function") onSpawn(child);
+    if (signal?.aborted) throw abortError(signal);
     for (let i = 0; i < 180; i++) {
-      if (exit !== undefined) throw new Error("工作台进程已退出，请查看本机日志");
-      if (await live(port)) return child;
-      await wait(350);
+      if (signal?.aborted) throw abortError(signal);
+      if (exited) throw new Error("工作台进程已退出，请查看本机日志");
+      if (await live(port, signal)) {
+        if (signal?.aborted) throw abortError(signal);
+        return child;
+      }
+      if (signal?.aborted) throw abortError(signal);
+      await wait(350, undefined, { signal });
     }
     throw new Error("本机服务启动超时");
   } catch (e) {
-    child.kill("SIGTERM");
-    throw e;
+    await stopChild(child);
+    throw signal?.aborted ? abortError(signal) : e;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
 }
-async function main() {
-  const system = process.argv.includes("--chrome");
-  let service;
-  const stop = () => {
-    if (service && service.exitCode === null) service.kill("SIGTERM");
-  };
-  for (const sig of ["SIGHUP", "SIGTERM", "SIGINT"]) process.once(sig, stop);
-  try {
-    if (!(await live(localPort))) service = await start(base, localPort);
-    let link;
-    for (let n = 0; n < 5 && !link; n++) {
-      try {
-        link = await session(base, localPort);
-      } catch {
-        await wait(700);
-      }
-    }
-    if (!link) throw new Error("无法配对，请检查本机 41873 端口和工作台日志。");
-    const args = system
-      ? ["-a", "Google Chrome", link]
-      : [
-          "--user-data-dir=" + join(base, "Chrome"),
-          "--load-extension=" + join(root, "divano/extension"),
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--new-window",
-          link,
-        ];
-    const browser = spawn(system ? "/usr/bin/open" : chrome, args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    await once(browser, "spawn");
-    browser.unref();
-    console.log(
-      "Divano Desk 已在本机打开。" + (service ? "保持此窗口开启。按 Control + C 停止服务。" : ""),
-    );
-    if (service) await once(service, "exit");
-  } catch (err) {
-    stop();
-    console.error(err.message?.split("\n")[0].slice(0, 140));
+// The standalone launcher opens only the installed Mac application.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const current = join(homedir(), "Applications/Sine.app");
+  const app = existsSync(current) ? current : join(homedir(), "Applications/Divano Desk.app");
+  if (!existsSync(app)) {
+    console.error("请先安装 Sine。");
     process.exitCode = 1;
+  } else {
+    await exec("/usr/bin/open", [app]);
   }
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

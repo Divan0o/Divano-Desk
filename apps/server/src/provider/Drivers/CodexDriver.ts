@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -49,6 +50,7 @@ import {
   watchDirectoryEntry,
   watchDirectoryReplacements,
 } from "../../watchDirectoryReplacements.ts";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
@@ -209,6 +211,7 @@ export const CodexDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaAccess: deskQuotaAccess,
     config,
   }) {
     if (config.setupMode === "managed")
@@ -220,6 +223,7 @@ export const CodexDriver: ProviderDriver<
         enabled,
         config,
       });
+    const quotaAccess = deskQuotaAccess ?? Effect.succeed(true);
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -315,7 +319,10 @@ export const CodexDriver: ProviderDriver<
             config: homeConfig,
           },
           {
-            onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            onUsageLimits: (update) =>
+              Effect.flatMap(quotaAccess, (allowed) =>
+                allowed ? snapshot.applyUsageLimits(update) : Effect.void,
+              ),
             usageLogin: () => login,
             models: Effect.suspend(() => snapshot.getSnapshot).pipe(
               Effect.map((value) => value.models),
@@ -330,7 +337,10 @@ export const CodexDriver: ProviderDriver<
     const checkProvider = modelCatalog.refreshInBackground.pipe(
       Effect.andThen(
         Effect.zipWith(
-          checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
+          quotaAccess.pipe(
+            Effect.flatMap((allowed) =>
+              checkCodexProviderStatus(effectiveConfig, undefined, processEnv, undefined, !allowed),
+            ),
             Effect.provideService(Scope.Scope, providerScope),
           ),
           currentCatalog,
@@ -373,7 +383,21 @@ export const CodexDriver: ProviderDriver<
         }
         return provider;
       }),
-      checkUsageLimits,
+      retainUsageOnFailure: deskQuotaAccess === undefined,
+      checkUsageLimits: Effect.gen(function* () {
+        if (!deskQuotaAccess) return yield* checkUsageLimits;
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        if (!(yield* deskQuotaAccess))
+          return { checkedAt, windows: [], needsUsageAccess: true as const };
+        return (
+          (yield* checkUsageLimits) ??
+          makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "unsupported",
+            message: "Sign in to Codex to see limits.",
+          })
+        );
+      }),
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

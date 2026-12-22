@@ -1,5 +1,5 @@
 import { personalDesk, manualOnly, manualTurns } from "../divano.ts";
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemeSegmenter } from "@t3tools/shared/graphemePrefix";
 
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -4066,6 +4066,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* effectOutbox.awaitSettled(`effect:checkpoint.capture:${latest.id}`);
     },
     (effect) => Effect.ignore(effect),
+  );
+
+  const PERSONAL_DESK_TURN_CAPTURE_WAIT_TIMEOUT = Duration.seconds(5);
+
+  const shouldAwaitPersonalDeskTurnCapture = (
+    command: DispatchCommand,
+  ): command is Extract<DispatchCommand, { readonly type: "message.dispatch" }> => {
+    if (!personalDesk || command.type !== "message.dispatch") return false;
+    const instanceId = command.modelSelection?.instanceId;
+    if (
+      instanceId === undefined ||
+      command.createdBy !== "user" ||
+      command.creationSource !== "web" ||
+      command.dispatchMode.type !== "start_immediately" ||
+      (command.deliveryIntent !== undefined && command.deliveryIntent !== "auto") ||
+      command.scheduledTaskId !== undefined ||
+      command.senderThreadId !== undefined ||
+      command.notification !== undefined ||
+      command.idleCompaction !== undefined ||
+      command.restartContinuationOfRunId !== undefined ||
+      command.usageLimitContinuationOfRunId !== undefined ||
+      command.steerFollowUpOfRunId !== undefined ||
+      command.delegatedCompletion !== undefined ||
+      !manualTurns.matches(command.threadId, command.messageId, instanceId)
+    ) {
+      return false;
+    }
+    const goalControl = parseGoalCommand(command);
+    return goalControl?.type !== "pause" && goalControl?.type !== "clear";
+  };
+
+  // The desktop can show a completed reply before its checkpoint commits.
+  // Wait outside the thread locks and keep the manual grant for the normal dispatch checks.
+  const awaitPersonalDeskTurnCapture = Effect.fn("Orchestrator.awaitPersonalDeskTurnCapture")(
+    function* (threadId: ThreadId) {
+      // Filter with the outbox index first to avoid loading all runs on long threads.
+      // Read failures fall through to normal checks and never widen authorization.
+      const hasPendingCapture = yield* effectOutbox
+        .hasUnsettledCheckpointCapture(threadId)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!hasPendingCapture) return;
+      yield* awaitLatestRunCapture(threadId);
+    },
+    (effect) =>
+      effect.pipe(Effect.timeoutOption(PERSONAL_DESK_TURN_CAPTURE_WAIT_TIMEOUT), Effect.ignore),
   );
 
   const awaitActiveSteerDelivery = Effect.fn("Orchestrator.awaitActiveSteerDelivery")(
@@ -8416,8 +8461,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const busy = projection.runs.some((run) =>
         ["starting", "preparing", "running", "waiting", "queued"].includes(run.status),
       );
+      const goalControl = parseGoalCommand(command);
+      // Only a user-issued stop control can join an active goal. No task can queue behind it.
+      const mayStopGoal =
+        instance === "codex" &&
+        (goalControl?.type === "pause" || goalControl?.type === "clear") &&
+        command.createdBy === "user" &&
+        command.creationSource === "web" &&
+        command.dispatchMode.type === "start_immediately" &&
+        command.deliveryIntent === "auto" &&
+        (command.modelSelection ?? projection.thread.modelSelection).model ===
+          projection.thread.modelSelection.model &&
+        projection.providerThreads.some(
+          (t) => t.id === projection.thread.activeProviderThreadId && t.goal?.status === "active",
+        ) &&
+        !projection.runtimeRequests.some((r) => r.status === "pending") &&
+        projection.runs.filter(isLiveRun).length === 1 &&
+        projection.runs.some(
+          (r) =>
+            r.status === "running" &&
+            r.providerThreadId === projection.thread.activeProviderThreadId,
+        ) &&
+        !projection.runs.some((r) => r.status === "queued");
       if (
-        busy ||
+        (busy && !mayStopGoal) ||
         !manualTurns.matches(command.threadId, command.messageId, instance) ||
         (activeProviderInstanceId !== undefined && instance !== activeProviderInstanceId) ||
         instance !== projection.thread.providerInstanceId ||
@@ -19440,6 +19507,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.sourcePoint.type === "latest_stable"
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
+    }
+    // Wait for a just-completed turn's checkpoint capture outside thread/intake locks and before
+    // ensureLaunchWorktree. If the wait times out or fails, proceed unchanged to the authoritative
+    // authorization, busy, and deduplication checks inside the lock.
+    if (shouldAwaitPersonalDeskTurnCapture(command)) {
+      yield* awaitPersonalDeskTurnCapture(command.threadId);
     }
     if (
       command.type === "message.dispatch" &&

@@ -149,6 +149,21 @@ describe("Antigravity permissions and questions", () => {
     ],
   } satisfies EffectAcpSchema.RequestPermissionRequest;
 
+  it("retains the provider's scope, without inventing a remembered option", () => {
+    const [rule, once, reject] = permissionRequest.options;
+    expect(
+      antigravityApprovalOptions({ ...permissionRequest, options: [once!, reject!] }).map(
+        (item) => item.decision,
+      ),
+    ).toEqual(["accept", "decline", "cancel"]);
+    expect(
+      antigravityApprovalOptions({
+        ...permissionRequest,
+        options: [{ ...rule!, name: "Allow in this workspace" }],
+      })[0]?.label,
+    ).toBe("Allow in this workspace");
+  });
+
   it("surfaces the agent's prompt injection warning on the remembered approval", () => {
     const risky = {
       ...permissionRequest,
@@ -174,7 +189,7 @@ describe("Antigravity permissions and questions", () => {
       { decision: "accept", label: "Allow once" },
       {
         decision: "acceptForSession",
-        label: "Allow for this thread",
+        label: "Allow Always (risky)",
         warning: "Untrusted files could re-run this action without asking.",
       },
       { decision: "decline", label: "Deny" },

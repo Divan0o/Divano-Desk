@@ -1,6 +1,5 @@
 import chatgptLogo from "./logos/chatgpt.png";
 import claudeLogo from "./logos/claude.png";
-import geminiLogo from "./logos/gemini.png";
 import grokBotLogo from "./logos/grokbot.png";
 import hermesLogo from "./logos/hermes.png";
 import instinctLogo from "./logos/instinct.png";
@@ -101,19 +100,6 @@ export const MCP_APPS: readonly McpApp[] = [
     steps: [msg("Send this message to any of your Grok Bots.")],
     note: msg("Shared with all your Grok Bots."),
     docs: "https://docs.x.ai/grok-bot/computer-and-apps",
-  },
-  {
-    id: "gemini",
-    name: "Gemini",
-    logo: geminiLogo,
-    handoff: { kind: "copy-url", link: "https://gemini.google.com/apps" },
-    steps: [
-      msg("In Gemini, open Settings, then Connected apps."),
-      msg("Choose Custom apps, then Add, and paste the URL."),
-    ],
-    docs: "https://support.google.com/gemini/answer/17209137",
-    // Gemini's sign-in and its tool schema checks do not work with T3 Code yet.
-    hidden: true,
   },
   {
     id: "muse",

@@ -52,14 +52,6 @@ import {
   isExactServiceVersion,
 } from "./serviceProtocol.ts";
 
-export function resolveServerSelfUpdateCapability(input: {
-  readonly desktopManaged: boolean;
-  readonly launcherManaged: boolean;
-}): ServerSelfUpdateCapability | null {
-  if (input.desktopManaged) return "desktop-managed" as const;
-  return input.launcherManaged ? ("boot-service" as const) : null;
-}
-
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
   {

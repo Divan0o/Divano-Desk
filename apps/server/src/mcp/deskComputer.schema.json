@@ -1,0 +1,75 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "apps",
+        "open",
+        "inspect",
+        "screenshot",
+        "press",
+        "click",
+        "double_click",
+        "right_click",
+        "move",
+        "drag",
+        "scroll",
+        "type",
+        "key"
+      ]
+    },
+    "app": {
+      "type": "string",
+      "maxLength": 100,
+      "description": "Exact app name or bundle ID for open, inspect or screenshot. No paths or URLs."
+    },
+    "observation": {
+      "type": "string",
+      "description": "One-use ID from the latest inspect or screenshot. Required for input."
+    },
+    "element": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 199,
+      "description": "Press a numbered accessibility element from inspect."
+    },
+    "x": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "y": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "toX": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "toY": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "delta": {
+      "type": "integer",
+      "minimum": -30,
+      "maximum": 30,
+      "description": "Scroll lines, positive down, negative up. At most 30."
+    },
+    "text": {
+      "type": "string",
+      "description": "Text to enter in the focused control. Never request secrets.",
+      "maxLength": 2000
+    },
+    "key": {
+      "type": "string",
+      "description": "Examples: return, escape, tab, shift+tab, space, backspace, up, down, left, right, cmd+a, cmd+f, cmd+z."
+    }
+  },
+  "required": ["action"]
+}

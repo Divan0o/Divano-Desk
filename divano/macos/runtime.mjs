@@ -5,17 +5,44 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 export const digest = (data) => NodeCrypto.createHash("sha256").update(data).digest("hex");
+export const SINE_SERVER_ENTRY = "apps/sine/dist/bin.mjs";
+export const LEGACY_SERVER_ENTRY = "apps/server/dist/bin.mjs";
+
+export function isBundledRoot(root) {
+  const normalized = NodePath.resolve(root);
+  return (
+    NodePath.basename(normalized) === "Resources" &&
+    NodePath.basename(NodePath.dirname(normalized)) === "Contents"
+  );
+}
+
+export function serverEntryFor(root) {
+  const normalized = NodePath.resolve(root);
+  const sineEntry = NodePath.join(normalized, SINE_SERVER_ENTRY);
+  if (isBundledRoot(normalized)) return sineEntry;
+  if (NodeFS.existsSync(sineEntry)) return sineEntry;
+  if (NodeFS.existsSync(NodePath.join(normalized, "package.json"))) {
+    const legacyEntry = NodePath.join(normalized, LEGACY_SERVER_ENTRY);
+    if (NodeFS.existsSync(legacyEntry)) return legacyEntry;
+  }
+  return sineEntry;
+}
 
 export function buildIdentity(root, serverVersion) {
   const index = NodeFS.readFileSync(NodePath.join(root, "apps/web/dist/index.html"));
-  const bin = NodeFS.readFileSync(NodePath.join(root, "apps/server/dist/bin.mjs"));
+  const bin = NodeFS.readFileSync(serverEntryFor(root));
   const assets = {};
   for (const [, name] of index
     .toString()
     .matchAll(/(?:src|href)="\/?(assets\/[\w.-]+\.(?:js|css))"/gu)) {
     assets[name] = digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/dist", name)));
   }
-  if (!Object.keys(assets).some((x) => x.endsWith(".js"))) throw new Error("工作台入口资源不完整");
+  if (/<meta name="sine-native" content="[a-f0-9]{64}">/u.test(index.toString())) {
+    if (/<script\b|<iframe\b|<object\b|<link\b/iu.test(index.toString()))
+      throw new Error("发现意外的网页入口");
+    assets["desk.svg"] = digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/dist/desk.svg")));
+  } else if (!Object.keys(assets).some((x) => x.endsWith(".js")))
+    throw new Error("工作台入口资源不完整");
   return { serverVersion, serverEntry: digest(bin), index: digest(index), assets };
 }
 
@@ -26,16 +53,20 @@ export function identityFor(root) {
   return buildIdentity(root, read(NodePath.join(root, "apps/server/package.json")).version);
 }
 
-async function publicFile(port, path, limit) {
+async function publicFile(port, path, limit, signal) {
+  if (signal?.aborted) throw new Error("aborted");
+  const timeout = AbortSignal.timeout(3500);
+  const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const response = await fetch("http://127.0.0.1:" + port + path, {
     cache: "no-store",
     redirect: "error",
-    signal: AbortSignal.timeout(3500),
+    signal: combined,
   });
   if (!response.ok || !response.body) throw new Error("unavailable");
   const chunks = [];
   let length = 0;
   for await (const chunk of response.body) {
+    if (signal?.aborted) throw new Error("aborted");
     length += chunk.length;
     if (length > limit) throw new Error("unexpected size");
     chunks.push(chunk);
@@ -43,18 +74,22 @@ async function publicFile(port, path, limit) {
   return Buffer.concat(chunks);
 }
 
-export async function probeRuntime(port, expected, deep = false) {
+export async function probeRuntime(port, expected, deep = false, signal) {
+  if (signal?.aborted) return "unavailable";
   try {
     const [descriptor, index] = await Promise.all([
-      publicFile(port, "/.well-known/t3/environment", 128 * 1024),
-      publicFile(port, "/", 512 * 1024),
+      publicFile(port, "/.well-known/t3/environment", 128 * 1024, signal),
+      publicFile(port, "/", 512 * 1024, signal),
     ]);
+    if (signal?.aborted) return "unavailable";
     if (JSON.parse(descriptor.toString()).serverVersion !== expected.serverVersion) return "server";
     if (digest(index) !== expected.index) return "client";
     if (deep) {
       for (const [name, hash] of Object.entries(expected.assets)) {
-        if (!/^assets\/[\w.-]+\.(?:js|css)$/u.test(name)) return "client";
-        if (digest(await publicFile(port, "/" + name, 32 * 1024 * 1024)) !== hash) return "client";
+        if (signal?.aborted) return "unavailable";
+        if (name !== "desk.svg" && !/^assets\/[\w.-]+\.(?:js|css)$/u.test(name)) return "client";
+        if (digest(await publicFile(port, "/" + name, 32 * 1024 * 1024, signal)) !== hash)
+          return "client";
       }
     }
     return "ok";

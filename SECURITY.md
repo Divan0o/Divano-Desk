@@ -1,4 +1,8 @@
-# Security
+# Sine security reports
+
+Sine is maintained separately by [Divan0o](https://github.com/Divan0o). For a Sine-specific concern, ask the maintainer for a private contact channel before sharing technical details. Keep credentials, private chats, local paths and diagnostic archives out of public issues. The upstream email and disclosure terms below cover T3 Code and T3 Tools infrastructure only.
+
+## Upstream T3 Code security
 
 Report vulnerabilities to [security@t3.codes](mailto:security@t3.codes). The
 [security policy](.github/SECURITY.md) covers disclosure and safe harbor.

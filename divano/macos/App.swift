@@ -1,10 +1,14 @@
 import AppKit
-import WebKit
+import Network
+import SwiftUI
 
-@main
+#if !SINE_CHECKS
+  @main
+#endif
 @MainActor
 struct Launcher {
   static func main() {
+    signal(SIGPIPE, SIG_IGN)
     let app = NSApplication.shared
     let delegate = Workbench()
     app.setActivationPolicy(.regular)
@@ -14,154 +18,142 @@ struct Launcher {
 }
 
 @MainActor
-final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let service = DeskService()
+  let tickets = APITickets()
+  var apiTasks: [String: Task<String, Error>] = [:]
+  var editingConnection = false
+  var privateForm: FormSession?
+  lazy var computer = ComputerController(owner: self)
+  lazy var computerStrip = ComputerStrip(self)
   var window: NSWindow!
-  var desk: WKWebView!
-  var site: WKWebView?
-  var siteID = ""
-  var siteLink = DeskPaths.gemini
-  var hosts = Set<String>()
+  lazy var session = SineSession(self)
+  var desk: NSHostingView<SineHome>!
   var busy = 0
   var paired = false
-  var triedInitialPage = false
+  private let network = NWPathMonitor()
+  private var reachable: Bool?
   var waitingForView = false
-  var group = Walkthrough()
-  var split = false
   var online = true
-  var siteObservation: NSKeyValueObservation?
+  private var connectionFailed = false
+  var pendingTerminate = false
+  var terminateGeneration: UInt64 = 0
   var startupCheck: DispatchWorkItem?
-  var downloads: [ObjectIdentifier: URL] = [:]
+  static let defaultFailureMessage = "本机服务连接已结束。请重新连接，已有任务不会自动重发。"
+  private static let allowedFailureMessages: Set<String> = [
+    defaultFailureMessage,
+    "工作台尚未就绪。请重新连接，已有会话会保留。",
+    "无法向本机服务发送指令。请重新连接，已有任务不会自动重发。",
+    "旧的本机服务尚未完全退出，已停止本次启动。请稍后重新连接，已有任务不会自动重发。",
+    "无法打开内置运行程序。请检查应用是否完整。",
+    "收到无法识别的服务响应，已断开连接。",
+    "连接失败，请重试。",
+    "本机端口正被使用。请核对已打开的工作台。",
+    "服务未就绪",
+    "本机版本不符。请打开「工作台 → 应用体检与升级」查看详情。",
+    "无法连接本机工作台，请重试。",
+    "未找到开发工具或应用资源。请检查 Codex、Antigravity 和应用安装。",
+    "本机服务连接超时，请重试。",
+    "本机操作未完成，请检查连接和可用空间。没有自动重发。",
+    "无法确认本机环境。",
+    "对话目录已更改。",
+    "本机服务身份发生变化。请先核对数据目录。",
+    "原有记录校验不符，迁移已回滚。",
+    "导入核对未通过，旧数据仍然保留。",
+    "旧版目录发生变化，无法安全导入。",
+    "旧版存储包含链接，已停止迁移。",
+    "检测到重复的本机记录，请先核对旧版。",
+  ]
+  static func displayFailure(_ message: String) -> String {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard allowedFailureMessages.contains(trimmed) else { return defaultFailureMessage }
+    return trimmed
+  }
   let body = NSView()
-  let panes = NSStackView()
-  let rightPane = NSView()
   let overlay = NSView()
   let spinner = NSProgressIndicator()
   let loading = label("正在连接本机工作台…", size: 15, weight: .medium)
-  let stateTitle = label("准备中", size: 13, weight: .semibold, color: .systemTeal)
-  let stateDetail = label("", size: 12, color: .secondaryLabelColor)
-  let connection = label("正在连接", size: 12, weight: .medium, color: .secondaryLabelColor)
-  let originLabel = label(
-    "gemini.google.com", size: 12, weight: .medium, color: .secondaryLabelColor)
   lazy var retry = iconButton(
     "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(reconnect))
-  lazy var browser = iconButton(
-    "用 Chrome 打开", symbol: "arrow.up.right.square", target: self, action: #selector(external))
-  lazy var bringBack = iconButton(
-    "带回选中文字", symbol: "text.badge.plus", target: self, action: #selector(selection))
-  lazy var together = iconButton(
-    "并排", symbol: "rectangle.split.2x1", target: self, action: #selector(toggleSplit))
-  lazy var goBack = iconButton(
-    "返回工作台", symbol: "chevron.backward", target: self, action: #selector(hideSite))
-  lazy var guide = iconButton(
-    "协作指南", symbol: "questionmark.circle", target: self, action: #selector(help))
-  lazy var diagnostics = iconButton("体检", symbol: "waveform.path.ecg", target: self, action: #selector(showMaintenance))
-  lazy var tabs = NSSegmentedControl(
-    labels: ["工作台", "协作群聊", "Gemini 主聊"], trackingMode: .selectOne, target: self,
-    action: #selector(switchTab))
-  lazy var bottom = bar([stateTitle, stateDetail, connection])
-  lazy var tools = bar([goBack, originLabel, together, browser, bringBack], pad: 12)
-  let emerald = NSColor(name: nil) { appearance in
-    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(srgbRed: 0.52, green: 0.86, blue: 0.73, alpha: 1)
-      : NSColor(srgbRed: 0.02, green: 0.37, blue: 0.27, alpha: 1)
-  }
-  var showingSite: Bool { site != nil && !rightPane.isHidden }
-
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
     let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let rect = NSRect(
-      x: 0, y: 0, width: min(screen.width - 48, 1450), height: min(screen.height - 85, 920))
-    window = NSWindow(
+      x: 0, y: 0, width: min(screen.width - 48, 1280), height: min(screen.height - 85, 860))
+    window = WorkbenchWindow(
       contentRect: rect, styleMask: [.titled, .resizable, .closable, .miniaturizable],
       backing: .buffered, defer: false)
-    window.title = "Divano Desk"
-    window.titleVisibility = .visible
+    window.title = "Sine"
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
     window.isReleasedWhenClosed = false
     window.isRestorable = false
     window.delegate = self
-    window.minSize = NSSize(width: 920, height: 610)
+    window.minSize = NSSize(width: 854, height: 594)
     window.tabbingMode = .disallowed
-    window.toolbarStyle = .unified
-    let toolbar = NSToolbar(identifier: "DivanoDesk")
-    toolbar.displayMode = .iconOnly
-    toolbar.delegate = self
-    toolbar.centeredItemIdentifier = .init("tabs")
-    window.toolbar = toolbar
+    updateComputerButton()
     window.contentView = body
     window.center()
     window.setFrameAutosaveName("DeskMain")
-    guard let page = makeDesk() else {
-      let alert = NSAlert()
-      alert.messageText = "找不到应用内的工作台组件，请重新安装。"
-      alert.runModal()
-      NSApp.terminate(nil)
-      return
+    desk = NSHostingView(rootView: SineHome(model: session))
+    desk.sizingOptions = []
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+    network.pathUpdateHandler = { [weak self] path in
+      let online = path.status == .satisfied
+      Task { @MainActor in
+        guard let self else { return }
+        if self.paired && self.reachable != online {
+          self.service.send(["op": "network", "online": online])
+        }
+        self.reachable = online
+      }
     }
-    desk = page
+    network.start(queue: .main)
     layout()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    service.onStart = { [weak self] address in self?.openLocal(address) }
+    service.onComputer = { [weak self] request in
+      guard let self, !self.connectionFailed else { return }
+      self.computer.receive(request)
+    }
+    service.onStart = { [weak self] in self?.openLocal() }
+    service.onDesktop = { [weak self] event, data in
+      guard let self, !self.connectionFailed else { return }
+      self.session.receive(event, data)
+    }
     service.onFailure = { [weak self] message in self?.failed(message) }
     service.onConnection = { [weak self] value in
       guard let self else { return }
+      if value && (self.connectionFailed || (!self.paired && !self.waitingForView)) { return }
       self.online = value
+      if !value {
+        self.waitingForView = false
+        self.startupCheck?.cancel()
+        self.startupCheck = nil
+        self.session.disconnect()
+        self.releaseIntegrations(keepingDenials: true)
+      }
       self.updateGuide()
     }
     reconnect()
   }
 
   private func layout() {
-    panes.translatesAutoresizingMaskIntoConstraints = false
-    panes.orientation = .horizontal
-    panes.spacing = 1
-    panes.alignment = .top
-    panes.distribution = .fillEqually
-    panes.detachesHiddenViews = true
-    panes.addArrangedSubview(desk)
-    panes.addArrangedSubview(rightPane)
-    rightPane.isHidden = true
-    body.addSubview(panes)
-    body.addSubview(bottom)
-    let rule = NSBox()
-    rule.boxType = .separator
-    rule.translatesAutoresizingMaskIntoConstraints = false
-    body.addSubview(rule)
-    bottom.distribution = .fill
-    tools.distribution = .fill
-    stateDetail.setContentHuggingPriority(NSLayoutConstraint.Priority(10), for: .horizontal)
-    stateDetail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    stateTitle.setContentHuggingPriority(.required, for: .horizontal)
-    connection.setContentHuggingPriority(.required, for: .horizontal)
-    connection.setContentCompressionResistancePriority(.required, for: .horizontal)
-    originLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(10), for: .horizontal)
-    originLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    rightPane.addSubview(tools)
-    tools.spacing = 8
-    bringBack.contentTintColor = emerald
-    bringBack.toolTip = "仅将你在 Gemini 选中的文字带到导入预览，不会发送。"
-    browser.toolTip = "打开已有的 Chrome 登录环境。可手动复制回复并返回本应用粘贴。"
+    body.addSubview(computerStrip)
     desk.translatesAutoresizingMaskIntoConstraints = false
+    body.addSubview(desk)
     NSLayoutConstraint.activate([
-      panes.topAnchor.constraint(equalTo: body.topAnchor),
-      panes.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-      panes.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-      panes.bottomAnchor.constraint(equalTo: rule.topAnchor),
-      desk.heightAnchor.constraint(equalTo: panes.heightAnchor),
-      rightPane.heightAnchor.constraint(equalTo: panes.heightAnchor),
-      rule.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-      rule.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-      rule.bottomAnchor.constraint(equalTo: bottom.topAnchor),
-      bottom.bottomAnchor.constraint(equalTo: body.bottomAnchor),
-      bottom.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-      bottom.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-      bottom.heightAnchor.constraint(equalToConstant: 43),
-      tools.topAnchor.constraint(equalTo: rightPane.topAnchor),
-      tools.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
-      tools.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
-      tools.heightAnchor.constraint(equalToConstant: 46),
+      computerStrip.topAnchor.constraint(equalTo: body.topAnchor),
+      computerStrip.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+      computerStrip.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+      desk.topAnchor.constraint(equalTo: computerStrip.bottomAnchor),
+      desk.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+      desk.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+      desk.bottomAnchor.constraint(equalTo: body.bottomAnchor),
     ])
     pin(overlay, in: body)
     overlay.wantsLayer = true
@@ -174,7 +166,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
     let stack = NSStackView(views: [
-      logo, label("Divano Desk", size: 23, weight: .bold), loading, spinner, retry,
+      logo, label("Sine", size: 23, weight: .bold), loading, spinner, retry,
     ])
     stack.orientation = .vertical
     stack.alignment = .centerX
@@ -188,21 +180,36 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   @objc func reconnect() {
+    failPendingTerminate(reason: "正在重新连接本机工作台，退出已取消。")
+    connectionFailed = false
+    releaseIntegrations(keepingDenials: true)
     startupCheck?.cancel()
+    startupCheck = nil
+    waitingForView = false
     loading.stringValue = "正在连接本机工作台…"
     retry.isHidden = true
     spinner.startAnimation(nil)
     overlay.isHidden = false
     paired = false
-    online = true
-    tabs.isEnabled = false
+    online = false
+    session.disconnect()
     service.launch()
   }
 
-  func openLocal(_ address: URL) {
+  @objc func willSleep() { computer.prepareForSleep() }
+  @objc func wake() { if paired { service.send(["op": "wake"]) } }
+
+  func openLocal() {
+    guard !connectionFailed else { return }
+    if online {
+      online = false
+      session.disconnect()
+    }
+    paired = false
     loading.stringValue = "正在载入工作台和助手状态…"
     waitingForView = true
-    desk.load(URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData))
+    updateGuide()
+    session.hello()
     startupCheck?.cancel()
     let check = DispatchWorkItem { [weak self] in
       if self?.waitingForView == true { self?.failed("工作台尚未就绪。请重新连接，已有会话会保留。") }
@@ -212,70 +219,37 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
   }
 
   func failed(_ message: String) {
+    connectionFailed = true
     startupCheck?.cancel()
+    startupCheck = nil
     waitingForView = false
+    paired = false
     online = false
-    if !paired {
-      loading.stringValue = message
-      retry.isHidden = false
-      spinner.stopAnimation(nil)
-      overlay.isHidden = false
-    }
+    service.stop()
+    session.disconnect()
+    releaseIntegrations(keepingDenials: true)
+    loading.stringValue = Self.displayFailure(message)
+    retry.isHidden = false
+    spinner.stopAnimation(nil)
+    overlay.isHidden = false
     updateGuide()
   }
 
   func connected() {
+    guard !connectionFailed else { return }
     startupCheck?.cancel()
+    startupCheck = nil
     waitingForView = false
     paired = true
     online = true
+    if reachable == false { service.send(["op": "network", "online": false]) }
     overlay.isHidden = true
     spinner.stopAnimation(nil)
-    tabs.isEnabled = true
-    if !triedInitialPage && desk.url?.path == "/" && (desk.url?.fragment ?? "").isEmpty {
-      triedInitialPage = true
-      publish(["type": "go", "id": "team"])
-    }
     updateGuide()
   }
 
   func updateGuide() {
-    let tip = group.tip
-    tabs.selectedSegment = showingSite ? 2 : (group.isGroup ? 1 : 0)
-    stateTitle.textColor = ["check", "approval"].contains(group.stage) ? .systemOrange : emerald
-    stateTitle.stringValue = tip.0
-    stateDetail.stringValue = tip.1
-    if showingSite && !split {
-      stateTitle.stringValue = "Gemini 官网"
-      stateDetail.stringValue =
-        hosts.contains(siteID)
-        ? "在官网粘贴并发送。回复后选中文字，点击右上角按钮带回群聊。"
-        : "使用你的 Google 账号。登录受限时可选「用 Chrome 打开」。"
-    }
-    connection.textColor = online ? .secondaryLabelColor : .systemOrange
-    connection.stringValue = !online ? "本机连接中断" : busy > 0 ? "\(busy) 个任务进行中" : "本机已连接"
-    if !online {
-      stateTitle.stringValue = "连接中断"
-      stateDetail.stringValue = "保留当前内容。恢复后先核对原会话，必要时使用「工作台 → 重新连接」。"
-    }
-    stateDetail.toolTip = stateDetail.stringValue
-    if showingSite {
-      bringBack.isHidden = !hosts.contains(siteID)
-      bringBack.isEnabled = online && DeskPaths.chat(site?.url) != nil
-      goBack.title = hosts.contains(siteID) ? "返回群聊" : "返回工作台"
-      together.title = split ? "单窗" : "并排"
-      together.isHidden = window.frame.width < 1180
-      originLabel.isHidden = split
-    }
-  }
-
-  func windowDidResize(_ notification: Notification) {
-    guard desk != nil, showingSite else { return }
-    if split && window.frame.width < 1180 {
-      split = false
-      desk.isHidden = true
-    }
-    updateGuide()
+    session.online = online && paired
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -284,8 +258,143 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
     return true
   }
 
+  private func showUnsavedDraftAlert(reason: String, canRetry: Bool) -> NSApplication.ModalResponse
+  {
+    window?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    let dialog = NSAlert()
+    dialog.messageText = "草稿尚未确认保存"
+    dialog.informativeText =
+      reason + "\n\n当前文字已保留。你可以返回窗口保留内容、重试保存并退出，或明确放弃未保存内容并退出。"
+    dialog.addButton(withTitle: "保留并返回")
+    let retryButton = dialog.addButton(withTitle: "重试保存并退出")
+    retryButton.isEnabled = canRetry
+    dialog.addButton(withTitle: "放弃未保存并退出")
+    return dialog.runModal()
+  }
+
+  private var resolvingOfflineDraft = false
+
+  @discardableResult
+  func resolveOfflineDraftConflict(
+    for roomId: String,
+    alert: ((String, String, Bool) -> NSApplication.ModalResponse)? = nil
+  ) -> Bool {
+    guard !resolvingOfflineDraft,
+      let snapshot = session.offlineDraftSnapshot(for: roomId)
+    else { return false }
+    resolvingOfflineDraft = true
+    defer { resolvingOfflineDraft = false }
+    let title = session.offlineDraftDisplayTitle(for: roomId)
+    let message = "发现尚未恢复的离线草稿"
+    let detail =
+      snapshot.canRestore
+      ? "「\(title)」有一份离线草稿。恢复会替换当前输入框，放弃会清除此份离线草稿，两种操作都不会发送。"
+      : "「\(title)」有一份离线草稿，当前无法直接恢复。你可以放弃此份离线草稿，它不会发送，也不会改动当前输入框。"
+    let response: NSApplication.ModalResponse
+    if let alert {
+      response = alert(message, detail, snapshot.canRestore)
+    } else {
+      window?.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+      let dialog = NSAlert()
+      dialog.messageText = message
+      dialog.informativeText = detail
+      dialog.addButton(withTitle: "暂不处理")
+      let restoreButton = dialog.addButton(withTitle: "恢复离线草稿")
+      restoreButton.isEnabled = snapshot.canRestore
+      dialog.addButton(withTitle: "放弃离线草稿")
+      response = dialog.runModal()
+    }
+    switch response {
+    case .alertSecondButtonReturn where snapshot.canRestore:
+      guard session.restoreOfflineDraft(for: roomId, matching: snapshot) else {
+        session.note("状态已变化，未恢复离线草稿，当前内容和离线草稿均已保留。")
+        return false
+      }
+      return true
+    case .alertThirdButtonReturn:
+      guard session.discardOfflineDraft(for: roomId, matching: snapshot) else {
+        session.note("状态已变化，未放弃离线草稿，请重新核对。")
+        return false
+      }
+      return true
+    default:
+      return false
+    }
+  }
+
+  @discardableResult
+  func resolveTerminateFlush(
+    generation: UInt64,
+    outcome: SineSession.DraftFlushOutcome,
+    alert: ((String, Bool) -> NSApplication.ModalResponse)? = nil,
+    reply: ((Bool) -> Void)? = nil
+  ) -> Bool {
+    guard pendingTerminate, terminateGeneration == generation else { return false }
+    let effectiveOutcome: SineSession.DraftFlushOutcome
+    if case .flushed = outcome, session.hasUnconfirmedDraft {
+      effectiveOutcome = .failed("草稿在等待退出期间发生变化，尚未确认保存。")
+    } else {
+      effectiveOutcome = outcome
+    }
+    let showAlert =
+      alert ?? { [weak self] reason, canRetry in
+        self?.showUnsavedDraftAlert(reason: reason, canRetry: canRetry) ?? .alertFirstButtonReturn
+      }
+    let sendReply = reply ?? { NSApp.reply(toApplicationShouldTerminate: $0) }
+    switch effectiveOutcome {
+    case .flushed:
+      pendingTerminate = false
+      terminateGeneration &+= 1
+      sendReply(true)
+      return true
+    case .failed(let reason):
+      let response = showAlert(reason, session.canFlushDraft)
+      guard pendingTerminate, terminateGeneration == generation else { return false }
+      switch response {
+      case .alertSecondButtonReturn where session.canFlushDraft:
+        beginTerminateFlush()
+        return true
+      case .alertThirdButtonReturn:
+        pendingTerminate = false
+        terminateGeneration &+= 1
+        sendReply(true)
+        return true
+      default:
+        pendingTerminate = false
+        terminateGeneration &+= 1
+        session.note(reason)
+        sendReply(false)
+        return true
+      }
+    }
+  }
+
+  func beginTerminateFlush() {
+    pendingTerminate = true
+    terminateGeneration &+= 1
+    let currentGeneration = terminateGeneration
+    session.flushDraftForTerminate { [weak self] outcome in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        _ = self.resolveTerminateFlush(generation: currentGeneration, outcome: outcome)
+      }
+    }
+  }
+
+  private func failPendingTerminate(reason: String) {
+    session.cancelDraftFlush()
+    guard pendingTerminate else { return }
+    pendingTerminate = false
+    terminateGeneration &+= 1
+    session.note(reason)
+    NSApp.reply(toApplicationShouldTerminate: false)
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if busy > 0 && service.ownsServer {
+    if pendingTerminate { return .terminateLater }
+    if (busy > 0 && service.ownsServer) || !apiTasks.isEmpty {
       let dialog = NSAlert()
       dialog.messageText = "还有任务在执行或等待审批"
       dialog.informativeText = "退出会关闭应用启动的本机服务，可能中断未完成的任务。关闭窗口可以让工作台继续运行。"
@@ -293,10 +402,48 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTool
       dialog.addButton(withTitle: "退出应用")
       if dialog.runModal() != .alertSecondButtonReturn { return .terminateCancel }
     }
-    return .terminateNow
+    guard session.hasUnconfirmedDraft else { return .terminateNow }
+    if session.canFlushDraft {
+      beginTerminateFlush()
+      return .terminateLater
+    }
+    let reason: String
+    if session.isDraftOverLimit {
+      reason = session.draftOverLimitMessage
+    } else if session.hasUnconfirmedOfflineDrafts {
+      let hasCurrent = session.hasOfflineDraft(for: session.state.id)
+      let hasOther = session.offlineDrafts.keys.contains { $0 != session.state.id }
+      if !session.offlineConflicts.isEmpty {
+        reason = "有离线未确认草稿与较新保存内容冲突，尚未处理。"
+      } else if hasCurrent && hasOther {
+        reason = "当前对话及其他对话有离线未确认草稿尚未处理。"
+      } else if hasCurrent {
+        reason = "当前对话有离线未确认草稿尚未处理。"
+      } else {
+        reason = "有其他对话的离线未确认草稿尚未处理。"
+      }
+    } else if !session.nonce.isEmpty {
+      reason = "当前有待确认的发送请求，草稿尚未确认保存。"
+    } else if session.isSwitching {
+      reason = "正在切换对话，当前草稿尚未确认保存。"
+    } else if !session.online {
+      reason = "当前未连接本机服务，草稿尚未确认保存。"
+    } else {
+      reason = "当前状态无法确认保存草稿。"
+    }
+    let response = showUnsavedDraftAlert(reason: reason, canRetry: false)
+    if response == .alertThirdButtonReturn { return .terminateNow }
+    session.note(reason)
+    return .terminateCancel
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    network.cancel()
+    pendingTerminate = false
+    terminateGeneration &+= 1
+    session.cancelDraftFlush()
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
+    releaseIntegrations(keepingDenials: true)
     service.stop()
   }
 }

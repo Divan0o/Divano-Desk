@@ -1,7 +1,8 @@
-// Offline only, invoked by TEAM=yes FIXTURE=yes node divano/verify.mjs.
-// No provider executable, Google page or account is used in these scenarios.
+// Tests only use disposable profiles and the two bundled upstream fixtures.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import { verifyConnections, verifyQuota } from "./verify-connections.mjs";
+import { verifyPlaybooks } from "./verify-playbooks.mjs";
 
 export async function verifyTeam({
   ctx,
@@ -14,441 +15,886 @@ export async function verifyTeam({
   workspace,
   setConfirm,
 }) {
+  NodeAssert.equal(process.env.FIXTURE, "yes");
+  NodeAssert.equal(new URL(p.url()).origin, "http://127.0.0.1:42873");
   const log = (path) => (NodeFS.existsSync(path) ? NodeFS.readFileSync(path, "utf8") : "");
-  const codexInputs = () =>
+  const codex = () =>
     log(calls + ".inputs")
-      .trim()
-      .split("\n");
-  const agyInputs = () =>
+      .split("\n")
+      .filter(Boolean);
+  const agy = () =>
     log(trace)
       .split("\n")
       .filter((s) => s.includes('"session/prompt"'));
-  const counts = () => [
-    log(trace).split('"session/prompt"').length - 1,
-    log(calls).split("turn/start").length - 1,
-  ];
-  const button = (name) => p.getByRole("button", { name, exact: true }).first();
-  const goal = "为个人网站添加站内搜索";
-  const plan =
-    "@Antigravity\n实现搜索框与空状态，只修改 Search.tsx。\n@Codex\n实现关键词检索和测试，只修改 index.ts 和 index.test.ts。";
-  const draftA = p.getByLabel("发给 Antigravity", { exact: true });
-  const draftC = p.getByLabel("发给 Codex", { exact: true });
+  const counts = () => [agy().length, codex().length];
+  const btn = (name, scope = p) => scope.getByRole("button", { name, exact: true }).first();
+  const field = (name, scope = p) => scope.getByLabel(name, { exact: true }).first();
+  const panel = (name) => p.locator('[data-team-panel="' + name + '"]');
+  const mode = (name) => p.locator('[data-mode="' + name + '"]');
+  const check = p.locator("[data-confirm-send]");
+  const input = field("消息");
+  const preview = p.locator("[data-preview]");
+  const cancel = async () => {
+    await btn("取消", p.locator("[data-team-panel]").last()).click();
+    await check.waitFor({ state: "hidden" });
+  };
+  const confirm = async () => {
+    const before = dialogs.length;
+    setConfirm(true);
+    try {
+      await check.click();
+      await check.waitFor({ state: "hidden" });
+    } finally {
+      setConfirm(false);
+    }
+    NodeAssert.equal(dialogs.length, before + 1);
+    NodeAssert.match(dialogs.at(-1), /^确认发送给/);
+  };
+  const current = () =>
+    p.evaluate(() => {
+      const id = location.hash.slice(6);
+      return JSON.parse(
+        localStorage.getItem("divano:rooms:v4:" + id) ??
+          localStorage.getItem("divano:rooms:v3:" + id),
+      );
+    });
+  const ready = async (kind, total, round = 0) => {
+    const entry = p.locator('[data-round="' + kind + '"]').nth(round);
+    await entry
+      .locator('[data-complete="true"]')
+      .nth(total - 1)
+      .waitFor();
+    NodeAssert.equal(await entry.locator("[data-answer]").count(), total);
+    return entry;
+  };
+  const fresh = async () => {
+    await p
+      .locator("[data-desk-sidebar]")
+      .getByRole("button", { name: /^新对话/ })
+      .click();
+    await input.waitFor();
+  };
+  const chooseProject = async () => {
+    if (!workspace) return;
+    const project = field("开发项目");
+    if ((await project.locator("option").count()) === 1) {
+      const before = await input.inputValue();
+      await btn("添加项目").click();
+      await p
+        .getByText(/^(本地文件夹|Local folder)$/)
+        .first()
+        .click();
+      const pathInput = p.locator('input[role="combobox"]:visible').first();
+      await pathInput.fill(workspace);
+      await pathInput.press("Meta+Enter");
+      await p.waitForFunction(() => !!document.querySelector("[data-new-team] select")?.value);
+      NodeAssert.equal(await input.inputValue(), before);
+    } else await project.selectOption({ index: 1 });
+    NodeAssert.ok((await project.inputValue()).length);
+  };
+  const chooseHost = async (member) => {
+    await p.locator("[data-chair-picker]").click();
+    const d = panel("chair");
+    await d.waitFor();
+    if (member) {
+      await btn("请助手拆分或汇总", d).click();
+      await btn(member, d).click();
+      const select = field("模型", d);
+      await p.waitForFunction(
+        () => document.querySelector('[data-team-panel="chair"] select')?.value,
+      );
+      NodeAssert.ok(await select.inputValue());
+      await screenshot("主持模型-" + member);
+    } else await btn("我直接分配", d).click();
+    await btn("应用", d).click();
+    await d.waitFor({ state: "hidden" });
+  };
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"], {
     origin: "http://127.0.0.1:" + port,
   });
-  await ctx.route("https://gemini.google.com/**", (r) =>
-    r.fulfill({
-      status: 200,
-      contentType: "text/html; charset=utf-8",
-      body:
-        "<!doctype html><html lang='zh'><head><title>本地离线测试</title></head><body style='font:16px/1.8 system-ui;padding:48px'><strong>本地回放 · 模拟官网选区</strong><p>未选中的内容不能进入工作台</p><pre id='reply'>" +
-        plan +
-        "</pre><div contenteditable='true'></div></body></html>",
-    }),
-  );
-  p.setDefaultTimeout(14000);
-  const agy = p.locator('[data-product="agy"]');
-  const needsSetup = !(await agy.innerText()).includes("已连接");
-  if (needsSetup && !workspace) {
-    await p.locator("[data-team-entry]").click();
-    await p.getByLabel("这次要一起完成什么？").fill("首次连接的模拟群聊");
-    await button("创建群聊").click();
-    await button("导入 Gemini 回复").click();
-    await p.getByLabel("Gemini 回复", { exact: true }).fill(plan);
-    await button("确认导入").click();
-    await draftC.waitFor();
-    await draftC.fill("已编辑，先不派单");
-    NodeAssert.equal(await button("整单发送").isDisabled(), true);
-    await screenshot("未连接时暂缓整单");
-    await button("去连接 Antigravity").click();
-  }
-  if (needsSetup) {
-    if (workspace) await agy.click();
-    await p.getByRole("button", { name: "登录", exact: true }).last().click();
-    await p.waitForTimeout(3200);
-    await p.keyboard.press("Escape");
+  p.setDefaultTimeout(16000);
+  const agyCard = p.locator('[data-product="agy"]');
+  if (!(await agyCard.innerText()).includes("已连接")) {
     if (!workspace) {
-      await draftC.waitFor();
-      NodeAssert.equal(await draftC.inputValue(), "已编辑，先不派单");
-      NodeAssert.deepEqual(counts(), [0, 0]);
-      await button("取消").click();
-      await button("归档群聊").click();
-      await button("恢复群聊").waitFor();
-      await button("返回任务看板").click();
-      console.log(
-        "PASS missing account holds entire round, retained draft after mock login, zero sends",
-      );
+      await fresh();
+      await mode("both").click();
+      await input.fill("不应只发送给已连接的一方");
+      await preview.click();
+      await panel("follow").waitFor();
+      NodeAssert.equal(await check.isDisabled(), true);
+      await screenshot("未连接时整轮停下");
+      await cancel();
+      await btn("任务看板").click();
     }
+    await agyCard.click();
+    await p.getByRole("button", { name: "登录", exact: true }).last().click();
+    await p.waitForTimeout(2700);
+    await p.keyboard.press("Escape");
   }
   await p.waitForFunction(() =>
     document.querySelector('[data-product="agy"]')?.innerText.includes("已连接"),
   );
-  await screenshot("工作台");
-  await p.locator("[data-team-entry]").click();
-  const input = p.getByLabel("这次要一起完成什么？");
-  await input.waitFor();
-  await screenshot("新群聊");
-  await input.fill(goal);
-  if (workspace) {
-    await p.locator("[data-new-team]").getByRole("button", { name: "添加项目" }).click();
-    await p
-      .getByText(/^(本地文件夹|Local folder)$/)
-      .first()
-      .click();
-    const pathInput = p.locator('input[role="combobox"]:visible').first();
-    await pathInput.fill(workspace);
-    await pathInput.press("Meta+Enter");
-    await p.locator("[data-new-team]").getByText(workspace, { exact: true }).waitFor();
-    NodeAssert.equal(await input.inputValue(), goal);
-    await screenshot("已选择共用项目");
-    console.log("PASS native project picker kept the room form and selected shared workspace");
-  }
-  await button("创建群聊").click();
-  await button("准备分工提示").waitFor();
-  await p
-    .getByText(/在官网选中分工带回群聊/)
-    .first()
-    .waitFor();
-  await screenshot("创建群聊");
+  await verifyQuota({ p, btn, screenshot });
+  await screenshot("任务看板");
   NodeAssert.deepEqual(counts(), [0, 0]);
-  await button("准备分工提示").click();
-  NodeAssert.match(await p.getByLabel("给 Gemini 的内容").inputValue(), /@Antigravity/);
-  const web = ctx.waitForEvent("page", { timeout: 12000 });
-  await button("复制并打开 Gemini").click();
-  const g = await web;
-  await g.waitForURL("https://gemini.google.com/**");
-  await g.bringToFront();
-  await g.waitForFunction(() => document.body.style.marginLeft === "250px", null, {
-    timeout: 10000,
+  await p.keyboard.press("Meta+n");
+  await input.waitFor({ timeout: 4500 });
+  await input.fill("确认新对话不会投递草稿");
+  await input.press("Meta+n");
+  await p.waitForFunction(() => document.querySelector("[data-desk-input]")?.value === "", null, {
+    timeout: 4500,
   });
-  await g.locator("#reply").selectText();
-  await g.waitForTimeout(350);
-  await screenshot("官网选区回放", g);
-  await g.mouse.click(107, 149);
-  const imported = p.getByLabel("Gemini 回复", { exact: true });
-  await imported.waitFor({ timeout: 5000 });
-  NodeAssert.equal(await imported.inputValue(), plan);
-  NodeAssert.equal(await g.locator('[contenteditable="true"]').innerText(), "");
-  await p.bringToFront();
-  await button("确认导入").click();
-  await draftA.waitFor();
-  NodeAssert.match(await draftA.inputValue(), /Search\.tsx/);
-  NodeAssert.doesNotMatch(await draftA.inputValue(), /index\.test/);
-  NodeAssert.match(await draftC.inputValue(), /index\.test/);
-  NodeAssert.doesNotMatch(await draftC.inputValue(), /Search\.tsx/);
-  await screenshot("核对整份计划");
-  await p.setViewportSize({ width: 390, height: 844 });
-  await p.waitForTimeout(250);
-  await screenshot("窄屏计划");
-  await p.setViewportSize({ width: 1380, height: 874 });
-  const send = button("整单发送");
-  await send.click();
-  await p.waitForTimeout(450);
-  NodeAssert.equal(dialogs.length, 1);
-  NodeAssert.match(dialogs[0], /Antigravity 和 Codex/);
   NodeAssert.deepEqual(counts(), [0, 0]);
-  console.log("PASS official-site selection fixture, preview separated, cancel sends zero");
-  const second = await ctx.newPage();
-  second.setDefaultTimeout(12000);
-  await second.goto(p.url(), { waitUntil: "domcontentloaded" });
-  await second.getByRole("button", { name: "查看分工并派单" }).click();
-  await second.getByLabel("发给 Codex", { exact: true }).waitFor();
-  await p.bringToFront();
-  setConfirm(true);
-  await send.click();
-  await p.locator('[data-round="plan"]').waitFor();
-  const first = p.locator('[data-round="plan"]');
-  await first.locator('[data-answer="codex"]').waitFor();
-  const pending = button("前往审批");
-  await pending.waitFor();
-  NodeAssert.equal(dialogs.length, 2);
-  NodeAssert.deepEqual(counts(), [1, 1]);
-  await second
-    .getByText(/旧预览已失效/)
-    .first()
-    .waitFor();
-  NodeAssert.equal(await second.getByRole("button", { name: "整单发送", exact: true }).count(), 0);
-  await second.close();
-  console.log("PASS concurrent window preview expired, no accidental retry");
-  NodeAssert.match(agyInputs()[0], /Search\.tsx/);
-  NodeAssert.doesNotMatch(agyInputs()[0], /index\.test/);
-  NodeAssert.match(codexInputs()[0], /index\.test/);
-  NodeAssert.doesNotMatch(codexInputs()[0], /Search\.tsx/);
-  console.log("PASS captured mock transport payloads contain only the intended task");
-  await screenshot("审批与并行进度");
-  console.log("PASS one affirmative decision -> exactly one prompt per assistant");
-  async function deny() {
-    await pending.click();
-    await p
-      .getByRole("button", { name: /拒绝|Reject|Decline|Deny/ })
-      .first()
-      .click();
-    await p.getByText("hello from mock", { exact: true }).first().waitFor();
-    await button("协作群聊").click();
-    await p.locator("[data-team-feed]").waitFor();
-  }
-  await deny();
-  await first.locator('[data-answer="antigravity"]').waitFor();
-  NodeAssert.match(await first.innerText(), /hello from mock/);
-  await screenshot("两位助手已回复");
-  await button("转问 Codex").click();
-  NodeAssert.match(await draftC.inputValue(), /> hello from mock/);
-  await button("发送给 Codex").click();
-  const follow = p.locator('[data-round="ask"] [data-answer="codex"]');
-  await follow.waitFor();
-  NodeAssert.match(await follow.innerText(), /第二轮回放已完成/);
-  NodeAssert.deepEqual(counts(), [1, 2]);
   console.log(
-    "PASS native approval/reject, assistant to assistant question, correct session resumed",
+    "PASS new chat shortcut opens the multi-assistant composer and clears only a confirmed draft",
   );
-  await button("交叉评审").click();
-  NodeAssert.match(await draftC.inputValue(), /> hello from mock/);
-  NodeAssert.match(await draftA.inputValue(), /> 第二轮回放已完成/);
-  await screenshot("交叉评审");
-  await send.click();
-  const review = p.locator('[data-round="review"]');
-  await review.locator('[data-answer="codex"]').waitFor();
-  await pending.waitFor();
-  await deny();
-  await review.locator('[data-answer="antigravity"]').waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  NodeAssert.equal(dialogs.length, 4);
-  NodeAssert.match(agyInputs().at(-1), /第二轮回放已完成/);
-  NodeAssert.match(codexInputs().at(-1), /hello from mock/);
-  await button("汇报给 Gemini").click();
-  const body = await p.getByLabel("给 Gemini 的内容").inputValue();
-  for (const label of [
-    "Antigravity · 评审意见",
-    "Codex · 评审意见",
-    "Codex · 答疑",
-    "hello from mock",
-    "隔离回放已完成",
-  ])
-    NodeAssert.ok(body.includes(label));
-  NodeAssert.doesNotMatch(body, /未选中的内容|Search\.tsx|index\.test/);
-  await screenshot("汇报预览");
-  await button("取消").click();
-  await p.reload();
-  await review.locator('[data-answer="antigravity"]').waitFor();
-  await review.locator('[data-answer="codex"]').waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  await screenshot("群聊恢复");
-  await p.setViewportSize({ width: 390, height: 844 });
-  await p.waitForTimeout(300);
-  await screenshot("窄屏群聊");
-  NodeAssert.ok(
-    await p
-      .locator("[data-team-discussion]")
-      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
-  );
-  await p.setViewportSize({ width: 1380, height: 874 });
-  console.log("PASS reciprocal review, redacted summary, reload persisted, no prompt replay");
-  const download = p.waitForEvent("download", { timeout: 10000 });
-  await button("导出群聊").click();
-  const bundle = await download;
-  NodeAssert.match(bundle.suggestedFilename(), /\.divanodesk$/u);
-  const exported = NodeFS.readFileSync(await bundle.path());
-  const saved = JSON.parse(exported.toString("utf8"));
-  NodeAssert.ok(saved.room.entries.some((e) => e.kind === "review"));
-  NodeAssert.doesNotMatch(exported.toString(), /#token=|sessionKey|local@example.invalid/);
-  const savedKey = "divano:rooms:v1:" + saved.room.id;
-  await p.evaluate((key) => {
-    localStorage.removeItem(key);
-    localStorage.removeItem("divano:gemini:v1");
-  }, savedKey);
-  await p.reload();
-  await button("填入演练目标").click();
-  NodeAssert.match(await input.inputValue(), /不读写文件/);
-  const file = {
-    name: bundle.suggestedFilename(),
-    mimeType: "application/octet-stream",
-    buffer: exported,
+  await input.fill("");
+  const selector = field("切换模型");
+  const optionFor = async (member) => {
+    const entry = selector.locator('option[value^="' + member + ':"]:not(:disabled)').first();
+    const value = await entry.getAttribute("value");
+    NodeAssert.ok(value);
+    return value;
   };
-  const roomFileInput = p.getByLabel("选择本机群聊文件");
-  const importConfirmed = p.waitForEvent("dialog", {
-    predicate: (d) => d.message().startsWith("导入群聊"),
-    timeout: 7000,
-  });
-  await roomFileInput.setInputFiles(file);
-  await importConfirmed;
-  await review.locator('[data-answer="antigravity"]').waitFor();
-  await review.locator('[data-answer="codex"]').waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  await screenshot("导入群聊后原评审仍在");
-  await button("新建群聊").click();
-  await roomFileInput.setInputFiles(file);
-  await p
-    .getByText(/这个群聊已在本机/)
-    .first()
-    .waitFor();
-  await p
-    .getByRole("button", { name: new RegExp(goal) })
-    .last()
-    .click();
-  await review.locator('[data-answer="codex"]').waitFor();
-  console.log(
-    "PASS exported one room, manual import restored both reviews, duplicates blocked, zero replay",
-  );
-  const message = p.getByLabel("群聊消息", { exact: true });
-  await message.fill("收件箱 test@Codex.dev\n> @Antigravity\n请总结");
-  await button("预览群聊消息").click();
-  await p.getByLabel("给 Gemini 的内容").waitFor();
-  await button("取消").click();
-  await message.fill("@Codex 单独审阅");
-  await message.press("Enter");
-  await draftC.waitFor();
-  NodeAssert.equal(await draftA.count(), 0);
-  await button("取消").click();
-  await button("导入 Gemini 回复").click();
-  await imported.fill(plan);
-  await button("确认导入").click();
-  await p
-    .getByText(/这段回复已在群聊/)
-    .first()
-    .waitFor();
-  await button("取消").click();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  console.log("PASS default Gemini, explicit mentions, duplicate plan blocked, no auto routing");
-  await button("新建群聊").click();
-  await input.fill("讨论新的目标");
-  await button("创建群聊").click();
-  await button("导入 Gemini 回复").click();
-  await imported.fill("这个目标还需要进一步澄清。");
-  await button("确认导入").click();
-  await button("手动划分任务").click();
-  NodeAssert.equal(await draftC.inputValue(), "");
-  NodeAssert.equal(await draftA.inputValue(), "");
-  NodeAssert.equal(await send.isDisabled(), true);
-  await button("取消").click();
-  NodeAssert.equal(await p.locator("[data-recipient]").count(), 0);
-  // Exercise the alternate route people take when pasting a moderator's plan.
-  await message.focus();
-  await message.evaluate((el, value) => {
-    const data = new DataTransfer();
-    data.setData("text/plain", value);
-    el.dispatchEvent(
-      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
-    );
-  }, plan);
-  await imported.waitFor();
-  NodeAssert.equal(await imported.inputValue(), plan);
-  await screenshot("普通输入框识别分工");
-  await button("取消").click();
-  NodeAssert.equal(await message.inputValue(), plan);
-  await message.press("Enter");
-  await button("确认导入").click();
-  await draftA.waitFor();
-  NodeAssert.match(await draftA.inputValue(), /Search\.tsx/);
-  NodeAssert.doesNotMatch(await draftA.inputValue(), /index\.test/);
-  NodeAssert.match(await draftC.inputValue(), /index\.test/);
-  NodeAssert.doesNotMatch(await draftC.inputValue(), /Search\.tsx/);
-  await button("取消").click();
-  NodeAssert.equal(await message.inputValue(), "");
-  await message.fill("@Antigravity 先写流程\n@Codex 写异常");
-  await message.press("Enter");
-  await imported.waitFor();
-  NodeAssert.equal(await draftC.count(), 0);
-  await button("取消").click();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  console.log("PASS paste and Enter isolate tasks, ambiguous split blocked, no broadcast");
-  const picker = p.getByLabel("切换群聊", { exact: true });
-  await g.bringToFront();
-  await g.mouse.click(105, 100);
-  await p.waitForFunction(
-    (goal) => document.querySelector('[aria-label="切换群聊"]')?.selectedOptions[0]?.label === goal,
-    goal,
-  );
-  await p.bringToFront();
-  await picker.selectOption({ label: "讨论新的目标" });
-  await picker.selectOption({ label: goal });
-  await review.locator('[data-answer="codex"]').waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  console.log(
-    "PASS unstructured import, empty manual assignment blocked, direct Gemini room return, room switches isolated",
-  );
-  setConfirm(false);
-  await button("归档群聊").click();
-  await button("恢复群聊").waitFor();
-  await p.reload();
-  await button("恢复群聊").waitFor();
-  NodeAssert.equal(await p.getByLabel("群聊消息", { exact: true }).count(), 0);
-  await button("恢复群聊").click();
-  await review.locator('[data-answer="codex"]').waitFor();
-  await p.getByLabel("群聊消息", { exact: true }).waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  console.log("PASS archived room read-only after reload, restore does not repeat a turn");
-
-  // This browser was created with a disposable profile and offline providers.
-  // Insert exactly one failed delivery (new id, no corresponding server event).
-  const stage = (name) => p.locator('[data-team-stage="' + name + '"]');
-  await stage("summary").waitFor();
-  const failedId = await p.evaluate((expectedPort) => {
-    if (location.origin !== "http://127.0.0.1:42873" || expectedPort !== 42873)
-      throw new Error("Only the local test profile is allowed");
-    const host = document.querySelector("[data-team-discussion]").dataset.teamHost;
-    const key = Object.keys(localStorage).find(
-      (k) =>
-        k.startsWith("divano:rooms:v1:") && JSON.parse(localStorage.getItem(k)).hostId === host,
-    );
-    const room = JSON.parse(localStorage.getItem(key));
-    const packet = room.entries
-      .findLast((e) => e.kind === "review")
-      .packets.find((x) => x.to === "codex");
-    packet.state = "failed";
-    packet.messageId = crypto.randomUUID();
-    room.revision = crypto.randomUUID();
-    localStorage.setItem(key, JSON.stringify(room));
-    return packet.messageId;
-  }, port);
-  await p.reload();
-  await stage("check").waitFor();
-  await button("仅重发给 Codex").click();
-  await draftC.waitFor();
-  NodeAssert.equal(await draftA.count(), 0);
-  const cancelledRetry = p.waitForEvent("dialog", {
-    predicate: (d) => d.message().includes("发送给"),
-  });
-  await button("发送给 Codex").click();
-  await cancelledRetry;
-  await p.locator('[data-team-panel="retry"] button:not([disabled])').last().waitFor();
-  NodeAssert.deepEqual(counts(), [2, 3]);
-  setConfirm(true);
-  await button("发送给 Codex").click();
-  await p.locator('[data-round="retry"] [data-answer="codex"]').waitFor();
-  await stage("summary").waitFor();
-  NodeAssert.equal(await button("仅重发给 Codex").count(), 0);
+  NodeAssert.equal(await p.locator("[data-new-team] [data-avatar]").count(), 1);
+  const initialModel = await optionFor("codex");
+  NodeAssert.equal(await selector.inputValue(), initialModel);
+  const altModel = await optionFor("antigravity");
+  await input.fill("换模型保留这段草稿");
+  await selector.selectOption(altModel);
+  NodeAssert.equal(await input.inputValue(), "换模型保留这段草稿");
+  await preview.click();
+  NodeAssert.match(await panel("follow").innerText(), /Antigravity/u);
+  await field("发给 小弦").waitFor();
+  await cancel();
+  await selector.selectOption(initialModel);
+  NodeAssert.deepEqual(counts(), [0, 0]);
+  NodeAssert.equal(await p.locator("[data-chair-picker]").innerText(), "主持 · 我");
   NodeAssert.equal(
-    await p.evaluate(
-      (id) =>
-        Object.keys(localStorage).some(
-          (k) =>
-            k.startsWith("divano:rooms:v1:") &&
-            JSON.parse(localStorage.getItem(k)).entries.some(
-              (e) => e.kind === "retry" && e.packets[0].retryOf === id,
-            ),
-        ),
-      failedId,
-    ),
+    await p.locator("[data-product=gemini], iframe, [href*='gemini.google.com']").count(),
+    0,
+  );
+  NodeAssert.doesNotMatch(
+    await p.locator("[data-desk-home]").evaluate((node) => {
+      // Antigravity advertises its own model names in the native picker.
+      const copy = node.cloneNode(true);
+      copy
+        .querySelectorAll('optgroup[label="Antigravity"] option[value^="antigravity:"]')
+        .forEach((el) => el.remove());
+      return copy.textContent;
+    }),
+    /Gemini|官网|网页中转/iu,
+  );
+  await p.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("divano:navigate", { detail: "gemini" }));
+    window.postMessage({ type: "DIVANO_GEMINI_REPLY", text: "不应带入" }, "*");
+  });
+  await input.fill("@Antigravity 只交给另一方");
+  await input.press("Enter");
+  await p.getByText("点名与所选助手不一致，请核对收件人。").waitFor();
+  NodeAssert.equal(await check.count(), 0);
+  await input.fill("@Antigravity\n只执行甲\n@Codex\n只执行乙");
+  await input.press("Enter");
+  await btn("分到两个输入框").click();
+  NodeAssert.equal(await field("给 Antigravity").inputValue(), "只执行甲");
+  NodeAssert.equal(await field("给 Codex").inputValue(), "只执行乙");
+  await mode("both").click();
+  await input.fill("一起梳理交付清单");
+  await chooseProject();
+  await preview.click();
+  await panel("follow").waitFor();
+  NodeAssert.equal(await panel("follow").locator("textarea").count(), 2);
+  NodeAssert.equal(await field("发给 Codex").inputValue(), "一起梳理交付清单");
+  await check.evaluate((el) => el.click());
+  NodeAssert.equal(dialogs.filter((t) => t.includes("确认发送给")).length, 0);
+  await check.click();
+  await p.waitForTimeout(450);
+  NodeAssert.match(dialogs.at(-1), /2 位助手/);
+  NodeAssert.deepEqual(counts(), [0, 0]);
+  await cancel();
+  console.log(
+    "PASS two destinations, wrong mention blocked, old bridge inert, synthetic click and cancelled prompt send nothing",
+  );
+  await btn("添加助手").click();
+  await btn("设置 Codex").click();
+  await field("思考强度").selectOption("high");
+  await screenshot("Codex 思考强度");
+  await btn("保存", p.locator("[role=dialog]").last()).click();
+  await btn("新建助手").click();
+  await field("助手名称").fill("异常验收");
+  await field("助手职责").fill("专门复核边界情况");
+  const model = await field("模型").inputValue();
+  NodeAssert.ok(model);
+  await field("思考强度").selectOption("low");
+  await btn("脉冲波").click();
+  await btn("浅紫").click();
+  const portrait = p.locator('[data-locked="false"] [data-avatar="iris"][data-wave="pulse"]');
+  await portrait.waitFor();
+  NodeAssert.ok(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length > 0));
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  NodeAssert.equal(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length), 0);
+  await p.emulateMedia({ reducedMotion: "no-preference" });
+  await screenshot("新建同账号助手");
+  await btn("保存并加入").click();
+  const chips = p.locator("[data-worker]");
+  await chips.nth(2).waitFor();
+  const extra = await chips.nth(2).getAttribute("data-worker");
+  NodeAssert.equal(await chips.nth(2).getAttribute("aria-pressed"), "false");
+  await btn("添加助手").click();
+  await btn("置顶 异常验收").click();
+  await btn("取消置顶 异常验收").waitFor();
+  await btn("编辑 异常验收").click();
+  await p.locator('[data-locked="true"] [data-avatar="iris"][data-wave="pulse"]').waitFor();
+  NodeAssert.equal(await btn("正弦波").count(), 0);
+  await btn("取消", p.locator("[role=dialog]").last()).click();
+  await btn("完成", p.locator("[role=dialog]").last()).click();
+  await chips.nth(2).click();
+  await mode("split").click();
+  await field("共同目标").fill("上线前还要检查什么？");
+  await field("给 Antigravity").fill("甲专属：检查空白界面。");
+  await field("给 Codex").fill("乙专属：复核数据规则。");
+  await field("给 异常验收").fill("丙专属：检查网络超时。");
+  await p.reload();
+  NodeAssert.equal(await field("给 异常验收").inputValue(), "丙专属：检查网络超时。");
+  NodeAssert.equal(await field("给 Codex").inputValue(), "乙专属：复核数据规则。");
+  NodeAssert.equal(await p.locator('[data-worker][aria-pressed="true"]').count(), 3);
+  NodeAssert.equal(!!(await field("开发项目").inputValue()), !!workspace);
+  NodeAssert.deepEqual(counts(), [0, 0]);
+  await p.waitForTimeout(280);
+  NodeAssert.equal(await p.locator("[data-bot]").first().getAttribute("data-bot"), extra);
+  const library = p.locator("[data-memory-library]");
+  const saveTestNote = async (text) => {
+    await field("记忆内容").fill(text);
+    await btn("保存记忆").click();
+    await library.getByText(text, { exact: true }).waitFor();
+  };
+  const removeTestNote = async () => {
+    await btn("删除第 1 条记忆").click();
+    await library.getByText(privateNote, { exact: true }).waitFor();
+    setConfirm(true);
+    try {
+      await btn("删除第 1 条记忆").click();
+    } finally {
+      setConfirm(false);
+    }
+    await library.getByText("还没有记忆", { exact: true }).waitFor();
+  };
+  const privateNote = "只给丙的测试标记";
+  await btn("助手记忆").click();
+  await field("记忆所属助手").selectOption(extra);
+  await btn("新增记忆").click();
+  await saveTestNote(privateNote);
+  await btn("完成", library).click();
+  await p.reload();
+  await field("给 异常验收").waitFor();
+  await screenshot("三位独立分工");
+  await preview.click();
+  await panel("plan").waitFor();
+  NodeAssert.equal(await panel("plan").locator("textarea").count(), 3);
+  for (const [name, letter] of [
+    ["Antigravity", "甲"],
+    ["Codex", "乙"],
+    ["异常验收", "丙"],
+  ]) {
+    const text = await field("发给 " + name).inputValue();
+    NodeAssert.match(text, /上线前还要检查什么/);
+    NodeAssert.deepEqual(text.match(/[甲乙丙]专属/gu), [letter + "专属"]);
+    NodeAssert.equal(text.includes("专门复核边界情况"), name === "异常验收");
+  }
+  NodeAssert.equal((await panel("plan").innerText()).includes("同一个项目"), !!workspace);
+  NodeAssert.equal(await p.locator("[data-memory-preview]").count(), 1);
+  NodeAssert.equal(await field("带入 异常验收 的第 1 条记忆").isChecked(), true);
+  await screenshot("三人核对");
+  await confirm();
+  NodeAssert.match(dialogs.at(-1), /3 位助手/);
+  const first = await ready("plan", 3);
+  NodeAssert.deepEqual(counts(), [2, 1]);
+  const room = await current();
+  NodeAssert.equal(agy().filter((line) => line.includes(privateNote)).length, 1);
+  NodeAssert.ok(
+    agy()
+      .find((line) => line.includes(privateNote))
+      .includes("丙专属"),
+  );
+  NodeAssert.ok(!JSON.stringify(room).includes(privateNote));
+  NodeAssert.ok(!codex().join("").includes(privateNote));
+  await btn("助手记忆").click();
+  await field("记忆所属助手").selectOption(extra);
+  await removeTestNote();
+  await btn("完成", library).click();
+  console.log(
+    "PASS same-account recipient isolation, separate transport text and local receipts, explicit delete",
+  );
+  NodeAssert.equal(room.agents[0].model, model);
+  NodeAssert.equal(room.agents[0].id, extra);
+  const badge = p.locator('[data-bot="' + extra + '"] [data-avatar]');
+  NodeAssert.equal(
+    await badge.getAttribute("data-mood"),
+    "done",
+    "A named assistant's completed team task should reach the sidebar",
+  );
+  NodeAssert.equal(room.agents[0].face, "iris");
+  NodeAssert.equal(room.agents[0].wave, "pulse");
+  await btn("定位异常验收的任务 · 已回复").click();
+  NodeAssert.equal(await p.locator("[data-recipient]:focus").getAttribute("data-recipient"), extra);
+  NodeAssert.equal(room.agents[0].effort, "low");
+  NodeAssert.equal(log(calls + ".effort").trim(), "high");
+  NodeAssert.ok(
+    log(trace)
+      .split("\n")
+      .some(
+        (s) =>
+          s.includes("thought_level") &&
+          s.includes('"low"') &&
+          s.includes("session/set_config_option"),
+      ),
+  );
+  console.log("PASS Codex high and Antigravity low reach their respective mock runtimes");
+  const turns = room.entries[0].packets;
+  NodeAssert.equal(new Set(turns.map((x) => x.threadId)).size, 3);
+  NodeAssert.equal(new Set(agy().map((line) => JSON.parse(line).params.sessionId)).size, 2);
+  NodeAssert.equal(room.scratch, !workspace);
+  if (workspace) NodeAssert.equal(room.workspace, workspace);
+  NodeAssert.equal(agy().filter((m) => m.includes("乙专属")).length, 0);
+  NodeAssert.equal(
+    agy().filter(
+      (m) => m.includes("丙专属") && m.includes("专门复核边界情况") && !m.includes("甲专属"),
+    ).length,
+    1,
+  );
+  NodeAssert.match(codex()[0], /乙专属/);
+  NodeAssert.doesNotMatch(codex()[0], /丙专属|甲专属|专门复核边界情况/);
+  await screenshot("多助手回复");
+  console.log(
+    "PASS three tasks, one decision, separate T3 threads, two distinct same-account ACP sessions and no cross-delivery",
+  );
+  const peer = panel("choose-peer");
+  const pick = (id) => p.locator('[data-pick="' + id + '"]');
+  await btn("交叉评审").click();
+  await peer.waitFor();
+  NodeAssert.equal(await peer.locator('[aria-pressed="true"]').count(), 0);
+  await pick("codex").click();
+  NodeAssert.equal(await btn("预览发送", peer).isDisabled(), true);
+  await pick(extra).click();
+  NodeAssert.equal(await pick("antigravity").isDisabled(), true);
+  await screenshot("选择互评对象");
+  await btn("预览发送", peer).click();
+  await panel("review").waitFor();
+  NodeAssert.equal(await panel("review").locator("textarea").count(), 2);
+  NodeAssert.match(await field("发给 Codex").inputValue(), /异常验收/);
+  NodeAssert.match(await field("发给 异常验收").inputValue(), /隔离回放已完成/);
+  NodeAssert.equal(await field("发给 Antigravity").count(), 0);
+  await confirm();
+  await ready("review", 2);
+  NodeAssert.deepEqual(counts(), [3, 2]);
+  NodeAssert.equal(
+    (await current()).entries[1].packets.find((t) => t.agentId === extra).threadId,
+    turns.find((t) => t.agentId === extra).threadId,
+  );
+  await btn("转问", first.locator('[data-recipient="antigravity"]')).click();
+  await pick(extra).click();
+  await btn("预览发送", peer).click();
+  await panel("ask").waitFor();
+  NodeAssert.match(await field("发给 异常验收").inputValue(), /> hello from mock/);
+  await confirm();
+  const question = await ready("ask", 1);
+  await btn("转交答复", question).click();
+  await pick("codex").click();
+  await btn("预览发送", peer).click();
+  await confirm();
+  await ready("answer", 1);
+  NodeAssert.deepEqual(counts(), [4, 3]);
+  await btn("汇总结果").click();
+  const report = await field("汇总结果", panel("summary")).inputValue();
+  NodeAssert.match(report, /异常验收/);
+  NodeAssert.match(report, /评审意见/);
+  NodeAssert.doesNotMatch(report, /甲专属|乙专属|丙专属|专门复核边界情况/);
+  await screenshot("本机汇总");
+  await p.keyboard.press("Escape");
+  console.log(
+    "PASS user-selected reciprocal reviewers, same-account Q&A, manual response, no incidental work in recap",
+  );
+  await chooseHost("Codex");
+  await input.fill("为上线验收提出可单独完成的任务");
+  await btn("拆分任务").click();
+  await panel("outline").waitFor();
+  NodeAssert.equal(await panel("outline").locator("textarea").count(), 1);
+  const outline = await panel("outline").locator("textarea").inputValue();
+  NodeAssert.match(outline, /不要指定收件人/);
+  NodeAssert.doesNotMatch(outline, /丙专属|hello from mock|隔离回放/);
+  await confirm();
+  await ready("outline", 1);
+  await btn("分配任务 1").waitFor();
+  await screenshot("等待本人分配");
+  NodeAssert.deepEqual(counts(), [4, 4]);
+  const chaired = await current();
+  NodeAssert.equal(chaired.chair.member, "codex");
+  const chairId = chaired.entries.at(-1).packets[0].threadId;
+  NodeAssert.ok(!turns.some((t) => t.threadId === chairId));
+  await btn("分配任务 1").click();
+  NodeAssert.equal(await btn("填入分工").isDisabled(), true);
+  await pick("codex").click();
+  await btn("填入分工").click();
+  NodeAssert.match(await field("给 Codex").inputValue(), /整理交互清单/);
+  NodeAssert.equal(await field("给 异常验收").count(), 0);
+  await btn("分配任务 2").click();
+  await pick(extra).click();
+  await btn("填入分工").click();
+  NodeAssert.match(await field("给 异常验收").inputValue(), /核对异常路径/);
+  NodeAssert.deepEqual(counts(), [4, 4]);
+  await preview.click();
+  await panel("plan").waitFor();
+  NodeAssert.doesNotMatch(await field("发给 Codex").inputValue(), /核对异常路径/);
+  await confirm();
+  await ready("plan", 2, 1);
+  const workerTurn = (await current()).entries.at(-1).packets.find((t) => t.to === "codex");
+  NodeAssert.equal(workerTurn.threadId, turns.find((t) => t.to === "codex").threadId);
+  NodeAssert.notEqual(workerTurn.threadId, chairId);
+  NodeAssert.deepEqual(counts(), [5, 5]);
+  await chooseHost("Antigravity");
+  await btn("主持汇总").click();
+  await panel("digest").waitFor();
+  const digest = await panel("digest").locator("textarea").inputValue();
+  NodeAssert.match(digest, /异常验收/);
+  NodeAssert.match(digest, /隔离回放已完成/);
+  NodeAssert.doesNotMatch(digest, /整理交互清单|尚未分配的任务建议|甲专属/);
+  await confirm();
+  await ready("digest", 1);
+  const summary = (await current()).entries.at(-1).packets[0];
+  NodeAssert.equal(summary.to, "antigravity");
+  NodeAssert.ok(!turns.some((t) => t.threadId === summary.threadId));
+  await chooseHost(null);
+  NodeAssert.deepEqual(counts(), [6, 5]);
+  NodeAssert.equal((await current()).chair, undefined);
+  await p.reload();
+  await ready("digest", 1);
+  await ready("plan", 3);
+  await ready("review", 2);
+  await ready("outline", 1);
+  NodeAssert.deepEqual(counts(), [6, 5]);
+  console.log(
+    "PASS chair only suggests; manual task assignments; chair works in own development thread; chair switch, scoped digest, reload without replay",
+  );
+  // A preview is scoped to a revision. Change the saved record from another window.
+  const before = counts();
+  await input.fill("过期预览不能派单");
+  await preview.click();
+  await panel("follow").waitFor();
+  const other = await ctx.newPage();
+  await other.goto(p.url(), { waitUntil: "domcontentloaded" });
+  const editId = room.id;
+  await other.evaluate((id) => {
+    const key = "divano:rooms:v3:" + id;
+    const old = JSON.parse(localStorage.getItem(key));
+    old.revision = crypto.randomUUID();
+    localStorage.setItem(key, JSON.stringify(old));
+  }, editId);
+  await other.close();
+  await p.bringToFront();
+  await check.click();
+  await panel("follow").getByRole("alert").waitFor();
+  NodeAssert.deepEqual(counts(), before);
+  await cancel();
+  await input.fill("");
+  await btn("归档对话").click();
+  await p.locator("[data-team-archived=true]").waitFor();
+  NodeAssert.equal(await preview.count(), 0);
+  await p.reload();
+  await p.locator("[data-team-archived=true]").waitFor();
+  await btn("恢复对话").click();
+  await input.waitFor();
+  NodeAssert.deepEqual(counts(), before);
+  // A failed packet with no server receipt permits only one identical, explicitly reviewed retry.
+  const failed = await p.evaluate((id) => {
+    const key = "divano:rooms:v3:" + id;
+    const rec = JSON.parse(localStorage.getItem(key));
+    const t = rec.entries.find((e) => e.kind === "plan").packets.find((p) => p.to === "codex");
+    const failed = {
+      ...t,
+      messageId: crypto.randomUUID(),
+      state: "failed",
+      body: "单独重发的离线任务",
+    };
+    rec.entries.push({
+      kind: "follow",
+      id: crypto.randomUUID(),
+      time: Date.now(),
+      text: failed.body,
+      packets: [failed],
+    });
+    rec.revision = crypto.randomUUID();
+    localStorage.setItem(key, JSON.stringify(rec));
+    return failed.messageId;
+  }, editId);
+  await p.reload();
+  await btn("仅重发给 Codex").click();
+  await panel("retry").waitFor();
+  NodeAssert.equal(await panel("retry").locator("textarea").count(), 1);
+  NodeAssert.equal(
+    await panel("retry")
+      .locator("textarea")
+      .evaluate((el) => el.readOnly),
     true,
   );
-  NodeAssert.deepEqual(counts(), [2, 4]);
+  const stopped = p.waitForEvent("dialog", {
+    predicate: (d) => d.message().includes("确认发送给"),
+  });
+  await check.click();
+  await stopped;
+  NodeAssert.deepEqual(counts(), before);
+  await confirm();
+  await ready("retry", 1);
+  NodeAssert.equal((await current()).entries.at(-1).packets[0].retryOf, failed);
+  NodeAssert.deepEqual(counts(), [6, 6]);
+  NodeAssert.equal(await btn("仅重发给 Codex").count(), 0);
+  const exportFile = p.waitForEvent("download");
+  await btn("导出对话").click();
+  const file = await exportFile;
+  const buffer = NodeFS.readFileSync(await file.path());
+  const record = JSON.parse(buffer);
+  NodeAssert.equal(record.format, "divano-desk/room/2");
+  NodeAssert.ok(!("chair" in record.room));
+  NodeAssert.doesNotMatch(buffer.toString(), /hostId|authToken|permissions|gemini\.google\.com/);
+  await fresh();
+  const importFile = async () =>
+    field("选择本机对话文件").setInputFiles({
+      name: file.suggestedFilename(),
+      mimeType: "application/octet-stream",
+      buffer,
+    });
+  await importFile();
+  await p
+    .getByText(/已在本机，未覆盖/)
+    .first()
+    .waitFor();
+  await p.evaluate((id) => localStorage.removeItem("divano:rooms:v3:" + id), editId);
   await p.reload();
-  await stage("summary").waitFor();
-  await screenshot("仅重发失败项后恢复双人评审");
-  NodeAssert.deepEqual(counts(), [2, 4]);
+  await input.waitFor();
+  await importFile();
+  await ready("retry", 1);
+  NodeAssert.deepEqual(counts(), [6, 6]);
   console.log(
-    "PASS partial failure, cancel sends zero, one linked retry, two replies after reload",
+    "PASS stale previews blocked, archive and restore, one-off retry, scoped export, duplicate refusal and local import without replay",
   );
-  await first.getByRole("button", { name: "请 Codex 评审", exact: true }).click();
-  await p.locator('[data-team-panel="single-review"]').waitFor();
-  await button("发送给 Codex").click();
-  await stage("reviewed").waitFor();
-  NodeAssert.equal(await stage("reviewed").getAttribute("data-team-complete"), "1");
-  NodeAssert.equal(await stage("reviewed").getAttribute("data-team-expected"), "1");
-  NodeAssert.deepEqual(counts(), [2, 5]);
-  await screenshot("单人评审完成");
+  // The original stored record remains byte-identical through the v1 read-only migration.
+  const old = await p.evaluate((id) => {
+    const r = JSON.parse(localStorage.getItem("divano:rooms:v3:" + id));
+    const uuid = () => crypto.randomUUID();
+    const legacy = {
+      ...r,
+      id: uuid(),
+      revision: uuid(),
+      hostId: uuid(),
+      goal: "旧版对话验证",
+      entries: [
+        {
+          id: uuid(),
+          kind: "host",
+          time: Date.now(),
+          text: "历史主持私有指令绝不能进新对话",
+          packets: [],
+        },
+        {
+          id: uuid(),
+          kind: "plan",
+          time: Date.now(),
+          text: "旧版分工详情",
+          packets: [
+            {
+              from: "gemini",
+              to: "codex",
+              state: "sent",
+              body: "历史主持私有指令",
+              messageId: uuid(),
+              threadId: uuid(),
+            },
+          ],
+        },
+      ],
+    };
+    delete legacy.agents;
+    const key = "divano:rooms:v1:" + legacy.id;
+    const raw = JSON.stringify(legacy);
+    localStorage.setItem(key, raw);
+    return { id: legacy.id, key, raw };
+  }, editId);
   await p.reload();
-  await stage("reviewed").waitFor();
-  NodeAssert.deepEqual(counts(), [2, 5]);
-  console.log("PASS single review 1/1 survives restart, no phantom second reviewer or resend");
+  await p.locator('[data-conversation="team-' + old.id + '"]').click();
+  const history = p.locator('[data-team-stage="history"]');
+  await history.waitFor();
+  NodeAssert.doesNotMatch(await history.innerText(), /历史主持私有指令|Gemini/iu);
+  NodeAssert.equal(
+    await history.locator("[data-preview],[data-chair-picker],[data-cross-review]").count(),
+    0,
+  );
+  await btn("归档对话", history).click();
+  await btn("恢复对话", history).click();
+  NodeAssert.equal(await p.evaluate((key) => localStorage.getItem(key), old.key), old.raw);
+  NodeAssert.deepEqual(counts(), [6, 6]);
+  await fresh();
+  await verifyPlaybooks({
+    p,
+    port,
+    screenshot,
+    counts,
+    ready,
+    confirm,
+    current,
+    chooseProject,
+    btn,
+    field,
+    panel,
+    preview,
+    workspace,
+  });
+  // Starting directly with a chair must also leave every assignment to the owner.
+  const start = counts();
+  await fresh();
+  await chooseProject();
+  await chooseHost("Codex");
+  await input.fill("为上线验收提出可单独完成的任务");
+  await btn("拆分任务").click();
+  await panel("outline").waitFor();
+  await confirm();
+  await ready("outline", 1);
+  await btn("分配任务 1").waitFor();
+  NodeAssert.equal(await p.locator("[data-worker][aria-pressed=true]").count(), 0);
+  await p.reload();
+  await ready("outline", 1);
+  NodeAssert.equal(await p.locator("[data-worker][aria-pressed=true]").count(), 0);
+  NodeAssert.deepEqual(counts(), [start[0], start[1] + 1]);
+  await btn("分配任务 1").click();
+  await pick("codex").click();
+  await btn("填入分工").click();
+  await preview.click();
+  await panel("plan").waitFor();
+  NodeAssert.equal(await panel("plan").locator("textarea").count(), 1);
+  await confirm();
+  await ready("plan", 1);
+  const initialEntries = (await current()).entries;
+  NodeAssert.equal(initialEntries.length, 2);
+  NodeAssert.notEqual(initialEntries[0].packets[0].threadId, initialEntries[1].packets[0].threadId);
+  NodeAssert.deepEqual(counts(), [start[0], start[1] + 2]);
+  console.log(
+    "PASS first-turn chair, reload with no recipients, one manually assigned developer and separate thread",
+  );
+  await verifyConnections({
+    p,
+    btn,
+    field,
+    fresh,
+    chooseProject,
+    counts,
+    input,
+    preview,
+    confirm,
+    check,
+    ready,
+    current,
+    chooseHost,
+    screenshot,
+  });
+  await fresh();
+  await chooseProject();
+  const prior = counts();
+  const submitDirect = async (model, text, idx) => {
+    await selector.selectOption(model);
+    await input.fill(text);
+    await preview.click();
+    await panel("follow").waitFor();
+    await confirm();
+    await ready("follow", 1, idx);
+    NodeAssert.equal(await selector.inputValue(), model);
+    const r = await current();
+    NodeAssert.equal(r.direct, true);
+    NodeAssert.equal(r.agents.length, 1);
+    const [item] = r.entries[idx].packets;
+    NodeAssert.equal(item.to + ":" + item.chatModel, model);
+    return item;
+  };
+  const one = await submitDirect(initialModel, "甲模型的单聊草稿", 0);
+  const two = await submitDirect(altModel, "乙模型只收到这段文字", 1);
+  const apiChoice = await optionFor("api");
+  const three = await submitDirect(apiChoice, "第三方收到独立消息", 2);
+  const last = await submitDirect(initialModel, "切回甲模型", 3);
+  NodeAssert.equal((await p.evaluate(() => window.fixtureDispatches)).at(-1).history.length, 0);
+  NodeAssert.equal(new Set([one.threadId, two.threadId, three.threadId]).size, 3);
+  NodeAssert.equal(last.threadId, one.threadId);
+  NodeAssert.deepEqual(counts(), [prior[0] + 1, prior[1] + 2]);
+  NodeAssert.ok(!agy().at(-1).includes("甲模型的单聊草稿"));
+  NodeAssert.ok(!codex().at(-1).includes("乙模型只收到这段文字"));
+  await screenshot("同一助手切换模型");
+  await selector.selectOption(altModel);
+  await input.fill("刷新后仍应停在乙模型");
+  await p.reload();
+  await ready("follow", 1, 3);
+  NodeAssert.equal(await selector.inputValue(), altModel);
+  NodeAssert.equal(await input.inputValue(), "刷新后仍应停在乙模型");
+  NodeAssert.equal(await p.locator('[data-direct-chat] [data-avatar="fern"]').count(), 4);
+  await btn("与异常验收对话").click();
+  await selector.waitFor();
+  NodeAssert.equal(await input.inputValue(), "");
+  NodeAssert.equal(await p.locator("[data-new-team] [data-avatar]").count(), 1);
+  await btn("与小弦对话").click();
+  await ready("follow", 1, 3);
+  NodeAssert.equal(await input.inputValue(), "刷新后仍应停在乙模型");
+  NodeAssert.deepEqual(counts(), [prior[0] + 1, prior[1] + 2]);
+  console.log(
+    "PASS direct assistant chat, independent histories, model selection, reload, cancel and draft retention",
+  );
+  await input.fill("读取本机练习窗口 · sine-qa-approval");
+  await preview.click();
+  await confirm();
+  const step = p.locator("[data-computer-step]");
+  await step.waitFor();
+  NodeAssert.match(await step.innerText(), /读取窗口控件.+local\.sine\.actionlab/u);
+  NodeAssert.equal(await btn("本次 Codex 会话允许", step).count(), 0);
+  const pauseBadge = p.locator('[data-bot] [data-avatar][data-mood="waiting"]');
+  await pauseBadge.locator("[data-pause]").waitFor();
+  NodeAssert.equal(
+    await pauseBadge.evaluate((el) => el.getAnimations({ subtree: true }).length),
+    0,
+  );
+  await p.locator("[data-attention]").waitFor();
+  await btn("查看小弦的状态").click();
+  NodeAssert.equal(await p.locator("[data-recipient]:focus [data-computer-step]").count(), 1);
+  await screenshot("聊天内电脑操作");
+  const once = btn("只允许这一步", step);
+  await once.evaluate((b) => b.click());
+  NodeAssert.equal(await once.isDisabled(), false);
+  await btn("拒绝", step).click();
+  const cardReply = await ready("follow", 1, 4);
+  NodeAssert.match(await cardReply.innerText(), /fixture_no/u);
+  await step.waitFor({ state: "hidden" });
+  console.log(
+    "PASS genuine ACP permission protocol with simulated peer; only the visible human decision reached it",
+  );
+  await selector.selectOption(initialModel);
+  await input.fill("读取练习窗口 · sine-qa-codex-card");
+  await preview.click();
+  await confirm();
+  const codexCard = p.locator("[data-computer-step]");
+  await codexCard.waitFor();
+  await btn("本次 Codex 会话允许", codexCard).waitFor();
+  await screenshot("Codex 电脑工具审批");
+  await btn("本次 Codex 会话允许", codexCard).click();
+  NodeAssert.match(dialogs.at(-1), /允许 Codex 在本次会话内/u);
+  await btn("只允许这一步", codexCard).click();
+  const codexReply = await ready("follow", 1, 5);
+  NodeAssert.match(await codexReply.innerText(), /模拟单次允许已收到/u);
+  await codexCard.waitFor({ state: "hidden" });
+  console.log(
+    "PASS simulated Codex permission with session option cancelled and explicit once decision",
+  );
+  await btn("存为小弦的记忆", codexReply).click();
+  NodeAssert.match(await field("记忆内容").inputValue(), /模拟单次允许/u);
+  await saveTestNote("我喜欢先看异常");
+  await btn("编辑第 1 条记忆").click();
+  const edited = "先给结论，再列出验证步骤。";
+  await saveTestNote(edited);
+  await screenshot("助手记忆与出处");
+  await library.getByRole("button", { name: /^查看出处/ }).click();
+  await library.waitFor({ state: "hidden" });
+  await codexReply.locator("[data-recipient]:focus").waitFor({ state: "visible" });
+  await p.reload();
+  await ready("follow", 1, 5);
+  await selector.selectOption(initialModel);
+  await input.fill("按保存的偏好回答");
+  await preview.click();
+  const selectedMemory = field("带入 小弦 的第 1 条记忆");
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await confirm();
+  await ready("follow", 1, 6);
+  NodeAssert.ok(codex().at(-1).includes(edited));
+  NodeAssert.ok(!JSON.stringify(await current()).includes(edited));
+  const beforeSwitch = counts();
+  await selector.selectOption(altModel);
+  await btn("助手记忆").click();
+  await btn("编辑第 1 条记忆").click();
+  await saveTestNote(edited + "只使用本轮资料。");
+  await library.getByText("发送前需确认", { exact: true }).waitFor();
+  await btn("完成", library).click();
+  await input.fill("只交接选中的内容");
+  await preview.click();
+  NodeAssert.equal(await selectedMemory.isChecked(), false);
+  NodeAssert.ok(await check.isDisabled());
+  await selectedMemory.check();
+  NodeAssert.ok(await check.isDisabled());
+  await screenshot("切换模型重新确认记忆");
+  await btn("确认带入所选").click();
+  await check.click();
+  await cancel();
+  NodeAssert.deepEqual(counts(), beforeSwitch);
+  await preview.click();
+  NodeAssert.equal(await selectedMemory.isChecked(), false);
+  await selectedMemory.check();
+  await btn("确认带入所选").click();
+  await confirm();
+  await ready("follow", 1, 7);
+  NodeAssert.ok(agy().at(-1).includes(edited));
+  await selector.selectOption(apiChoice);
+  await input.fill("本次不给 API 记忆");
+  await preview.click();
+  NodeAssert.ok(await check.isDisabled());
+  await btn("这次不带").click();
+  await confirm();
+  await ready("follow", 1, 8);
+  const dispatched = () => p.evaluate(() => window.fixtureDispatches.at(-1));
+  NodeAssert.ok(!JSON.stringify(await dispatched()).includes(edited));
+  await input.fill("这次同意给 API");
+  await preview.click();
+  await selectedMemory.check();
+  await btn("确认带入所选").click();
+  await confirm();
+  const busyWave = p.locator(
+    '[data-bot] [data-avatar][data-mood="running"] [data-action-wave="true"]',
+  );
+  await busyWave.waitFor();
+  await p.waitForFunction(() => typeof window.fixtureComplete === "function");
+  const runningId = (await current()).entries[9].packets[0].threadId;
+  NodeAssert.deepEqual(
+    await busyWave.evaluate((el, thread) => {
+      const pulse = (detail) =>
+        window.dispatchEvent(new CustomEvent("sine:computer-beat", { detail }));
+      pulse("not-the-active-thread");
+      const before = el.getAnimations().length;
+      pulse(thread);
+      return [before, el.getAnimations().length];
+    }, runningId),
+    [0, 1],
+  );
+  await screenshot("任务中的波形");
+  await p.evaluate(() => window.fixtureComplete());
+  await ready("follow", 1, 9);
+  await busyWave.waitFor({ state: "detached" });
+  NodeAssert.ok((await dispatched()).body.includes(edited));
+  await input.fill("不要在历史里重复发送");
+  await preview.click();
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await btn("这次不带").click();
+  await confirm();
+  await ready("follow", 1, 10);
+  NodeAssert.ok(!JSON.stringify(await dispatched()).includes(edited));
+  await input.fill("失效的旧核对页");
+  await preview.click();
+  NodeAssert.ok(await selectedMemory.isChecked());
+  await p.evaluate(() => {
+    for (const key of Object.keys(localStorage))
+      if (key.startsWith("sine:memory:v1:")) localStorage.removeItem(key);
+  });
+  const countDialogs = dialogs.length;
+  await check.click();
+  await panel("follow")
+    .getByText(/模型或记忆已变化/u)
+    .waitFor();
+  NodeAssert.equal(dialogs.length, countDialogs);
+  await cancel();
+  await preview.click();
+  NodeAssert.equal(await p.locator("[data-memory-preview]").count(), 0);
+  await cancel();
+  console.log(
+    "PASS user-saved and edited memories, source links, reload, deliberate switch and cancellation, API history, stale memory revocation",
+  );
+  NodeAssert.equal(ctx.pages().length, 1);
+  NodeAssert.ok(!log(calls).includes("thread/sample"));
 }

@@ -2,21 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Divano Desk</string>
-    <key>CFBundleDisplayName</key><string>Divano Desk</string>
+    <key>CFBundleName</key><string>Sine</string>
+    <key>CFBundleDisplayName</key><string>Sine</string>
     <key>CFBundleExecutable</key><string>DivanoDesk</string>
     <key>CFBundleIdentifier</key><string>com.divano.desk.mac</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Desk.icns</string>
-    <key>CFBundleShortVersionString</key><string>0.4.0</string>
-    <key>CFBundleVersion</key><string>4</string>
-    <key>DivanoPreviousVersion</key><string>0.3.0</string>
+    <key>CFBundleShortVersionString</key><string>0.13.1</string>
+    <key>CFBundleVersion</key><string>21</string>
+    <key>DivanoPreviousVersion</key><string>0.13.0</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>在本机搜索和预览你选择的知识库。你开启归档后，Sine 只在 raw/inbox/Sine 下新增对话笔记。</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-    <key>NSHumanReadableCopyright</key><string>Divano Desk · 基于 T3 Code 的个人版本</string>
+    <key>NSHumanReadableCopyright</key><string>Sine · 原生 Mac 对话工作台 · 使用 T3 Code 开源组件</string>
 </dict>
 </plist>

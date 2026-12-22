@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./divano/*": "./src/divano/*.ts",
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",
     "./mobile-thread-title": "./src/mobileThreadTitle.ts",
     "./list-format": "./src/listFormat.ts",
