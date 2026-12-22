@@ -1,5 +1,8 @@
 // Shared with the Sine macOS client. Derived from T3 Code (MIT, see LICENSES/T3-Code-MIT.txt).
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 // oxlint-disable effecttsgo/node-builtin-import
@@ -14,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
+import { HttpRouter, HttpServer } from "effect/http";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
@@ -36,7 +40,9 @@ import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
 import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
+import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
+import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts";
 import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
@@ -93,6 +99,13 @@ import * as ResourceMonitorBinary from "./resourceTelemetry/ResourceMonitorBinar
 import * as RuntimeLayer from "./orchestration-v2/sessionRuntime.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
+import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
+import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
+import * as McpGateway from "./mcp/McpGateway.ts";
+import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
+import * as McpServerIcons from "./mcp/McpServerIcons.ts";
+import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
+import * as ServerRuntimeStartup from "./sessionStartup.ts";
 import { closeNonPrivateNetworkConnections } from "./startupAccess.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
@@ -109,7 +122,7 @@ export const layerApplicationObservability = EventLoopMonitor.layer.pipe(
 );
 
 // Share rotation state so driver loggers cannot race.
-export const layerProviderEventLoggers = Layer.effect(
+const layerProviderEventLoggers = Layer.effect(
   ProviderEventLoggers.ProviderEventLoggers,
   Effect.gen(function* () {
     const { providerEventLogPath } = yield* ServerConfig.ServerConfig;
@@ -128,6 +141,14 @@ export const layerProviderEventLoggers = Layer.effect(
     yield* Effect.addFinalizer(() => store.close());
     return { native: store.logger("native"), canonical: store.logger("canonical") };
   }),
+);
+
+export const layerProviderSupport = Layer.mergeAll(
+  layerProviderEventLoggers,
+  ModelManifest.layerModelCatalog.pipe(Layer.provideMerge(ModelManifest.layer)),
+  ResetCreditCoordinator.layer,
+  ProviderLatestVersions.layer,
+  McpProviderSessions.layer,
 );
 
 export const layerPtyAdapter = NodePtyAdapter.layer;
@@ -399,3 +420,42 @@ export const layerTaskFolders = TaskFolders.layer.pipe(
   ),
   Layer.provide(layerGitWorkflow),
 );
+
+// Wait for runtime command readiness before handling HTTP requests.
+export const layerCommandReadiness = HttpRouter.middleware(
+  (httpEffect) =>
+    Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
+      startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
+    ),
+  { global: true },
+);
+
+export const layerMcpGatewayHttp = McpGatewayHttp.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ProjectionStoreV2.layer,
+      McpSignInNotices.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+// One gateway for the sessions that route through it and the /mcp/up route that serves them.
+export const layerMcpServices = McpGateway.layer.pipe(
+  Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
+  Layer.provideMerge(McpServerIcons.layer),
+);
+
+// Factory keeps a fresh layer instance per server build so marks are not shared across memo maps.
+export const makeLayerHttpListening = () =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      yield* HttpServer.HttpServer;
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      yield* startup.markHttpListening;
+    }),
+  );

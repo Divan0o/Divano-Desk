@@ -2,6 +2,7 @@ import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
 import { resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
+import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { need, localError, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
 import { bindNotes, memoryBindings } from "./context.mjs";
@@ -93,11 +94,7 @@ function memory(c, a) {
     peers.includes(owner) || owner === primaryBotId || c.assistants().some((p) => p.id === owner),
     "请先选择助手。",
   );
-  let requestId;
-  if (a.requestId !== undefined) {
-    need(isUUID(a.requestId), "记忆操作标识无效。");
-    requestId = a.requestId;
-  }
+  const requestId = optionalRequestId(a, "记忆操作标识无效。");
   const key = memoryKey(c.store.environment, owner);
   let shelf = readMemory(c.store, key);
   if (a.op === "saveMemory" || a.op === "dropMemory") {
@@ -142,7 +139,13 @@ function memory(c, a) {
     })),
   });
 }
+function optionalRequestId(a, message = "操作标识无效。") {
+  if (a.requestId === undefined) return undefined;
+  need(typeof a.requestId === "string" && isUUID(a.requestId), message);
+  return a.requestId;
+}
 function person(c, a) {
+  const requestId = optionalRequestId(a, "助手操作标识无效。");
   const saved = c.assistants();
   const id = a.person.id || uuid();
   const exists = saved.some((x) => x.id === id);
@@ -172,14 +175,13 @@ function person(c, a) {
       }
     }
   });
-  c.emit("saved", { op: a.op, id });
+  c.emit("saved", { op: a.op, id, ...(requestId ? { requestId } : {}) });
 }
 function flags(c, a) {
   const r = c.store.room(a.id);
   need(r);
   if (a.op === "restore") {
     need(r.archived);
-    need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
     r.archived = false;
     r.restored = Date.now();
   } else if (a.op === "rename") {
@@ -205,11 +207,42 @@ function flags(c, a) {
     }
     r[a.key] = a.value === true;
   }
-  c.store.save(r);
-  if (a.op === "restore") c.select(r.id);
-  else if (r.archived && r.id === c.selected) c.select("");
+  if (a.op === "restore") c.select(r.id, () => c.store.save(r));
+  else if (r.archived && r.id === c.selected) c.select("", () => c.store.save(r));
+  else c.store.save(r);
+}
+function normalizeArchiveSettings(value) {
+  need(value && typeof value === "object" && typeof value.enabled === "boolean", "归档设置无效。");
+  if (!value.enabled) return { enabled: false };
+  need(isUUID(value.generation), "归档版本标识无效。");
+  need(typeof value.root === "string" && value.root.length > 0, "归档目录无效。");
+  need(value.summary === undefined || typeof value.summary === "boolean", "归档格式设置无效。");
+  return {
+    enabled: true,
+    root: value.root,
+    summary: value.summary === true,
+    generation: value.generation,
+  };
+}
+function excludeRooms(c, exclude) {
+  if (exclude === undefined) return;
+  need(Array.isArray(exclude), "排除列表无效。");
+  const ids = new Set();
+  for (const id of exclude) {
+    need(typeof id === "string" && isUUID(id), "排除的对话标识无效。");
+    ids.add(id);
+  }
+  if (!ids.size) return;
+  c.store.transact(() => {
+    for (const id of ids) {
+      const room = c.store.room(id);
+      need(room, "找不到要排除的对话。");
+      if (!room.excluded) c.store.save({ ...room, excluded: true });
+    }
+  });
 }
 async function registerFolder(c, a) {
+  const requestId = optionalRequestId(a, "项目文件夹操作标识无效。");
   need(
     typeof a.path === "string" &&
       NodePath.isAbsolute(a.path) &&
@@ -232,7 +265,7 @@ async function registerFolder(c, a) {
   }
   need(project, "请核对所选的项目文件夹。");
   c.publish();
-  c.emit("folder", { id: project.id });
+  c.emit("folder", { id: project.id, ...(requestId ? { requestId } : {}) });
 }
 function prepareRoomExport(c, room) {
   const view = c.view(room);
@@ -284,15 +317,17 @@ function prepareRoomExport(c, room) {
   need(kept.length > 0, "所有轮次均包含已处理但结果未知的任务，没有可导出的已确认记录。");
   const omitted = omittedEntries.size;
   const firstRemoved = omittedEntries.has(room.entries[0]);
-  const omittedGoals = new Set(
-    room.entries
-      .filter((entry) => omittedEntries.has(entry))
-      .map((entry) => entry.text.trim().slice(0, 4000))
-      .filter(Boolean),
-  );
+  const omittedGoals = new Set();
+  for (const entry of room.entries) {
+    if (!omittedEntries.has(entry)) continue;
+    const trimmed = entry.text.trim();
+    if (!trimmed) continue;
+    omittedGoals.add(graphemePrefix(trimmed, 4000));
+    omittedGoals.add(trimmed.slice(0, 4000));
+  }
   const goal =
     firstRemoved || omittedGoals.has(room.goal.trim())
-      ? kept[0].text.trim().slice(0, 4000) || "已导出的对话"
+      ? graphemePrefix(kept[0].text.trim(), 4000) || "已导出的对话"
       : room.goal;
   return { room: { ...room, goal, entries: kept }, omitted };
 }
@@ -317,10 +352,12 @@ export async function handle(c, a) {
   switch (a.op) {
     case "hello":
       c.profiles = a.profiles ?? [];
-      c.archive = a.archive ?? { enabled: false };
+      c.archivePreview = false;
+      c.queue.reset(normalizeArchiveSettings(a.archive ?? { enabled: false }));
       c.lastSent = "";
       c.editing = null;
-      c.later("check", 500, () => c.queue.scan());
+      c.waitingForHello = false;
+      c.later("check", 500, () => c.queue.scan(true));
       break;
     case "profiles":
       c.profiles = a.profiles;
@@ -393,6 +430,8 @@ export async function handle(c, a) {
         : room?.chair;
       let nextRoute;
       let clearRoute = false;
+      let pendingRoute;
+      let routeRejected = false;
       if (a.route === null) {
         clearRoute = true;
       } else if (a.route !== undefined) {
@@ -411,7 +450,15 @@ export async function handle(c, a) {
             sameRoute(normalized, roomRoute)
           ) {
             nextRoute = normalized;
+          } else if (a.text.trim()) {
+            // Keep the unavailable destination tied to this text, not to future messages.
+            // The delivery path still validates the model and effort against the live catalog.
+            pendingRoute = normalized;
+          } else {
+            routeRejected = true;
           }
+        } else {
+          routeRejected = true;
         }
       }
       c.store.transact(() => {
@@ -432,6 +479,7 @@ export async function handle(c, a) {
             text: a.text,
             ...(validProject ? { project: validProject } : {}),
             ...(validAssistant ? { assistant: validAssistant } : {}),
+            ...(pendingRoute ? { pendingRoute } : {}),
             ...(draftRevision ? { draftRevision } : {}),
             draftVersion: sameIncarnation ? prev.draftVersion : uuid(),
           });
@@ -445,6 +493,7 @@ export async function handle(c, a) {
           flushToken,
           id,
           ...(draftRevision ? { draftRevision } : {}),
+          ...(routeRejected ? { routeSaved: false } : {}),
         });
       }
       c.later("draft", 700, () => c.publish());
@@ -507,11 +556,12 @@ export async function handle(c, a) {
     case "folder":
       return registerFolder(c, a);
     case "team": {
+      const requestId = optionalRequestId(a, "团队操作标识无效。");
       const id = a.id || uuid();
       if (a.id) need(c.store.get("team:" + id));
       const book = templateCopy(a.book);
       c.store.set("team:" + id, { id, book });
-      c.emit("saved", { op: "team", id });
+      c.emit("saved", { op: "team", id, ...(requestId ? { requestId } : {}) });
       break;
     }
     case "deleteTeam":
@@ -550,9 +600,8 @@ export async function handle(c, a) {
         c.store.set("team:" + id, { id, book: importPlaybook(a.text) });
       } else {
         const { room } = importRoom(a.text, c.store.environment, c.rooms(), true);
-        const r = c.store.save({ ...room, imported: true });
+        const r = c.select(room.id, () => c.store.save({ ...room, imported: true }));
         await c.refreshRoom(r).catch(() => {});
-        c.select(r.id);
       }
       c.emit("notice", { text: "已导入本机。" });
       break;
@@ -565,6 +614,10 @@ export async function handle(c, a) {
       return c.authenticate(a.member);
     case "models":
       return c.refreshModels();
+    case "snapshot":
+      // A bad pipe frame must never trigger a dispatch or a provider/network retry.
+      c.lastSent = "";
+      break;
     case "refresh": {
       const r = c.store.room(c.selected);
       if (r) await c.refreshRoom(r);
@@ -572,20 +625,30 @@ export async function handle(c, a) {
       c.lastSent = "";
       break;
     }
+    case "archivePreview": {
+      need(typeof a.active === "boolean" && typeof a.paused === "boolean", "归档预览状态无效。");
+      c.archivePreview = a.active;
+      c.queue.preview(a.paused);
+      break;
+    }
+    case "archivePrepare": {
+      need(isUUID(a.nonce), "归档操作标识无效。");
+      c.queue.reset(c.archive, "preparing");
+      excludeRooms(c, a.exclude);
+      c.emit("archivePrepared", { nonce: a.nonce });
+      break;
+    }
     case "archive": {
-      const set = new Set(a.exclude ?? []);
-      c.store.transact(() => {
-        for (const room of c.rooms())
-          if (set.has(room.id)) c.store.save({ ...room, excluded: true });
-      });
-      c.archive = a.archive;
+      const next = normalizeArchiveSettings(a.archive);
+      excludeRooms(c, a.exclude);
+      c.queue.reset(next);
       c.publish();
-      return c.queue.scan();
+      return c.queue.scan(true);
     }
     case "archiveAck":
       return c.queue.receipt(a);
     case "scan":
-      return c.queue.scan();
+      return c.queue.scan(true);
     case "reconcile":
       return c.reconcile(a.id);
     case "network":
@@ -603,7 +666,7 @@ export async function handle(c, a) {
     case "wake":
       c.recover();
       c.maintain();
-      c.later("resume", 200, () => c.queue.scan());
+      c.later("resume", 200, () => c.queue.scan(true));
       return c.refreshConfig();
     default:
       throw localError("无法识别这项操作。");

@@ -1,3 +1,4 @@
+import { graphemePrefix } from "../../../shared/src/graphemePrefix.ts";
 import { workerBrief, type Playbook } from "./playbooks.ts";
 import { validEffort, type Thinking } from "./effort.ts";
 import { validModelId, type Assistant } from "./profiles.ts";
@@ -98,7 +99,7 @@ export function matchesWorkspace(room: Room, worktree: string | null) {
   const suffix = worktree.slice(room.workspace.length + 1);
   return !!suffix && suffix !== "." && suffix !== ".." && !suffix.includes("/");
 }
-export const roomTitle = (room: Room) => room.goal.split("\n")[0]?.slice(0, 44) ?? room.goal;
+export const roomTitle = (room: Room) => graphemePrefix(room.goal.split("\n")[0] ?? room.goal, 44);
 export const maxBody = 24000;
 export const targetId = (packet: Pick<Packet, "to" | "agentId">): string =>
   packet.agentId ?? packet.to;

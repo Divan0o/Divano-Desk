@@ -1,10 +1,9 @@
 // Developer tools only. No signing options are exposed to the app or its MCPs.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { applicationRequirement, requireCompatibleUpdate } from "./activate.mjs";
+import { applicationRequirement, hash as digest, requireCompatibleUpdate } from "./activate.mjs";
 
 const { join, basename, dirname } = NodePath;
 const home = NodeOS.homedir();
@@ -12,7 +11,6 @@ const store = join(home, "Library/Application Support/Divano Desk T3");
 const policy = join(store, "sine-local-signing-v1");
 const current = join(home, "Applications/Sine.app");
 const identifier = "com.divano.desk.mac";
-const digest = (fingerprint) => NodeCrypto.createHash("sha256").update(fingerprint).digest("hex");
 function check(value, message) {
   if (!value) throw new Error(message);
 }

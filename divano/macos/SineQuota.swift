@@ -14,21 +14,21 @@ struct QuotaReading {
     self.now = now
     let groups = row.items("groups")
     let current = model.lowercased()
+    // Family identifiers come from quotaSummary. Labels are for display only.
     let chosen: String
     if row.id == "codex" {
-      chosen = ""
+      chosen = "account"
     } else if current.contains("claude") || current.contains("gpt") {
-      chosen = "Claude / GPT"
+      chosen = "thirdParty"
     } else if current.contains("gemini") {
-      chosen = "Gemini"
+      chosen = "gemini"
     } else if current.isEmpty {
-      chosen =
-        groups.first(where: { $0["name"] == "Gemini" })?["name"] ?? groups.first?["name"] ?? ""
+      chosen = groups.first(where: { $0.id == "gemini" })?.id ?? groups.first?.id ?? ""
     } else {
-      chosen = "其他"
+      chosen = "other"
     }
-    family = chosen
-    let picked = groups.first { $0["name"] == chosen } ?? SineItem()
+    let picked = groups.first { $0.id == chosen } ?? SineItem()
+    family = picked["name"]
     group = picked
     let windows = picked.items("windows")
     weekly = windows.first { $0["period"] == "每周" }
@@ -36,6 +36,12 @@ struct QuotaReading {
     stale =
       !row["status"].isEmpty || row.number("checkedAt") <= 0
       || (now.timeIntervalSince1970 * 1000).rounded() - row.number("checkedAt").rounded() >= 900_000
+  }
+  // Keep the dial tied to the active model. Only the detail picker may select another group.
+  func detailGroup(_ selection: String) -> SineItem {
+    let groups = account.items("groups")
+    return groups.first { $0.id == selection && !selection.isEmpty }
+      ?? (group.empty ? groups.first ?? SineItem() : group)
   }
   func fraction(_ slot: SineItem?) -> Double? {
     guard !stale, let value = slot, !value.flag("expired"), value.raw["remaining"] != nil,
@@ -113,7 +119,7 @@ struct QuotaButton: View {
   @ObservedObject var model: SineSession
   let account: SineItem
   @SineState private var open = false
-  @SineState private var family = ""
+  @SineState private var groupID = ""
   @SineState private var refreshing = false
   private var current: String {
     if model.model["member"] == account.id { return model.model["model"] }
@@ -124,7 +130,7 @@ struct QuotaButton: View {
     TimelineView(.periodic(from: .now, by: 15)) { ctx in
       let read = QuotaReading(account, model: current, now: ctx.date)
       Button {
-        family = read.family
+        groupID = read.group.id
         open = true
       } label: {
         QuotaDial(read: read)
@@ -142,17 +148,16 @@ struct QuotaButton: View {
               DispatchQueue.main.asyncAfter(deadline: .now() + 2) { refreshing = false }
             }.disabled(refreshing || !model.online || !account.flag("enabled"))
           }
+          let group = read.detailGroup(groupID)
           if account.items("groups").count > 1 {
-            Picker("模型组", selection: $family) {
-              ForEach(account.items("groups"), id: \.rawName) { g in Text(g["name"]).tag(g["name"])
-              }
+            Picker("模型组", selection: Binding(get: { group.id }, set: { groupID = $0 })) {
+              ForEach(account.items("groups")) { g in Text(g["name"]).tag(g.id) }
             }.labelsHidden().pickerStyle(.segmented)
-          } else if !read.family.isEmpty && !read.group.empty {
-            Text(read.family).foregroundStyle(Ink.sub)
+          } else if !group["name"].isEmpty {
+            Text(group["name"]).foregroundStyle(Ink.sub)
           }
-          let info = QuotaReading(account, model: family.isEmpty ? current : family, now: ctx.date)
-          if info.group.empty { Text(account["status"].or("当前模型组暂无额度数据")).foregroundStyle(Ink.sub) }
-          ForEach(info.group.items("windows")) { w in
+          if group.empty { Text(account["status"].or("当前模型组暂无额度数据")).foregroundStyle(Ink.sub) }
+          ForEach(group.items("windows")) { w in
             VStack(alignment: .leading, spacing: 4) {
               HStack {
                 Circle().fill(
@@ -160,7 +165,7 @@ struct QuotaButton: View {
                 ).frame(width: 9, height: 9)
                 Text(w["period"] + "剩余")
                 Spacer()
-                Text(info.caption(w)).monospacedDigit().fontWeight(.semibold)
+                Text(read.caption(w)).monospacedDigit().fontWeight(.semibold)
               }
               if w.number("reset") > 0 {
                 Text("重置 " + w.date("reset").formatted(.dateTime.month().day().hour().minute()))

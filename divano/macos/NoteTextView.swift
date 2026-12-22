@@ -55,9 +55,7 @@ struct NoteTextView: NSViewRepresentable {
 
 extension SineSession {
   func appendCitation(_ excerpt: String, room: String) -> Bool {
-    guard online, !isSwitching, state.id == room, nonce.isEmpty,
-      !state.flag("archived"), !state.flag("readonly"), !excerpt.isEmpty
-    else { return false }
+    guard canEditDraft, state.id == room, !excerpt.isEmpty else { return false }
     cancelSkills()
     let text = staged?.text ?? draft
     let next = (text.isEmpty ? "" : text + "\n\n") + excerpt + "\n"

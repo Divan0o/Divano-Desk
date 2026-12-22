@@ -40,19 +40,14 @@ enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
     }
   }
 
-  // The complete editor value must be a single command. Exclude paths, URLs and code.
+  // Match the same Unicode letters, numbers and combining marks as the service.
+  // Normalize for classification only. Never rewrite the editor or a real file path.
   static func isCommand(_ text: String) -> Bool {
-    text.first == "/"
-      && text.dropFirst().allSatisfy {
-        $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
-      }
+    guard text.first == "/" else { return false }
+    return splitCommandPrefix(text)?.suffix.isEmpty == true
   }
-  static let commandNames: Set<String> = Set(allCases.map(\.id))
-  static let systemRoots: Set<String> = [
-    "etc", "tmp", "var", "opt", "applications", "users", "library", "system", "volumes",
-    "private", "usr", "bin", "sbin", "dev", "home", "root", "mnt", "srv", "run", "proc",
-    "sys", "boot", "media", "lib", "lib64", "cores", "network",
-  ]
+  static let commandNames: Set<String> = SineRules.shared.skills
+  static let systemRoots: Set<String> = SineRules.shared.pathRoots
   static let ambiguousCommandNotice = "指令未发送。输入 / 查找技能，引用指令时可用反引号包裹。"
   static func asciiLower(_ text: some StringProtocol) -> String {
     var out = ""
@@ -67,25 +62,26 @@ enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
     return out
   }
   static func splitCommandPrefix(_ head: String) -> (core: String, suffix: Substring)? {
-    guard head.first == "/" else { return nil }
-    let afterSlash = head.index(after: head.startIndex)
-    let body = head[afterSlash...].prefix {
-      $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
-    }
-    return (String(head[..<body.endIndex]), head[body.endIndex...])
+    guard head.hasPrefix("/") else { return nil }
+    let value = head.precomposedStringWithCanonicalMapping
+    guard
+      let core = value.range(
+        of: #"^/(?:[\p{L}\p{N}]\p{M}*|[_-])*"#, options: .regularExpression)
+    else { return nil }
+    return (String(value[core]), value[core.upperBound...])
   }
   static func isAllowedPath(_ head: String) -> Bool {
-    guard head.first == "/" else { return false }
+    guard SineRules.isLoaded, head.hasPrefix("/") else { return false }
     if head.hasPrefix("//") { return true }
-    let afterSlash = head.dropFirst()
-    guard !afterSlash.isEmpty, let split = splitCommandPrefix(head) else { return false }
+    let normalized = head.precomposedStringWithCanonicalMapping
+    guard let split = splitCommandPrefix(normalized) else { return false }
     let core = asciiLower(split.core.dropFirst())
+    let afterSlash = normalized.dropFirst()
     if let slash = afterSlash.firstIndex(of: "/") {
-      let firstSeg = afterSlash[..<slash]
-      if !firstSeg.isEmpty,
-        firstSeg.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-" }),
-        !firstSeg.allSatisfy({ $0 == "." }),
-        !(commandNames.contains(core) && split.suffix.first == ".")
+      let segment = afterSlash[..<slash]
+      if !segment.allSatisfy({ $0 == "." }),
+        !(commandNames.contains(core) && split.suffix.hasPrefix(".")),
+        segment.range(of: #"^(?:[\p{L}\p{N}]\p{M}*|[._-])+\z"#, options: .regularExpression) != nil
       {
         return true
       }
@@ -168,8 +164,7 @@ struct SkillMenu {
 
 extension SineSession {
   var canBrowseSkills: Bool {
-    online && !isSwitching && panel == nil && nonce.isEmpty && !state.flag("archived")
-      && !state.flag("readonly")
+    canEditDraft && panel == nil
   }
   var composerText: String { skillMenu?.command ?? staged?.text ?? draft }
   var skillResults: [BuiltInSkill] { skillMenu?.results(skillPreferences) ?? [] }
@@ -179,8 +174,7 @@ extension SineSession {
     return list.indices.contains(menu.index) ? list[menu.index] : nil
   }
   func editComposer(_ value: String, typed: Bool = true) {
-    guard online, !isSwitching, nonce.isEmpty, !state.flag("archived"), !state.flag("readonly")
-    else { return }
+    guard canEditDraft else { return }
     if value.isEmpty && skillMenu?.command != nil {
       cancelSkills()
     } else if skillMenu?.command != nil, !draft.isEmpty || staged != nil {

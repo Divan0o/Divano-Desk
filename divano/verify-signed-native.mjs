@@ -96,6 +96,14 @@ try {
     flushSent = false,
     flushConfirmed = false,
     finished = false;
+  const profile = {
+    id: crypto.randomUUID(),
+    name: "Local fixture",
+    model: "offline-only",
+    base: "http://127.0.0.1:1",
+    protocol: "chat",
+    levels: ["high"],
+  };
   const post = (action) => child.stdin.write(JSON.stringify({ type: "native", action }) + "\n");
   const timeout = setTimeout(() => child.stdin.end(), 45_000);
   timeout.unref();
@@ -107,9 +115,14 @@ try {
     if (packet.type === "open") {
       assert(packet.owned);
       ready = true;
-      post({ op: "hello", profiles: [], archive: { enabled: false } });
+      post({ op: "hello", profiles: [profile], archive: { enabled: false } });
     }
     if (packet.event === "state") {
+      assert(ready, "a pre-open snapshot could consume a reconnecting draft");
+      assert(
+        packet.data.models.some((model) => model.id === "api:" + profile.id + "/" + profile.model),
+        "the first and subsequent snapshots must include the profiles from hello",
+      );
       state = packet.data;
       if (ready && !started && state.models.some((m) => m.model === "gpt-test")) {
         started = true;
@@ -189,7 +202,7 @@ try {
   assert(finished && flushConfirmed, "No signed round trip or draft flush confirmation");
   assert.equal(NodeFS.readFileSync(calls, "utf8").split("turn/start").length, 2);
   console.log(
-    "PASS cold boot + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + draftFlushed receipt + exactly one dispatch",
+    "PASS cold boot + hello profiles before broadcast + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + draftFlushed receipt + exactly one dispatch",
   );
 } finally {
   if (child?.exitCode === null) {

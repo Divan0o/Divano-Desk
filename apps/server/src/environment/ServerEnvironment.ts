@@ -64,7 +64,9 @@ export class ServerEnvironmentIdentity extends Context.Service<
   }
 >()("t3/environment/ServerEnvironment/ServerEnvironmentIdentity") {}
 
-function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
+export function platformOs(
+  platform: NodeJS.Platform,
+): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {
     case "darwin":
       return "darwin";
@@ -77,7 +79,7 @@ function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["
   }
 }
 
-function platformArch(
+export function platformArch(
   architecture: NodeJS.Architecture,
 ): ExecutionEnvironmentDescriptor["platform"]["arch"] {
   switch (architecture) {

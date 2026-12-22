@@ -37,8 +37,8 @@ function renameExclusive(source, destination) {
   ]);
 }
 const recovery = "恢复旧版.command";
-// Both HTML entry points refer to fingerprinted chunks. Publish the main window last.
-const controls = [
+// Kept in the stand-alone recovery helper. Staging imports the same asset list.
+export const brandAssets = Object.freeze([
   "desk.svg",
   "manifest.webmanifest",
   "apple-touch-icon.png",
@@ -47,12 +47,16 @@ const controls = [
   "favicon.ico",
   "icon-192x192.png",
   "icon-512x512.png",
+]);
+// Both HTML entry points refer to fingerprinted chunks. Publish the main window last.
+const controls = [
+  ...brandAssets,
   ".vite/manifest.json",
   "third-party-licenses.json",
   "epub-preview.html",
   "index.html",
 ];
-const hash = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+export const hash = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const readJson = (path) => JSON.parse(read(path, "utf8"));
 const need = (value, message) => {
   if (!value) throw new Error(message);

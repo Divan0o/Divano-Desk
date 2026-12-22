@@ -1,11 +1,11 @@
 import * as NodePath from "node:path";
 import { sdkRequire } from "./bundle-agent.mjs";
 
-export async function bundleNative(root, output) {
+export async function bundleNative(root, output, entry = "divano/macos/native/rpc.mjs") {
   const { build } = sdkRequire(root)("esbuild");
   await build({
     absWorkingDir: root,
-    entryPoints: ["divano/macos/native/rpc.mjs"],
+    entryPoints: [entry],
     nodePaths: [NodePath.join(root, "apps/sine/node_modules")],
     bundle: true,
     platform: "node",

@@ -22,6 +22,7 @@
     },
     "app": {
       "type": "string",
+      "maxLength": 100,
       "description": "Exact app name or bundle ID for open, inspect or screenshot. No paths or URLs."
     },
     "observation": {
@@ -31,6 +32,7 @@
     "element": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 199,
       "description": "Press a numbered accessibility element from inspect."
     },
     "x": {
@@ -55,6 +57,8 @@
     },
     "delta": {
       "type": "integer",
+      "minimum": -30,
+      "maximum": 30,
       "description": "Scroll lines, positive down, negative up. At most 30."
     },
     "text": {

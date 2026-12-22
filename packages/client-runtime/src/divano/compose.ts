@@ -1,3 +1,4 @@
+import { graphemePrefix } from "../../../shared/src/graphemePrefix.ts";
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese desktop messages and participant labels. */
 import {
   hasUnknownRecipient,
@@ -145,7 +146,7 @@ export function proposalFor(
 }
 export function draftTitle(draft: Writing, book?: Playbook) {
   const goal = draft.mode === "split" ? draft.common.trim() : draft.text.trim();
-  return goal.slice(0, 4000) || book?.name || "协作分工";
+  return graphemePrefix(goal, 4000) || book?.name || "协作分工";
 }
 
 export function fromDuties(

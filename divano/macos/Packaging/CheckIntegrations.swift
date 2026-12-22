@@ -138,7 +138,52 @@ import Foundation
       "PASS operator alias isolation, protected takeover, late completion, native stop during multi-chunk typing, permission revision and UTF-16 boundaries"
     )
   }
+  static func checkDesktopContract() throws {
+    struct Matrix: Decodable {
+      struct Path: Decodable {
+        let path: String
+        let allowed: Bool
+      }
+      struct Failure: Decodable {
+        let kind, message, sample: String
+        let accepted: [Int]
+      }
+      let paths: [Path]
+      let api: [Failure]
+    }
+    let input = Data(CommandLine.arguments[3].utf8)
+    let matrix = try JSONDecoder().decode(Matrix.self, from: input)
+    let values = try JSONSerialization.jsonObject(with: input) as! DeskObject
+    let allowed = values["actions"] as! [DeskObject]
+    let denied = values["denied"] as! [DeskObject]
+    for action in allowed { _ = try ComputerActionRequest.parse(action) }
+    for action in denied { rejects { _ = try ComputerActionRequest.parse(action) } }
+    print(
+      "PASS \(allowed.count) minimum computer actions, \(denied.count) missing or invalid field cases agree"
+    )
+    for row in matrix.paths {
+      precondition(BuiltInSkill.isAllowedPath(row.path) == row.allowed, row.path)
+    }
+    for path in ["/cafe\u{301}/plan.md", "/か\u{3099}.dev/run", "/tmp"] {
+      precondition(BuiltInSkill.isAllowedPath(path))
+    }
+    for command in ["/goal，", "/context.dev/run", "/unknown", "/.."] {
+      precondition(!BuiltInSkill.isAllowedPath(command))
+    }
+    for row in matrix.api {
+      guard let kind = APIFailureKind(rawValue: row.kind) else { fatalError(row.kind) }
+      let accepted = (99...600).filter { APIFailure.isAllowedStatus($0, for: kind) }
+      precondition(accepted == row.accepted)
+      precondition(APIFailure(kind).message == row.message)
+      precondition(APIFailure(kind, status: accepted.first).message == row.sample)
+    }
+    print(
+      "PASS \(matrix.paths.count) path spellings, \(502 * matrix.api.count) HTTP status combinations and safe messages agree"
+    )
+  }
+
   static func main() async throws {
+    try checkDesktopContract()
     try CheckArchive.run()
     typealias Shortcut = WorkbenchWindow.PanelCommand
     precondition(Shortcut.match("F", flags: [.command, .shift]) == .form)
@@ -161,13 +206,12 @@ import Foundation
     let values =
       ((schema["properties"] as! DeskObject)["action"] as! DeskObject)["enum"] as! [String]
     let obs = UUID().uuidString
-    for action in values {
-      let valid: DeskObject = [
-        "action": action, "app": "Demo App", "x": 0, "y": 1000, "toX": 500, "toY": 700,
-        "key": "cmd+f", "text": "测试文字", "observation": obs, "element": 5, "delta": 2,
-      ]
-      _ = try ComputerActionRequest.parse(valid)
-    }
+    // The cross-runtime contract above exercises each action with its exact required fields.
+    let mixed: DeskObject = [
+      "action": "inspect", "app": "Demo App", "x": 0, "y": 1000, "toX": 500, "toY": 700,
+      "key": "cmd+f", "text": "测试文字", "observation": obs, "element": 5, "delta": 2,
+    ]
+    rejects { _ = try ComputerActionRequest.parse(mixed) }
     for invalid in [
       ["action": "shell"], ["action": "execute"], ["action": "open", "app": "../Fake"],
       ["action": "private_form"], ["action": "apps", "password": "invalid"],
@@ -282,6 +326,7 @@ import Foundation
     precondition(!MacControlAccess.permits(nil) && !MacControlAccess.permits(""))
     // Exercise the actual owner controls with a simulated system grant, never TCC.
     _ = NSApplication.shared.setActivationPolicy(.prohibited)
+    try await CheckArchive.session()
     try await verifyActivity(permission: restored())
     let enable = NSButton()
     var access = MacControlAccess.unavailable
@@ -467,12 +512,16 @@ import Foundation
       } catch let issue as APIFailure {
         precondition(issue.kind == kind && issue.status == status, name)
         precondition(issue.message.contains(fragment), name)
-        precondition(!issue.message.contains("fixture") && !issue.message.contains("internal-sensitive-response"))
+        precondition(
+          !issue.message.contains("fixture")
+            && !issue.message.contains("internal-sensitive-response"))
       }
     }
     precondition(APIFailure(.auth, status: 429).status == nil)
     precondition(APIFailure(.partial, status: 401).message.contains("计费"))
-    print("PASS 10 loopback API failure paths, classified HTTP status, transport timeout and partial progress")
+    print(
+      "PASS 10 loopback API failure paths, classified HTTP status, transport timeout and partial progress"
+    )
     print(
       "PASS cancellation, stale/expired ticket, validation, 307 refusal, 401/429 redaction and no retry"
     )

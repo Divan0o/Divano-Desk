@@ -6,7 +6,8 @@ import * as NodeTest from "node:test";
 import { DesktopStore, localError, safeIssue, uuid } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { handle } from "./macos/native/actions.mjs";
-import { nextProbeState } from "./macos/host.mjs";
+import { desktopPacket, nextProbeState } from "./macos/host.mjs";
+import { examples } from "../packages/client-runtime/src/divano/playbooks.ts";
 import { primaryBot } from "../packages/client-runtime/src/divano/direct.ts";
 
 const assert = NodeAssert.strict;
@@ -1022,6 +1023,39 @@ test("empty model preference survives selection without becoming a draft or auto
     assert.equal(!!f.c.draft(f.room()), !!text.trim());
   }
 });
+test("a disconnected API choice stays with its draft, never the old provider or a later message", async (t) => {
+  const f = fixture(t);
+  f.add();
+  const id = f.c.selected;
+  await handle(f.c, f.input({ op: "draft", route, text: "earlier" }));
+  f.c.profiles = [];
+  const draftRevision = uuid();
+  const chosen = { ...api, effort: "high" };
+  await handle(
+    f.c,
+    f.input({
+      op: "draft",
+      route: chosen,
+      text: "only this provider",
+      flushToken: uuid(),
+      draftRevision,
+    }),
+  );
+  assert.deepEqual(f.c.route(f.room()), route);
+  assert.deepEqual(f.c.draft(f.room()).pendingRoute, chosen);
+  await handle(f.c, { op: "select", id: "" });
+  await handle(f.c, { op: "select", id });
+  const snapshot = published(f);
+  assert.equal(snapshot.draftRevision, draftRevision);
+  assert.equal(snapshot.draft, "only this provider");
+  assert.deepEqual(snapshot.route, chosen);
+  assert(!snapshot.models.some((m) => m.model === chosen.model));
+  await assert.rejects(plan(f, { route: chosen }));
+  assert(!f.calls.some(([op]) => op.includes("dispatch")));
+  await handle(f.c, f.input({ op: "draft", route, text: "clear stale choice" }));
+  assert.equal(f.c.draft(f.room()).pendingRoute, undefined);
+  assert.deepEqual(published(f).route, route);
+});
 test("editing is ephemeral, cannot target a stale conversation, and is never persisted", async (t) => {
   const f = fixture(t),
     id = f.c.selected;
@@ -1883,4 +1917,189 @@ test("Workspace.receive preserves trusted local failure reasons and masks raw mo
     }
     assert.equal(lastIssue(f.events)?.text, fallback);
   }
+});
+
+test("repair broken display fields, preserving code, approvals, writes and live tool values", () => {
+  const samples = [
+    "普通🙂",
+    "🧑‍💻",
+    "e\u0301",
+    "\udfff",
+    "\ud800",
+    "\\ud800",
+    "\\\\udf00",
+    "\\\udfff",
+  ];
+  const data = { rows: samples.map((title) => ({ title })) };
+  for (const event of ["state", "oldDraft", "preview", "context", "memory", "notice", "issue"]) {
+    const packet = JSON.parse(desktopPacket({ type: "desktop", event, data }));
+    assert.deepEqual(
+      packet.data.rows,
+      samples.map((title) => ({ title: title.toWellFormed() })),
+      event,
+    );
+  }
+  for (const event of ["prepared", "archiveWrite", "export", "computer", "unrecognized"]) {
+    const packet = { type: "desktop", event, data };
+    assert.equal(desktopPacket(packet), JSON.stringify(packet), event);
+  }
+  assert.deepEqual(
+    data.rows,
+    samples.map((title) => ({ title })),
+  );
+  assert.equal(
+    desktopPacket({ type: "computer", data }),
+    JSON.stringify({ type: "computer", data }),
+  );
+});
+
+test("a broken snapshot can be requested again locally without dispatching or querying providers", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  published(f);
+  f.events.length = 0;
+  const before = f.calls.length;
+  await handle(f.c, { op: "snapshot" });
+  assert.deepEqual(
+    f.events.map(([event]) => event),
+    ["state"],
+  );
+  assert.equal(f.calls.length, before);
+});
+
+test("room changes and selection commit together, including import and restore", async (t) => {
+  const seed = fixture(t, { signedIn: false });
+  seed.add();
+  await handle(seed.c, { op: "export", id: seed.c.selected, kind: "room" });
+  const text = seed.events.findLast(([event]) => event === "export")[1].text;
+  for (const action of ["flag", "import", "restore"]) {
+    const { c, room } = fixture(t, { signedIn: false });
+    const id = c.selected;
+    const other = uuid();
+    c.store.set("selected", id);
+    c.store.save({ ...room(), id: other, revision: "", archived: true });
+    const op = {
+      flag: { op: "flag", id, key: "archived", value: true },
+      import: { op: "import", kind: "room", text },
+      restore: { op: "restore", id: other },
+    }[action];
+    const before = c.rooms();
+    const unchanged = () => {
+      assert.deepEqual(c.rooms(), before);
+      assert.equal(c.selected, id);
+      assert.equal(c.store.get("selected"), id);
+    };
+    c.unsavedDrafts.add(id);
+    await assert.rejects(handle(c, op));
+    unchanged();
+    c.unsavedDrafts.clear();
+    const set = c.store.set.bind(c.store);
+    c.store.set = (key, value) => {
+      if (key === "selected") throw new Error("fixture selection write failed");
+      return set(key, value);
+    };
+    await assert.rejects(handle(c, op));
+    unchanged();
+    c.store.set = set;
+    await handle(c, op);
+    assert.notEqual(c.selected, id);
+    assert.equal(c.store.get("selected"), c.selected);
+    if (action === "flag") assert(c.store.room(id).archived);
+    if (action === "restore") assert(!c.store.room(other).archived);
+    if (action === "import") assert.equal(c.rooms().length, 3);
+  }
+});
+
+test("archive preview is opt-in and prepare fails closed without partial exclusions or stale writes", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  const { c, events, room } = f;
+  const id = c.selected;
+  const prefs = { enabled: true, root: uuid(), generation: uuid(), summary: false };
+  const originalView = c.view.bind(c);
+  c.view = (r) => ({
+    ...originalView(r),
+    time: 1,
+    rows: [{ role: "user", id: "example", body: "示例", time: 1 }],
+  });
+  c.refreshRoom = async () => {};
+  const candidates = c.queue.candidates.bind(c.queue);
+  let previews = 0;
+  c.queue.candidates = (...params) => {
+    previews++;
+    return candidates(...params);
+  };
+  const writes = () => events.filter(([event]) => event === "archiveWrite");
+  published(f);
+  assert.equal(previews, 0);
+  await handle(c, { op: "archivePreview", active: true, paused: true });
+  assert(previews > 0);
+  await handle(c, { op: "archive", archive: prefs });
+  assert.equal(writes().length, 1);
+  const old = writes()[0][1];
+  assert.equal(old.generation, prefs.generation);
+  await handle(c, { op: "archivePreview", active: true, paused: true });
+  await handle(c, {
+    op: "archiveAck",
+    token: old.token,
+    generation: old.generation,
+    ok: false,
+    failure: "missing",
+  });
+  assert(!room().archiveError);
+  await assert.rejects(handle(c, { op: "archivePrepare", nonce: uuid(), exclude: [id, uuid()] }));
+  assert(!room().excluded);
+  await handle(c, { op: "archivePreview", active: false, paused: false });
+  await handle(c, { op: "scan" });
+  assert.equal(writes().length, 1);
+  const nonce = uuid();
+  await handle(c, { op: "archivePrepare", nonce, exclude: [id] });
+  assert(room().excluded);
+  assert.deepEqual(events.find(([event]) => event === "archivePrepared")?.[1], { nonce });
+  await handle(c, { op: "archive", archive: { ...prefs, generation: uuid(), summary: true } });
+  assert.equal(writes().length, 1);
+  assert(room().excluded && !room().archived);
+});
+
+test("old conversation references remain JSON escaped on the export wire", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  f.add();
+  const goal = "组合👩🏽‍💻\ud800";
+  f.c.store.save({ ...f.room(), goal });
+  await handle(f.c, { op: "export", id: f.c.selected, kind: "room" });
+  const result = f.events.findLast(([event]) => event === "export")[1];
+  assert.ok(result.text.isWellFormed());
+  assert.equal(JSON.parse(result.text).room.goal, goal);
+  assert.equal(JSON.parse(JSON.stringify(result)).text, result.text);
+  assert.equal(f.room().goal, goal);
+});
+
+test("only valid project and editor request IDs are echoed in native receipts", async (t) => {
+  const f = fixture(t);
+  const { c, events } = f;
+  c.projects.set(project.id, { ...project, workspaceRoot: f.home });
+  async function check(req, event = "saved") {
+    const requestId = uuid();
+    const index = events.length;
+    await handle(c, { ...req, requestId });
+    const values = events.slice(index).filter(([name]) => name === event);
+    assert.equal(values.length, 1);
+    const data = values[0][1];
+    assert.equal(data.requestId, requestId);
+    assert.ok(data.id);
+    if (event === "saved") assert.equal(data.op, req.op);
+    return data.id;
+  }
+  assert.equal(await check({ op: "folder", path: f.home }, "folder"), project.id);
+  const assistant = { ...route, name: "测试伙伴", duty: "校对结构" };
+  const id = await check({ op: "savePerson", person: assistant });
+  await check({ op: "deletePerson", person: { ...assistant, id } });
+  await check({ op: "team", book: examples[0] });
+  for (const requestId of [undefined, "bad", { note: "object" }]) {
+    events.length = 0;
+    const result = handle(c, { op: "folder", path: f.home, requestId });
+    if (requestId === undefined) await result;
+    else await assert.rejects(result);
+    const event = events.find(([name]) => name === "folder");
+    assert.equal(event?.[1]?.requestId, undefined);
+  }
+  assert.deepEqual(f.calls, []);
 });

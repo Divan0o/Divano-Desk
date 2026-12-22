@@ -106,7 +106,17 @@ import SwiftUI
     precondition(!model.isSwitching && !model.message.isEmpty && model.draft == original)
     refused = "select"
     model.select("other")
-    precondition(!model.isSwitching && !model.message.isEmpty && model.draft == original)
+    let pending = calls.last!
+    precondition(pending["op"] == "draft" && !pending["flushToken"].isEmpty)
+    precondition(!model.isSwitching && model.hasUnconfirmedCurrentDraft && model.draft == original)
+    model.receive(
+      "draftFlushed",
+      [
+        "id": pending.id, "flushToken": pending["flushToken"],
+        "draftRevision": pending["draftRevision"],
+      ])
+    precondition(calls.last?["op"] == "select" && !model.isSwitching && !model.message.isEmpty)
+    precondition(model.draft == original && !model.hasUnconfirmedCurrentDraft)
     refused = ""
     model.select("other")
     let before = calls.count
@@ -196,6 +206,7 @@ import SwiftUI
     model.setState(SineItem(idleRoom))
     // ArchivePanel display whitelist supports current and legacy messages without 0600/0400 directory guidance.
     for failure in ArchiveFailure.allCases {
+      precondition(ArchivePanel.displayError(failure.rawValue) == failure.message)
       precondition(ArchivePanel.displayError(failure.message) == failure.message)
       precondition(!failure.message.contains("0600") && !failure.message.contains("0400"))
     }
@@ -820,6 +831,10 @@ import SwiftUI
     var roomASaved = roomA
     roomASaved["draft"] = "already-persisted"
     roomASaved["draftRevision"] = revSaved
+    // A complete receipt includes the model chosen in step 2. A text-only ACK is
+    // exercised separately for a third-party route in checkSwitchAndReconnect.
+    roomASaved["route"] = sent.last!["route"]
+    precondition(SineItem(roomASaved).child("route").routeID == "codex:demo")
     session.online = true
     session.setState(SineItem(roomASaved))
     precondition(
@@ -1129,10 +1144,19 @@ import SwiftUI
     precondition(session.draft == "server-newer" && session.hasOfflineDraft(for: roomAId))
     precondition(!session.message.contains(secret) && !session.notice.contains(secret))
 
-    // Stale alert after user edits draft must NOT overwrite the new edit.
+    // During a conflict neither typing nor pasting a citation may replace either copy.
+    session.refreshDraft("冲突中输入")
+    precondition(!session.appendCitation("临时引用", room: roomAId))
+    precondition(session.draft == "server-newer" && session.offlineDrafts[roomAId]?.text == secret)
+    session.disconnect()
+    session.online = true
+    session.setState(SineItem(roomANewer))
+    precondition(session.draft == "server-newer" && session.offlineDrafts[roomAId]?.text == secret)
+
+    // A programmatic replacement must still invalidate the sheet snapshot.
     let editRejected = host.resolveOfflineDraftConflict(for: roomAId) { _, _, canRestore in
       precondition(canRestore)
-      session.refreshDraft("alert期间继续输入")
+      session.draft = "alert期间继续输入"
       return .alertSecondButtonReturn
     }
     precondition(!editRejected)
@@ -1467,11 +1491,328 @@ import SwiftUI
     )
   }
 
+  static func checkSwitchAndReconnect(_ host: Workbench) {
+    let boundary = String(repeating: "🌊", count: 50)
+    precondition(RenamePanel.acceptsTitle(boundary))
+    for invalid in [boundary + "字", "", "  ", "a\nb", "a\0b", "a\rb"] {
+      precondition(!RenamePanel.acceptsTitle(invalid))
+    }
+    for room in ["a", ""] {
+      let revision = UUID().uuidString.lowercased()
+      let state: DeskObject = [
+        "id": room, "ready": true, "draft": "base", "draftRevision": revision,
+        "route": ["member": "codex", "model": "example"],
+      ]
+      var sent = [SineItem]()
+      func start() -> SineSession {
+        let model = SineSession(host, skillStore: nil)
+        sent.removeAll()
+        model.post = {
+          sent.append(SineItem($0))
+          return true
+        }
+        model.online = true
+        model.setState(SineItem(state))
+        return model
+      }
+      func reconnect(_ model: SineSession, _ current: DeskObject) {
+        model.disconnect()
+        model.online = true
+        model.setState(SineItem(current))
+      }
+      let codex: DeskObject = ["id": "codex:example", "member": "codex", "model": "example"]
+      let api: DeskObject = ["id": "api:p1/m1", "member": "api", "model": "p1/m1"]
+      var full = state
+      full["models"] = [codex, api]
+      full["projects"] = [["id": "scratch"]]
+      full["project"] = "scratch"
+      var missing = full
+      missing["models"] = [codex]
+      for available in [false, true] {
+        let route = start()
+        route.setState(SineItem(full))
+        route.refreshDraft("only for the selected model")
+        route.chooseModel("api:p1/m1")
+        route.chooseEffort("high")
+        route.disconnect()
+        // An incomplete catalog arriving before the handshake cannot consume the draft.
+        route.receive("state", missing)
+        precondition(route.offlineDrafts[room]?.modelID == "api:p1/m1")
+        var received = available ? full : missing
+        received["draft"] = "only for the selected model"
+        received["draftRevision"] = route.offlineDrafts[room]!.draftRevision
+        route.online = true
+        route.receive("state", received)
+        precondition(route.modelID == "api:p1/m1" && route.effort == "high")
+        precondition(route.hasUnconfirmedCurrentDraft && !route.hasCurrentOfflineConflict)
+        precondition(route.draft == "only for the selected model")
+        precondition(route.canSend == available)
+        if !available {
+          route.sendMessage()
+          route.select("b")
+          let pending = sent.last!
+          precondition(pending["op"] == "draft" && pending.child("route").routeID == "api:p1/m1")
+          route.receive(
+            "draftFlushed",
+            [
+              "id": room, "draftRevision": pending["draftRevision"],
+              "flushToken": pending["flushToken"], "routeSaved": false,
+            ])
+          precondition(!route.isSwitching && route.hasUnconfirmedCurrentDraft)
+          route.chooseModel("codex:example")
+          precondition(route.canSend && route.effort.isEmpty)
+        }
+        precondition(
+          !sent.contains { ["begin", "dispatch", "confirm", "select"].contains($0["op"]) })
+      }
+      let locked = start()
+      locked.panel = SinePanel(id: "context")
+      locked.context.saving = true
+      locked.newRoom()
+      locked.show("settings")
+      locked.closePanel()
+      precondition(locked.panel?.id == "context" && !locked.isSwitching && sent.isEmpty)
+      locked.context.request = "stale"
+      locked.receive("snapshotLost", [:])
+      precondition(!locked.context.saving && locked.context.request.isEmpty)
+      locked.receive("contextApplied", ["id": room, "nonce": "stale"])
+      precondition(locked.panel?.id == "context" && sent.map { $0["op"] } == ["snapshot"])
+      sent.removeAll()
+      locked.panel = nil
+      let nonce = UUID().uuidString.lowercased()
+      locked.nonce = nonce
+      locked.show("settings")
+      precondition(locked.panel == nil && locked.nonce == nonce)
+      locked.receive("preview", ["origin": room, "nonce": nonce, "id": room])
+      locked.show("settings")
+      locked.newRoom()
+      locked.receive("snapshotLost", [:])
+      precondition(locked.panel?.id == "confirm" && !locked.isSwitching && locked.nonce == nonce)
+      precondition(sent.map { $0["op"] } == ["snapshot"])
+      locked.closePanel()
+      precondition(locked.nonce.isEmpty && locked.panel == nil)
+      let delayed = start()
+      delayed.refreshDraft("unsaved")
+      delayed.newRoom()
+      let pending = sent.last!
+      delayed.panel = SinePanel(id: "context")
+      delayed.context.saving = true
+      delayed.receive(
+        "draftFlushed",
+        [
+          "id": room, "draftRevision": pending["draftRevision"],
+          "flushToken": pending["flushToken"],
+        ])
+      precondition(!delayed.isSwitching && !sent.contains { $0["op"] == "select" })
+      precondition(!delayed.hasUnconfirmedCurrentDraft)
+      if !room.isEmpty {
+        delayed.receive("issue", ["op": "draft", "id": "", "text": "new room only"])
+        precondition(!delayed.hasUnconfirmedCurrentDraft && delayed.message != "new room only")
+      }
+      let conflict = start()
+      reconnect(conflict, state)
+      conflict.refreshDraft("newest local")
+      var changed = state
+      changed["draft"] = "remote"
+      changed["draftRevision"] = UUID().uuidString.lowercased()
+      for _ in 0..<3 {
+        reconnect(conflict, changed)
+        conflict.refreshDraft("stale edit")
+        precondition(!conflict.canEditDraft && conflict.draft == "remote")
+        precondition(conflict.offlineDrafts[room]?.text == "newest local")
+      }
+      precondition(conflict.restoreOfflineDraft(for: room))
+      precondition(conflict.draft == "newest local" && conflict.canEditDraft)
+      let expected = start()
+      reconnect(expected, state)
+      expected.refreshDraft("newest local")
+      reconnect(expected, state)
+      precondition(expected.offlineConflicts.isEmpty && expected.draft == "newest local")
+
+      let held = start()
+      let limit = String(repeating: "🌱", count: 50_000)
+      held.refreshDraft(limit + "字")
+      held.select("b")
+      held.restoreRoom("b")
+      held.importRoom("reference")
+      precondition(!held.isSwitching && held.isDraftOverLimit && sent.isEmpty)
+      held.refreshDraft(limit)
+      held.select("b")
+      let save = sent.last!
+      precondition(!held.isSwitching && !save["flushToken"].isEmpty)
+      var ack: DeskObject = [
+        "draftRevision": save["draftRevision"], "flushToken": save["flushToken"],
+      ]
+      held.receive("draftFlushed", ack)
+      precondition(!held.isSwitching)
+      ack["id"] = room
+      held.refreshDraft("another edit")
+      held.receive("draftFlushed", ack)
+      precondition(!held.isSwitching && held.draft == "another edit")
+      held.select("b")
+      let latest = sent.last!
+      ack["draftRevision"] = latest["draftRevision"]
+      ack["flushToken"] = latest["flushToken"]
+      held.receive("draftFlushed", ack)
+      held.receive("draftFlushed", ack)
+      precondition(held.isSwitching && sent.filter { $0["op"] == "select" }.count == 1)
+      precondition(
+        !sent.contains { ["restore", "import", "begin", "dispatch"].contains($0["op"]) })
+    }
+    print(
+      "PASS draft limit, repeated reconnect, protected conflict, switch after exact receipt only")
+  }
+
+  static func checkChoiceReceipts(_ host: Workbench) {
+    let room = UUID().uuidString.lowercased()
+    let codex: DeskObject = ["id": "codex:demo", "member": "codex", "model": "demo"]
+    let missing = SineItem([
+      "id": UUID().uuidString.lowercased(), "member": "api", "model": "old/m", "effort": "high",
+    ])
+    func state(_ id: String) -> SineItem {
+      SineItem([
+        "id": id, "ready": true, "draft": "", "models": [codex], "route": codex,
+        "people": [missing.raw], "project": "original",
+        "projects": [["id": "original"], ["id": "manual"], ["id": "late"]],
+        "rooms": [["id": room, "title": "原对话"]],
+      ])
+    }
+    var sent = [SineItem]()
+    func start(_ id: String = "") -> SineSession {
+      let client = SineSession(host, skillStore: nil)
+      sent.removeAll()
+      client.post = {
+        sent.append(SineItem($0))
+        return true
+      }
+      client.online = true
+      client.setState(state(id))
+      return client
+    }
+    func request(_ client: SineSession, _ op: String) -> String {
+      precondition(client.send(op))
+      let token = sent.last!["requestId"]
+      precondition(UUID(uuidString: token) != nil)
+      return token
+    }
+    func acknowledge(_ client: SineSession) {
+      let req = sent.last!
+      precondition(req["op"] == "draft" && !req["flushToken"].isEmpty)
+      client.receive(
+        "draftFlushed",
+        [
+          "id": req.id, "draftRevision": req["draftRevision"],
+          "flushToken": req["flushToken"], "routeSaved": false,
+        ])
+    }
+    // One picker response, never another room or a later manual choice.
+    for step in ["accept", "existing", "manual", "archive", "context", "disconnect"] {
+      let m = start()
+      let reply: DeskObject = ["id": "late", "requestId": request(m, "folder")]
+      switch step {
+      case "existing": m.setState(state(room))
+      case "manual": m.chooseProject("manual")
+      case "archive":
+        m.panel = SinePanel(id: "archive")
+        m.archiveDirty = true
+      case "context": m.context.saving = true
+      case "disconnect":
+        m.disconnect()
+        m.online = true
+        m.setState(state(""))
+      default: break
+      }
+      m.context.choices["direct"] = SineItem(["id": "keep"])
+      let n = sent.count
+      m.receive("folder", reply)
+      if step == "accept" {
+        precondition(m.project == "late" && sent.last?["op"] == "draft")
+      } else {
+        precondition(
+          m.project == (step == "manual" ? "manual" : "original") && sent.count == n
+            && m.context.direct.id == "keep")
+      }
+    }
+    for op in ["savePerson", "deletePerson", "team"] {
+      let edit = op == "team" ? "team" : "assistant"
+      let m = start()
+      m.show(edit)
+      let old: DeskObject = ["op": op, "id": "first", "requestId": request(m, op)]
+      m.closePanel()
+      m.show(edit)
+      let fresh: DeskObject = ["op": op, "id": "current", "requestId": request(m, op)]
+      m.receive("saved", old)
+      precondition(m.panel?.id == edit)
+      m.receive("saved", fresh)
+      precondition(m.panel?.id == (op == "team" ? "teams" : "people"))
+      m.show(edit)
+      let late: DeskObject = ["op": op, "id": "late", "requestId": request(m, op)]
+      m.panel = SinePanel(id: "archive")
+      m.archiveDirty = true
+      m.receive("saved", late)
+      precondition(m.panel?.id == "archive" && !m.archiveClosePrompt)
+    }
+    for mode in ["select", "quit", "nonempty", "viaList"] {
+      let m = start(mode == "viaList" ? room : "")
+      m.choosePerson(missing)
+      if mode == "viaList" {
+        precondition(sent.last?["op"] == "select")
+        m.setState(state(""))
+        precondition(sent.last?["op"] == "draft")
+      }
+      if mode == "nonempty" { m.refreshDraft("still mine") }
+      precondition(!m.canSend && m.modelID == missing.routeID)
+      if mode == "quit" {
+        var exited = false
+        m.flushDraftForTerminate { if case .flushed = $0 { exited = true } }
+        acknowledge(m)
+        precondition(exited)
+      } else {
+        m.select(room)
+        acknowledge(m)
+        if mode == "nonempty" {
+          precondition(!m.isSwitching && m.hasUnconfirmedDraft && m.draft == "still mine")
+        } else {
+          precondition(m.isSwitching && sent.last?["op"] == "select")
+        }
+      }
+      precondition(!sent.contains { ["begin", "dispatch"].contains($0["op"]) })
+    }
+    print(
+      "PASS delayed project and editor receipts, unavailable model with empty and non-empty drafts")
+  }
+
   static func main() throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let host = Workbench()
+    precondition(SineRules.isLoaded)
+    precondition(SineRules.shared.skills == Set(BuiltInSkill.allCases.map(\.id)))
+    precondition(
+      Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
+    checkSwitchAndReconnect(host)
+    checkChoiceReceipts(host)
     let client = host.session
+    let service = DeskService()
+    var snapshots = [String]()
+    service.onDesktop = { event, data in
+      if event == "state" { return }
+      let session = SineSession(host, skillStore: nil)
+      session.post = {
+        snapshots.append(SineItem($0)["op"])
+        return true
+      }
+      session.receive(event, data)
+    }
+    let damaged = Data(
+      "{\"type\":\"desktop\",\"event\":\"state\",\"data\":{\"title\":\"\\ud800\"}}\n".utf8)
+    let intact = Data(
+      "{\"type\":\"desktop\",\"event\":\"state\",\"data\":{\"title\":\"正常🌊\"}}\n".utf8)
+    service.receive(damaged + damaged + intact.prefix(15))
+    precondition(snapshots == ["snapshot"])
+    service.receive(intact.dropFirst(15) + damaged)
+    precondition(snapshots == ["snapshot", "snapshot"])
+    print("PASS malformed frames request only one local snapshot per incident, no task replay")
     let now = Date(timeIntervalSince1970: 1_792_000_000.123)
     let checked = (now.timeIntervalSince1970 * 1000).rounded()
     func cycle(_ period: String, _ value: Double) -> DeskObject {
@@ -1484,13 +1825,13 @@ import SwiftUI
     let hour = cycle("5 小时", 48)
     let primary: DeskObject = [
       "id": "codex", "name": "Codex", "enabled": true, "checkedAt": checked,
-      "groups": [["name": "", "windows": [week, hour]]],
+      "groups": [["id": "account", "name": "", "windows": [week, hour]]],
     ]
     let secondary: DeskObject = [
       "id": "antigravity", "name": "Antigravity", "enabled": true, "checkedAt": checked,
       "groups": [
-        ["name": "Gemini", "windows": [cycle("每周", 63)]],
-        ["name": "Claude / GPT", "windows": [cycle("每周", 0)]],
+        ["id": "gemini", "name": "Gemini", "windows": [cycle("每周", 63)]],
+        ["id": "thirdParty", "name": "Claude / GPT", "windows": [cycle("每周", 0)]],
       ],
     ]
     let two = QuotaReading(SineItem(primary), model: "", now: now)
@@ -1505,6 +1846,18 @@ import SwiftUI
     precondition(empty.fraction(empty.weekly) == 0 && empty.hours == nil)
     let unknown = QuotaReading(SineItem(secondary), model: "x", now: now)
     precondition(unknown.fraction(unknown.weekly) == nil && unknown.hours == nil)
+    precondition(unknown.detailGroup("").id == "gemini" && unknown.group.empty)
+    precondition(one.detailGroup("thirdParty").id == "thirdParty")
+    var translated = secondary
+    translated["groups"] = [
+      ["id": "thirdParty", "name": "第三方", "windows": [cycle("每周", 32)]],
+      ["id": "gemini", "name": "谷歌", "windows": [cycle("每周", 99)]],
+    ]
+    let reordered = QuotaReading(SineItem(translated), model: "gemini-example", now: now)
+    precondition(reordered.detailGroup("thirdParty")["name"] == "第三方")
+    precondition(reordered.detailGroup("missing").id == "gemini")
+    precondition(reordered.fraction(reordered.weekly) == 0.99)
+    print("PASS quota picker keeps stable IDs across labels, unknown models and reorder")
     print("PASS double, single, exhausted, unknown, expired and model-specific quota rings")
     let actual = Date().timeIntervalSince1970 * 1000
     var sampleA = primary
@@ -1513,7 +1866,7 @@ import SwiftUI
     sampleB["checkedAt"] = actual
     sampleA["groups"] = [
       [
-        "name": "",
+        "id": "account", "name": "",
         "windows": [
           week.merging(["reset": actual + 10_800_000]) { _, b in b },
           hour.merging(["reset": actual + 10_800_000]) { _, b in b },
@@ -1522,7 +1875,7 @@ import SwiftUI
     ]
     sampleB["groups"] = [
       [
-        "name": "Gemini",
+        "id": "gemini", "name": "Gemini",
         "windows": [cycle("每周", 63).merging(["reset": actual + 10_800_000]) { _, b in b }],
       ]
     ]
@@ -1605,6 +1958,9 @@ import SwiftUI
     client.sendMessage()
     precondition(!nonce.isEmpty && sent.filter { $0["op"] as? String == "begin" }.count == 1)
     client.receive("prepared", ["origin": id, "nonce": nonce, "token": "one", "turns": []])
+    client.panel = SinePanel(id: "confirm")
+    client.closePanel()
+    precondition(client.nonce == nonce)
     client.receive("sent", ["id": id, "nonce": nonce, "text": "测试一次发送"])
     precondition(
       sent.filter { $0["op"] as? String == "dispatch" }.count == 1 && client.draft.isEmpty)

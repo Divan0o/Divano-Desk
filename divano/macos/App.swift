@@ -131,6 +131,9 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
       if value && (self.connectionFailed || (!self.paired && !self.waitingForView)) { return }
       self.online = value
       if !value {
+        self.waitingForView = false
+        self.startupCheck?.cancel()
+        self.startupCheck = nil
         self.session.disconnect()
         self.releaseIntegrations(keepingDenials: true)
       }
@@ -198,8 +201,14 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   func openLocal() {
     guard !connectionFailed else { return }
+    if online {
+      online = false
+      session.disconnect()
+    }
+    paired = false
     loading.stringValue = "正在载入工作台和助手状态…"
     waitingForView = true
+    updateGuide()
     session.hello()
     startupCheck?.cancel()
     let check = DispatchWorkItem { [weak self] in
@@ -398,18 +407,30 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
       beginTerminateFlush()
       return .terminateLater
     }
-    let reason =
-      session.hasUnconfirmedOfflineDrafts
-      ? (session.offlineConflicts.isEmpty
-        ? "有其他对话的离线未确认草稿尚未处理。"
-        : "有离线未确认草稿与较新保存内容冲突，尚未处理。")
-      : !session.nonce.isEmpty
-        ? "当前有待确认的发送请求，草稿尚未确认保存。"
-        : session.isSwitching
-          ? "正在切换对话，当前草稿尚未确认保存。"
-          : !session.online
-            ? "当前未连接本机服务，草稿尚未确认保存。"
-            : "当前状态无法确认保存草稿。"
+    let reason: String
+    if session.isDraftOverLimit {
+      reason = session.draftOverLimitMessage
+    } else if session.hasUnconfirmedOfflineDrafts {
+      let hasCurrent = session.hasOfflineDraft(for: session.state.id)
+      let hasOther = session.offlineDrafts.keys.contains { $0 != session.state.id }
+      if !session.offlineConflicts.isEmpty {
+        reason = "有离线未确认草稿与较新保存内容冲突，尚未处理。"
+      } else if hasCurrent && hasOther {
+        reason = "当前对话及其他对话有离线未确认草稿尚未处理。"
+      } else if hasCurrent {
+        reason = "当前对话有离线未确认草稿尚未处理。"
+      } else {
+        reason = "有其他对话的离线未确认草稿尚未处理。"
+      }
+    } else if !session.nonce.isEmpty {
+      reason = "当前有待确认的发送请求，草稿尚未确认保存。"
+    } else if session.isSwitching {
+      reason = "正在切换对话，当前草稿尚未确认保存。"
+    } else if !session.online {
+      reason = "当前未连接本机服务，草稿尚未确认保存。"
+    } else {
+      reason = "当前状态无法确认保存草稿。"
+    }
     let response = showUnsavedDraftAlert(reason: reason, canRetry: false)
     if response == .alertThirdButtonReturn { return .terminateNow }
     session.note(reason)

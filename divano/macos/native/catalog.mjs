@@ -201,6 +201,7 @@ export function quotas(cfg, summary, now = Date.now()) {
         const last = summary(id, provider, enabled, true, then);
         info.checkedAt = then;
         info.groups = last.groups.map((g) => ({
+          id: g.id,
           name: g.name,
           windows: g.windows.map((w) => ({
             id: w.id,

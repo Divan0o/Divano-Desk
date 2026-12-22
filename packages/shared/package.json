@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./graphemePrefix": "./src/graphemePrefix.ts",
     "./directoryEntries": "./src/directoryEntries.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": {
@@ -801,6 +802,10 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
+    },
+    "./utf16": {
+      "types": "./src/utf16.ts",
+      "import": "./src/utf16.ts"
     }
   },
   "scripts": {

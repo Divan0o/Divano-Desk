@@ -1,3 +1,4 @@
+import { graphemeSegmenter } from "./graphemePrefix.ts";
 import { UNFINISHED_DRIVE_PATH } from "./markdownLinks.ts";
 import { markdownMathRanges } from "./markdownMath.ts";
 import { parseUrl } from "./url.ts";
@@ -795,14 +796,12 @@ export function serializeTableElementToCsv(table: Element): string {
 // Symbols such as ™, © and ↔ show as text, one column, unless a variation selector makes them emoji.
 const WIDE_GRAPHEME =
   /\p{Emoji_Presentation}|\ufe0f|\p{Regional_Indicator}|\u20e3|[\u1100-\u115f\u2e80-\u3029\u302e-\u3098\u309b-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{16fe0}-\u{16fe3}\u{16ff0}-\u{191d2}\u{1aff0}-\u{1b2fb}\u{20000}-\u{2fffd}\u{30000}-\u{3fffd}]/u;
-let graphemes: Intl.Segmenter | undefined;
 
 function monospaceWidth(text: string): number {
   if (/^[ -~]*$/.test(text)) return text.length;
-  // oxlint-disable-next-line t3code/no-hermes-unsupported-apis -- web-only subpath export
-  graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
   let width = 0;
-  for (const { segment } of graphemes.segment(text)) width += WIDE_GRAPHEME.test(segment) ? 2 : 1;
+  for (const { segment } of graphemeSegmenter().segment(text))
+    width += WIDE_GRAPHEME.test(segment) ? 2 : 1;
   return width;
 }
 

@@ -49,7 +49,7 @@ struct SineHome: View {
                 Image(systemName: "archivebox")
                 Text("这段对话已归档").font(.system(size: 16))
                 Spacer()
-                Button("恢复对话") { model.send("restore", ["id": model.state.id]) }.buttonStyle(
+                Button("恢复对话") { model.restoreRoom(model.state.id) }.buttonStyle(
                   QuietButton(prominent: true, pad: 15))
               }.card()
             } else if model.state.flag("readonly") {
@@ -134,7 +134,7 @@ struct ConversationCommands: View {
   let room: SineItem
   var body: some View {
     if room.flag("archived") {
-      Button("恢复对话") { model.send("restore", ["id": room.id]) }
+      Button("恢复对话") { model.restoreRoom(room.id) }
     } else {
       Button(room.flag("pinned") ? "取消置顶" : "置顶") { change("pinned") }
       Button("重命名…") {
@@ -144,7 +144,7 @@ struct ConversationCommands: View {
       Button(room.flag("private") ? "取消私密" : "设为私密，不自动归档") { change("private") }
       Button(room.flag("excluded") ? "恢复自动归档" : "排除自动归档") { change("excluded") }
       Divider()
-      Button("移到已归档，仅本机") { change("archived") }.disabled(
+      Button("移到已归档，仅本机") { model.archiveRoom(room.id) }.disabled(
         room.needsAttention)
     }
     Button("导出对话引用…") { model.send("export", ["id": room.id, "kind": "room"]) }

@@ -11,8 +11,9 @@ import {
 } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { templateCopy } from "../../../packages/client-runtime/src/divano/playbooks.ts";
 import { readMemory } from "../../../packages/client-runtime/src/divano/memory.ts";
+import { digest } from "../runtime.mjs";
 
-export const digest = (value) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+export { digest };
 export const uuid = () => NodeCrypto.randomUUID();
 // Module-private registry of trusted, built-in user-facing messages minted by
 // localError() / need(). Safe callers must only pass static Chinese copy (or

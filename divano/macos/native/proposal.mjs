@@ -1,3 +1,4 @@
+import rules from "./rules.json" with { type: "json" };
 import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
 import {
   bindNotes,
@@ -40,6 +41,7 @@ import {
   rememberChoice,
   writeMemory,
 } from "../../../packages/client-runtime/src/divano/memory.ts";
+import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { need, localError, uuid, digest } from "./store.mjs";
 import {
   catalog,
@@ -87,56 +89,19 @@ export function isGoalCommandWithArgs(text) {
   if (typeof text !== "string") return false;
   return /^\/goal\s+(.*\S.*)$/isu.test(text.trimStart());
 }
-const knownPathRoots = new Set([
-  "etc",
-  "tmp",
-  "var",
-  "opt",
-  "applications",
-  "users",
-  "library",
-  "system",
-  "volumes",
-  "private",
-  "usr",
-  "bin",
-  "sbin",
-  "dev",
-  "home",
-  "root",
-  "mnt",
-  "srv",
-  "run",
-  "proc",
-  "sys",
-  "boot",
-  "media",
-  "lib",
-  "lib64",
-  "cores",
-  "network",
-]);
-const builtInSkillNames = new Set([
-  "context",
-  "handoff",
-  "kb",
-  "team",
-  "review",
-  "goal",
-  "pin",
-  "compact",
-  "fresh",
-]);
+const knownPathRoots = new Set(rules.pathRoots);
+const builtInSkillNames = new Set(rules.skills);
 const asciiLower = (value) =>
   value.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
-const commandPrefix = /^\/([\p{L}\p{N}_-]*)(.*)$/u;
-const validFirstSegment = /^[\p{L}\p{N}._-]+$/u;
+const commandPrefix = /^\/((?:[\p{L}\p{N}]\p{M}*|[_-])*)(.*)$/u;
+const validFirstSegment = /^(?:[\p{L}\p{N}]\p{M}*|[._-])+$/u;
 export function isAllowedSlashPath(head) {
   if (typeof head !== "string" || !head.startsWith("/")) return false;
-  if (head.startsWith("//")) return true;
-  const afterSlash = head.slice(1);
+  const normalized = head.normalize("NFC");
+  if (normalized.startsWith("//")) return true;
+  const afterSlash = normalized.slice(1);
   if (!afterSlash) return false;
-  const match = commandPrefix.exec(head);
+  const match = commandPrefix.exec(normalized);
   if (!match) return false;
   const core = asciiLower(match[1]);
   const suffix = match[2];
@@ -184,7 +149,7 @@ export function freshRoom(c, a, project) {
     id: uuid(),
     revision: "",
     entries: [],
-    goal: a.text.trim().slice(0, 4000) || book?.name || "协作分工",
+    goal: graphemePrefix(a.text.trim(), 4000) || book?.name || "协作分工",
     projectId: project.id,
     projectName: project.name,
     workspace: project.workspaceRoot,
@@ -772,7 +737,7 @@ export async function sendPacket(c, batch, j) {
     const r = await c.rpc.request("orchestration.launchThread", {
       ...first,
       projectId: room.projectId,
-      title: (j.person.name + " · " + titleOf(room)).slice(0, 120),
+      title: graphemePrefix(j.person.name + " · " + titleOf(room), 120),
       generateTitle: false,
       modelSelection,
       runtimeMode: "approval-required",

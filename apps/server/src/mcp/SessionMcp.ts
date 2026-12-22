@@ -1,5 +1,6 @@
 // Shared with the Sine macOS client. Derived from T3 Code (MIT, see LICENSES/T3-Code-MIT.txt).
 import * as DeskComputer from "./deskComputer.ts";
+import { validateComputerArguments } from "./deskComputerInput.ts";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -25,6 +26,7 @@ import {
   OrchestrationV2LinkedSender,
   ThreadId,
 } from "@t3tools/contracts";
+import { endsWithHighSurrogate } from "@t3tools/shared/utf16";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
@@ -437,8 +439,7 @@ export const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unk
 export const cutText = (text: string, max: number) => {
   if (text.length <= max) return text;
   // Half an emoji serializes to a lone surrogate escape, which provider JSON parsers reject.
-  const last = text.charCodeAt(max - 1);
-  return `${text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max)}…`;
+  return `${text.slice(0, endsWithHighSurrogate(text, max) ? max - 1 : max)}…`;
 };
 
 export const isMcpInvalidParams = Schema.is(McpSchema.InvalidParams);
@@ -496,68 +497,7 @@ export const layerToolExposure = Layer.effect(
 
 const isMcpInternalError = Schema.is(McpSchema.InternalError);
 
-const MAX_COMPUTER_PAYLOAD_CHARS = 6000;
 const MAX_TOOL_SUMMARY_CHARS = 1024;
-const COMPUTER_INPUT_PROPERTIES = DeskComputer.inputSchema.properties as Readonly<
-  Record<string, { readonly type?: string; readonly enum?: ReadonlyArray<unknown> }>
->;
-
-const encodeJsonTextSafe = (value: unknown): string | undefined => {
-  try {
-    return encodeJsonText(value);
-  } catch {
-    return undefined;
-  }
-};
-
-const isAllowedComputerScalar = (
-  property: { readonly type?: string; readonly enum?: ReadonlyArray<unknown> },
-  value: unknown,
-): boolean => {
-  switch (property.type) {
-    case "string":
-      return (
-        typeof value === "string" && (property.enum === undefined || property.enum.includes(value))
-      );
-    case "integer":
-      return typeof value === "number" && Number.isInteger(value);
-    case "number":
-      return typeof value === "number" && Number.isFinite(value);
-    case "boolean":
-      return typeof value === "boolean";
-    default:
-      return false;
-  }
-};
-
-/**
- * Validates flat scalar `computer_use` fields from `DeskComputer.inputSchema.properties` before
- * serializing, bounding the full JSON payload (including optional string `toolSummary`) to 6000
- * JS characters and returning a copy with `toolSummary` stripped.
- */
-const validateComputerArguments = (input: unknown): Record<string, unknown> | undefined => {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
-  const record = input as Record<string, unknown>;
-  const checked: Record<string, unknown> = {};
-  const sanitized: Record<string, unknown> = {};
-  for (const key of Object.keys(record)) {
-    const value = record[key];
-    if (key === "toolSummary") {
-      if (typeof value !== "string") return undefined;
-      checked[key] = value;
-      continue;
-    }
-    if (!Object.hasOwn(COMPUTER_INPUT_PROPERTIES, key)) return undefined;
-    const property = COMPUTER_INPUT_PROPERTIES[key];
-    if (property === undefined || !isAllowedComputerScalar(property, value)) return undefined;
-    checked[key] = value;
-    sanitized[key] = value;
-  }
-  if (!Object.hasOwn(sanitized, "action")) return undefined;
-  const encoded = encodeJsonTextSafe(checked);
-  if (encoded === undefined || encoded.length > MAX_COMPUTER_PAYLOAD_CHARS) return undefined;
-  return sanitized;
-};
 
 /**
  * agy requires a display-only `toolSummary` on every MCP call and models copy it into the

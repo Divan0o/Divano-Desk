@@ -64,6 +64,34 @@ export function nextProbeState({ failures = 0, ready = false }, isLive) {
   return { failures: nextFailures, action: "connect" };
 }
 
+const displayEvents = new Set([
+  "state",
+  "oldDraft",
+  "context",
+  "memory",
+  "preview",
+  "notice",
+  "issue",
+]);
+
+// JSON.stringify escapes unpaired UTF-16 units that Foundation rejects. Repair only
+// read-only display packets without changing execution, authorization, or write payloads.
+// Skip escaped backslashes so literal text such as "\\ud800" round-trips unchanged.
+export function desktopPacket(packet) {
+  const wire = JSON.stringify(packet);
+  if (
+    !wire ||
+    !packet ||
+    packet.type !== "desktop" ||
+    !displayEvents.has(packet.event) ||
+    !wire.includes("\\ud")
+  )
+    return wire;
+  return wire.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/gu, (part) =>
+    part.length === 2 ? part : "\uFFFD",
+  );
+}
+
 export async function serveDesktop(home = base, port = localPort, binaries = {}) {
   if (process.stdout.isTTY || process.stdin.isTTY) throw new Error("请从应用启动。");
   const shutdown = new AbortController();
@@ -82,7 +110,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     ready = false;
   const out = (event) => {
     if (!closing && !signal.aborted && !process.stdout.destroyed && process.stdout.writable) {
-      process.stdout.write(JSON.stringify(event) + "\n");
+      process.stdout.write(desktopPacket(event) + "\n");
     }
   };
   const onComputer = (event) => {
@@ -237,7 +265,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
           const previousDesktop = desktop;
           desktop = createdDesktop;
           if (previousDesktop && previousDesktop !== createdDesktop) void previousDesktop.close();
-          await createdDesktop.open();
+          await createdDesktop.open({ waitForHello: true });
           if (isStale()) {
             if (desktop === createdDesktop) desktop = undefined;
             await createdDesktop.close();

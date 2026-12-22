@@ -15,32 +15,6 @@ import * as ServerConfig from "../../server/src/config.ts";
 import * as ServerEnvironment from "../../server/src/environment/ServerEnvironment.ts";
 import { databaseMigrationHead } from "../../server/src/persistence/databaseMigrationHead.ts";
 
-function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
-  switch (platform) {
-    case "darwin":
-      return "darwin";
-    case "linux":
-      return "linux";
-    case "win32":
-      return "windows";
-    default:
-      return "unknown";
-  }
-}
-
-function platformArch(
-  architecture: NodeJS.Architecture,
-): ExecutionEnvironmentDescriptor["platform"]["arch"] {
-  switch (architecture) {
-    case "arm64":
-      return "arm64";
-    case "x64":
-      return "x64";
-    default:
-      return "other";
-  }
-}
-
 export const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
@@ -53,8 +27,8 @@ export const make = Effect.gen(function* () {
     environmentId,
     label: "Sine",
     platform: {
-      os: platformOs(hostPlatform),
-      arch: platformArch(hostArchitecture),
+      os: ServerEnvironment.platformOs(hostPlatform),
+      arch: ServerEnvironment.platformArch(hostArchitecture),
     },
     serverVersion: packageJson.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,

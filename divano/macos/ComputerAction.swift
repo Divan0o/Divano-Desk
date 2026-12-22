@@ -55,21 +55,30 @@ struct ComputerActionRequest: Decodable {
     if p.action.usesObservation {
       guard let obs = p.observation, UUID(uuidString: obs) != nil else { throw invalid }
     }
+    let expectedFieldCount: Int
     switch p.action {
     case .open, .inspect, .screenshot:
-      guard let app = p.app, !app.isEmpty, app.count <= 100,
+      guard let app = p.app, !app.isEmpty, app.unicodeScalars.count <= 100,
         app.range(of: #"^[\p{L}\p{M}\p{N}][- ._+\p{L}\p{M}\p{N}]*$"#, options: .regularExpression)
           != nil
       else { throw invalid }
-    case .press: guard let i = p.element, (0..<200).contains(i) else { throw invalid }
+      expectedFieldCount = 2
+    case .press:
+      guard let i = p.element, (0..<200).contains(i) else { throw invalid }
+      expectedFieldCount = 3
     case .click, .double_click, .right_click, .move, .drag, .scroll:
       for coordinate in (p.action == .drag ? [p.x, p.y, p.toX, p.toY] : [p.x, p.y]) {
         guard let v = coordinate, (0...1000).contains(v) else { throw invalid }
       }
       if p.action == .scroll {
         guard let delta = p.delta, (-30...30).contains(delta), delta != 0 else { throw invalid }
+        expectedFieldCount = 5
+      } else {
+        expectedFieldCount = p.action == .drag ? 6 : 4
       }
-    case .key: guard let key = p.key, Self.keys[key] != nil else { throw invalid }
+    case .key:
+      guard let key = p.key, Self.keys[key] != nil else { throw invalid }
+      expectedFieldCount = 3
     case .type:
       guard let text = p.text, !text.isEmpty, text.utf16.count <= 2000,
         text.unicodeScalars.allSatisfy({
@@ -77,8 +86,11 @@ struct ComputerActionRequest: Decodable {
             && $0.properties.generalCategory != .format
         })
       else { throw DeskIssue("只支持 1 至 2,000 个字符的单行输入。请单独申请回车。") }
-    case .apps: break
+      expectedFieldCount = 3
+    case .apps:
+      expectedFieldCount = 1
     }
+    guard payload.count == expectedFieldCount else { throw invalid }
     return p
   }
 

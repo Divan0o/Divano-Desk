@@ -1,0 +1,112 @@
+{
+  "skills": ["context", "handoff", "kb", "team", "review", "goal", "pin", "compact", "fresh"],
+  "pathRoots": [
+    "etc",
+    "tmp",
+    "var",
+    "opt",
+    "applications",
+    "users",
+    "library",
+    "system",
+    "volumes",
+    "private",
+    "usr",
+    "bin",
+    "sbin",
+    "dev",
+    "home",
+    "root",
+    "mnt",
+    "srv",
+    "run",
+    "proc",
+    "sys",
+    "boot",
+    "media",
+    "lib",
+    "lib64",
+    "cores",
+    "network"
+  ],
+  "api": {
+    "local": {
+      "state": "failed",
+      "ranges": [],
+      "message": "本机请求未发出，请检查授权、连接配置和参数后重试。"
+    },
+    "auth": {
+      "state": "failed",
+      "ranges": [
+        [401, 401],
+        [403, 403]
+      ],
+      "message": "服务商拒绝认证{http}，请检查 API 密钥和模型权限。"
+    },
+    "limited": {
+      "state": "failed",
+      "ranges": [[429, 429]],
+      "message": "服务商限流或额度不足{http}，请核对额度或稍后再试。"
+    },
+    "invalid": {
+      "state": "failed",
+      "ranges": [
+        [400, 400],
+        [404, 404],
+        [422, 422]
+      ],
+      "message": "请求参数或模型不被支持{http}，请核对模型 ID、协议、思考参数和工具支持。"
+    },
+    "redirect": {
+      "state": "failed",
+      "ranges": [[300, 399]],
+      "message": "服务商要求重定向{http}，为保护密钥已停止，请核对接口根地址。"
+    },
+    "timeout": {
+      "state": "unknown",
+      "ranges": [],
+      "message": "API 请求超时，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
+    },
+    "cancelled": {
+      "state": "unknown",
+      "ranges": [],
+      "message": "API 请求已取消或停止，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
+    },
+    "unknown": {
+      "state": "unknown",
+      "ranges": [[500, 599]],
+      "message": "无法核实 API 是否已收到请求{http}，请核对服务商记录与计费，未自动重发。"
+    },
+    "partial": {
+      "state": "unknown",
+      "ranges": [
+        [300, 401],
+        [403, 404],
+        [422, 422],
+        [429, 429],
+        [500, 599]
+      ],
+      "message": "后续步骤失败{http}，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
+    },
+    "replyInvalid": {
+      "state": "unknown",
+      "ranges": [],
+      "message": "已收到服务商响应，但回复内容为空或格式异常，可能已产生费用，请核对服务商记录与计费，未自动重发。"
+    }
+  },
+  "archiveErrors": {
+    "permissions": "无法访问归档目录或文件，请先检查知识库目录授权，再检查原归档文件权限（仅本人可访问，目录保留进入权限）。原对话已保留。",
+    "missing": "找不到原归档文件或目录，请检查本地知识库位置后重试。原对话已保留。",
+    "changed": "知识库目录或归档文件已变化，或与记录不一致，已停止覆盖。原对话已保留。",
+    "other": "写入或核对失败，原对话已保留。"
+  },
+  "archiveReasons": {
+    "citation": "含笔记引用或安全表单",
+    "credential": "含凭据或密钥特征",
+    "command": "含命令行或证书头",
+    "attachment": "含附件或内嵌资源",
+    "localFile": "含本机文件路径",
+    "contact": "含电话、号码或邮箱",
+    "code": "含验证码特征"
+  }
+}

@@ -1,4 +1,3 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Official model family names in the Chinese-only Desk sidebar. */
 import type { ServerProvider, ServerProviderUsageWindow } from "@t3tools/contracts";
 import { remainingPercent, sortUsageWindows } from "@t3tools/shared/usageLimits";
 
@@ -18,11 +17,14 @@ function period(window: ServerProviderUsageWindow) {
   return { session: "本周期", weekly: "每周", monthly: "每月", other: "其他" }[window.kind];
 }
 
-function family(window: ServerProviderUsageWindow) {
-  if (/^3p-/iu.test(window.id) || /^Claude and GPT\b/iu.test(window.label)) return "Claude / GPT";
+const familyNames = { account: "", thirdParty: "Claude / GPT", gemini: "Gemini", other: "其他" };
+type QuotaFamily = keyof typeof familyNames;
+
+function family(window: ServerProviderUsageWindow): QuotaFamily {
+  if (/^3p-/iu.test(window.id) || /^Claude and GPT\b/iu.test(window.label)) return "thirdParty";
   if (/^gemini-/iu.test(window.id) || /^(?:Gemini\b|Session$|Weekly$)/iu.test(window.label))
-    return "Gemini";
-  return "其他";
+    return "gemini";
+  return "other";
 }
 
 function quotaWindow(window: ServerProviderUsageWindow, now: number) {
@@ -71,13 +73,13 @@ export function quotaSummary(
 
   const byId = new Map(limits.windows.map((window) => [window.id, window]));
   const windows = sortUsageWindows(provider.driver, [...byId.values()]);
-  const grouped = new Map<string, QuotaWindow[]>();
+  const grouped = new Map<QuotaFamily, QuotaWindow[]>();
   for (const window of windows) {
-    const name = id === "codex" ? "" : family(window);
+    const name = id === "codex" ? "account" : family(window);
     const items = grouped.get(name) ?? [];
     items.push(quotaWindow(window, Math.max(checkedAt, now)));
     grouped.set(name, items);
   }
-  const groups = Array.from(grouped, ([name, windows]) => ({ name, windows }));
+  const groups = Array.from(grouped, ([id, windows]) => ({ id, name: familyNames[id], windows }));
   return { status: "", checkedAt, groups };
 }

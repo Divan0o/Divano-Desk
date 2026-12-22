@@ -9,7 +9,6 @@ import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchRea
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
-import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -43,10 +42,6 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as DelegatedTaskAnalytics from "./telemetry/DelegatedTaskAnalytics.ts";
 import * as ProviderUsageAnalytics from "./telemetry/ProviderUsageAnalytics.ts";
 import * as WorkflowForge from "./workflows/WorkflowForge.ts";
-import * as ModelManifest from "./provider/ModelManifest.ts";
-import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
-import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as OptionalProviderLayers from "./provider/OptionalProviderLayers.ts";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
@@ -68,12 +63,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
-import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
-import * as McpGateway from "./mcp/McpGateway.ts";
-import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
-import * as McpServerIcons from "./mcp/McpServerIcons.ts";
-import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
-import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
+import * as McpProviderStartupFailureClearer from "./mcp/McpProviderStartupFailureClearer.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -89,7 +79,6 @@ import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
-import * as ServerSettings from "./serverSettings.ts";
 import * as ManagedLimits from "./policy/managedLimits.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
@@ -152,7 +141,6 @@ import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -163,16 +151,19 @@ import {
   layerAuth,
   layerBackground,
   layerCheckpointStore,
+  layerCommandReadiness,
   layerDesktopTelemetryReceiver,
   layerGit,
   layerGitWorkflow,
   layerHttpServer,
+  layerMcpGatewayHttp,
+  layerMcpServices,
   layerNativeTelemetry,
   layerPersistence,
   layerPlatformServices,
   layerPortScanner,
   layerProjectFaviconResolver,
-  layerProviderEventLoggers,
+  layerProviderSupport,
   layerPtyAdapter,
   layerPullRequestService,
   layerRepositoryIdentityResolver,
@@ -186,6 +177,7 @@ import {
   layerVcs,
   layerKnownWorkspaces,
   layerWorkspace as layerWorkspaceBase,
+  makeLayerHttpListening,
 } from "./SessionLayers.ts";
 
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
@@ -450,31 +442,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ProviderInstallation.layer,
   ReplayMarkers.layer,
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
-  Layer.effectDiscard(
-    Effect.gen(function* () {
-      const settings = yield* ServerSettings.ServerSettingsService;
-      const sessions = yield* McpProviderSessions.McpProviderSessions;
-      // A removed or disabled server won't start again to report recovery.
-      const changes = yield* settings.subscribeChanges;
-      let previous = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-      yield* changes.pipe(
-        Stream.runForEach((current) => {
-          const before = previous;
-          previous = current;
-          return sessions.clearStartupFailures(({ name, definedBy, projectId }) => {
-            if (definedBy === "agent") return isAgentMcpServerOff(current, name);
-            if (before === undefined) return false;
-            const config = (value: typeof current) =>
-              projectId === null
-                ? value.mcpServers[name]
-                : value.projectSettingsOverrides[projectId]?.mcpServers?.[name];
-            return JSON.stringify(config(before)) !== JSON.stringify(config(current));
-          });
-        }),
-        Effect.forkScoped,
-      );
-    }),
-  ),
+  McpProviderStartupFailureClearer.layer,
 ).pipe(
   Layer.provideMerge(layerOrchestrationApplication),
   // One hub, which the feeders above and the workflow store inside the runtime publish to.
@@ -523,15 +491,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      layerProviderEventLoggers,
-      ModelManifest.layerModelCatalog.pipe(Layer.provideMerge(ModelManifest.layer)),
-      ResetCreditCoordinator.layer,
-      ProviderLatestVersions.layer,
-      McpProviderSessions.layer,
-    ),
-  ),
+  Layer.provideMerge(layerProviderSupport),
   Layer.provideMerge(OptionalProviderLayers.runtime),
   Layer.provideMerge(layerWorkspace),
   Layer.provideMerge(ProjectEnrichmentService.layer),
@@ -575,28 +535,9 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provide(NetService.layer),
 );
 
-const layerCommandReadiness = HttpRouter.middleware(
-  (httpEffect) =>
-    Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
-      startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
-    ),
-  { global: true },
-);
-
 const layerMakeRoutes = Layer.mergeAll(
   ClientFeatures.routes,
-  McpGatewayHttp.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        ProjectionStoreV2.layer,
-        McpSignInNotices.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
-          ),
-        ),
-      ),
-    ),
-  ),
+  layerMcpGatewayHttp,
   McpHttpServer.layer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
@@ -670,13 +611,7 @@ const layerMakeServer = Layer.unwrap(
     yield* pointServicePathAtRuntime(config.baseDir, packageJson.version);
     yield* fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
 
-    const layerHttpListening = Layer.effectDiscard(
-      Effect.gen(function* () {
-        yield* HttpServer.HttpServer;
-        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
-        yield* startup.markHttpListening;
-      }),
-    );
+    const layerHttpListening = makeLayerHttpListening();
     const layerDesktopReadySignal = Layer.effectDiscard(
       Effect.gen(function* () {
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
@@ -776,14 +711,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(layerRuntimeServices),
       // Serve and session recovery can shut down together while the HTTP listener still owns its port.
       Layer.merge(layerTailscaleServe),
-      // One gateway for the sessions that route through it and the /mcp/up route that serves them.
-      Layer.provideMerge(
-        McpGateway.layer.pipe(
-          Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        ),
-      ),
-      Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
-      Layer.provideMerge(McpServerIcons.layer),
+      Layer.provideMerge(layerMcpServices),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
       Layer.provide(layerActivation),
       Layer.provideMerge(

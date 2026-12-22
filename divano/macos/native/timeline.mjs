@@ -1,3 +1,4 @@
+import rules from "./rules.json" with { type: "json" };
 import {
   responseFor,
   targetId,
@@ -6,10 +7,11 @@ import {
 } from "../../../packages/client-runtime/src/divano/team.ts";
 import { computerStep } from "../../../packages/client-runtime/src/divano/computerStep.ts";
 import { look, primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { graphemePrefix, graphemeSuffix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { digest, need } from "./store.mjs";
 
 export const finished = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
-export const titleOf = (room) => (room.title || room.goal).split("\n")[0].slice(0, 64);
+export const titleOf = (room) => graphemePrefix((room.title || room.goal).split("\n")[0], 64);
 export const packets = (room) => room.entries.flatMap((e) => e.packets);
 export const threads = (room) => [
   ...new Set(
@@ -232,7 +234,11 @@ function traceInfo(pr, run) {
     if (item.type === "command_execution" && (item.command || item.input))
       actions.push("命令\n" + (item.command || item.input));
     else if (item.type === "file_change")
-      actions.push([item.fileName, item.diffStr?.slice(0, 12000)].filter(Boolean).join("\n"));
+      actions.push(
+        [item.fileName, item.diffStr ? graphemePrefix(item.diffStr, 12000) : ""]
+          .filter(Boolean)
+          .join("\n"),
+      );
     else if (item.type === "mcp_tool_call" && item.tool) actions.push("工具 · " + item.tool);
     else if (
       item.type === "assistant_message" &&
@@ -247,8 +253,8 @@ function traceInfo(pr, run) {
     else if (item.type === "error") error = item.message ?? item.text ?? "";
   }
   return {
-    detail: actions.slice(-20).join("\n\n").slice(-48000),
-    progress: progress.slice(-1600),
+    detail: graphemeSuffix(actions.slice(-20).join("\n\n"), 48000),
+    progress: graphemeSuffix(progress, 1600),
     error: error || run.error?.message || "",
   };
 }
@@ -261,30 +267,24 @@ const problemNames = {
   unverified: "待核实",
 };
 
-export const API_FAILED_KINDS = new Set(["local", "auth", "limited", "invalid", "redirect"]);
-const API_UNKNOWN_KINDS = new Set(["timeout", "cancelled", "partial", "unknown", "replyInvalid"]);
-const API_STATUS_ALLOWLIST = {
-  auth: new Set([401, 403]),
-  limited: new Set([429]),
-  invalid: new Set([400, 404, 422]),
-};
+const apiRule = (kind) =>
+  typeof kind === "string" && Object.hasOwn(rules.api, kind) ? rules.api[kind] : undefined;
+export const API_FAILED_KINDS = new Set(
+  Object.entries(rules.api)
+    .filter(([, rule]) => rule.state === "failed")
+    .map(([kind]) => kind),
+);
+const API_UNKNOWN_KINDS = new Set(
+  Object.entries(rules.api)
+    .filter(([, rule]) => rule.state === "unknown")
+    .map(([kind]) => kind),
+);
 
 export function isAllowedAPIStatus(kind, status) {
   if (!Number.isInteger(status)) return false;
-  if (kind === "redirect") return status >= 300 && status < 400;
-  if (kind === "unknown") return status >= 500 && status < 600;
-  if (kind === "partial")
-    return (
-      (status >= 300 && status < 400) ||
-      status === 400 ||
-      status === 401 ||
-      status === 403 ||
-      status === 404 ||
-      status === 422 ||
-      status === 429 ||
-      (status >= 500 && status < 600)
-    );
-  return API_STATUS_ALLOWLIST[kind]?.has(status) ?? false;
+  const rule = apiRule(kind);
+  if (!rule) return false;
+  return rule.ranges.some(([lo, hi]) => status >= lo && status <= hi);
 }
 
 export function normalizeAPIFailure(failure, status) {
@@ -306,41 +306,9 @@ export function normalizeAPIFailure(failure, status) {
 
 export function apiFailureMessage(failure, status) {
   const { kind, status: code } = normalizeAPIFailure(failure, status);
-  switch (kind) {
-    case "local":
-      return "本机请求未发出，请检查授权、连接配置和参数后重试。";
-    case "auth":
-      return code
-        ? `服务商拒绝认证（HTTP ${code}），请检查 API 密钥和模型权限。`
-        : "服务商拒绝认证，请检查 API 密钥和模型权限。";
-    case "limited":
-      return code
-        ? `服务商限流或额度不足（HTTP ${code}），请核对额度或稍后再试。`
-        : "服务商限流或额度不足，请核对额度或稍后再试。";
-    case "invalid":
-      return code
-        ? `请求参数或模型不被支持（HTTP ${code}），请核对模型 ID、协议、思考参数和工具支持。`
-        : "请求参数或模型不被支持，请核对模型 ID、协议、思考参数和工具支持。";
-    case "redirect":
-      return code
-        ? `服务商要求重定向（HTTP ${code}），为保护密钥已停止，请核对接口根地址。`
-        : "服务商要求重定向，为保护密钥已停止，请核对接口根地址。";
-    case "replyInvalid":
-      return "已收到服务商响应，但回复内容为空或格式异常，可能已产生费用，请核对服务商记录与计费，未自动重发。";
-    case "timeout":
-      return "API 请求超时，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。";
-    case "cancelled":
-      return "API 请求已取消或停止，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。";
-    case "partial":
-      return code
-        ? `后续步骤失败（HTTP ${code}），先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。`
-        : "后续步骤失败，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。";
-    case "unknown":
-    default:
-      return code
-        ? `无法核实 API 是否已收到请求（HTTP ${code}），请核对服务商记录与计费，未自动重发。`
-        : "无法核实 API 是否已收到请求，请核对服务商记录与计费，未自动重发。";
-  }
+  const rule = apiRule(kind) ?? rules.api.unknown;
+  const http = code === undefined ? "" : `（HTTP ${code}）`;
+  return rule.message.replace("{http}", http);
 }
 
 // A projection can change in place between reads. Share the indexes only within
@@ -479,9 +447,7 @@ function evidenceFor(pr, run) {
     }
     checks.push({
       id: it.id,
-      name: String(it.command || it.input || "命令")
-        .split("\n")[0]
-        .slice(0, 190),
+      name: graphemePrefix(String(it.command || it.input || "命令").split("\n")[0], 190),
       code: it.exitCode,
       ok: it.exitCode === 0 && !it.outputIndicatesFailure,
     });
@@ -605,8 +571,7 @@ export function viewOf(
       const followUp = finished.has(state)
         ? [
             ...new Set(
-              reply
-                .slice(-6000)
+              graphemeSuffix(reply, 6000)
                 .split(/\r?\n/u)
                 .map((t) => t.trim())
                 .filter((t) =>
@@ -614,7 +579,7 @@ export function viewOf(
                     t,
                   ),
                 )
-                .map((t) => t.slice(0, 240)),
+                .map((t) => graphemePrefix(t, 240)),
             ),
           ].slice(-4)
         : [];

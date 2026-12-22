@@ -14,11 +14,17 @@ extension Workbench {
     let available = window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1100, height: 800)
     let conversation = session.state.id
     let view = KnowledgeReader(
-      file: DeskPaths.base.appendingPathComponent("knowledge.json"),
+      file: session.libraryFile,
       size: CGSize(width: min(920, available.width - 52), height: min(620, available.height - 112)),
       append: { [weak self, weak panel] excerpt in
         guard let self, let panel, self.window.attachedSheet === panel else { return false }
         return self.session.appendCitation(excerpt, room: conversation)
+      },
+      onLibraryChange: { [weak self] next in
+        self?.session.handleLibraryChange(next)
+      },
+      onLibraryError: { [weak self] in
+        self?.session.verifyArchiveLibrary()
       },
       close: { [weak self, weak panel] in
         if let panel { self?.window.endSheet(panel) }
@@ -55,6 +61,8 @@ private struct KnowledgeReader: View {
   let file: URL
   let size: CGSize
   let append: (String) -> Bool
+  var onLibraryChange: ((KnowledgeStore?) -> Void)? = nil
+  var onLibraryError: (() -> Void)? = nil
   let close: () -> Void
   @ReaderState private var range = NSRange(location: 0, length: 0)
   @ReaderState private var adding = false
@@ -75,6 +83,7 @@ private struct KnowledgeReader: View {
   @ReaderState private var disconnect = false
   @ReaderState private var explaining = false
   @ReaderState private var error = ""
+  @ReaderState private var connectError = ""
   @ReaderState private var notice = ""
   @FocusState private var editing: Bool
   @Environment(\.colorScheme) private var theme
@@ -120,6 +129,7 @@ private struct KnowledgeReader: View {
     query = ""
     offset = 0
     error = ""
+    connectError = ""
     notice = ""
     hit = nil
     section = nil
@@ -139,6 +149,7 @@ private struct KnowledgeReader: View {
     picker.message = "可读取所选目录内的 Markdown 笔记。跳过隐藏项、配置、附件、画布和链接。新接入的知识库客户端也可读取这些笔记。"
     picker.prompt = "连接此目录"
     guard picker.runModal() == .OK, let folder = picker.url else { return }
+    connectError = ""
     connecting = true
     request = LibraryRequest(folder: folder)
   }
@@ -148,15 +159,23 @@ private struct KnowledgeReader: View {
       let next = try await KnowledgeStore.connect(file: file, folder: key.folder)
       guard !Task.isCancelled, key == request else { return }
       connecting = false
+      onLibraryChange?(next)
       refresh(next)
     } catch {
       guard !Task.isCancelled, key == request else { return }
       connecting = false
-      if key.folder == nil { unavailable = true }
-      self.error =
+      if key.folder == nil {
+        unavailable = true
+        onLibraryChange?(nil)
+      } else {
+        onLibraryError?()
+      }
+      self.connectError =
         key.folder == nil
         ? "无法读取原目录。请检查文件夹权限，或重新选择笔记目录。"
-        : "连接失败。请选取有读取权限的笔记目录，避开隐藏目录和链接。"
+        : store == nil
+          ? "连接失败。请选取有读取权限的笔记目录，避开隐藏目录和链接。"
+          : "更换目录失败，已保留当前知识库。请检查权限，避开隐藏目录和链接。"
     }
   }
 
@@ -177,6 +196,7 @@ private struct KnowledgeReader: View {
     } catch {
       guard !Task.isCancelled, key == searchKey else { return }
       result = nil
+      onLibraryError?()
       self.error = "搜索失败。请确认目录仍然可读，或重新选择知识库。"
     }
   }
@@ -197,6 +217,7 @@ private struct KnowledgeReader: View {
       error = ""
     } catch {
       guard !Task.isCancelled, key == pageKey else { return }
+      onLibraryError?()
       self.error = "这页已不可读。请刷新结果后再试。"
     }
   }
@@ -308,6 +329,7 @@ private struct KnowledgeReader: View {
             hit = nil
             section = nil
             notice = ""
+            connectError = ""
           }
         if !query.isEmpty {
           Button {
@@ -328,6 +350,7 @@ private struct KnowledgeReader: View {
         Button {
           hit = nil
           section = nil
+          connectError = ""
           revision += 1
         } label: {
           Image(systemName: "arrow.clockwise")
@@ -424,6 +447,22 @@ private struct KnowledgeReader: View {
     VStack(spacing: 0) {
       header
       Divider()
+      if !connectError.isEmpty {
+        HStack(spacing: 8) {
+          Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+          Text(verbatim: connectError).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+          Spacer()
+          Button {
+            connectError = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+          }
+          .buttonStyle(.plain).foregroundStyle(.secondary)
+          .help("关闭提示").accessibilityLabel("关闭提示")
+        }.padding(.horizontal, 20).padding(.vertical, 9)
+          .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+        Divider()
+      }
       if connecting {
         VStack(spacing: 14) {
           if waitingForFolder == request.id {
@@ -458,6 +497,8 @@ private struct KnowledgeReader: View {
             if unavailable {
               Button("断开知识库…", role: .destructive) { disconnect = true }
               Button("重试") {
+                connectError = ""
+                error = ""
                 connecting = true
                 request = LibraryRequest()
               }
@@ -494,6 +535,7 @@ private struct KnowledgeReader: View {
         Button("取消", role: .cancel) {}
         Button("断开", role: .destructive) {
           if unlink(file.path) == 0 || errno == ENOENT {
+            onLibraryChange?(nil)
             refresh(nil)
           } else {
             error = "无法断开，请检查目录权限。"

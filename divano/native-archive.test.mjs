@@ -1,5 +1,13 @@
+import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
 import * as NodeAssert from "node:assert";
+import { titleOf } from "./macos/native/timeline.mjs";
+import {
+  graphemePrefix,
+  graphemePrefixByCodePoints,
+  graphemePrefixNonEmpty,
+  graphemeSuffix,
+} from "../packages/shared/src/graphemePrefix.ts";
 import {
   ArchiveQueue,
   archiveFailureMessages,
@@ -88,7 +96,7 @@ function setup() {
   const work = [],
     ledger = new Map();
   const c = {
-    archive: { enabled: true, root: "vault", summary: false },
+    archive: { enabled: true, root: "vault", summary: false, generation: crypto.randomUUID() },
     loaded: true,
     rooms: () => [r],
     view: () => v,
@@ -101,6 +109,10 @@ function setup() {
       save: (next) => {
         r = { ...next, revision: crypto.randomUUID() };
       },
+    },
+    select(id, change) {
+      change?.();
+      c.selected = id;
     },
     refreshRoom: async () => {},
     publish: () => {},
@@ -537,9 +549,6 @@ test("temporary editing blocks the scan, write handoff and late success separate
   for (const step of ["scan", "write", "ack"]) {
     const f = setup();
     f.c.selected = room.id;
-    f.c.select = (id) => {
-      f.c.selected = id;
-    };
     if (step === "scan") f.c.editing = room.id;
     if (step === "write")
       f.c.refreshRoom = async () => {
@@ -567,7 +576,8 @@ test("archive acknowledgement reports a safe reason without exposing a path or m
     await f.q.scan();
     await f.q.receipt({ ...receipt(f.work[0]), ok: false, failure });
     assert(!f.read().archived);
-    assert.match(f.read().archiveError, expected);
+    assert.equal(f.read().archiveError, failure.startsWith("raw") ? "other" : failure);
+    assert.match(archiveFailureMessages[f.read().archiveError], expected);
     assert.doesNotMatch(f.read().archiveError, /raw|path/);
     assert.doesNotMatch(f.read().archiveError, /0600|0400/);
     assert.equal(f.c.store.get("note:" + f.c.archive.root + ":" + f.work[0].contentId), undefined);
@@ -584,9 +594,6 @@ test("archive acknowledgement reports a safe reason without exposing a path or m
 test("deferred post-write receipt persists ledger entry, switches to summary verify, and rejects forged acknowledgements", async () => {
   const f = setup();
   f.c.selected = room.id;
-  f.c.select = (id) => {
-    f.c.selected = id;
-  };
   await f.q.scan();
   assert.equal(f.work.length, 1);
   assert.equal(f.work[0].previous, "");
@@ -611,7 +618,7 @@ test("deferred post-write receipt persists ledger entry, switches to summary ver
   // Missing file on the next real read-back blocks archiving and preserves the ledger receipt.
   await f.q.receipt({ ...receipt(f.work[1]), ok: false, failure: "missing" });
   assert(!f.read().archived);
-  assert.match(f.read().archiveError, /找不到/);
+  assert.equal(f.read().archiveError, "missing");
   assert.equal(f.c.store.get(ledgerKey).checksum, f.work[0].checksum);
 
   // Returning the new summary checksum instead of the real file checksum is rejected without losing the receipt.
@@ -619,7 +626,7 @@ test("deferred post-write receipt persists ledger entry, switches to summary ver
   assert.equal(f.work[2].previous, f.work[0].checksum);
   await f.q.receipt({ ...receipt(f.work[2]), checksum: f.work[2].checksum });
   assert(!f.read().archived);
-  assert.match(f.read().archiveError, /变|修改|一致/);
+  assert.equal(f.read().archiveError, "changed");
   assert.equal(f.c.store.get(ledgerKey).checksum, f.work[0].checksum);
 
   // Only a matching real read-back of the original full file checksum archives the room.
@@ -634,9 +641,6 @@ test("deferred post-write receipt persists ledger entry, switches to summary ver
   for (const mode of ["editing", "draft"]) {
     const s = setup();
     s.c.selected = room.id;
-    s.c.select = (id) => {
-      s.c.selected = id;
-    };
     await s.q.scan();
     if (mode === "editing") s.c.editing = room.id;
     else s.makeDraft();
@@ -698,4 +702,145 @@ test("archive block reasons are bounded and never repeat a private value", () =>
   f.change({ entries: [], restricted: true, restrictedReason: hidden });
   const legacy = f.q.candidates()[0];
   assert(legacy.blocked && !legacy.reason.includes(hidden));
+});
+
+test("title, progress and summary cuts preserve complete glyphs and archived text is not normalized", () => {
+  for (const glyph of ["𠮷", "🌳", "🇨🇳", "🧑‍💻", "👨‍👨‍👧‍👧", "e\u0301", "☃️", "👩🏽‍🔧"]) {
+    const head = "字".repeat(63);
+    assert.equal(titleOf({ ...room, title: head + glyph }), head);
+    for (let i = 1; i < glyph.length; i++) {
+      assert.equal(graphemePrefix("甲" + glyph, i + 1), "甲");
+      assert.equal(graphemeSuffix(glyph + "乙", i + 1), "乙");
+    }
+    const body = "文".repeat(239) + glyph;
+    const doc = noteFor(room, { ...v, rows: [{ ...v.rows[1], body }] }, true);
+    assert(doc.text.includes("\n    " + "文".repeat(239) + "\n"));
+  }
+  const exact = "x² Ａ Ｆｏｏ e\u0301 👩‍💻 Z\u200cW ☃️";
+  for (const summary of [true, false]) {
+    const note = (body) => noteFor(room, { ...v, rows: [{ ...v.rows[1], body }] }, summary);
+    const out = note(exact + "\r\n下一步 " + exact + "\u202e");
+    assert(out.text.includes(exact));
+    assert(out.text.includes("下一步 " + exact));
+    assert.equal(out.text.includes("## 对话"), !summary);
+    assert.doesNotMatch(out.text, /[\r\u202e]/u);
+    for (const hidden of [
+      "１ ２ ３ ４ ５ ６",
+      "密\u2060码",
+      "x＠example．org",
+      "13\u200d000000000",
+      "o\u200btp 1234",
+      "a\u200bpi_key",
+    ]) {
+      assert(!note(hidden));
+    }
+  }
+});
+test("dates separate unrelated numbers without relaxing verification code checks", () => {
+  for (const word of ["12 2026-12-21 34", "hotpath", "hotpatch", "dotplot"])
+    assert(!sensitive(word), word);
+  for (const word of [
+    "验证码 12 2026-12-21 34",
+    "TOTP",
+    "2FA",
+    "OTP验证",
+    "otp123",
+    "hotpatch 123456",
+    "提示 １２３４",
+  ])
+    assert(sensitive(word), word);
+});
+
+test("a receipt needs the exact approval generation and library even when the token matches", async () => {
+  const f = setup();
+  await f.q.scan();
+  const ack = receipt(f.work[0]);
+  for (const replacement of [
+    { root: undefined },
+    { root: "wrong" },
+    { generation: undefined },
+    { generation: crypto.randomUUID() },
+  ]) {
+    await f.q.receipt({ ...ack, ...replacement });
+    assert(!f.read().archived && !f.read().archiveError);
+  }
+  await f.q.receipt(ack);
+  assert(f.read().archived);
+});
+
+test("suffix boundaries preserve CRLF, dependent vowels and unbounded flag parity", () => {
+  assert.equal(graphemeSuffix("ကါabc", 4), "abc");
+  assert.equal(graphemeSuffix("ကါါabc", 5), "abc");
+  assert.equal(graphemeSuffix("prefix\r\nend", 4), "end");
+  assert.equal(graphemeSuffix("prefix\r\nend", 5), "\r\nend");
+  assert.equal(graphemeSuffix("prefix" + "🇧".repeat(5001) + "?", 3), "🇧?");
+  assert.equal(graphemeSuffix("prefix" + "🇧".repeat(5002) + "?", 3), "?");
+  assert.equal(graphemeSuffix("name " + "👩‍".repeat(5000) + "💻!", 3), "!");
+  assert.equal(graphemeSuffix("a".repeat(100_000) + "ab👩‍💻x", 6), "👩‍💻x");
+});
+
+test("code-point and UTF-16 budgets stay distinct and never emit half a surrogate", () => {
+  for (const glyph of ["🇬🇧", "👩🏽‍💻", "e\u0301", "ကါ", "\r\n", "𝄞"]) {
+    const points = Array.from(glyph).length;
+    const input = "文" + glyph + "末";
+    assert.deepEqual(graphemePrefixByCodePoints(input, points), { text: "文", truncated: true });
+    assert.deepEqual(graphemePrefixByCodePoints(input, points + 1), {
+      text: "文" + glyph,
+      truncated: true,
+    });
+    assert.deepEqual(graphemePrefixByCodePoints(input, points + 2), {
+      text: input,
+      truncated: false,
+    });
+    assert.equal(graphemePrefixNonEmpty(input, glyph.length), "文");
+  }
+  assert.equal(graphemePrefixNonEmpty("😀", 1), "");
+  assert.equal(graphemePrefixNonEmpty("👩‍💻", 2), "👩");
+  assert.equal(graphemePrefixNonEmpty("👩‍💻", 0), "");
+  assert.equal(graphemePrefixNonEmpty("e" + "\u0301".repeat(1000), 80).length, 80);
+});
+
+test("legacy lone surrogates cannot break the native archive frame or mutate the source", () => {
+  const original = "标题\ud800  A👩🏽‍💻B\udc00  e\u0301";
+  const expected = original.toWellFormed();
+  const legacy = { ...room, goal: original };
+  const display = {
+    ...v,
+    rows: [
+      { ...v.rows[0], body: original },
+      { ...v.rows[1], body: original, name: "姓名\udc00", problem: original, handled: true },
+    ],
+  };
+  for (const summary of [true, false]) {
+    const doc = noteFor(legacy, display, summary);
+    assert.ok(doc);
+    assert.ok(doc.text.isWellFormed());
+    assert.ok(doc.text.includes(expected));
+    assert.ok(doc.text.includes("姓名\ufffd"));
+    assert.equal(Buffer.from(doc.text, "utf8").toString("utf8"), doc.text);
+    assert.equal(doc.checksum, NodeCrypto.createHash("sha256").update(doc.text).digest("hex"));
+    assert.equal(noteFor(legacy, display, summary).contentId, doc.contentId);
+  }
+  assert.equal(legacy.goal, original);
+  assert.equal(display.rows[1].body, original);
+  assert.equal(
+    noteFor(legacy, { ...v, rows: [{ ...v.rows[1], body: "\ud800需要密码" }] }),
+    undefined,
+  );
+});
+
+test("grapheme budgets are nonnegative integers even for malformed limits", () => {
+  const s = "a😀b";
+  for (const n of [0, 0.9, Number.NaN, -1, Number.NEGATIVE_INFINITY]) {
+    for (const cut of [graphemePrefix, graphemeSuffix, graphemePrefixNonEmpty]) {
+      assert.equal(cut(s, n), "");
+    }
+    assert.deepEqual(graphemePrefixByCodePoints(s, n), { text: "", truncated: true });
+    assert.deepEqual(graphemePrefixByCodePoints("", n), { text: "", truncated: false });
+  }
+  for (const cut of [graphemePrefix, graphemeSuffix, graphemePrefixNonEmpty]) {
+    assert.equal(cut(s, Number.POSITIVE_INFINITY), s);
+    for (let n = 1; n <= s.length; n++) assert.equal(cut(s, n + 0.9), cut(s, n));
+  }
+  assert.deepEqual(graphemePrefixByCodePoints(s, 2.8), { text: "a😀", truncated: true });
 });

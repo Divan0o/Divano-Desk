@@ -41,6 +41,24 @@ enum CheckArchive {
       })
     let file = dir.appendingPathComponent(note.relative)
     assert(!fs.fileExists(atPath: file.path))
+    let gate = ArchiveWriteGate()
+    gate.enable()
+    let ticket = gate.current!
+    var lookups = 0
+    rejected(note) {
+      gate.check(ticket) {
+        lookups += 1
+        // Pause, then re-enable the very same root during the final directory lookup.
+        if lookups == 2 {
+          gate.invalidate()
+          gate.enable()
+        }
+        return true
+      }
+    }
+    precondition(lookups == 2 && !fs.fileExists(atPath: file.path))
+    precondition(gate.current != nil && gate.current != ticket)
+    print("PASS pause and resume during the final directory lookup discard the staged note")
     try ArchiveWriter.write(note, grant: grant, active: { true })
     try ArchiveWriter.write(note, grant: grant, active: { true })
     try ArchiveWriter.verify(note, previous: note.checksum, grant: grant, active: { true })
@@ -215,6 +233,189 @@ enum CheckArchive {
     rejected(note)
     print(
       "PASS isolated native archive, exclusive write, read-back, deduplication, denial, symlink and consent revocation"
+    )
+  }
+
+  // The CheckIntegrations process has its own preferences domain. Only synthetic roots may be used.
+  @MainActor static func session() async throws {
+    let fs = FileManager.default
+    guard let temp = realpath(fs.temporaryDirectory.path, nil) else { throw NoteError.unavailable }
+    defer { free(temp) }
+    let dir = URL(fileURLWithPath: String(cString: temp))
+      .appendingPathComponent("sine-grant-" + UUID().uuidString)
+    try fs.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer {
+      try? ArchiveConsent.replace(nil)
+      try? fs.removeItem(at: dir)
+    }
+    let file = dir.appendingPathComponent("knowledge.json")
+    let original = dir.appendingPathComponent("original")
+    let other = dir.appendingPathComponent("other")
+    for root in [original, other] {
+      try fs.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+    let library = try KnowledgeStore(folder: original)
+    try library.save(to: file)
+    let owner = Workbench()
+    let id = UUID().uuidString.lowercased()
+    var calls = [SineItem]()
+    func start() -> SineSession {
+      let session = SineSession(owner, skillStore: nil, libraryFile: file)
+      session.post = {
+        calls.append(SineItem($0))
+        return true
+      }
+      session.online = true
+      session.setState(SineItem(["ready": true, "rooms": [["id": id]]]))
+      session.show("archive")
+      return session
+    }
+    func waitFor(_ condition: () -> Bool) async throws {
+      for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+      precondition(condition(), "archive confirmation did not settle")
+    }
+    func ready(_ model: SineSession) async throws {
+      try await waitFor { !model.choosingArchive && !model.archivePreparing }
+    }
+    func prepared(_ session: SineSession) async throws {
+      let nonce = calls.last!["nonce"]
+      precondition(!nonce.isEmpty && calls.last!["op"] == "archivePrepare")
+      session.receive("archivePrepared", ["nonce": "stale"])
+      precondition(session.archivePreparing && ArchiveConsent.current == nil)
+      session.receive("archivePrepared", ["nonce": nonce])
+      try await ready(session)
+    }
+    func writeRequest(_ grant: ArchiveConsent) -> DeskObject {
+      let title = "# Sine 对话存档\n\n## 标题\n\n    样例 👨‍💻"
+      let checksum = SHA256.hash(data: Data(title.utf8)).map { String(format: "%02x", $0) }.joined()
+      return [
+        "id": id, "contentId": String(repeating: "a", count: 64), "checksum": checksum,
+        "month": "2026-12", "text": title, "token": UUID().uuidString,
+        "root": grant.root, "revision": UUID().uuidString, "summary": grant.summary,
+        "generation": grant.generationID,
+      ]
+    }
+
+    // A 0.13.0 grant has no generation. Migrate only after checking the exact location.
+    struct Previous: Encodable {
+      let library: KnowledgeStore
+      let summary = false
+    }
+    try ArchiveConsent.replace(nil)
+    UserDefaults.standard.set(
+      try JSONEncoder().encode(Previous(library: library)), forKey: ArchiveConsent.key)
+    let initial = start()
+    try await ready(initial)
+    guard let full = ArchiveConsent.current else { fatalError("legacy consent migration") }
+    precondition(!full.generationID.isEmpty && !full.summary && initial.archiveRoot == library)
+    initial.setArchiveExcludedDraft(id, excluded: true)
+    initial.setArchiveSummaryDraft(true)
+    calls.removeAll()
+    initial.retryArchive()
+    initial.writeArchive(writeRequest(full))
+    precondition(ArchiveConsent.current == nil && ArchiveConsent.suspended)
+    precondition(!calls.contains { $0["op"] == "scan" })
+    initial.newRoom()
+    precondition(initial.archiveClosePrompt && initial.panel?.id == "archive")
+    precondition(!calls.contains { $0["op"] == "select" })
+    initial.cancelArchiveLeave()
+    initial.closePanel()
+    precondition(initial.archiveClosePrompt)
+    initial.confirmArchiveLeavePaused()
+    precondition(initial.panel == nil && !initial.archivePanelOpen)
+    precondition(UserDefaults.standard.data(forKey: ArchiveConsent.key) == nil)
+    let restored = start()
+    try await ready(restored)
+    precondition(restored.archiveIsPaused && ArchiveConsent.current == nil)
+    // A discard after leaving or restarting must not undo a deliberate pause.
+    for model in [initial, restored] {
+      if !model.archivePanelOpen {
+        model.show("archive")
+        try await ready(model)
+        precondition(model.archiveHiddenExcludedRooms.map(\.id) == [id])
+      }
+      calls.removeAll()
+      model.setArchiveSummaryDraft(true)
+      model.discardArchiveChanges()
+      precondition(
+        model.archiveIsPaused && !model.archivePreparing && ArchiveConsent.current == nil)
+      precondition(!calls.contains { $0["op"] == "archivePrepare" || $0["op"] == "archive" })
+    }
+    restored.setArchiveSummaryDraft(true)
+    restored.setArchiveExcludedDraft(id, excluded: true)
+    restored.setArchiveExcludedDraft(UUID().uuidString.lowercased(), excluded: true)
+    precondition(restored.archiveHiddenExcludedRooms.map(\.id) == [id])
+    let excluded = UUID().uuidString.lowercased()
+    restored.setArchiveExcludedDraft(excluded, excluded: true)
+    let rows: [DeskObject] = [["id": id], ["id": excluded, "excluded": true]]
+    restored.setState(SineItem(["ready": true, "rooms": rows, "candidates": [["id": id]]]))
+    precondition(restored.archiveHiddenExcludedRooms.isEmpty)
+    precondition(restored.archiveEffectiveExcludedIDs == [id])
+    restored.beginArchiveSave()
+    precondition((calls.last?.raw["exclude"] as? [String]) == [id])
+    let stale = calls.last!["nonce"]
+    restored.select("")
+    precondition(!restored.isSwitching && restored.panel?.id == "archive")
+    restored.receive("issue", ["nonce": stale, "op": "archivePrepare", "text": "denied"])
+    restored.receive("archivePrepared", ["nonce": stale])
+    precondition(!restored.archivePreparing && ArchiveConsent.current == nil)
+    restored.beginArchiveSave()
+    try await prepared(restored)
+    guard let summary = ArchiveConsent.current else { fatalError("missing summary grant") }
+    precondition(summary.summary && summary.generation != full.generation)
+    // After a failed save even a previously active grant must be resumed explicitly.
+    restored.setArchiveSummaryDraft(false)
+    restored.beginArchiveSave()
+    let failedNonce = calls.last!["nonce"]
+    restored.receive("issue", ["nonce": failedNonce, "op": "archivePrepare", "text": "denied"])
+    calls.removeAll()
+    restored.discardArchiveChanges()
+    precondition(ArchiveConsent.current == nil && restored.archiveIsPaused)
+    precondition(!calls.contains { $0["op"] == "archivePrepare" || $0["op"] == "archive" })
+    restored.beginArchiveSave()
+    try await prepared(restored)
+    restored.writeArchive(writeRequest(full))
+    precondition(!fs.fileExists(atPath: original.appendingPathComponent("raw").path))
+    restored.setArchiveSummaryDraft(false)
+    restored.discardArchiveChanges()
+    try await prepared(restored)
+    guard let fresh = ArchiveConsent.current else { fatalError("previous settings not restored") }
+    precondition(fresh.summary && fresh.generation != summary.generation)
+    calls.removeAll()
+    restored.writeArchive(writeRequest(fresh))
+    try await waitFor { calls.contains { $0["op"] == "archiveAck" && $0.flag("ok") } }
+    precondition(calls.last?["generation"] == fresh.generationID)
+    let files = original.appendingPathComponent("raw/inbox/Sine/2026-12")
+    let saved = try fs.contentsOfDirectory(atPath: files.path)
+    precondition(saved.count == 1)
+    let replacement = try KnowledgeStore(folder: other)
+    try replacement.save(to: file)
+    calls.removeAll()
+    restored.writeArchive(writeRequest(fresh))
+    try await waitFor { restored.archiveConsent == nil }
+    // Revocation clears the queue. No subsequent ack can apply to the old root.
+    precondition(
+      calls.contains {
+        $0["op"] == "archive" && ($0.raw["archive"] as? DeskObject)?["enabled"] as? Bool == false
+      })
+    precondition(!calls.contains { $0["op"] == "archiveAck" })
+    precondition(
+      ArchiveConsent.stored == nil
+        && !fs.fileExists(atPath: other.appendingPathComponent("raw").path))
+    let reconnect = start()
+    try await ready(reconnect)
+    reconnect.beginArchiveSave()
+    let old = calls.last!["nonce"]
+    reconnect.disconnect()
+    reconnect.receive("archivePrepared", ["nonce": old])
+    precondition(!reconnect.archivePreparing && ArchiveConsent.current == nil)
+    reconnect.online = true
+    reconnect.beginArchiveSave()
+    try fs.removeItem(at: file)
+    try await prepared(reconnect)
+    precondition(ArchiveConsent.stored == nil && reconnect.archiveRoot == nil)
+    print(
+      "PASS archive consent migration, edit pause, restart, failure/late ACK, discard, generation and changed or missing library"
     )
   }
 }

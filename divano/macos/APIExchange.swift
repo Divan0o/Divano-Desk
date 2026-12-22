@@ -36,50 +36,15 @@ struct APIFailure: LocalizedError, Sendable {
   var errorDescription: String? { message }
 
   static func isAllowedStatus(_ code: Int, for kind: APIFailureKind) -> Bool {
-    switch kind {
-    case .auth: return code == 401 || code == 403
-    case .limited: return code == 429
-    case .invalid: return code == 400 || code == 404 || code == 422
-    case .redirect: return (300..<400).contains(code)
-    case .unknown: return (500..<600).contains(code)
-    case .partial:
-      return (300..<400).contains(code) || code == 400 || code == 401 || code == 403
-        || code == 404 || code == 422 || code == 429 || (500..<600).contains(code)
-    case .local, .timeout, .cancelled:
-      return false
-    }
+    SineRules.shared.api[kind.rawValue]?.allows(code) ?? false
   }
 
   static func defaultMessage(_ kind: APIFailureKind, status: Int? = nil) -> String {
-    switch kind {
-    case .local:
-      return "本机请求未发出，请检查授权、连接配置和参数后重试。"
-    case .auth:
-      return "服务商拒绝认证，请检查密钥和模型权限。"
-    case .limited:
-      return "服务商限流或余额不足，请核对后再试。"
-    case .invalid:
-      if let status {
-        return "服务商返回 \(status)，请核对模型 ID、协议、思考参数和工具支持。"
-      }
-      return "请求参数或模型不被支持，请核对模型 ID、协议、思考参数和工具支持。"
-    case .redirect:
-      return "服务商要求重定向。为保护密钥已停止，请核对接口根地址。"
-    case .timeout:
-      return "API 请求超时，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
-    case .cancelled:
-      return "请求已停止，可能已发送并产生费用，请核对服务商记录与计费，未自动重发。"
-    case .partial:
-      if let status {
-        return "后续步骤失败（HTTP \(status)），先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
-      }
-      return "后续步骤失败，先前请求或操作可能已开始执行并产生费用，请核对服务商记录、计费与结果，未自动重发。"
-    case .unknown:
-      if let status {
-        return "服务商返回 HTTP \(status)，请核对服务商记录与计费，未自动重发。"
-      }
-      return "无法核实 API 是否已收到请求，请核对服务商记录与计费，未自动重发。"
+    let safeStatus = status.flatMap { isAllowedStatus($0, for: kind) ? $0 : nil }
+    guard let rule = SineRules.shared.api[kind.rawValue] else {
+      return SineRules.genericAPIMessage
     }
+    return rule.formatMessage(status: safeStatus)
   }
 }
 

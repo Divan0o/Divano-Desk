@@ -118,9 +118,7 @@ struct SineEditor: NSViewRepresentable {
       text.font = NSFont.systemFont(ofSize: fontSize)
       c.measure(text)
     }
-    text.isEditable =
-      model.online && model.nonce.isEmpty && !model.isSwitching
-      && !model.state.flag("archived") && !model.state.flag("readonly")
+    text.isEditable = model.canEditDraft
     if c.focus != model.focus && model.panel == nil && model.online && text.isEditable {
       c.focus = model.focus
       DispatchQueue.main.async { [weak text] in
@@ -179,10 +177,7 @@ struct SineEditor: NSViewRepresentable {
     ) -> Bool {
       guard let text = textView as? SineTextView else { return true }
       let model = parent.model
-      guard lastRoom == model.state.id, model.online, !model.isSwitching,
-        model.nonce.isEmpty, !model.state.flag("archived"),
-        !model.state.flag("readonly")
-      else { return false }
+      guard lastRoom == model.state.id, model.canEditDraft else { return false }
       guard let replacementString else { return true }
       if !inTransientSearch && !text.hasMarkedText() && !text.pasting
         && model.canBrowseSkills && model.skillMenu?.command == nil
@@ -210,10 +205,7 @@ struct SineEditor: NSViewRepresentable {
       guard let text = notification.object as? SineTextView else { return }
       measure(text)
       let model = parent.model
-      guard lastRoom == model.state.id, model.online, !model.isSwitching,
-        model.nonce.isEmpty, !model.state.flag("archived"),
-        !model.state.flag("readonly")
-      else { return }
+      guard lastRoom == model.state.id, model.canEditDraft else { return }
       if !text.hasMarkedText() {
         model.editComposer(text.string, typed: !text.pasting)
         if model.skillMenu?.command == nil && text.string == model.composerText {

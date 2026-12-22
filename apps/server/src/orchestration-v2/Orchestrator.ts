@@ -1,5 +1,5 @@
 import { personalDesk, manualOnly, manualTurns } from "../divano.ts";
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemeSegmenter } from "@t3tools/shared/graphemePrefix";
 
 import type {
   OrchestrationV2ThreadLinkMetadata,

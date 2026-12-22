@@ -6,31 +6,60 @@ import Foundation
 struct ArchiveConsent: Codable, Equatable, Sendable {
   let library: KnowledgeStore
   let summary: Bool
+  // Older records lack a generation. A fresh one is minted after verifying the same root.
+  var generation: UUID? = UUID()
   var root: String { library.id.uuidString.lowercased() }
+  var generationID: String { generation?.uuidString.lowercased() ?? "" }
   static let key = "sine.archive.consent.v1"
-  static var current: Self? {
-    guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+  private static let pausedKey = "sine.archive.suspended.v1"
+
+  static var suspended: Bool { UserDefaults.standard.data(forKey: pausedKey) != nil }
+  static var stored: Self? {
+    guard let data = UserDefaults.standard.data(forKey: suspended ? pausedKey : key) else {
+      return nil
+    }
     return try? JSONDecoder().decode(Self.self, from: data)
   }
-  static func replace(_ grant: Self?) throws {
+  static var current: Self? { suspended ? nil : stored }
+
+  // Remove the old active key when suspended so that even a rollback cannot resume it.
+  static func replace(_ grant: Self?, paused: Bool = false) throws {
+    let defaults = UserDefaults.standard
     if let grant {
-      UserDefaults.standard.set(try JSONEncoder().encode(grant), forKey: key)
-    } else {
-      UserDefaults.standard.removeObject(forKey: key)
+      let data = try JSONEncoder().encode(grant)
+      defaults.set(data, forKey: paused ? pausedKey : key)
     }
+    if paused || grant == nil { defaults.removeObject(forKey: key) }
+    if !paused || grant == nil { defaults.removeObject(forKey: pausedKey) }
   }
-  static var status: DeskObject {
-    guard let grant = current else { return ["enabled": false] }
-    return ["enabled": true, "root": grant.root, "summary": grant.summary]
+  var status: DeskObject {
+    ["enabled": true, "root": root, "summary": summary, "generation": generationID]
+  }
+}
+
+// Invalidate in-flight writes even if a service disconnects and reconnects to the same library.
+final class ArchiveWriteGate: @unchecked Sendable {
+  private let lock = NSLock()
+  private var ticket: UUID?
+  func enable() { lock.withLock { if ticket == nil { ticket = UUID() } } }
+  func invalidate() { lock.withLock { ticket = nil } }
+  var current: UUID? { lock.withLock { ticket } }
+
+  // Directory checks may block. Never hold the lock across I/O, and recheck after it returns.
+  func check(_ expected: UUID, validating: () throws -> Bool) rethrows -> Bool {
+    guard current == expected, try validating() else { return false }
+    return current == expected
   }
 }
 
 struct ArchiveDocument: Decodable, Sendable {
   let id, contentId, checksum, month, text, token, root, revision: String
   let summary: Bool
+  var generation: String?
   var filename: String { "\(id)-\(contentId).md" }
   var relative: String { "\(month)/\(filename)" }
   func validate(_ grant: ArchiveConsent) throws -> Data {
+    if let generation, generation != grant.generationID { throw NoteError.invalid }
     guard let uuid = UUID(uuidString: id), id == uuid.uuidString.lowercased(),
       UUID(uuidString: token) != nil, UUID(uuidString: revision) != nil,
       root == grant.root, summary == grant.summary,
@@ -47,22 +76,16 @@ struct ArchiveDocument: Decodable, Sendable {
     return data
   }
 }
+
 enum ArchiveFailure: String, Error, CaseIterable, Sendable {
   case permissions
   case missing
   case changed
   case other
   var message: String {
-    switch self {
-    case .permissions:
-      return "无法访问归档目录或文件，请先检查知识库目录授权，再检查原归档文件权限（仅本人可访问，目录保留进入权限）。原对话已保留。"
-    case .missing:
-      return "找不到原归档文件或目录，请检查本地知识库位置后重试。原对话已保留。"
-    case .changed:
-      return "知识库目录或归档文件已变化，或与记录不一致，已停止覆盖。原对话已保留。"
-    case .other:
-      return "写入或核对失败，原对话已保留。"
-    }
+    SineRules.shared.archiveErrors[rawValue]
+      ?? SineRules.shared.archiveErrors["other"]
+      ?? SineRules.genericArchiveError
   }
 }
 

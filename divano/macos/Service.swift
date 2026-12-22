@@ -22,6 +22,7 @@ final class DeskService {
   private var input: Pipe?
   private var writeQueue: DispatchQueue?
   private var buffer = Data()
+  private var awaitingSnapshot = false
   private(set) var ownsServer = false
   private var done = false
   private var generation: UInt64 = 0
@@ -108,6 +109,7 @@ final class DeskService {
       output.fileHandleForReading.readabilityHandler = nil
     }
     buffer.removeAll()
+    awaitingSnapshot = false
     if let old, old.isRunning {
       if !retiring.contains(where: { $0.process === old }) {
         retiring.append(RetiringProcess(process: old))
@@ -253,7 +255,13 @@ final class DeskService {
     }
   }
 
-  private func receive(_ data: Data) {
+  private func requestSnapshot() {
+    guard !awaitingSnapshot else { return }
+    awaitingSnapshot = true
+    onDesktop?("snapshotLost", [:])
+  }
+
+  func receive(_ data: Data) {
     let currentGeneration = generation
     buffer.append(data)
     if buffer.count > 48_000_000 {
@@ -266,6 +274,7 @@ final class DeskService {
       let line = buffer.prefix(upTo: newline)
       buffer.removeSubrange(...newline)
       guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+        requestSnapshot()
         continue
       }
       if let owns = message["owned"] as? Bool { ownsServer = owns }
@@ -274,7 +283,10 @@ final class DeskService {
         if ownsServer { onComputer?(message) }
       case "desktop":
         if let data = message["data"] as? DeskObject, let event = message["event"] as? String {
+          if event == "state" { awaitingSnapshot = false }
           onDesktop?(event, data)
+        } else {
+          requestSnapshot()
         }
       case "open": onStart?()
       case "lost": onConnection?(false)

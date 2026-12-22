@@ -1,3 +1,4 @@
+import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { quoteText } from "../../../packages/client-runtime/src/divano/team.ts";
 import { sensitive } from "./archive.mjs";
 import { digest, need } from "./store.mjs";
@@ -11,8 +12,8 @@ const same = (a, b) => a && b && a === b;
 const hash = (v) => digest(JSON.stringify(v));
 function clipped(line) {
   if (line.length <= 180) return line;
-  const units = Array.from(line);
-  return units.slice(0, 180).join("") + (units.length > 180 ? "…" : "");
+  const prefix = graphemePrefix(line, 180);
+  return prefix + (prefix.length < line.length ? "…" : "");
 }
 
 // Offer an extract, never a new claim. Keep complete lines / sentences and

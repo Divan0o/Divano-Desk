@@ -168,7 +168,15 @@ extension Workbench {
     reveal()
     session.show("teams")
   }
-  @objc func refresh() { if paired { service.send(["op": "refresh"]) } else { reconnect() } }
+  @objc func refresh() {
+    // Avoid disrupting an in-flight automatic handshake; reconnect when offline.
+    if waitingForView { return }
+    if paired && online {
+      if !service.send(["op": "refresh"]) { reconnect() }
+    } else {
+      reconnect()
+    }
+  }
   @objc func restart() {
     if service.ownsServer && busy > 0 {
       tell("任务仍在进行", "请先查看和处理原会话，避免中断正在执行的任务。")

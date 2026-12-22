@@ -50,13 +50,14 @@ describe("Desk subscription quota", () => {
     ]);
     expect(quotaSummary("antigravity", account, true, true, now).groups).toMatchObject([
       {
+        id: "gemini",
         name: "Gemini",
         windows: [
           { period: "5 小时", value: "0%" },
           { period: "每周", value: "100%" },
         ],
       },
-      { name: "Claude / GPT", windows: [{ period: "5 小时", value: "<1%" }] },
+      { id: "thirdParty", name: "Claude / GPT", windows: [{ period: "5 小时", value: "<1%" }] },
     ]);
   });
 
@@ -67,6 +68,7 @@ describe("Desk subscription quota", () => {
       { ...session, id: "individual", kind: "monthly", usedPercent: 100 },
     ]);
     const result = quotaSummary("codex", account, true, true, now);
+    expect(result.groups[0]?.id).toBe("account");
     expect(result.groups[0]?.windows).toMatchObject([
       { period: "5 小时", value: "待刷新" },
       { period: "每周", value: "80%" },

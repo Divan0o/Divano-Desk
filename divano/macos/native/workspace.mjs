@@ -106,8 +106,10 @@ export class Workspace {
   unsavedDrafts = new Set();
   closed = false;
   loaded = false;
+  waitingForHello = false;
   profiles = [];
   archive = { enabled: false };
+  archivePreview = false;
   projects = new Map();
   projected = new Map();
   active = new Set();
@@ -141,7 +143,8 @@ export class Workspace {
     };
     this.queue = new ArchiveQueue(this);
   }
-  async open() {
+  async open({ waitForHello = false } = {}) {
+    this.waitingForHello = waitForHello === true;
     this.cfg = await this.rpc.request("server.getConfig");
     const env = this.cfg.environment.environmentId;
     need(env, "无法确认本机环境。");
@@ -399,11 +402,17 @@ export class Workspace {
     const goals = goalsFor(this, room);
     return { ...v, goals, openGoals: goals.filter((g) => g.status !== "complete").length };
   }
-  select(id) {
+  select(id, change) {
+    need(typeof id === "string", "找不到这段对话。");
     need(!this.unsavedDrafts.has(this.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
-    need(!id || this.store.room(id), "找不到这段对话。");
-    this.store.set("selected", id || "");
+    const result = this.store.transact(() => {
+      const value = change?.();
+      need(!id || this.store.room(id), "找不到这段对话。");
+      this.store.set("selected", id);
+      return value;
+    });
     this.showSelected(id);
+    return result;
   }
   showSelected(id) {
     this.selected = id || "";
@@ -655,7 +664,7 @@ export class Workspace {
       }
   }
   publish() {
-    if (!this.loaded || this.closed) return;
+    if (!this.loaded || this.waitingForHello || this.closed) return;
     const rooms = this.rooms();
     const owners = [],
       watch = new Set();
@@ -723,6 +732,7 @@ export class Workspace {
     const savedRoute = normalizeRoute(this.route(room));
     const draftRoute = normalizeRoute(draft?.route);
     const route =
+      normalizeRoute(draft?.pendingRoute) ??
       savedRoute ??
       draftRoute ??
       (currentPerson
@@ -776,7 +786,7 @@ export class Workspace {
       activity: view?.state ?? "idle",
       goals: view?.goals ?? [],
       summary: view?.summary ?? "",
-      candidates: this.queue.candidates(undefined, rooms, views),
+      candidates: this.archivePreview ? this.queue.candidates(undefined, rooms, views) : [],
       oldDrafts: this.store
         .list("oldDraft:")
         .filter((d) => !d.reviewed)

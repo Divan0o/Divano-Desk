@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { root } from "../../start.mjs";
 import * as NodeChildProcess from "node:child_process";
 import { buildIdentity, digest } from "../runtime.mjs";
-import { recoveryScript } from "./activate.mjs";
+import { brandAssets, recoveryScript } from "./activate.mjs";
 import { bundleAgent } from "./bundle-agent.mjs";
 import { bundleNative } from "./bundle-native.mjs";
 import { bundleService } from "./bundle-service.mjs";
@@ -59,16 +59,7 @@ if (
 // Keep the public health marker and the exact rollback control names. Never
 // distribute the former router, renderer, HTML bootstrap, or script chunks.
 const descriptor = NodePath.join(resources, "apps/web/dist");
-for (const file of [
-  "desk.svg",
-  "manifest.webmanifest",
-  "apple-touch-icon.png",
-  "favicon-16x16.png",
-  "favicon-32x32.png",
-  "favicon.ico",
-  "icon-192x192.png",
-  "icon-512x512.png",
-]) {
+for (const file of brandAssets) {
   copy(NodePath.join(publicDir, file), NodePath.join(descriptor, file));
 }
 if (!NodeFS.readFileSync(NodePath.join(descriptor, "desk.svg")).equals(deskIcon))
@@ -101,6 +92,8 @@ for (const file of [
   "apps/web/public/divano-credits/NOTICE.txt",
   "使用说明.md",
   "divano/start.mjs",
+  "packages/shared/src/graphemePrefix.ts",
+  "packages/shared/src/utf16.ts",
   "packages/client-runtime/src/divano/apiHistory.ts",
   "packages/client-runtime/src/divano/presets.ts",
   "divano/macos/host.mjs",

@@ -131,6 +131,12 @@ async function probeComputer(server, path, source, profile = "service") {
       { action: "apps", x: 1.5 },
       { action: "apps", element: "0" },
       { action: "apps", deep },
+      { action: "click", x: 1, y: 1 },
+      { action: "click", x: 1001, y: 1, observation: crypto.randomUUID() },
+      { action: "drag", x: 1, y: 1, observation: crypto.randomUUID() },
+      { action: "scroll", delta: 0, x: 0, y: 0, observation: crypto.randomUUID() },
+      { action: "press", element: 200, observation: crypto.randomUUID() },
+      { action: "type", text: "🌱".repeat(1001), observation: crypto.randomUUID() },
       { toolSummary: "missing action" },
     ];
     for (const indirect of [false, true]) {

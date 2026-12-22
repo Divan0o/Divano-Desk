@@ -45,7 +45,9 @@ struct SinePanels: View {
       }
     }.font(.system(size: 16)).foregroundStyle(Ink.text).background(Ink.page).tint(Ink.green)
       .frame(width: min(670, usable.width - 100), height: min(650, usable.height - 120))
-      .interactiveDismissDisabled(id == "confirm" || id == "context" || !model.nonce.isEmpty)
+      .interactiveDismissDisabled(
+        id == "confirm" || id == "context" || !model.nonce.isEmpty
+          || (id == "archive" && (model.archiveDirty || model.archivePreparing)))
   }
   @ViewBuilder var content: some View {
     switch id {
@@ -105,7 +107,11 @@ struct SinePanels: View {
       panelLink("person.2", "团队与流程", "teams")
       panelLink("square.grid.2x2", "内置技能", "skills", "输入 / 打开")
       panelLink("checkmark.shield", "项目授权", "grants", String(model.state.items("grants").count))
-      panelLink("archivebox", "七天归档", "archive", model.archiveConsent == nil ? "关闭" : "已开启")
+      panelLink(
+        "archivebox", "七天归档", "archive",
+        model.archiveConsent == nil
+          ? "关闭"
+          : (model.archiveIsPaused ? "已暂停" : "已开启"))
       Divider().padding(.vertical, 4)
       panelLink(
         "cursorarrow.motionlines", "电脑操作与权限", "computer",
@@ -203,14 +209,27 @@ struct ConversationList: View {
 struct RenamePanel: View {
   @ObservedObject var model: SineSession
   @SineState private var text = ""
+  private static let maxTitleUTF16Length = 100
+  private var isTooLong: Bool { text.utf16.count > Self.maxTitleUTF16Length }
+  static func acceptsTitle(_ text: String) -> Bool {
+    !text.trimmed.isEmpty && text.utf16.count <= maxTitleUTF16Length
+      && !text.unicodeScalars.contains { $0.value == 0 || $0 == "\r" || $0 == "\n" }
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       TextField("对话名称", text: $text).sineField()
+      if isTooLong {
+        Text("对话名称过长（最多 \(Self.maxTitleUTF16Length) 个字符单元，当前 \(text.utf16.count)）。")
+          .font(.system(size: 13))
+          .foregroundStyle(Ink.warning)
+      }
       Button("保存") {
-        model.send("rename", ["id": model.selectedRoom.id, "title": text])
+        guard Self.acceptsTitle(text),
+          model.send("rename", ["id": model.selectedRoom.id, "title": text])
+        else { return }
         model.panel = nil
       }
-      .buttonStyle(QuietButton(prominent: true)).disabled(text.trimmed.isEmpty || text.count > 100)
+      .buttonStyle(QuietButton(prominent: true)).disabled(!Self.acceptsTitle(text))
       .keyboardShortcut(.defaultAction)
     }.onAppear { text = model.selectedRoom["title"] }
   }
@@ -218,19 +237,9 @@ struct RenamePanel: View {
 
 struct ArchivePanel: View {
   @ObservedObject var model: SineSession
-  @SineState private var summary = false
-  @SineState private var excluded = Set<String>()
   private static let genericBlockReason = "可能含敏感信息或附件，保留在本机。"
   private static let genericError = ArchiveFailure.other.message
-  private static let blockReasons: Set<String> = [
-    "含笔记引用或安全表单",
-    "含凭据或密钥特征",
-    "含命令行或证书头",
-    "含附件或内嵌资源",
-    "含本机文件路径",
-    "含电话、号码或邮箱",
-    "含验证码特征",
-  ]
+  private static let blockReasons: Set<String> = Set(SineRules.shared.archiveReasons.values)
   private static let currentErrorMessages: Set<String> = Set(ArchiveFailure.allCases.map(\.message))
   private static let legacyErrorMappings: [String: String] = [
     "归档文件或目录权限已变化，请恢复为仅本人可读写（0600 或 0400）后重试。原对话已保留。":
@@ -240,23 +249,81 @@ struct ArchivePanel: View {
     "归档未完成，原对话已保留。可在设置中重试。":
       ArchiveFailure.other.message,
   ]
+  private var isPaused: Bool { model.archiveIsPaused }
+  private var statusLabel: (String, Color) {
+    if model.archivePreparing { return ("保存中（已暂停）", Ink.warning) }
+    if model.archiveConsent == nil { return ("未开启", Ink.sub) }
+    if isPaused { return ("已暂停", Ink.warning) }
+    return ("已开启", Ink.green)
+  }
   private static func displayReason(_ value: String) -> String {
     blockReasons.contains(value) ? value : genericBlockReason
   }
   static func displayError(_ value: String) -> String {
+    if let failure = ArchiveFailure(rawValue: value) { return failure.message }
     if currentErrorMessages.contains(value) { return value }
     return legacyErrorMappings[value] ?? genericError
   }
+  private func exclusionRow(_ r: SineItem) -> some View {
+    let alreadyExcluded = r.flag("excluded")
+    return HStack {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(r["title"].or("原对话")).lineLimit(2)
+        if r.flag("blocked") {
+          Text(Self.displayReason(r["reason"])).foregroundStyle(Ink.warning).font(
+            .system(size: 14))
+        }
+        if !r["error"].isEmpty {
+          Text(Self.displayError(r["error"])).foregroundStyle(Ink.warning).font(
+            .system(size: 14))
+        }
+      }
+      Spacer()
+      Toggle(
+        alreadyExcluded ? "已排除" : "排除",
+        isOn: Binding(
+          get: { alreadyExcluded || model.archiveExcludedDraft.contains(r.id) },
+          set: { v in
+            guard !alreadyExcluded else { return }
+            model.setArchiveExcludedDraft(r.id, excluded: v)
+          })
+      )
+      .toggleStyle(.checkbox)
+      .disabled(alreadyExcluded || model.archivePreparing || model.choosingArchive)
+    }.card()
+  }
+  private var statusExplanation: String? {
+    if model.archivePreparing { return "正在复查设置，自动归档已暂停。" }
+    if model.archiveDirty {
+      if model.archiveConsent == nil { return "设置尚未保存，确认后可开启归档。" }
+      return model.archiveCanRestoreOnDiscard
+        ? "已暂停归档。放弃更改后将复查并恢复原设置。"
+        : "放弃更改后仍会暂停。点「保存设置并复查」恢复归档。"
+    }
+    if model.archiveConsent != nil && isPaused {
+      return "自动归档已暂停。点「保存设置并复查」恢复归档。"
+    }
+    return nil
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 17) {
+      let badge = statusLabel
       HStack {
         Text("超过 168 小时无新消息或结果").font(.system(size: 18, weight: .semibold))
         Spacer()
-        Text(model.archiveConsent == nil ? "未开启" : "已开启").foregroundStyle(Ink.green)
+        Text(badge.0).foregroundStyle(badge.1)
       }
       Text("只在本机写入 Markdown，回读成功才移出最近列表。置顶、私密、草稿和未结束的对话会跳过。").fixedSize(
         horizontal: false, vertical: true)
-      if model.choosingArchive {
+      if let statusExplanation {
+        Text(statusExplanation)
+          .foregroundStyle(Ink.warning)
+          .font(.system(size: 14))
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .card()
+      }
+      if model.choosingArchive && !model.archivePreparing {
         ProgressView("核对知识库…")
       } else if let folder = model.archiveRoot {
         VStack(alignment: .leading, spacing: 8) {
@@ -268,44 +335,52 @@ struct ArchivePanel: View {
           )
           .fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity, alignment: .leading).card()
-        Picker("保存内容", selection: $summary) {
-          Text("脱敏问答与摘要").tag(false)
-          Text("仅摘要").tag(true)
-        }.pickerStyle(.segmented)
+        VStack(alignment: .leading, spacing: 6) {
+          Picker(
+            "保存内容",
+            selection: Binding(
+              get: { model.archiveSummaryDraft },
+              set: { model.setArchiveSummaryDraft($0) })
+          ) {
+            Text("脱敏问答与摘要").tag(false)
+            Text("仅摘要").tag(true)
+          }
+          .pickerStyle(.segmented)
+          .disabled(model.archivePreparing || model.choosingArchive)
+          Text(model.archiveSummaryDraft ? "「仅摘要」仍会包含结论摘录，不保存完整问答。" : "会保存脱敏问答与摘要。")
+            .font(.system(size: 13))
+            .foregroundStyle(Ink.sub)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         let candidates = model.state.items("candidates")
         Text("本次预览 · \(candidates.count) 段").font(.system(size: 17, weight: .semibold))
         if candidates.isEmpty { Text("现在没有到期的对话。").foregroundStyle(Ink.sub) }
-        ForEach(candidates) { r in
-          HStack {
-            VStack(alignment: .leading, spacing: 6) {
-              Text(r["title"]).lineLimit(2)
-              if r.flag("blocked") {
-                Text(Self.displayReason(r["reason"])).foregroundStyle(Ink.warning).font(
-                  .system(size: 14))
-              }
-              if !r["error"].isEmpty {
-                Text(Self.displayError(r["error"])).foregroundStyle(Ink.warning).font(
-                  .system(size: 14))
-              }
-            }
-            Spacer()
-            Toggle(
-              "排除",
-              isOn: Binding(
-                get: { excluded.contains(r.id) },
-                set: { v in
-                  if v { excluded.insert(r.id) } else { excluded.remove(r.id) }
-                })
-            ).toggleStyle(.checkbox)
-          }.card()
+        ForEach(candidates) { exclusionRow($0) }
+        let hiddenExcluded = model.archiveHiddenExcludedRooms
+        if !hiddenExcluded.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("已勾选但本次不归档 · \(hiddenExcluded.count) 段")
+              .font(.system(size: 16, weight: .semibold))
+            Text("保存后仍会排除以下对话，取消勾选即可移除。")
+              .font(.system(size: 13))
+              .foregroundStyle(Ink.sub)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          ForEach(hiddenExcluded) { exclusionRow($0) }
         }
         HStack {
           Button(model.archiveConsent == nil ? "授权并开启归档" : "保存设置并复查") {
-            model.enableArchive(summary, exclude: excluded)
+            model.beginArchiveSave()
           }
           .buttonStyle(QuietButton(prominent: true, pad: 13))
+          .disabled(model.archivePreparing || model.choosingArchive)
+          if model.archiveDirty && !model.archivePreparing {
+            Button("放弃更改") { model.discardArchiveChanges() }.buttonStyle(QuietButton())
+          }
           if model.archiveConsent != nil {
-            Button("重试归档") { model.send("scan") }.buttonStyle(QuietButton(hot: true))
+            Button("重试归档") { model.retryArchive() }
+              .buttonStyle(QuietButton(hot: true))
+              .disabled(isPaused || model.choosingArchive)
           }
         }
       } else {
@@ -315,6 +390,23 @@ struct ArchivePanel: View {
       if model.archiveConsent != nil {
         Button("关闭自动归档") { model.disableArchive() }.buttonStyle(QuietButton())
       }
-    }.onAppear { summary = model.archiveConsent?.summary ?? false }
+    }
+    .onAppear {
+      if !model.archivePanelOpen { model.openArchivePanel() }
+    }
+    .onDisappear {
+      if model.panel?.id != "archive" && model.archivePanelOpen {
+        model.exitArchivePanel()
+      }
+    }
+    .alert("归档设置尚未保存", isPresented: $model.archiveClosePrompt) {
+      Button("继续编辑", role: .cancel) { model.cancelArchiveLeave() }
+      Button("保持暂停并离开", role: .destructive) { model.confirmArchiveLeavePaused() }
+    } message: {
+      Text(
+        model.archivePreparing
+          ? "正在等待服务确认归档设置。离开会取消本次确认，自动归档保持暂停，不会按旧设置继续。"
+          : "你修改了归档设置，自动归档已暂停。离开后不会按旧设置继续写入。")
+    }
   }
 }

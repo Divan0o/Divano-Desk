@@ -5,9 +5,159 @@ import * as NodeHttp from "node:http";
 import * as NodeUtil from "node:util";
 import * as NodePath from "node:path";
 
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodeURL from "node:url";
+import { bundleNative } from "./macos/Packaging/bundle-native.mjs";
+import { isAllowedSlashPath } from "./macos/native/proposal.mjs";
+import { apiFailureMessage, isAllowedAPIStatus } from "./macos/native/timeline.mjs";
+
+// Compile with Sine's production dependencies only. The generic server need not be installed.
+async function computerContract() {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sine-contract-"));
+  try {
+    const module = NodePath.join(tmp, "computer.mjs");
+    await bundleNative(process.cwd(), module, "apps/server/src/mcp/deskComputerInput.ts");
+    return await import(NodeURL.pathToFileURL(module).href);
+  } finally {
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+const { validateComputerArguments } = await computerContract();
+
+// Synthetic cross-runtime comparisons. Arrays keep canonically equivalent forms distinct.
+const names = [
+  "context",
+  "team",
+  "review",
+  "kb",
+  "fresh",
+  "tmp",
+  "TMP",
+  "etc",
+  "users",
+  "系统",
+  "项目",
+  "dossier",
+  "dossier.dev",
+  "dev",
+  "home",
+  "demo",
+  "@sample",
+  "étude",
+  "e\u0301tude",
+  "café",
+  "cafe\u0301",
+  "A\u030a",
+  "Å",
+  "かな",
+  "か\u3099",
+  "が",
+  "\u1112\u1161\u11ab",
+  "한",
+  "வணக்கம்",
+  "डाटा",
+  "demo_test",
+  ".test",
+  "..",
+  "//",
+  "🗂️",
+  "🟢",
+];
+const paths = names.flatMap((name) =>
+  ["", "/plan.md", ".dev/run", "，", "."].map((suffix) => {
+    const path = "/" + name + suffix;
+    return { path, allowed: isAllowedSlashPath(path) };
+  }),
+);
+const api = [
+  "local",
+  "auth",
+  "limited",
+  "invalid",
+  "redirect",
+  "timeout",
+  "cancelled",
+  "unknown",
+  "partial",
+].map((kind) => {
+  const accepted = Array.from({ length: 502 }, (_, i) => i + 99).filter((code) =>
+    isAllowedAPIStatus(kind, code),
+  );
+  return {
+    kind,
+    accepted,
+    message: apiFailureMessage(kind),
+    sample: apiFailureMessage(kind, accepted[0]),
+  };
+});
+// Feed the identical valid/invalid cases through the service and the Swift parser.
+const observation = "0893f50c-4644-4488-a307-3d77890dedf3";
+const point = { observation, x: 0, y: 1000 };
+const actions = [
+  { action: "apps" },
+  ...["open", "inspect", "screenshot"].map((action) => ({ action, app: "Fixture" })),
+  { action: "press", observation, element: 199 },
+  ...["click", "double_click", "right_click", "move"].map((action) => ({ action, ...point })),
+  { action: "drag", ...point, toX: 1000, toY: 0 },
+  { action: "scroll", ...point, delta: -30 },
+  { action: "type", observation, text: "🌱".repeat(1000) },
+  { action: "key", observation, key: "cmd+f" },
+];
+// A field that belongs to another action must never reach native execution.
+const probes = {
+  app: "Fixture",
+  observation,
+  x: 100,
+  y: 200,
+  toX: 300,
+  toY: 500,
+  delta: 2,
+  key: "return",
+  text: "safe",
+  element: 2,
+};
+const denied = [
+  ...actions.flatMap((action) =>
+    Object.entries(probes)
+      .filter(([key]) => !Object.hasOwn(action, key))
+      .map(([key, value]) => ({ ...action, [key]: value })),
+  ),
+  ...actions.flatMap((action) =>
+    Object.keys(action).map((key) => {
+      const { [key]: _field, ...rest } = action;
+      return rest;
+    }),
+  ),
+  { action: "press", observation, element: 200 },
+  { action: "click", ...point, x: -1 },
+  { action: "click", ...point, y: 1001 },
+  { action: "drag", ...point, toX: 1001, toY: 0 },
+  { action: "scroll", ...point, delta: 0 },
+  { action: "scroll", ...point, delta: 31 },
+  { action: "type", observation, text: "🌱".repeat(1001) },
+  { action: "type", observation, text: "row1\nrow2" },
+  { action: "type", observation, text: "" },
+  { action: "inspect", app: "../Fixture" },
+  { action: "open", app: "A".repeat(101) },
+  { action: "inspect", app: "e\u0301".repeat(51) },
+  { action: "key", observation: "stale", key: "cmd+f" },
+  { action: "apps", unknown: 1 },
+];
+for (const app of ["A".repeat(100), "𠮷".repeat(100)]) {
+  const probe = { action: "inspect", app };
+  NodeAssert.deepEqual(validateComputerArguments(probe), probe);
+}
+for (const action of actions)
+  NodeAssert.deepEqual(validateComputerArguments({ ...action, toolSummary: "label" }), action);
+for (const invalid of denied) NodeAssert.equal(validateComputerArguments(invalid), undefined);
 const [test] = process.argv.slice(2);
 NodeAssert.ok(test && NodePath.isAbsolute(test));
 const schema = NodePath.resolve("apps/server/src/mcp/deskComputer.schema.json");
+NodeAssert.deepEqual(
+  actions.map((entry) => entry.action),
+  JSON.parse(NodeFS.readFileSync(schema, "utf8")).properties.action.enum,
+);
 const calls = new Map();
 const mistakes = [];
 const server = NodeHttp.createServer(async (req, res) => {
@@ -120,7 +270,7 @@ await NodeEvents.once(server, "listening");
 try {
   const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
     test,
-    [String(server.address().port), schema],
+    [String(server.address().port), schema, JSON.stringify({ paths, api, actions, denied })],
     { timeout: 35000 },
   );
   console.log(stdout.trim());
