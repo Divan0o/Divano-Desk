@@ -109,24 +109,43 @@ export function workerName(room: Room, id: string) {
   if (!agent) throw new Error("找不到这位助手，请核对本轮成员。");
   return agent.name;
 }
-export const packetOf = (room: Room, id: string) =>
-  room.entries
-    .flatMap((e) => (isChairAction(e.kind) ? [] : e.packets))
-    .findLast((p) => p.chairModel === undefined && targetId(p) === id && p.state !== "failed");
+type ConversationMember = Pick<Packet, "to" | "agentId" | "chatModel">;
 
-export function conversationFor(room: Room, message: Pick<Packet, "to" | "agentId" | "chatModel">) {
-  if (!room.direct) return packetOf(room, targetId(message));
-  return room.entries
-    .flatMap((entry) => (isChairAction(entry.kind) ? [] : entry.packets))
-    .findLast(
-      (packet) =>
-        packet.chairModel === undefined &&
-        packet.state !== "failed" &&
-        packet.agentId === message.agentId &&
-        packet.to === message.to &&
-        packet.chatModel === message.chatModel,
-    );
+// Newest first. Native callers also need to see failed packets because a
+// deliberate branch is a history boundary even when its first delivery fails.
+export function* conversationPackets(
+  room: Pick<Room, "entries" | "direct">,
+  member: string | ConversationMember,
+) {
+  const id = typeof member === "string" ? member : targetId(member);
+  for (let i = room.entries.length - 1; i >= 0; i--) {
+    const entry = room.entries[i]!;
+    if (isChairAction(entry.kind)) continue;
+    for (let j = entry.packets.length - 1; j >= 0; j--) {
+      const packet = entry.packets[j]!;
+      if (packet.chairModel !== undefined || targetId(packet) !== id) continue;
+      if (
+        room.direct &&
+        typeof member !== "string" &&
+        (packet.agentId !== member.agentId ||
+          packet.to !== member.to ||
+          packet.chatModel !== member.chatModel)
+      )
+        continue;
+      yield packet;
+    }
+  }
 }
+
+function lastNonFailed(room: Room, member: string | ConversationMember) {
+  for (const packet of conversationPackets(room, member)) {
+    if (packet.state !== "failed") return packet;
+  }
+  return undefined;
+}
+export const packetOf = (room: Room, id: string) => lastNonFailed(room, id);
+export const conversationFor = (room: Room, member: ConversationMember) =>
+  lastNonFailed(room, member);
 
 // A split draft needs exactly one heading per recipient. Prose, quotes and
 // code inside a task must never turn into additional recipients.

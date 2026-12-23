@@ -24,6 +24,7 @@ final class DeskService {
   private var buffer = Data()
   private var awaitingSnapshot = false
   private(set) var ownsServer = false
+  var isRunning: Bool { process?.isRunning == true && !done }
   private var done = false
   private var generation: UInt64 = 0
   private var retiring: [RetiringProcess] = []

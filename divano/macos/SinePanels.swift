@@ -208,7 +208,7 @@ struct ConversationList: View {
   let mode: String
   @SineState private var text = ""
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    LazyVStack(alignment: .leading, spacing: 10) {
       TextField("搜索标题", text: $text).sineField()
       let entries = model.directory.rooms.filter { room in
         (mode == "running"

@@ -512,6 +512,34 @@ import SwiftUI
       draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
     precondition(draft.note.isEmpty && draft.text.isEmpty && pendingSave == nil)
 
+    // A catalog refresh is not an edit, even when the removed model returns.
+    for catalog in [[ag], allModels] {
+      for edited in [false, true] {
+        draft = MemoryEditorDraft(
+          owner: "primary", note: "note-a", text: "保存文本", remember: true, route: codex.id)
+        pendingSave = MemorySaveRequest(requestId: "catalog", snapshot: draft)
+        MemoryEditorLogic.sanitizeRoute(&draft, models: [ag])
+        if edited { draft.text = "另一段文本" }
+        MemoryEditorLogic.applyReceipt(
+          SineItem(["op": "saveMemory", "owner": "primary", "requestId": "catalog"]),
+          draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: catalog
+        )
+        precondition(draft.route.isEmpty && pendingSave == nil)
+        precondition(draft.text == (edited ? "另一段文本" : ""))
+        precondition(draft.note == (edited ? "note-a" : ""))
+      }
+
+    }
+    draft = MemoryEditorDraft(
+      owner: "primary", note: "note-a", text: "保留改动", remember: true, route: codex.id)
+    pendingSave = MemorySaveRequest(requestId: "reselected", snapshot: draft)
+    MemoryEditorLogic.sanitizeRoute(&draft, models: [ag])
+    draft.route = ag.id
+    MemoryEditorLogic.applyReceipt(
+      SineItem(["op": "saveMemory", "owner": "primary", "requestId": "reselected"]),
+      draft: &draft, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes, models: allModels)
+    precondition(draft.route == ag.id && draft.text == "保留改动" && pendingSave == nil)
+
     // Unsaved new text survives refresh and unrelated delete receipts
     draft = MemoryEditorDraft(
       owner: "primary", note: "", text: "尚未提交的新文本", remember: true, route: codex.id)
@@ -554,6 +582,17 @@ import SwiftUI
       draft.note.isEmpty && draft.text == "保留这段文字" && !draft.remember
         && draft.route.isEmpty && pendingSave == nil && pendingDeletes.isEmpty)
     precondition(MemoryEditorLogic.canSave(draft: draft, version: "v7", models: allModels))
+    pendingSave = MemorySaveRequest(requestId: "fresh", snapshot: draft)
+    precondition(
+      !MemoryEditorLogic.canSave(
+        draft: draft, version: "v7", models: allModels, pendingSave: pendingSave))
+    for requestId in ["", "stale", "fresh"] {
+      MemoryEditorLogic.applyFailure(
+        SineItem(["op": "saveMemory", "owner": draft.owner, "requestId": requestId]),
+        owner: draft.owner, pendingSave: &pendingSave, pendingDeletes: &pendingDeletes)
+      precondition((pendingSave == nil) == (requestId == "fresh"))
+    }
+    precondition(draft.text == "保留这段文字")
 
     print(
       "PASS memory editor route clearing, receipt matching, edit buffer protection and active delete detach"
@@ -1663,6 +1702,203 @@ import SwiftUI
       "PASS draft limit, repeated reconnect, protected conflict, switch after exact receipt only")
   }
 
+  @MainActor
+  static func checkRecoveryAndIdentity(_ host: Workbench) {
+    var sent = [SineItem]()
+    let m = SineSession(host, skillStore: nil)
+    m.post = {
+      sent.append(SineItem($0))
+      return true
+    }
+    let local: DeskObject = [
+      "id": "codex:a", "member": "codex", "model": "a", "name": "甲",
+    ]
+    let recommended: DeskObject = [
+      "id": "codex:b", "member": "codex", "model": "b", "name": "乙", "recommended": true,
+    ]
+    var seed: DeskObject = [
+      "id": "room", "ready": true, "route": local, "models": [local, recommended],
+      "contacts": [["id": "group:g", "name": "演示"]],
+      "rooms": [["id": "room", "contact": "group:g", "pending": 1] as DeskObject],
+      "rows": [["id": "row", "state": "waiting"]], "project": "scratch",
+    ]
+    m.online = true
+    m.setState(SineItem(seed))
+    m.show("search")
+    m.openAttention(m.directory.all[0])
+    precondition(m.panel == nil && m.focusReply == "row")
+    for active in [false, true] {
+      precondition(Workbench.connectionAction(waiting: true, running: true, busy: active) == .wait)
+      precondition(
+        Workbench.connectionAction(waiting: false, running: true, busy: active) == .refresh)
+      precondition(
+        Workbench.connectionAction(
+          waiting: false, running: true, busy: active, force: true) == .confirmRestart)
+      precondition(
+        Workbench.connectionAction(
+          waiting: false, running: false, busy: active) == (active ? .confirmRestart : .launch))
+    }
+    let assistant = SineItem(["id": m.assistant, "member": "codex", "model": "a"])
+    m.modelID = "codex:b"
+    precondition(m.roundCaption(assistant) == "本轮 甲 · 直聊 乙")
+    let draft = SineRoundDraft(
+      room: "room", mode: "both", goal: "核对", template: "", chair: "", thinking: "",
+      selected: ["codex"], tasks: [:], sources: [:], routes: [:], efforts: [:])
+    let payload = SkillDraft.Payload.round(draft, [:])
+    let explicit = SkillDraft.Payload.round(
+      SineRoundDraft(
+        room: "room", mode: "both", goal: "核对", template: "", chair: "", thinking: "",
+        selected: ["codex"], tasks: [:], sources: [:], routes: ["codex": "codex:b"], efforts: [:]),
+      [:])
+    seed["roster"] = [["id": "other", "member": "codex", "model": "b"]]
+    m.setState(SineItem(seed))
+    let custom = SkillDraft.Payload.round(
+      SineRoundDraft(
+        room: "room", mode: "both", goal: "核对", template: "", chair: "", thinking: "",
+        selected: ["other"], tasks: [:], sources: [:], routes: [:], efforts: [:]), [:])
+    let direct = SkillDraft.Payload.goal(actor: "other", checks: "", budget: "")
+    let customScope = m.skillScope(custom)
+    let directScope = m.skillScope(direct)
+    precondition(
+      directScope.assistantSources.contains { $0.source == "directGoal" && $0.route == "codex:b" })
+    let chosen = m.skillScope(explicit)
+    var changed = recommended
+    changed["levels"] = [["id": "high"]]
+    seed["models"] = [local, changed]
+    m.setState(SineItem(seed))
+    precondition(m.skillScope(explicit).members != chosen.members)
+    precondition(m.skillScope(custom).members != customScope.members)
+    precondition(m.skillScope(direct).assistantSources != directScope.assistantSources)
+    changed = recommended
+    changed["goals"] = true
+    seed["models"] = [local, changed]
+    m.setState(SineItem(seed))
+    precondition(m.skillScope(direct).assistantSources != directScope.assistantSources)
+    changed = recommended
+    changed["recommended"] = false
+    seed["models"] = [local, changed]
+    m.setState(SineItem(seed))
+    precondition(m.skillScope(explicit).members == chosen.members)
+    seed["models"] = [local, recommended]
+    m.setState(SineItem(seed))
+    m.staged = SkillDraft(skill: .team, scope: chosen, text: "测试", payload: explicit)
+    let before = m.skillScope(payload)
+    precondition(before.members.first?.sources.contains { $0.route == "codex:b" } == true)
+    seed["models"] = [local]
+    m.setState(SineItem(seed))
+    precondition(m.skillScope(payload).members != before.members)
+    precondition(m.skillScope(custom).members != customScope.members)
+    precondition(m.skillScope(direct).assistantSources != directScope.assistantSources)
+    seed.removeValue(forKey: "roster")
+    m.refreshStageValidity()
+    precondition(m.skillScope(explicit).members != chosen.members && m.staged?.needsRecheck == true)
+    m.staged = nil
+    seed["models"] = [local, recommended]
+    seed["memberRoutes"] = ["codex": ["member": "codex", "model": "a", "effort": "high"]]
+    m.setState(SineItem(seed))
+    let panel = CollaborationPanel(model: m)
+    let agent = m.builtInMembers[0]
+    precondition(panel.pick(agent) == "codex:a" && panel.effectiveEffort("codex") == "high")
+    let fields = panel.fieldsFor(agent)["codex"]!
+    precondition(fields["model"] as? String == "a" && fields["effort"] == nil)
+    precondition(
+      m.skillScope(payload).members.first?.sources.contains {
+        $0.source == "memberRoute" && $0.route == "codex:a" && $0.effort == "high"
+      } == true)
+    precondition(!sent.contains { ["dispatch", "respond", "begin", "confirm"].contains($0["op"]) })
+    print("PASS same-topic attention, safe reconnect, applied routes and recommended model drift")
+
+    let book: DeskObject = ["name": "工作组"]
+    for incident in ["close", "snapshot", "disconnect"] {
+      m.show("team")
+      m.saveTeam(book)
+      let first = sent.last!
+      let identity = first["creationId"]
+      precondition(UUID(uuidString: identity) != nil)
+      let start = sent.count
+      m.saveTeam(book)
+      precondition(sent.count == start)
+      switch incident {
+      case "snapshot": m.receive("snapshotLost", [:])
+      case "disconnect":
+        m.disconnect()
+        m.online = true
+        m.setState(SineItem(seed))
+      default: m.closePanel()
+      }
+      m.show("team")
+      precondition(m.teamCreationDraft?.creationId == identity)
+      precondition(!sent.dropFirst(start).contains { $0["op"] == "team" })
+      m.saveTeam(book)
+      let attempt = sent.last!["requestId"]
+      precondition(sent.last!["creationId"] == identity && attempt != first["requestId"])
+      func receipt(_ req: String, _ id: String) -> DeskObject {
+        ["op": "team", "creationId": identity, "id": id, "requestId": req]
+      }
+      m.receive("saved", receipt(first["requestId"], identity))
+      m.receive("issue", receipt(first["requestId"], identity))
+      m.receive("saved", receipt(attempt, "unrelated"))
+      precondition(m.isCreating && m.panel?.id == "team")
+      m.receive("saved", receipt(attempt, identity))
+      precondition(m.panel?.id == "teams" && m.teamCreationDraft == nil && !m.isCreating)
+    }
+    m.show("team")
+    m.saveTeam(book)
+    let published = sent.last!["creationId"]
+    m.receive("snapshotLost", [:])
+    seed["teams"] = [["id": published, "book": book] as DeskObject]
+    m.setState(SineItem(seed))
+    precondition(m.createdTeam?.id == published)
+    let n = sent.count
+    m.saveTeam(book)
+    precondition(sent.count == n)
+    print("PASS same team identity after editor close, dropped frames, reconnect and late receipts")
+
+    func request(_ op: String, _ owner: String, _ version: String) -> DeskObject {
+      ["op": op, "owner": owner, "version": version, "requestId": UUID().uuidString.lowercased()]
+    }
+    func answer(_ req: SineItem, _ version: String) -> DeskObject {
+      ["op": req["op"], "owner": req["owner"], "version": version, "requestId": req["requestId"]]
+    }
+    m.saveMemory("codex")
+    let old = sent.last!
+    m.saveMemory("antigravity")
+    let latest = sent.last!
+    m.receive("memory", answer(old, "stale"))
+    precondition(m.memory["version"].isEmpty && m.memory["owner"] == "antigravity")
+    m.receive("memory", answer(latest, "v1"))
+    let save = request("saveMemory", "antigravity", "v1")
+    let drop = request("dropMemory", "antigravity", "v1")
+    precondition(m.send("saveMemory", save))
+    precondition(!m.send("saveMemory", save) && !m.send("dropMemory", drop))
+    m.receive("memory", answer(latest, "stale"))
+    m.receive("issue", ["op": "saveMemory", "owner": "antigravity"])
+    var other = save
+    other["owner"] = "codex"
+    m.receive("memory", other)
+    m.receive("issue", other)
+    precondition(!m.send("dropMemory", drop) && m.memory["version"] == "v1")
+    m.receive("issue", save)
+    precondition(m.memoryIssueCounter == 1 && m.send("dropMemory", drop))
+    m.receive("memory", answer(SineItem(save), "stale"))
+    precondition(m.memory["version"] == "v1" && !m.send("saveMemory", save))
+    m.receive("memory", answer(SineItem(drop), "v2"))
+    precondition(m.memory["version"] == "v2" && !m.send("saveMemory", save))
+    let pending = request("saveMemory", "antigravity", "v2")
+    precondition(m.send("saveMemory", pending))
+    let count = sent.count
+    m.receive("snapshotLost", [:])
+    m.receive("memory", answer(SineItem(pending), "late"))
+    precondition(m.memory["version"].isEmpty && m.memoryIssueCounter == 2)
+    m.reloadMemory()
+    precondition(sent.dropFirst(count).map { $0["op"] } == ["snapshot", "memory"])
+    m.closePanel()
+    m.receive("memory", answer(sent.last!, "stale"))
+    precondition(m.memory["version"].isEmpty)
+    print(
+      "PASS memory single write, owner/operation/request matching, manual read after lost frame")
+  }
+
   static func checkChoiceReceipts(_ host: Workbench) {
     let room = UUID().uuidString.lowercased()
     let codex: DeskObject = ["id": "codex:demo", "member": "codex", "model": "demo"]
@@ -1887,12 +2123,14 @@ import SwiftUI
       let stale = session(restored)
       precondition(!stale.canSend && stale.message == SineSession.projectLostMessage)
       // The failure can also arrive online, immediately before disconnection.
-      for scenario in ["empty", "text", "conflict"] {
+      for scenario in ["clean", "empty", "text", "conflict"] {
         let m = session(base)
-        let localText = scenario == "empty" ? "" : "保留原工作目标"
+        let localText = ["clean", "empty"].contains(scenario) ? "" : "保留原工作目标"
         m.chooseProject("folder")
         m.refreshDraft(localText)
-        m.receive("issue", ["op": "draft", "id": id, "text": "项目已变化"])
+        if scenario != "clean" {
+          m.receive("issue", ["op": "draft", "id": id, "text": "项目已变化"])
+        }
         m.setState(SineItem(missing))
         precondition(m.project.isEmpty && !m.canSend)
         m.disconnect()
@@ -2173,6 +2411,7 @@ import SwiftUI
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
     checkSwitchAndReconnect(host)
     checkChoiceReceipts(host)
+    checkRecoveryAndIdentity(host)
     let client = host.session
     let service = DeskService()
     var snapshots = [String]()

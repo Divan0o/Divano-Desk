@@ -12,8 +12,8 @@ struct SineHome: View {
           header
           if !model.online {
             HStack {
-              Text("连接中断，已有消息不会重发。")
-              Button("重新连接") { model.app.restart() }.buttonStyle(QuietButton(hot: true))
+              Text("连接中断，正在恢复。不会重发任务或代为审批。")
+              Button("重新连接") { model.app.refresh() }.buttonStyle(QuietButton(hot: true))
             }.font(.system(size: 14)).foregroundStyle(Ink.warning).padding(.top, 8)
           }
           VStack(spacing: 0) {

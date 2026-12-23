@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import { canChangeProject, createTopic, projectFields, updateContact } from "./contacts.mjs";
 import { resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
+import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { need, localError, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
@@ -161,12 +162,7 @@ function person(c, a) {
   const waiting = offline.filter((p) => p.id !== id);
   if (a.op === "savePerson") {
     const p = { ...a.person, id };
-    let fields;
-    try {
-      fields = profileText(p.name, p.duty);
-    } catch {
-      throw localError("助手名需为 1 至 30 字，不能含点名符号或换行，职责最多 4,000 字。");
-    }
+    const fields = profileText(p.name, p.duty);
     const key = labelKey(fields.name);
     need(
       !["我", "小弦", ...peers].includes(key) &&
@@ -632,12 +628,40 @@ export async function handle(c, a) {
       return registerFolder(c, a);
     case "team": {
       const requestId = optionalRequestId(a, "团队操作标识无效。");
-      const id = a.id || uuid();
-      if (a.id) need(c.store.get("team:" + id));
+      const creationId = a.creationId;
+      if (creationId !== undefined) {
+        need(!a.id && recordId(creationId), "团队创建标识无效。");
+      }
       const book = templateCopy(a.book);
       need(labelKey(book.name), "团队名称不能包含不可见或控制字符。");
-      c.store.set("team:" + id, { id, book });
-      c.emit("saved", { op: "team", id, ...(requestId ? { requestId } : {}) });
+      const id = a.id || creationId || uuid();
+      const key = "team:" + id;
+      if (creationId) {
+        // The initial digest survives later edits and deletion. A stale retry
+        // must neither roll a team back nor recreate a removed team.
+        const receipt = "teamCreate:" + creationId;
+        const fingerprint = digest(JSON.stringify(book));
+        c.store.transact(() => {
+          const original = c.store.get(receipt);
+          if (original) {
+            need(original === fingerprint, "这次创建已有其他内容，请核对团队或另建。");
+            need(c.store.get(key), "原团队已移除。如需保留，请另建团队。");
+            return;
+          }
+          need(!c.store.get(key), "团队标识已使用，请重新核对。");
+          c.store.set(key, { id, book });
+          c.store.set(receipt, fingerprint);
+        });
+      } else {
+        if (a.id) need(c.store.get(key));
+        c.store.set(key, { id, book });
+      }
+      c.emit("saved", {
+        op: "team",
+        id,
+        ...(creationId ? { creationId } : {}),
+        ...(requestId ? { requestId } : {}),
+      });
       break;
     }
     case "deleteTeam":

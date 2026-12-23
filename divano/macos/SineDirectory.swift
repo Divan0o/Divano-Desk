@@ -226,7 +226,14 @@ extension SineSession {
 
   func openAttention(_ contact: SineContact) {
     guard let target = directory.byId[contact.id]?.attention else { return }
-    if target.id == state.id { focusAttention() } else { navigateToAttention(target.id) }
+    if target.id == state.id {
+      if ["search", "topics", "running", "recent", "archived"].contains(panel?.id) {
+        closePanel()
+      }
+      focusAttention()
+    } else {
+      navigateToAttention(target.id)
+    }
   }
 
   func focusAttention() {

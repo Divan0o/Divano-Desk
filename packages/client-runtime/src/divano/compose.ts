@@ -1,3 +1,4 @@
+import { businessError } from "./businessIssue.ts";
 import { graphemePrefix } from "../../../shared/src/graphemePrefix.ts";
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese desktop messages and participant labels. */
 import {
@@ -86,20 +87,17 @@ export function preferredDraft(room: Room): Writing {
 }
 export function splitText(draft: Writing) {
   const fields = parsePlan(draft.text);
-  if (!fields) throw new Error("请把两份任务分别填入对应的输入框。");
+  if (!fields) throw businessError("SPLIT_FIELDS_REQUIRED");
   return { ...draft, mode: "split" as const, selected: [...members], ...fields, text: "" };
 }
 
 export function validateAddresses(text: string, ids: string[], agents: readonly Assistant[]) {
-  if (hasUnknownRecipient(text, agents)) throw new Error("没有识别出这位助手，请核对点名。");
+  if (hasUnknownRecipient(text, agents)) throw businessError("UNKNOWN_RECIPIENT");
   const plan = planInput(text, agents);
-  if (plan)
-    throw new Error(
-      plan === "split" ? "检测到两份任务，请先分到两个输入框。" : "请把不同的任务分开写。",
-    );
+  if (plan) throw businessError(plan === "split" ? "PLAN_SPLIT_REQUIRED" : "PLAN_AMBIGUOUS");
   const named = recipients(text, agents);
   if (named.length && (named.length !== ids.length || !named.every((id) => ids.includes(id))))
-    throw new Error("点名与所选助手不一致，请核对收件人。");
+    throw businessError("MENTION_MISMATCH");
 }
 
 export function proposalFor(
@@ -113,16 +111,16 @@ export function proposalFor(
   const ids = selection(draft);
   const split = draft.mode === "split";
   if (draft.mode !== "split" && draft.mode !== "both" && !channels.includes(draft.mode))
-    throw new Error("请重新选择助手。");
+    throw businessError("INVALID_MODE");
   if (!ids.length || ids.length !== new Set(ids).size || ids.some((id) => !roster.has(id)))
-    throw new Error("请从本对话的成员中重新选择收件人。");
+    throw businessError("INVALID_RECIPIENTS");
   const goal = split ? draft.common.trim() : draft.text.trim();
-  if (!split && !goal) throw new Error("请先填写消息。");
+  if (!split && !goal) throw businessError("EMPTY_MESSAGE");
   validateAddresses(goal, split ? [] : ids, extra);
   const messages: Message[] = ids.map((id) => {
     const person = roster.get(id)!;
     const task = split ? taskOf(draft, id).trim() : goal;
-    if (!task) throw new Error("请写下给 " + person.name + " 的任务。");
+    if (!task) throw businessError("EMPTY_TASK", "请写下给 " + person.name + " 的任务。");
     if (split) validateAddresses(task, [id], extra);
     const duty = id === "antigravity" || id === "codex" ? book?.[id] : person.duty;
     const body = [
@@ -134,7 +132,7 @@ export function proposalFor(
         : []),
     ].join("\n\n");
     if (body.length > maxBody || body.includes("\0"))
-      throw new Error(person.name + " 的消息含职责在内最多 24,000 字。");
+      throw businessError("MESSAGE_TOO_LONG", person.name + " 的消息含职责在内最多 24,000 字。");
     return {
       from: "me",
       to: person.member,

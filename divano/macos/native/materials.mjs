@@ -1,12 +1,15 @@
 import * as NodeUtil from "node:util";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { quoteText } from "../../../packages/client-runtime/src/divano/team.ts";
-import { sensitive } from "./archive.mjs";
+import { normalizeLines, sensitive } from "./archive.mjs";
 import { digest, need } from "./store.mjs";
 import { indexProjection, runFor } from "./timeline.mjs";
 
 const failed =
   /(?:^|[^\p{L}])(?:error|fatal|fail(?:ed|ure)?|panic|exception|assertionerror)\b|错误|失败|异常|未通过/iu;
+// A zero in a summary is a count. In "case-0 failed" or "step 0 failed" it is an id.
+const zeroFailures =
+  /(^|[|,;:([]|\b(?:summary|results?|passed|skipped)\b)[ \t]*0[ \t]+(?:failed|failures?|errors?)\b/giu;
 const summary = /passed|failed|summary|tests?:|result|总计|汇总|通过|失败|结束/iu;
 const missing = "未取得可核对的回执";
 const same = (a, b) => a && b && a === b;
@@ -45,6 +48,46 @@ function excerpt(text) {
   return result.length < text.length * 0.85 && result.length <= 10000 ? result : undefined;
 }
 
+// Only formatting/cursor CSI and complete OSC 8 hyperlinks are expected here.
+// Screen text and hidden link targets have separate privacy checks.
+const hyperlink =
+  /(?:\x1b\]|\x9d)8;([^\x00-\x1f\x7f-\x9f;]*);([^\x00-\x1f\x7f-\x9f]*)(?:\x1b\\|\x07|\x9c)/gu;
+const displayControl = /(?:\x1b\[|\x9b)[\d;:?]*[ -/]*[@-~]/gu;
+function safeTerminalText(output) {
+  let hidden = false;
+  const visible = output.replace(hyperlink, (_, params, target) => {
+    if (sensitive(params) || sensitive(target)) hidden = true;
+    return "";
+  });
+  if (hidden) return;
+  const cleaned = NodeUtil.stripVTControlCharacters(visible);
+  // Unknown or incomplete controls must not smuggle extra text into a receipt.
+  if (
+    /[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]/u.test(cleaned) ||
+    (cleaned !== visible && cleaned !== visible.replace(displayControl, ""))
+  )
+    return;
+  // Inspect both possible readings. Cursor movement must not turn an isolated
+  // code into a timing/port, or hide a credential split over several updates.
+  const separated = visible
+    .replace(/\r\n/gu, "\n")
+    .replace(displayControl, (seq) => (seq.endsWith("m") ? "" : "\r"));
+  if (!separated.includes("\r")) return normalizeLines(cleaned);
+  if (sensitive(cleaned.replace(/\r(?!\n)/gu, "")) || sensitive(separated)) return;
+  // A split number may look like two short fragments, but the joined variant
+  // could be misclassified as a time or issue number. Check it without units.
+  const fragments = separated.normalize("NFKC").replace(/[\p{Cf}\u034f]/gu, "");
+  for (const [digits] of fragments.matchAll(/\d(?:[ \t\r-]*\d)+/gu)) {
+    if (digits.includes("\r") && sensitive(digits.replaceAll("\r", ""))) return;
+  }
+  // Keep a horizontal gap for cursor-forward (e.g. "0 <gap> failed").
+  return normalizeLines(
+    visible.replace(displayControl, (seq) =>
+      seq.endsWith("m") ? "" : seq.endsWith("C") ? " " : "\n",
+    ),
+  );
+}
+
 // Never offer a command, diff, approval, tool arguments or a raw terminal
 // transcript. Keep the exit separate from the text: a zero exit can still
 // report failure and a missing exit must never be described as a success.
@@ -54,21 +97,17 @@ function highlights(item) {
     : "退出码待核实";
   const output = item.output;
   if (item.outputOmitted || !output || typeof output !== "string") return status + " · " + missing;
-  const cleaned = NodeUtil.stripVTControlCharacters(output);
-  // Display text can reveal a keyword split by colors. Also scan hidden payloads
-  // (e.g. OSC URLs), separating color parameters from adjacent timings/ports.
+  const cleaned = safeTerminalText(output);
   if (
     sensitive(item.input) ||
     sensitive(item.command) ||
-    sensitive(cleaned) ||
-    (output !== cleaned && sensitive(output.replaceAll(/\x1b\[[0-9;:]*m/gu, " ")))
+    cleaned === undefined ||
+    sensitive(cleaned)
   ) {
     return status + " · 隐私内容已排除";
   }
-  const lines = cleaned.trim().split(/\r?\n/u);
-  const first = lines.findIndex((l) =>
-    failed.test(l.replaceAll(/\b0 (?:failed|failures?|errors?)\b/giu, "")),
-  );
+  const lines = cleaned.trim().split("\n");
+  const first = lines.findIndex((l) => failed.test(l.replaceAll(zeroFailures, "$1")));
   const end = lines.findLastIndex((l) => summary.test(l));
   const keep = new Set([end, lines.length - 1]);
   if (first !== -1) for (let n = first - 1; n <= first + 1; n++) keep.add(n);

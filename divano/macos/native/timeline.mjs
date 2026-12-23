@@ -345,14 +345,23 @@ function resolution(p, state, run) {
   const token = digest(
     JSON.stringify([p.messageId, p.threadId, p.to, run?.id, state, p.commandId]),
   );
-  const handled = p.resolution === token;
+  // A receipt or a stop in flight still needs reconciliation, even if an
+  // old snapshot also recorded a dismissal of the earlier missing delivery.
+  const needsVerification = state === "unverified" && (p.receipt || (p.stop && p.to !== "api"));
+  const handled = !needsVerification && p.resolution === token;
   return {
     handled,
     problem: problemNames[state],
-    issueToken:
-      handled || (state === "unverified" && (p.receipt || (p.stop && p.to !== "api"))) ? "" : token,
+    issueToken: handled || needsVerification ? "" : token,
   };
 }
+// A migrated interruption may have a resolution but no persisted receipt.
+// Only an acknowledgement of this exact missing delivery can be skipped.
+// New service evidence always supersedes a local acknowledgement.
+export function acknowledgedUnverified(p) {
+  return !!p.resolution && resolution(p, "unverified").handled;
+}
+
 export function resolveIssue(c, a) {
   const room = c.store.room(a.id);
   need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);

@@ -949,6 +949,37 @@ try {
       "no replay, draft retained, explicit closure",
     );
   }
+  // Inspect the actual service projection and directory. Checking just the title
+  // in a mocked launch request misses names reconstructed from the first message.
+  for (const goal of [false, true]) {
+    const id = await fresh({ assistant: who, route: codex });
+    assert.equal(state.project, state.scratch);
+    await act({ op: "flag", id, key: "private", value: true });
+    if (goal) {
+      await send(
+        "example-private-objective",
+        { mode: "goal", goalAction: "set", acceptance: "有一条结果", assistant: who },
+        () => {},
+      );
+      await waitFor(() => state.goals[0]?.status === "active", "private goal");
+    } else {
+      await send("example-private-message", { assistant: who });
+      await waitFor(done, "private direct reply");
+    }
+    const room = desk.store.room(id);
+    const packet = room.entries.at(-1).packets[0];
+    const { title, worktreePath } = desk.projected.get(packet.threadId).thread;
+    assert.equal(title, "私密话题");
+    assert.equal(NodePath.dirname(worktreePath), room.workspace);
+    assert.match(
+      NodePath.basename(worktreePath),
+      /^\d{4}-\d{2}-\d{2}-[a-f0-9]{8}(?:[a-f0-9]{24}(?:-[a-f0-9]{8})?)?$/u,
+    );
+    assert(NodeFS.lstatSync(worktreePath).isDirectory());
+  }
+  console.log(
+    "PASS private direct and goal launches keep the first message out of titles and scratch paths",
+  );
 } finally {
   await desk?.close();
   if (service?.exitCode === null && !service.killed) {

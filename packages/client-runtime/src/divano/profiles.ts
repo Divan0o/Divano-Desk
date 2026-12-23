@@ -1,3 +1,4 @@
+import { businessError } from "./businessIssue.ts";
 import { profileText, labelKey } from "./profileText.ts";
 import { recordId } from "./migration.ts";
 import type { Member } from "./team.ts";
@@ -28,8 +29,8 @@ export function lockedProfiles(before: readonly Assistant[], next: readonly Assi
     const old = prior.get(a.id);
     const current = look(a);
     if (old && (current.face !== old.face || current.wave !== old.wave))
-      throw new Error("助手创建后，颜色和波形已固定。");
-    if (a.id === primaryBotId) throw new Error("不能替换小弦的身份。");
+      throw businessError("ASSISTANT_APPEARANCE_FIXED");
+    if (a.id === primaryBotId) throw businessError("PRIMARY_IDENTITY_FIXED");
     return { ...a, ...current };
   });
 }
@@ -55,7 +56,7 @@ export const validModelId = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 512 && /^[^\s\p{Cc}\p{Cf}]+$/u.test(value);
 
 export function copyAssistants(value: unknown): Assistant[] {
-  if (!Array.isArray(value)) throw new Error("助手列表不完整。");
+  if (!Array.isArray(value)) throw businessError("INVALID_ASSISTANT_LIST");
   const assistants: Assistant[] = [];
   const ids = new Set<string>();
   const names = new Set(["antigravity", "codex", "我"]);
@@ -71,11 +72,11 @@ export function copyAssistants(value: unknown): Assistant[] {
       !validModelId(assistant.model) ||
       (assistant.member === "api" && !recordId(assistant.model.split("/")[0]))
     )
-      throw new Error("请核对助手的编号、产品和模型。");
+      throw businessError("INVALID_ASSISTANT");
     const { id, member, model } = assistant;
     const { name, duty } = profileText(assistant.name, assistant.duty);
     const key = labelKey(name);
-    if (names.has(key)) throw new Error("助手名称重复，请换一个名称。");
+    if (names.has(key)) throw businessError("DUPLICATE_ASSISTANT_NAME");
     ids.add(id);
     names.add(key);
     assistants.push({

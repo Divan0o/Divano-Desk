@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 // license texts; the service manifest may also carry package metadata.
 export function collectThirdPartyLicenses(root, inputs, { requireText = false } = {}) {
   const licenses = new Map();
-  for (const input of Object.keys(inputs)) {
+  for (const input of Object.keys(inputs).sort()) {
     const posixInput = input.replaceAll("\\", "/");
     if (!posixInput.includes("node_modules/")) continue;
     let dir = NodePath.dirname(NodePath.resolve(root, input));
@@ -16,7 +16,10 @@ export function collectThirdPartyLicenses(root, inputs, { requireText = false } 
         if (pkg.name && pkg.version) {
           const key = `${pkg.name}@${pkg.version}`;
           if (!licenses.has(key)) {
-            const entries = NodeFS.readdirSync(dir);
+            const entries = NodeFS.readdirSync(dir, { withFileTypes: true })
+              .filter((entry) => entry.isFile())
+              .map((entry) => entry.name)
+              .sort();
             const licenseFile = entries.find((entry) =>
               /^(?:licen[sc]e|copying)(?:\.(?:md|txt))?$/iu.test(entry),
             );
@@ -52,7 +55,7 @@ export function collectThirdPartyLicenses(root, inputs, { requireText = false } 
       dir = NodePath.dirname(dir);
     }
   }
-  return Array.from(licenses.values()).sort((a, b) =>
-    a.name === b.name ? a.version.localeCompare(b.version) : a.name.localeCompare(b.name),
-  );
+  return Array.from(licenses.keys())
+    .sort()
+    .map((key) => licenses.get(key));
 }

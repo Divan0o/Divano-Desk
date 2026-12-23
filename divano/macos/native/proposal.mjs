@@ -1,6 +1,6 @@
 import rules from "./rules.json" with { type: "json" };
 import { roomBase, rememberVisit, resolveRequestProject } from "./contacts.mjs";
-import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
+import { objective, prepareGoal, validateGoal, goalActors, goalsFor } from "./goals.mjs";
 import {
   bindNotes,
   checkMemoryAccount,
@@ -9,6 +9,7 @@ import {
   isUnboundIdentity,
   memoryBindings,
   previousPacket,
+  memberRouteSnapshots,
   applyContext,
   prepareContext,
   recheckContext,
@@ -16,6 +17,7 @@ import {
   verifyPacketIdentity,
 } from "./context.mjs";
 import { mergeSensitiveReason, sensitiveReason } from "./archive.mjs";
+import { protocolUUID as isUUID } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { directProposal, primaryBot } from "../../../packages/client-runtime/src/divano/direct.ts";
 import {
   primaryBotId,
@@ -62,10 +64,7 @@ import {
   canContinue,
 } from "./timeline.mjs";
 
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export function isUUID(value) {
-  return typeof value === "string" && uuidPattern.test(value);
-}
+export { isUUID };
 export function normalizeRoute(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const candidate = {
@@ -159,10 +158,12 @@ function propose(c, room, a) {
   if (a.mode === "goal") {
     const text = objective(a);
     if (!room.direct) {
-      const actor = goalActors(room).find((x) => x.id === a.assistant);
+      const actor = goalActors(room, memberRouteSnapshots(c, room)).find(
+        (x) => x.id === a.assistant,
+      );
       need(
         actor &&
-          actor.member === a.route.member &&
+          actor.member === a.route?.member &&
           actor.model === a.route.model &&
           (actor.effort || "") === (a.route.effort || ""),
         "请先核对目标助手。",
@@ -265,16 +266,38 @@ function job(c, room, a, m, reading = false) {
   const projection = prior ? c.projected.get(prior.threadId) : undefined;
   const fixed = prior?.model ?? projection?.thread.modelSelection.model;
   const custom = room.agents?.find((p) => p.id === id);
-  const pref = preferred(catalog(c.cfg, c.profiles), m.to, c.store.get("divano:setting:" + m.to));
+  const available = catalog(c.cfg, c.profiles);
+  const pref = preferred(available, m.to, c.store.get("divano:setting:" + m.to));
+  const requested = a.routes?.[id];
+  // An omitted choice keeps the existing thread's effort. An explicit empty value resets it.
+  const resolvedRequested =
+    requested && !Object.hasOwn(requested, "effort") && requested.model === fixed && prior?.effort
+      ? { ...requested, effort: prior.effort }
+      : requested;
+  const reworking = a.mode === "repair" || a.mode === "resume";
+  if (reworking && custom && !m.chatModel) {
+    need(custom.model === a.route.model, "助手或模型已变化，请返回重新选择。");
+  }
   const source =
-    m.chatModel || m.chairModel
+    m.chatModel || m.chairModel || a.mode === "goal" || reworking
       ? a.route
       : (custom ??
-        a.routes?.[id] ??
+        resolvedRequested ??
         (fixed ? { member: m.to, model: fixed, effort: prior?.effort } : pref));
   need(source?.model && source.member === m.to, "请选择这位助手的可用模型。");
   const route = resolvedModel(source);
-  const model = selection(c.cfg, c.profiles, route);
+  // A retired level must not trap an active goal. Only stop controls can
+  // omit it. Account, goal, model and thread checks still apply.
+  if (
+    a.mode === "goal" &&
+    ["pause", "clear"].includes(a.goalAction) &&
+    route.member === "codex" &&
+    route.effort
+  ) {
+    const current = available.find((x) => x.member === route.member && x.model === route.model);
+    if (current && !current.levels.some((level) => level.id === route.effort)) delete route.effort;
+  }
+  const model = selection(c.cfg, c.profiles, route, available);
   if (!reading && prior) {
     need(!c.active.has(prior.messageId), "这位助手还在执行上一轮。");
     if (m.to === "api")
@@ -329,6 +352,9 @@ function job(c, room, a, m, reading = false) {
   else if (m.to !== "api") packet.identityUnbound = true;
   if (!reading && !m.chairModel && !["goal", "resume"].includes(a.mode))
     prepareContext(c, room, j, a.id, a.contexts?.[id]);
+  if (!reading && m.to === "antigravity" && j.prior?.effort && !route.effort) {
+    need(model.wire.options, "无法确认原会话的默认强度，请手动选择思考强度或新开话题。");
+  }
   if (a.mode === "repair" && prior) {
     const identityState = verifyPacketIdentity(prior, ownerIdentity, stamp);
     need(identityState !== "unbound", "原账号未确认。请核对后另行发起任务。");
@@ -377,8 +403,22 @@ export function proposeRound(c, a, project) {
   c.checkProject(room);
   const rework = ["resume", "repair"].includes(a.mode);
   let input = a;
+  if (a.mode === "goal" && a.goalAction !== "set") {
+    // Derive control options from the current, verified goal. An older card
+    // cannot change the member, account, objective, model or thread.
+    const goal = goalsFor(c, room).find((g) => g.id === a.thread);
+    need(
+      goal?.canControl &&
+        goal.owner === a.assistant &&
+        goal.key === a.goalKey &&
+        goal.member === a.route?.member &&
+        goal.model === a.route.model,
+      "当前目标、账号或模型已经变化，请刷新后核对。",
+    );
+    input = { ...a, route: resolvedModel(goal) };
+  }
+  const source = rework ? packets(room).find((p) => p.messageId === a.message) : undefined;
   if (rework) {
-    const source = packets(room).find((p) => p.messageId === a.message);
     const row = c.view(room).rows.find((r) => r.id === a.message);
     need(
       source && row?.canRepair && row.issueToken === a.issueToken && !c.active.has(a.message),
@@ -388,11 +428,12 @@ export function proposeRound(c, a, project) {
     const addr = {
       member: source.to,
       model: row.model,
-      ...(source.effort ? { effort: source.effort } : {}),
+      effort: source.effort ?? "",
     };
     input = {
       ...a,
-      mode: room.direct ? "direct" : "both",
+      // A direct window can also contain team and review messages.
+      mode: source.chatModel ? "direct" : "both",
       text: a.mode === "resume" ? "从本轮中断处继续" : a.text,
       route: addr,
       assistant: id,
@@ -404,7 +445,7 @@ export function proposeRound(c, a, project) {
   need(proposal.messages.length > 0);
   if (a.mode === "goal") need(proposal.messages.length === 1);
   const jobs = proposal.messages.map((m) =>
-    job(c, room, rework ? { ...input, mode: a.mode } : a, m),
+    job(c, room, rework ? { ...input, mode: a.mode } : input, m),
   );
   if (a.contexts)
     need(
@@ -420,8 +461,14 @@ export function proposeRound(c, a, project) {
       jobs.length === 1 &&
         j.packet.model === input.route.model &&
         j.packet.to === input.route.member &&
-        targetId(j.packet) === input.assistant,
+        targetId(j.packet) === input.assistant &&
+        j.packet.chatModel === source.chatModel,
       "助手或模型已变化，请返回重新选择。",
+    );
+    need(
+      j.packet.threadId === source.threadId ||
+        (!j.prior && source.state === "failed" && !source.receipt),
+      "原任务的工作线程已变化，请核对后另行发送。",
     );
   }
   const entry = {
@@ -494,6 +541,9 @@ export function proposeRound(c, a, project) {
     service: j.model.picked.service,
     model: j.model.picked.name,
     effort: j.route.effort ?? "",
+    effortLabel: j.route.effort
+      ? (j.model.picked.levels?.find((l) => l.id === j.route.effort)?.name ?? j.route.effort)
+      : j.model.picked.automatic,
     endpoint: j.model.profile?.base ?? "",
     notes: j.notes?.shelf.notes.map(({ id, text }) => ({ id, text })) ?? [],
     selected: j.notes?.selected ?? [],
@@ -749,7 +799,7 @@ export async function sendPacket(c, batch, j) {
     const r = await c.rpc.request("orchestration.launchThread", {
       ...first,
       projectId: room.projectId,
-      title: graphemePrefix(j.person.name + " · " + titleOf(room), 120),
+      title: room.private ? "私密话题" : graphemePrefix(j.person.name + " · " + titleOf(room), 120),
       generateTitle: false,
       modelSelection,
       runtimeMode: "approval-required",

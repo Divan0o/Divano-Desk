@@ -1,8 +1,14 @@
 import type { Playbook } from "./playbooks.ts";
 import type { Entry, Packet, Room } from "./team.ts";
 
+// Persistent keys must be canonical. Wire tokens may arrive from Swift
+// as uppercase UUIDs and must be compared verbatim after validation.
+const recordPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
+const protocolPattern = new RegExp(recordPattern.source, "iu");
 export const recordId = (value: unknown): value is string =>
-  typeof value === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u.test(value);
+  typeof value === "string" && recordPattern.test(value);
+export const protocolUUID = (value: unknown): value is string =>
+  typeof value === "string" && protocolPattern.test(value);
 
 // Prefer v3 (including tombstones), then v2 and finally older host-led records.
 // New API-backed records must not break a v2 reader after an application rollback.

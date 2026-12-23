@@ -1629,7 +1629,12 @@ const make = Effect.gen(function* () {
                 .folderForThread({
                   projectId: input.projectId,
                   threadId: candidateThreadId,
-                  text: input.initialMessage?.text ?? input.title,
+                  // A caller opting out of generated titles may already have redacted
+                  // the title. Never reconstruct a filename from the message in that case.
+                  text:
+                    input.generateTitle === false
+                      ? input.title
+                      : (input.initialMessage?.text ?? input.title),
                 })
                 .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
               {

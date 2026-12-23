@@ -1,3 +1,4 @@
+import { businessError, isBusinessError } from "./businessIssue.ts";
 import {
   isChair,
   isChairAction,
@@ -32,7 +33,7 @@ const kinds: readonly Entry["kind"][] = [
 const text = (v: unknown, limit: number) =>
   typeof v === "string" && !!v.trim() && v.length <= limit && !v.includes("\0");
 const date = (v: number) => Number.isSafeInteger(v) && v > 0;
-const invalid = () => new Error("这份群聊记录不完整，请在原窗口重新导出。");
+const invalid = () => businessError("INVALID_ROOM_EXPORT");
 
 function cleanPacket(
   p: Packet,
@@ -77,7 +78,7 @@ function cleanPacket(
     throw invalid();
   if (p.state !== "sent" && p.state !== "failed") {
     if (p.state !== "pending" && p.state !== "unknown") throw invalid();
-    if (!local) throw new Error("还有消息未确认送达，请先在原群聊核实，避免重复派单。");
+    if (!local) throw businessError("UNCONFIRMED_DELIVERY_EXPORT");
   }
   return {
     from: p.from,
@@ -241,7 +242,7 @@ export function exportRoom(room: Room, native = false) {
     room: cleanRoom(room, { timeline }),
   });
   if (new TextEncoder().encode(file).length > transferLimit)
-    throw new Error("这个群聊超过 4 MB，请留在原窗口查看。");
+    throw businessError("ROOM_EXPORT_TOO_LARGE");
   return file;
 }
 
@@ -263,18 +264,24 @@ export function importRoom(
   if (!legacy && !timeline && obj?.format !== format && obj?.format !== directFormat)
     throw invalid();
   if ((timeline || obj.format === directFormat) !== (obj?.room?.direct === true)) throw invalid();
-  const room = cleanRoom(obj.room, { legacy, timeline });
-  if (room.environmentId !== environmentId)
-    throw new Error("此群聊来自另一个工作台，请连接原来的本机服务。");
-  if (existing.some((item) => item.id === room.id))
-    throw new Error("这个群聊已在本机，未覆盖任何内容。请从最近的群聊打开。");
+  let room: Room;
+  try {
+    room = cleanRoom(obj.room, { legacy, timeline });
+  } catch (error) {
+    // Preserve specific delivery warnings. Migration/profile errors may contain
+    // data from an untrusted file; use only the bounded import notice for those.
+    if (isBusinessError(error, "UNCONFIRMED_DELIVERY_EXPORT")) throw error;
+    throw invalid();
+  }
+  if (room.environmentId !== environmentId) throw businessError("FOREIGN_ENVIRONMENT_IMPORT");
+  if (existing.some((item) => item.id === room.id)) throw businessError("DUPLICATE_ROOM_IMPORT");
   const threads = new Set(room.entries.flatMap((e) => e.packets.map((p) => p.threadId)));
   if (
     existing.some((item) =>
       item.entries.some((e) => e.packets.some((p) => threads.has(p.threadId))),
     )
   )
-    throw new Error("开发会话已绑定到其他群聊，未导入。");
+    throw businessError("THREAD_CONFLICT_IMPORT");
   return {
     room: { ...room, revision: "", ...(!room.historyOnly ? { imported: true as const } : {}) },
   };

@@ -1,3 +1,5 @@
+import { businessError } from "./businessIssue.ts";
+
 // Only a recognized Unicode emoji sequence can contain a joiner in a label.
 // Keep the original glyphs for display and reject disguised or bidi names.
 export function labelKey(name: string) {
@@ -8,8 +10,8 @@ export function labelKey(name: string) {
 
 export function profileText(name: string, duty: string) {
   if (typeof name !== "string" || name.length > 30 || !labelKey(name) || /[@＠]/u.test(name))
-    throw new Error("助手名称需为 1 至 30 字，不能含点名符号或换行。");
+    throw businessError("INVALID_ASSISTANT_NAME");
   if (typeof duty !== "string" || duty.length > 4000 || duty.includes("\0"))
-    throw new Error("助手职责最多 4,000 字。");
+    throw businessError("ASSISTANT_DUTY_TOO_LONG");
   return { name: name.trim(), duty: duty.trim() };
 }

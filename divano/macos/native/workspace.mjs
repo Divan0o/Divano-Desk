@@ -11,13 +11,14 @@ import {
   controlStatus,
   runFor,
   indexProjection,
+  acknowledgedUnverified,
   finished,
 } from "./timeline.mjs";
 import { primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
 import { presets } from "../../../packages/client-runtime/src/divano/presets.ts";
 import { examples } from "../../../packages/client-runtime/src/divano/playbooks.ts";
-import { contextBadges } from "./context.mjs";
+import { contextBadges, memberRouteSnapshots } from "./context.mjs";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
 import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
@@ -526,10 +527,13 @@ export class Workspace {
             "回执状态发生冲突，请核实原任务。",
           );
         }
+        // Migrated sends lack command IDs. If a real run appears after a
+        // dismissal, keep its receipt even across a subsequent offline start.
         if (
-          (p.commandId || p.state !== "sent" || p.receipt) &&
+          (p.commandId || p.state !== "sent" || p.receipt || p.resolution) &&
           (!p.receipt || p.receipt.status !== status)
         ) {
+          if (acknowledgedUnverified(p)) delete p.resolution;
           p.receipt = { id: run.id, status };
           changed = true;
         }
@@ -770,6 +774,7 @@ export class Workspace {
       (draft.assistant === primaryBotId || this.assistants().some((p) => p.id === draft.assistant))
         ? draft.assistant
         : undefined;
+    const memberRoutes = memberRouteSnapshots(this, room);
     const data = {
       id: this.selected,
       primary: primaryBotId,
@@ -803,7 +808,7 @@ export class Workspace {
       person: currentPerson,
       roster: room?.agents ?? [],
       reading: this.reading.has(this.selected),
-      goalActors: goalActors(room),
+      goalActors: goalActors(room, memberRoutes),
       assistant: currentPerson?.id ?? validDraftAssistant ?? primaryBotId,
       archived: !!room?.archived,
       readonly:
@@ -814,6 +819,7 @@ export class Workspace {
       archiveFile: room?.archiveFile,
       earlier: start,
       rows: rows.slice(start),
+      memberRoutes,
       contexts: contextBadges(this, room),
       activity: view?.state ?? "idle",
       goals: view?.goals ?? [],
@@ -848,6 +854,9 @@ export class Workspace {
         ...(isUUID(a?.requestId) ? { requestId: a.requestId } : {}),
         text: safeIssue(error),
       };
+      if (["memory", "saveMemory", "dropMemory"].includes(a?.op) && typeof a.owner === "string") {
+        issue.owner = a.owner;
+      }
       if (typeof a?.id === "string") issue.id = a.id;
       else if (a?.op === "draft" && (a?.id === undefined || a?.id === null)) issue.id = "";
       if (a?.op === "draft" && isUUID(a?.draftRevision)) issue.draftRevision = a.draftRevision;

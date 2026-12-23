@@ -10,6 +10,10 @@ import {
   primaryBotId,
 } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { templateCopy } from "../../../packages/client-runtime/src/divano/playbooks.ts";
+import {
+  businessNotice,
+  legacyMemoryNotices,
+} from "../../../packages/client-runtime/src/divano/businessIssue.ts";
 import { readMemory } from "../../../packages/client-runtime/src/divano/memory.ts";
 import { digest } from "../runtime.mjs";
 
@@ -47,31 +51,12 @@ export function localError(reason, options) {
 export function need(condition, reason = "这项内容已变化，请重新核对。") {
   if (!condition) throw localError(reason);
 }
-// Compatibility allowlist ONLY for untagged bare Error instances thrown by
-// shared runtime modules (memory.ts) and exact legacy test assertions.
-// Do NOT add new native error copy here — use need() or localError() instead.
-const knownIssues = new Set([
-  "Codex 尚未连接或模型不可用，请检查设置。",
-  "Antigravity 尚未连接或模型不可用，请检查设置。",
-  "API 尚未连接或模型不可用，请检查设置。",
-  "API 连接已变化，请重新核对。",
-  "请先选择本机助手。",
-  "请先选择模型。",
-  "每位助手最多保存 32 条记忆。",
-  "这份记忆不完整。",
-  "每条记忆请填写 1 至 2,000 字。",
-  "无法读取本机记忆，未带入任何内容。",
-  "记忆已更新，请重新查看。",
-  "无法保存记忆，请检查本机空间。",
-  "模型或记忆已变化，请重新预览。",
-  "请重新选择带入的记忆。",
-  "接收助手或模型已变化，请重新预览。",
-  "每条消息含记忆最多 24,000 字，请减少选择。",
-  "这项内容已变化，请重新核对。",
-]);
+// Only exact legacy messages may be accepted without a trusted error code.
+// New notices must use businessError, need or localError.
+const knownIssues = new Set(legacyMemoryNotices);
 export function safeIssue(error) {
   if (!(error instanceof Error)) return defaultIssue;
-  const trusted = trustedIssues.get(error);
+  const trusted = trustedIssues.get(error) ?? businessNotice(error);
   if (trusted !== undefined) return trusted;
   try {
     const text = error.message;

@@ -63,7 +63,10 @@ struct SinePanel: Identifiable { let id: String }
   @Published var archived = false
   @Published var panel: SinePanel? {
     // A new editor can have the same name as the one whose receipt is still in flight.
-    didSet { pendingChoice = nil }
+    didSet {
+      pendingChoice = nil
+      if panel?.id != "memory" { memoryRequest = nil }
+    }
   }
   @Published var message = ""
   @Published var notice = ""
@@ -92,7 +95,16 @@ struct SinePanel: Identifiable { let id: String }
   var isCreating: Bool {
     pendingChoice != nil || isSwitching || pendingDraftFlush != nil
   }
+  struct TeamCreationDraft {
+    let creationId: String
+    let book: SineItem
+  }
   @Published var teamSeed = SineItem()
+  @Published var teamCreationDraft: TeamCreationDraft?
+  var createdTeam: SineItem? {
+    guard let draft = teamCreationDraft else { return nil }
+    return state.items("teams").first { $0.id == draft.creationId }
+  }
   @Published var teamID = ""
   @Published var intent = "both"
   @Published var nonce = ""
@@ -161,6 +173,7 @@ struct SinePanel: Identifiable { let id: String }
     let requestID = UUID().uuidString.lowercased()
     let op: String
     let origin: String
+    let creationID: String?
   }
   private static let unavailableSelectedModelMessage =
     "已保留所选模型，但该模型暂不可用，请手动选择可用模型后再发送。"
@@ -229,9 +242,26 @@ struct SinePanel: Identifiable { let id: String }
     guard let pending = pendingChoice, pending.op == op,
       reply["requestId"] == pending.requestID
     else { return false }
+    if let id = pending.creationID, reply["creationId"] != id || reply.id != id { return false }
     pendingChoice = nil
     guard !reply.id.isEmpty, choiceOrigin(op) == pending.origin else { return false }
     return op == "folder" || pending.origin.isEmpty || reply.id == pending.origin
+  }
+  // Keep one creation identity until its receipt is known or the user starts over.
+  // The next state already contains the team list, so recovery needs no write.
+  func saveTeam(_ book: DeskObject) {
+    guard !isCreating, choiceOrigin("team") != nil else { return }
+    if !teamSeed.id.isEmpty {
+      send("team", ["id": teamSeed.id, "book": book])
+      return
+    }
+    guard createdTeam == nil else {
+      note("团队已保存，可返回团队列表查看。")
+      return
+    }
+    let id = teamCreationDraft?.creationId ?? UUID().uuidString.lowercased()
+    teamCreationDraft = TeamCreationDraft(creationId: id, book: SineItem(book))
+    send("team", ["creationId": id, "book": book])
   }
   private var canFlushCurrentDraft: Bool { canEditDraft && !isDraftOverLimit }
   var canFlushDraft: Bool {
@@ -486,7 +516,21 @@ struct SinePanel: Identifiable { let id: String }
   @Published var archivePrepareRequest: ArchivePrepareRequest?
   var archivePrepareTimeout: Task<Void, Never>?
   var archiveLoadToken = UUID()
+  private static let memoryOps = ["memory", "saveMemory", "dropMemory"]
+  // Only correlation metadata lives here. A snapshot must never replay a write.
+  @Published private var memoryRequest: SineItem?
+  var readingMemory: Bool { memoryRequest?["op"] == "memory" }
+  private func consumeMemory(_ reply: SineItem) -> Bool {
+    guard let request = memoryRequest, panel?.id == "memory", online,
+      reply["owner"] == memory["owner"], reply["owner"] == request["owner"],
+      reply["op"] == request["op"], reply["requestId"] == request["requestId"]
+    else { return false }
+    memoryRequest = nil
+    return true
+  }
   @Published var savedMemoryCounter = 0
+  @Published var lastMemoryIssue = SineItem()
+  @Published var memoryIssueCounter = 0
   var post: ((DeskObject) -> Bool)?
   var ticketByJob = [String: String]()
   private var updating = false
@@ -594,18 +638,35 @@ struct SinePanel: Identifiable { let id: String }
   func send(_ op: String, _ input: DeskObject = [:]) -> Bool {
     var body = input
     body["op"] = op
+    if Self.memoryOps.contains(op) {
+      let req = SineItem(body)
+      guard memoryRequest == nil, online, panel?.id == "memory",
+        UUID(uuidString: req["requestId"]) != nil, !req["owner"].isEmpty,
+        req["owner"] == memory["owner"], canUseMemory(req["owner"]),
+        op == "memory" || (!memory["version"].isEmpty && req["version"] == memory["version"])
+      else { return false }
+      memoryRequest = SineItem(["op": op, "owner": req["owner"], "requestId": req["requestId"]])
+    }
     if ["folder", "savePerson", "deletePerson", "team"].contains(op)
       || (op == "contact" && input["key"] as? String == "section")
     {
       // A single editor owns the receipt slot until it closes or gets an answer.
       guard pendingChoice == nil, let origin = choiceOrigin(op) else { return false }
-      let request = PendingChoice(op: op, origin: origin)
+      let creationID = op == "team" && origin.isEmpty ? (input["creationId"] as? String) : nil
+      let request = PendingChoice(op: op, origin: origin, creationID: creationID)
       pendingChoice = request
       body["requestId"] = request.requestID
     }
     let ok = post?(body) ?? app.service.send(body)
     if !ok {
-      if pendingChoice?.op == op { pendingChoice = nil }
+      if Self.memoryOps.contains(op) {
+        memoryRequest = nil
+        note("记忆操作未发送，请先检查本机服务连接。")
+        return false
+      }
+      if let request = body["requestId"] as? String, pendingChoice?.requestID == request {
+        pendingChoice = nil
+      }
       if op == "draft" {
         draftSaveFailed = true
         draftDirty = true
@@ -1202,7 +1263,8 @@ struct SinePanel: Identifiable { let id: String }
     if shouldAbandon { abandon() }
     app.busy = rooms.reduce(0) { $0 + max($1.count("active"), $1.count("pending")) }
     app.computer.replaceOperators(s.items("owners").map(\.raw))
-    if app.waitingForView {
+    let finishedHandshake = app.waitingForView
+    if finishedHandshake {
       app.connected()
       if archiveConsent != nil { verifyArchiveLibrary() }
     }
@@ -1378,11 +1440,16 @@ struct SinePanel: Identifiable { let id: String }
       note("这位助手已移除或未连接，无法打开记忆。")
       return
     }
+    show("memory")
+    guard panel?.id == "memory", online else { return }
+    memoryRequest = nil
     memoryRoute = route
     memory = SineItem(["owner": owner])
     memorySeed = text
-    send("memory", ["owner": owner, "requestId": UUID().uuidString.lowercased()])
-    show("memory")
+    reloadMemory()
+  }
+  func reloadMemory() {
+    send("memory", ["owner": memory["owner"], "requestId": UUID().uuidString.lowercased()])
   }
   func acceptPrepared(_ s: SineItem) throws {
     guard !nonce.isEmpty, s["nonce"] == nonce, s["origin"] == state.id, !dispatched, online,
@@ -1488,6 +1555,13 @@ struct SinePanel: Identifiable { let id: String }
       let refreshing = send("snapshot")
       var detail = "有一条本机响应无法读取。"
       if contextAffected { detail += "上下文更改未确认，请复查。" }
+      if let pending = memoryRequest {
+        memoryRequest = nil
+        memory = SineItem(["owner": pending["owner"]])
+        lastMemoryIssue = pending
+        memoryIssueCounter += 1
+        detail += "请重新读取记忆并核对结果。"
+      }
       if cancelUnsent { detail += "已取消未派单的请求。" }
       detail += refreshing ? "正在刷新，未重发任务。" : "请重新连接，未重发任务。"
       note(detail, temporary: true)
@@ -1548,10 +1622,17 @@ struct SinePanel: Identifiable { let id: String }
         return
       }
       if ["select", "newTopic"].contains(op) { return }
+      if Self.memoryOps.contains(op) {
+        guard consumeMemory(s) else { return }
+        lastMemoryIssue = s
+        memoryIssueCounter += 1
+        note(s["text"])
+        return
+      }
       if ["savePerson", "deletePerson", "team", "folder", "contact"].contains(op)
         && !s["requestId"].isEmpty
       {
-        guard pendingChoice?.requestID == s["requestId"] else { return }
+        guard pendingChoice?.op == op, pendingChoice?.requestID == s["requestId"] else { return }
         pendingChoice = nil
       }
       if !s["nonce"].isEmpty && s["nonce"] != nonce { return }
@@ -1668,7 +1749,7 @@ struct SinePanel: Identifiable { let id: String }
       app.apiTasks[s["message"]]?.cancel()
       app.computer.cancelRun(s["message"])
     case "memory":
-      if !memory["owner"].isEmpty && memory["owner"] != s["owner"] { return }
+      guard consumeMemory(s) else { return }
       memory = s
       savedMemoryCounter += 1
     case "saved":
@@ -1685,6 +1766,9 @@ struct SinePanel: Identifiable { let id: String }
           newDirectTopic(s.id)
         }
       } else if op == "team" {
+        if !s["creationId"].isEmpty && teamCreationDraft?.creationId == s["creationId"] {
+          teamCreationDraft = nil
+        }
         teamSeed = SineItem()
         show("teams")
       } else {

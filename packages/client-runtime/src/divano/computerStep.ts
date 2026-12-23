@@ -1,4 +1,5 @@
 import type { OrchestrationV2ThreadProjection, RuntimeRequestId } from "@t3tools/contracts";
+import { protocolUUID } from "./migration.ts";
 import type { Packet } from "./team.ts";
 
 const actions = {
@@ -68,11 +69,7 @@ function describe(
     if (typeof obj.app !== "string" || !safeApp.test(obj.app)) return;
     return { label: actions[action], target: obj.app };
   }
-  if (
-    typeof obj.observation !== "string" ||
-    !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(obj.observation)
-  )
-    return;
+  if (!protocolUUID(obj.observation)) return;
   if (
     previous?.type !== "dynamic_tool" ||
     previous.status !== "completed" ||

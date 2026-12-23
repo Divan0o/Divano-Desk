@@ -207,8 +207,15 @@ enum MemoryEditorLogic {
     }
   }
 
-  static func canSave(draft: MemoryEditorDraft, version: String, models: [SineItem]) -> Bool {
-    guard !draft.owner.isEmpty,
+  static func canSave(
+    draft: MemoryEditorDraft,
+    version: String,
+    models: [SineItem],
+    pendingSave: MemorySaveRequest? = nil,
+    pendingDeletes: [String: MemoryDeleteRequest] = [:]
+  ) -> Bool {
+    guard pendingSave == nil, pendingDeletes.isEmpty,
+      !draft.owner.isEmpty,
       !version.isEmpty,
       !draft.text.trimmed.isEmpty,
       draft.text.utf16.count <= 2000
@@ -217,6 +224,25 @@ enum MemoryEditorLogic {
       return !draft.route.isEmpty && models.contains(where: { $0.id == draft.route })
     }
     return true
+  }
+
+  static func applyFailure(
+    _ issue: SineItem,
+    owner: String,
+    pendingSave: inout MemorySaveRequest?,
+    pendingDeletes: inout [String: MemoryDeleteRequest]
+  ) {
+    let op = issue["op"]
+    let requestId = issue["requestId"]
+    guard issue["owner"] == owner, !requestId.isEmpty else { return }
+    if op == "saveMemory", let pending = pendingSave,
+      pending.snapshot.owner == owner, requestId == pending.requestId
+    {
+      pendingSave = nil
+    }
+    if op == "dropMemory", pendingDeletes[requestId]?.owner == owner {
+      pendingDeletes.removeValue(forKey: requestId)
+    }
   }
 
   static func applyReceipt(
@@ -237,7 +263,11 @@ enum MemoryEditorLogic {
       receiptOwner == pending.snapshot.owner
     {
       pendingSave = nil
-      if draft == pending.snapshot {
+      // Only a catalog refresh can clear the chosen route. The entry might have
+      // returned by now. Keep edits to the note, text, settings or selected route.
+      var submitted = pending.snapshot
+      if draft.route.isEmpty { submitted.route = "" }
+      if draft == submitted {
         draft.note = ""
         draft.text = ""
       }
@@ -282,6 +312,7 @@ struct MemoryEditor: View {
   @SineState private var pendingSave: MemorySaveRequest?
   @SineState private var pendingDeletes = [String: MemoryDeleteRequest]()
   var owner: String { model.memory["owner"] }
+  var writing: Bool { pendingSave != nil || !pendingDeletes.isEmpty }
   var name: String { model.people.first { $0.id == owner }?["name"] ?? Ink.letters[owner] ?? "" }
   var currentDraft: MemoryEditorDraft {
     MemoryEditorDraft(owner: owner, note: note, text: text, remember: remember, route: route)
@@ -294,7 +325,12 @@ struct MemoryEditor: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
-      Text(name + " · 仅这位助手").font(.system(size: 18, weight: .medium))
+      HStack {
+        Text(name + " · 仅这位助手").font(.system(size: 18, weight: .medium))
+        Spacer()
+        Button(model.readingMemory ? "读取中…" : "重新读取记忆") { model.reloadMemory() }
+          .buttonStyle(QuietButton(hot: true)).disabled(writing || model.readingMemory)
+      }
       Text("只保存你选择的内容。换模型时需再次核对，发送前可从「＋ → 更多工具」预览。")
         .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
       TextField("写下要保存的记忆", text: $text, axis: .vertical).lineLimit(3...8).sineField()
@@ -314,11 +350,12 @@ struct MemoryEditor: View {
         Text("\(text.utf16.count) / 2000").font(.system(size: 14)).foregroundStyle(Ink.sub)
       }
       HStack {
-        Button(note.isEmpty ? "保存记忆" : "保存修改") {
+        Button(pendingSave != nil ? "正在保存…" : (note.isEmpty ? "保存记忆" : "保存修改")) {
           let snapshot = currentDraft
           guard
             MemoryEditorLogic.canSave(
-              draft: snapshot, version: model.memory["version"], models: model.models)
+              draft: snapshot, version: model.memory["version"], models: model.models,
+              pendingSave: pendingSave, pendingDeletes: pendingDeletes)
           else { return }
           let r =
             snapshot.remember
@@ -335,14 +372,16 @@ struct MemoryEditor: View {
           if !ok { pendingSave = nil }
         }.buttonStyle(QuietButton(prominent: true, pad: 13))
           .disabled(
-            !MemoryEditorLogic.canSave(
-              draft: currentDraft, version: model.memory["version"], models: model.models))
+            model.readingMemory
+              || !MemoryEditorLogic.canSave(
+                draft: currentDraft, version: model.memory["version"], models: model.models,
+                pendingSave: pendingSave, pendingDeletes: pendingDeletes)
+          )
         if !note.isEmpty {
           Button("取消修改") {
             note = ""
             text = ""
-            pendingSave = nil
-          }.buttonStyle(QuietButton())
+          }.buttonStyle(QuietButton()).disabled(writing)
         }
       }
       Divider()
@@ -357,13 +396,16 @@ struct MemoryEditor: View {
             Button("编辑") {
               note = item.id
               text = item["text"]
-              pendingSave = nil
               let id = item["routeID"]
               let available = !id.isEmpty && model.models.contains { $0.id == id }
               remember = item.flag("bound") && available
               route = available ? id : ""
-            }.buttonStyle(QuietButton(hot: true))
-            Button(deleting == item.id ? "确认删除" : "删除") {
+            }.buttonStyle(QuietButton(hot: true)).disabled(writing)
+            let isDeleting = pendingDeletes.values.contains {
+              $0.owner == owner && $0.noteId == item.id
+            }
+            Button(isDeleting ? "删除中…" : (deleting == item.id ? "确认删除" : "删除")) {
+              guard !writing else { return }
               if deleting == item.id {
                 let reqId = UUID().uuidString.lowercased()
                 let deleteOwner = owner
@@ -381,7 +423,7 @@ struct MemoryEditor: View {
               } else {
                 deleting = item.id
               }
-            }.buttonStyle(QuietButton())
+            }.buttonStyle(QuietButton()).disabled(writing || model.readingMemory)
           }
         }.card()
       }
@@ -436,6 +478,13 @@ struct MemoryEditor: View {
         pendingDeletes: &pendingDeletes,
         models: model.models)
       applyDraft(draft)
+    }
+    .onChange(of: model.memoryIssueCounter) { _, _ in
+      MemoryEditorLogic.applyFailure(
+        model.lastMemoryIssue,
+        owner: owner,
+        pendingSave: &pendingSave,
+        pendingDeletes: &pendingDeletes)
     }
   }
 }

@@ -34,10 +34,10 @@ function archiveFailureKey(failure) {
 export function archiveFailureMessage(failure) {
   return archiveFailureMessages[archiveFailureKey(failure)];
 }
+export const normalizeLines = (text) => text.replace(/\r\n?|\u2028|\u2029/gu, "\n");
 const cleanText = (s) =>
-  String(s ?? "")
+  normalizeLines(String(s ?? ""))
     .normalize("NFKC")
-    .replace(/\r\n?|\u2028|\u2029/gu, "\n")
     .replace(/[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "");
 
 // Keep glyphs (superscripts, full/halfwidth, decomposed marks, ZWJ/ZWNJ, variation
@@ -45,9 +45,8 @@ const cleanText = (s) =>
 // line breaks to LF, and removing dangerous controls, bidi overrides/isolates, and
 // zero-width disguises.
 const displayText = (s) =>
-  String(s ?? "")
+  normalizeLines(String(s ?? ""))
     .toWellFormed()
-    .replace(/\r\n?|\u2028|\u2029/gu, "\n")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "")
     .replace(/(?![\u200C\u200D])\p{Cf}/gu, "");
 

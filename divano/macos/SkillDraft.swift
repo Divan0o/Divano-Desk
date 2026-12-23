@@ -8,8 +8,9 @@ struct SkillDraft {
   struct Scope: Equatable {
     struct SourceIdentity: Equatable, Comparable {
       let source, id, name, provider, route, model, effort, endpoint, duty: String
+      var options: [String] = []
       private var fields: [String] {
-        [source, id, name, provider, route, model, effort, endpoint, duty]
+        [source, id, name, provider, route, model, effort, endpoint, duty] + options
       }
       static func < (lhs: Self, rhs: Self) -> Bool {
         lhs.fields.lexicographicallyPrecedes(rhs.fields)
@@ -71,16 +72,24 @@ extension SineSession {
     let provider = item["member"]
     let modelName = item["model"]
     let route = provider.isEmpty && modelName.isEmpty ? "" : item.routeID
-    let resolvedEndpoint =
-      item["endpoint"].or(
-        route.isEmpty ? "" : (models.first { $0.id == route }?["endpoint"] ?? ""))
-    return SkillDraft.Scope.SourceIdentity(
+    let available =
+      route.isEmpty ? nil : models.first { $0.id == route && $0["member"] == provider }
+    let resolvedEndpoint = item["endpoint"].or(available?["endpoint"] ?? "")
+    var identity = SkillDraft.Scope.SourceIdentity(
       source: source, id: item.id.or(fallbackID), name: item["name"], provider: provider,
       route: route, model: modelName, effort: item["effort"], endpoint: resolvedEndpoint,
       duty: item["duty"])
+    if let available {
+      identity.options =
+        [available["automatic"], available.flag("goals") ? "1" : "0"]
+        + available.items("levels").map(\.id).sorted()
+    }
+    return identity
   }
 
-  private func memberSources(for id: String, teamBook: SineItem, includePerson: Bool = false)
+  private func memberSources(
+    for id: String, teamBook: SineItem, includePerson: Bool = false, explicitRoute: String = ""
+  )
     -> [SkillDraft.Scope.SourceIdentity]
   {
     var list = [SkillDraft.Scope.SourceIdentity]()
@@ -92,6 +101,23 @@ extension SineSession {
     ] {
       for item in items where item.id == id {
         list.append(sourceIdentity(source: key, item: item, fallbackID: id))
+      }
+    }
+    if ["codex", "antigravity"].contains(id) {
+      let snapshot = memberRoute(id)
+      if let snapshot {
+        list.append(sourceIdentity(source: "memberRoute", item: snapshot, fallbackID: id))
+      }
+      // A new recommendation must not invalidate an explicit choice. The chosen
+      // model disappearing or changing its thinking levels must invalidate it.
+      let route = snapshot?.routeID ?? explicitRoute
+      let choice =
+        route.isEmpty
+        ? recommendedModel(for: id) : models.first { $0.id == route && $0["member"] == id }
+      if let choice {
+        list.append(
+          sourceIdentity(
+            source: route.isEmpty ? "recommended" : "chosen", item: choice, fallbackID: id))
       }
     }
     if includePerson {
@@ -120,7 +146,8 @@ extension SineSession {
       if !state.id.isEmpty {
         teamBook = state.child("book")
       } else if !setup.template.isEmpty {
-        teamBook = state.items("teams").first { $0.id == setup.template }?.child("book") ?? SineItem()
+        teamBook =
+          state.items("teams").first { $0.id == setup.template }?.child("book") ?? SineItem()
       } else {
         teamBook = SineItem()
       }
@@ -131,12 +158,21 @@ extension SineSession {
     }
     let recipients = payload.recipients.sorted()
     let members = recipients.map { id in
-      SkillDraft.Scope.Member(
-        id: id, selectedRoute: setupRoutes[id] ?? "", selectedEffort: setupEfforts[id] ?? "",
-        sources: memberSources(for: id, teamBook: teamBook))
+      let explicitRoute = setupRoutes[id] ?? ""
+      return SkillDraft.Scope.Member(
+        id: id, selectedRoute: explicitRoute, selectedEffort: setupEfforts[id] ?? "",
+        sources: memberSources(for: id, teamBook: teamBook, explicitRoute: explicitRoute))
     }
-    let assistantSources =
-      assistant.isEmpty ? [] : memberSources(for: assistant, teamBook: teamBook, includePerson: true)
+    var assistantSources =
+      assistant.isEmpty
+      ? [] : memberSources(for: assistant, teamBook: teamBook, includePerson: true)
+    // A direct goal follows the current composer, even for a saved assistant
+    // whose default model differs from the one chosen for this conversation.
+    if case .goal = payload, !state.flag("group"),
+      let selected = models.first(where: { $0.id == modelID })
+    {
+      assistantSources.append(sourceIdentity(source: "directGoal", item: selected))
+    }
     return .init(
       room: state.id, project: project, directory: projectInfo["workspaceRoot"],
       assistant: assistant, model: modelID, effort: effort, endpoint: model["endpoint"],

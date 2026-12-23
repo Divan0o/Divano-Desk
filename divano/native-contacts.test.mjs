@@ -452,3 +452,45 @@ test("native namespace lookups preserve insertion order and literal prefix seman
     );
   }
 });
+
+test("empty project binding survives an empty draft, a flush and SQLite reopen", async (t) => {
+  const { c, act, create, state } = fixture(t);
+  for (const id of ["", await create({ assistant: primaryBotId, route })]) {
+    await act("select", { id });
+    const project = uuid();
+    c.projects.set(project, {
+      id: project,
+      name: "工程",
+      workspaceRoot: c.home + "/gone",
+      scratch: false,
+    });
+    await act("draft", { id, text: "", project, route });
+    c.projects.delete(project);
+    c.publish();
+    assert.equal(state().project, "");
+    await act("draft", { id, text: "", project: "", route, flushToken: uuid() });
+    c.store.close();
+    c.store = new DesktopStore(c.home, "test", () => new Map());
+    await act("select", { id });
+    assert.equal(state().draft, "");
+    assert.equal(state().project, "");
+    for (const op of ["begin", "context"]) {
+      await assert.rejects(
+        act(op, {
+          id,
+          mode: "direct",
+          project: c.scratch,
+          text: "核对",
+          route,
+          nonce: uuid(),
+          assistant: primaryBotId,
+        }),
+        /工作目录/u,
+      );
+      assert.ok(!c.preparing && !c.batch);
+    }
+    await act("draft", { id, text: "", project: c.scratch, route });
+    c.publish();
+    assert.equal(state().project, c.scratch);
+  }
+});

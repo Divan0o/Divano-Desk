@@ -99,7 +99,7 @@ extension Workbench {
     health.keyEquivalentModifierMask = [.command, .shift]
     health.target = self
     work.addItem(withTitle: "刷新当前对话", action: #selector(refresh), keyEquivalent: "r").target = self
-    work.addItem(withTitle: "重新连接…", action: #selector(restart), keyEquivalent: "").target = self
+    work.addItem(withTitle: "重启本机连接…", action: #selector(restart), keyEquivalent: "").target = self
     work.addItem(
       withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let edit = menu("编辑")
@@ -198,21 +198,39 @@ extension Workbench {
     reveal()
     session.show("teams")
   }
-  @objc func refresh() {
-    // Avoid disrupting an in-flight automatic handshake; reconnect when offline.
-    if waitingForView { return }
-    if paired && online {
-      if !service.send(["op": "refresh"]) { reconnect() }
-    } else {
-      reconnect()
-    }
+  enum ConnectionAction { case wait, refresh, launch, confirmRestart }
+  static func connectionAction(
+    waiting: Bool, running: Bool, busy: Bool, force: Bool = false
+  ) -> ConnectionAction {
+    if waiting { return .wait }
+    if running && !force { return .refresh }
+    return (running || busy) ? .confirmRestart : .launch
   }
-  @objc func restart() {
-    if service.ownsServer && busy > 0 {
-      tell("任务仍在进行", "请先查看和处理原会话，避免中断正在执行的任务。")
-      return
+
+  @objc func refresh() { requestReconnect() }
+  @objc func restart() { requestReconnect(force: true) }
+
+  private func requestReconnect(force: Bool = false) {
+    let active = busy > 0 || !apiTasks.isEmpty
+    switch Self.connectionAction(
+      waiting: waitingForView, running: service.isRunning, busy: active, force: force)
+    {
+    case .wait: return
+    case .refresh:
+      if !service.send(["op": "refresh"]) {
+        session.note("刷新未发送，请从工作台菜单重启本机连接。")
+      } else if !online {
+        session.note("正在恢复原连接，不会重发任务或代为审批。", temporary: true)
+      }
+    case .launch: reconnect()
+    case .confirmRestart:
+      let title = active ? "仍有任务进行或等待审批" : "重启本机连接？"
+      let detail =
+        active
+        ? "重启可能中断任务。不会重发任务或代为审批，请先核对当前进度。"
+        : "请先核对未提交的内容。现有任务不会自动重发。"
+      if confirm(title, detail, choice: "重启连接") { reconnect() }
     }
-    if confirm("重新连接工作台？", "会重新连接本机服务。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
   }
 
   func tell(_ title: String, _ text: String) {

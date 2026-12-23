@@ -41,7 +41,8 @@ export function safeStartupError(error) {
   const message = typeof error?.message === "string" ? error.message : "";
   if (startupReasons.has(message)) return message;
   if (message.startsWith("找不到 ")) return missingToolReason;
-  if (message.startsWith("本机服务没有")) return startupTimeoutReason;
+  if (message === "本机服务启动超时" || message.startsWith("本机服务没有"))
+    return startupTimeoutReason;
   return safeIssue(error);
 }
 
@@ -155,8 +156,14 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     try {
       const reply = JSON.parse(line);
       if (reply?.type === "computerReply" && owned?.connected) owned.send(reply, () => undefined);
-      if (reply?.type === "native" && desktop?.loaded && !desktop.closed)
-        void desktop.receive(reply.action);
+      if (reply?.type === "native") {
+        // Only a refresh can request an early probe. Do not queue actions across a disconnect.
+        if (!ready && reply.action?.op === "refresh") void connect("refresh");
+        else if (ready && desktop?.loaded && !desktop.closed) {
+          if (desktop.waitingForHello && reply.action?.op !== "hello") return;
+          void desktop.receive(reply.action);
+        }
+      }
     } catch {
       /* A closed desktop never grants a pending request. */
     }
@@ -189,17 +196,19 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     }
     out({ type: "lost" });
   }
-  function connect() {
+  function connect(mode = "auto") {
+    const reattachOnly = mode === "refresh";
     if (closing || starting) return connectQueue;
     const run = async () => {
-      if (closing || starting) return;
+      if (closing || starting || (reattachOnly && ready)) return;
       starting = true;
       let myEpoch = epoch;
       const abortedOrClosed = () => closing || signal.aborted;
       const isStale = () => abortedOrClosed() || myEpoch !== epoch;
       try {
         if (!(await live(port, signal))) {
-          if (isStale()) return;
+          // A slow health check is not proof that an owned runtime or its tasks have exited.
+          if (isStale() || reattachOnly || owned?.connected) return;
           if (await inUse(port, signal))
             throw new Error("本机端口正被使用。请核对已打开的工作台。");
           if (isStale()) return;
@@ -283,6 +292,14 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
           return;
         }
         if (myEpoch !== epoch) return;
+        if (reattachOnly || (mode === "auto" && owned?.connected)) {
+          const previous = desktop;
+          desktop = undefined;
+          ready = false;
+          epoch += 1;
+          if (previous) await previous.close().catch(() => undefined);
+          return;
+        }
         out({
           type: "error",
           reason: safeStartupError(e),
@@ -295,7 +312,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     connectQueue = connectQueue.then(run, run);
     return connectQueue;
   }
-  await connect();
+  await connect("startup");
   if (closing) {
     await closingPromise;
     return;

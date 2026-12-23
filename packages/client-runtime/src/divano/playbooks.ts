@@ -1,3 +1,4 @@
+import { businessError } from "./businessIssue.ts";
 import { migratePlaybook } from "./migration.ts";
 import { copyAssistants, type Assistant } from "./profiles.ts";
 import { labelKey } from "./profileText.ts";
@@ -91,10 +92,7 @@ export function isPlaybook(value: unknown, legacy = false): value is Playbook {
 }
 
 export function templateCopy(value: unknown, legacy = false): Playbook {
-  if (!isPlaybook(value, legacy))
-    throw new Error(
-      "请填写团队名称和验收标准，至少设置一位助手的职责或加入一位常用助手。流程用 1 至 12 行，每行最多 160 字。",
-    );
+  if (!isPlaybook(value, legacy)) throw businessError("INVALID_PLAYBOOK");
   const { name, antigravity, codex, acceptance, review, steps, agents } = legacy
     ? migratePlaybook(value)
     : value;
@@ -121,7 +119,7 @@ export function validChecks(book: Playbook | undefined, checked: unknown) {
 }
 
 export function workerBrief(t: Playbook, id: "antigravity" | "codex") {
-  if (id !== "antigravity" && id !== "codex") throw new Error("请选择 Antigravity 或 Codex。");
+  if (id !== "antigravity" && id !== "codex") throw businessError("INVALID_WORKER");
   return "你的职责\n" + t[id] + "\n\n验收标准\n" + t.acceptance;
 }
 
@@ -135,11 +133,11 @@ export const playbookLimit = 128 * 1024;
 export function exportPlaybook(book: Playbook) {
   const contents = JSON.stringify({ format: fileFormat, book: templateCopy(book) }, null, 2);
   if (new TextEncoder().encode(contents).length > playbookLimit)
-    throw new Error("团队文件超过 128 KB，请缩短分工说明后再导出。");
+    throw businessError("PLAYBOOK_TOO_LARGE");
   return contents;
 }
 export function importPlaybook(raw: string) {
-  const invalid = () => new Error("无法读取团队，请使用本工作台导出的 .divanoteam 文件。");
+  const invalid = () => businessError("INVALID_PLAYBOOK_FILE");
   if (new TextEncoder().encode(raw).length > playbookLimit) throw invalid();
   let data: { format: string; book: unknown };
   try {

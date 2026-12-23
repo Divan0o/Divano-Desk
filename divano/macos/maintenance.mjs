@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { identityFor, probeRuntime, digest, isReleaseVersion } from "./runtime.mjs";
-import { root, base, localPort, codexBinary } from "../start.mjs";
+import { root, base, localPort, codexBinary, isExecutableFile } from "../start.mjs";
 
 const { join, resolve, basename } = NodePath;
 const bundled = basename(root) === "Resources" && basename(resolve(root, "..")) === "Contents";
@@ -21,15 +21,6 @@ const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", NODE_DISABLE_COMPILE_CACHE: "1" };
 const run = (file, args, timeout = 12000) =>
   exec(file, args, { timeout, env, cwd: root, maxBuffer: 256 * 1024 });
-const canRun = (file) => {
-  if (typeof file !== "string" || !file || !NodePath.isAbsolute(file)) return false;
-  try {
-    NodeFS.accessSync(file, NodeFS.constants.X_OK);
-    return NodeFS.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-};
 const result = (id, title, status, detail) => ({ id, title, status, detail });
 const command = join(application, "Contents/Resources/deskctl");
 const manifest = join(root, "divano/release.json");
@@ -139,7 +130,7 @@ export function recoveryMatches(path, active, release) {
     const checksum = (file) => digest(NodeFS.readFileSync(file));
     const command = join(path, "恢复旧版.command");
     return (
-      canRun(command) &&
+      isExecutableFile(command) &&
       receipt.from === release.previous &&
       receipt.to === release.version &&
       receipt.previous === checksum(join(backupApp(path), "Contents/MacOS/DivanoDesk")) &&
@@ -186,7 +177,7 @@ export async function inspect() {
     version === report.version &&
     (!bundled ||
       (release.version === version &&
-        canRun(command) &&
+        isExecutableFile(command) &&
         release.build === identity.index.slice(0, 10)));
   checks.push(
     result(
@@ -198,7 +189,7 @@ export async function inspect() {
         : "签名或版本不匹配，请保留当前数据并恢复已验证的应用。",
     ),
   );
-  if (!bundled && !canRun(command))
+  if (!bundled && !isExecutableFile(command))
     checks.push(result("agent", "Agent 入口", "warn", "已安装版本尚未提供本机维护命令。"));
   const runtimeText = {
     ok: "Sine " + identity.serverVersion + " · 本机服务与本版一致",
@@ -214,8 +205,8 @@ export async function inspect() {
       runtimeText[live],
     ),
   );
-  const hasCodex = canRun(codexBinary());
-  const hasAgy = canRun(join(base, "runtime/agy"));
+  const hasCodex = isExecutableFile(codexBinary());
+  const hasAgy = isExecutableFile(join(base, "runtime/agy"));
   const available = [];
   const missing = [];
   if (hasCodex) available.push("Codex");

@@ -6,8 +6,9 @@ import * as NodeTest from "node:test";
 import { DesktopStore, localError, safeIssue, uuid } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { handle } from "./macos/native/actions.mjs";
-import { desktopPacket, nextProbeState } from "./macos/host.mjs";
+import { desktopPacket, nextProbeState, safeStartupError } from "./macos/host.mjs";
 import { examples } from "../packages/client-runtime/src/divano/playbooks.ts";
+import { businessError } from "../packages/client-runtime/src/divano/businessIssue.ts";
 import { primaryBot } from "../packages/client-runtime/src/divano/direct.ts";
 
 const assert = NodeAssert.strict;
@@ -1423,17 +1424,19 @@ test("missing Antigravity identity never attaches a later account to an unverifi
   }
 });
 
-test("safeIssue allows only exact known local errors and masks paths, links, newlines, credentials and modified prefixes", () => {
+test("safeIssue requires a trusted source for native failures and preserves only exact legacy memory notices", () => {
   const fallback = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
   for (const known of [
     "Codex 尚未连接或模型不可用，请检查设置。",
     "Antigravity 尚未连接或模型不可用，请检查设置。",
     "API 尚未连接或模型不可用，请检查设置。",
-    "API 连接已变化，请重新核对。",
     "这项内容已变化，请重新核对。",
   ]) {
-    assert.equal(safeIssue(new Error(known)), known);
+    assert.equal(safeIssue(localError(known)), known);
+    assert.equal(safeIssue(new Error(known)), fallback);
   }
+  const legacy = "API 连接已变化，请重新核对。";
+  assert.equal(safeIssue(new Error(legacy)), legacy);
   for (const bad of [
     "Codex 尚未连接或模型不可用，请检查设置。额外",
     "API 连接已变化，请重新核对。/private/fixture",
@@ -1583,6 +1586,19 @@ test("memory requestId validation rejects non-UUID and echoes valid UUID", async
   const memoryEvent = f.events.findLast(([name]) => name === "memory");
   assert(memoryEvent);
   assert.equal(memoryEvent[1].requestId, requestId);
+  const writeID = uuid();
+  await f.c.receive({
+    op: "saveMemory",
+    owner: primary.id,
+    version: "stale",
+    requestId: writeID,
+    text: "omitted",
+  });
+  const issue = f.events.findLast(([name]) => name === "issue")[1];
+  assert.equal(issue.owner, primary.id);
+  assert.equal(issue.requestId, writeID);
+  assert.equal(issue.op, "saveMemory");
+  assert.doesNotMatch(JSON.stringify(issue), /omitted/u);
 });
 
 test("draft flush emits draftFlushed without body only after transact and unsavedDrafts cleanup", async (t) => {
@@ -1760,9 +1776,26 @@ test("safeIssue trusts only WeakMap-tagged localError values and resists mutatio
   );
 });
 
+const lastIssue = (events) => events.findLast(([name]) => name === "issue")?.[1];
+
+test("assistant validation preserves separate name and duty errors without echoing user text", async (t) => {
+  const f = fixture(t);
+  for (const [name, duty, reason] of [
+    ["@private", "", /助手名称需为/u],
+    ["测试", "private".repeat(600), /助手职责最多/u],
+  ]) {
+    f.events.length = 0;
+    await f.c.receive({ op: "savePerson", person: { name, duty, ...route } });
+    const msg = lastIssue(f.events)?.text ?? "";
+    assert.match(msg, reason);
+    assert.doesNotMatch(msg, /private/u);
+    assert.deepEqual(f.c.assistants(), []);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
 test("Workspace.receive preserves trusted local failure reasons and masks raw mock errors", async (t) => {
   const fallback = "本机操作未完成，请检查连接和可用空间。没有自动重发。";
-  const lastIssue = (events) => events.findLast(([name]) => name === "issue")?.[1];
 
   // Export blocked by pending / unknown receipt
   {
@@ -2134,4 +2167,935 @@ test("only valid project and editor request IDs are echoed in native receipts", 
     assert.equal(event?.[1]?.requestId, undefined);
   }
   assert.deepEqual(f.calls, []);
+});
+
+test("a retried team creation is durable, not a second creation or a stale update", async (t) => {
+  const { c, events, home } = fixture(t);
+  const creationId = uuid();
+  const book = examples[0];
+  const save = async (data) => {
+    const requestId = uuid();
+    await handle(c, { op: "team", requestId, creationId, book, ...data });
+    const [key, receipt] = events.at(-1);
+    assert.equal(key, "saved");
+    assert.equal(receipt.requestId, requestId);
+    return receipt.id;
+  };
+  const id = await save();
+  c.store.close();
+  c.store = new DesktopStore(home, "local", () => new Map());
+  assert.equal(await save(), id);
+  assert.equal(c.store.list("team:").length, 1);
+  await assert.rejects(save({ book: examples[1] }));
+  assert.equal(c.store.get("team:" + id).book.name, book.name);
+  const changed = { ...book, name: "已明确修改" };
+  await handle(c, { op: "team", id, book: changed, requestId: uuid() });
+  assert.equal(await save(), id);
+  assert.equal(c.store.get("team:" + id).book.name, changed.name);
+  assert.notEqual(await save({ creationId: uuid() }), id);
+  assert.equal(c.store.list("team:").length, 2);
+  await assert.rejects(save({ creationId: "not-an-id" }));
+  assert.equal(c.store.list("team:").length, 2);
+  await assert.rejects(save({ id }));
+  await handle(c, { op: "deleteTeam", id });
+  await assert.rejects(save(), /移除/u);
+  assert.equal(c.store.list("team:").length, 1);
+  const another = uuid();
+  const database = c.store.db;
+  database.exec(
+    "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON native WHEN NEW.key LIKE 'teamCreate:%' BEGIN SELECT RAISE(ABORT, 'simulated'); END",
+  );
+  await assert.rejects(save({ creationId: another }), /simulated/u);
+  assert.equal(c.store.get("team:" + another), null);
+  assert.equal(c.store.get("teamCreate:" + another), null);
+  database.exec("DROP TRIGGER fail_receipt");
+  assert.equal(await save({ creationId: another }), another);
+  assert.equal(c.store.list("team:").length, 2);
+});
+
+test("only internal business errors carry a fixed notice, even after mutation", () => {
+  const err = businessError("MENTION_MISMATCH", "secret-fixture");
+  err.message = "untrusted-fixture";
+  err.code = "NO_REPLIES_TO_DIGEST";
+  assert.match(safeIssue(err), /点名.*收件人/u);
+  assert.doesNotMatch(safeIssue(err), /fixture|汇总/u);
+  const fake = Object.assign(new Error("secret-fixture"), { code: "MENTION_MISMATCH" });
+  assert.equal(safeIssue(fake), safeIssue(null));
+  assert.equal(safeIssue(Object.create(err)), safeIssue(null));
+});
+
+test("room validation gives actionable, bounded notices through the real receive path", async (t) => {
+  const f = fixture(t),
+    { c, events, calls } = f;
+  const team = { ...f.room(), agents: [] };
+  delete team.direct;
+  c.store.save(team);
+  async function rejects(req, expected) {
+    events.length = 0;
+    await c.receive(req);
+    const issues = events.filter(([type]) => type === "issue");
+    assert.equal(issues.length, 1);
+    assert.match(issues[0][1].text, expected);
+    assert.equal(
+      events.some(([type]) => type === "prepared" || type === "preview"),
+      false,
+    );
+    assert.ok(!c.batch && !c.preparing);
+  }
+  await rejects(
+    f.input({ op: "begin", mode: "both", selected: ["codex"], text: "@Antigravity 请查看" }),
+    /点名.*收件人/u,
+  );
+  await rejects({ op: "team", book: { ...examples[0], steps: Array(13).fill("检查") } }, /12/u);
+  await rejects(f.input({ op: "begin", mode: "digest" }), /可汇总|汇总.*回复/u);
+  f.add();
+  const room = f.room();
+  delete room.entries[0].packets[0].agentId;
+  delete room.entries[0].packets[0].chatModel;
+  c.store.save(room);
+  await handle(c, { op: "export", id: c.selected, kind: "room" });
+  const text = events.findLast(([type]) => type === "export")[1].text;
+  await rejects({ op: "import", kind: "room", text }, /已在本机|已导入/u);
+  const broken = JSON.parse(text);
+  broken.room.entries[0].packets[0].effort = "invalid input";
+  await rejects({ op: "import", kind: "room", text: JSON.stringify(broken) }, /群聊记录不完整/u);
+  assert.deepEqual(calls, []);
+});
+
+test("colored tokens and cursor movement preserve code output, never control payloads", async (t) => {
+  const samples = [
+    ["localhost:\x1b[1m41873\x1b[0m", "localhost:41873"],
+    ["1234\x1b[2Kms", null],
+    ["#\x1b[2K1234", null],
+    ["port\x1b[3C1234", null],
+    ["45\x1b[1K65\x1b[3C47", null],
+    ["1234\rms", null],
+    ["pass\rword=fixture", null],
+    ["65\r43\r21", null],
+    ["#\x1b[0m\x1b[36m1234\x1b[0m", "#1234"],
+    ["\x1b[1000Dknown timing 1234ms", "known timing 1234ms"],
+    ["\x1b[2K1234ms", "1234ms"],
+    ["12\x1b[34m34\x1b[0mms", "1234ms"],
+    ["\x1b]8;;https://docs.invalid/?token=fixture\x1b\\隐藏\x1b]8;;\x1b\\", null],
+    ["\x1b]8;;https://docs.invalid/?token=fixture\x07隐藏\x1b]8;;\x07", null],
+    ["\x1b]8;;https://docs.invalid/truncated", null],
+    ["\x1b]8;;https://docs.invalid/path\x07shown\x1b]8;;\x07", "shown"],
+    ["pass\x1b]8;;https://docs.invalid/path\x07word=fixture\x1b]8;;\x07", null],
+    ["\x9d8;;https://docs.invalid/?token=fixture\x9c隐藏", null],
+    ["\x1b]0;fixture\x07", null],
+    ["\x1b[22;", null],
+    ["pass\x1b[32mword=fixture\x1b[0m", null],
+    ["65\x1b[32m43\x1b[0m21", null],
+  ];
+  for (const [output, expected] of samples) {
+    const f = fixture(t),
+      p = f.add();
+    command(f, p, "FAIL " + output);
+    const { items } = await f.context({ route: alternate });
+    const proof = items.find((i) => i.kind === "evidence").text;
+    if (expected) assert.ok(proof.includes(expected), expected);
+    else assert.match(proof, /隐私内容已排除/u);
+    assert.doesNotMatch(proof, /docs\.invalid|fixture|隐藏|654321|\x1b|\x07/u);
+  }
+});
+
+test("private thread launches do not copy the assistant or room title into local metadata", async (t) => {
+  const { sendPacket } = await import("./macos/native/proposal.mjs");
+  const f = fixture(t);
+  for (const branch of [undefined, "empty", "fresh"]) {
+    const packet = { commandId: uuid(), messageId: uuid(), threadId: uuid(), to: "codex", branch };
+    let recorded;
+    f.c.rpc.request = async (op, body) => {
+      assert.equal(op, "orchestration.launchThread");
+      recorded = body;
+      return {
+        threadId: body.threadId,
+        projection: {
+          thread: {
+            id: body.threadId,
+            projectId: project.id,
+            providerInstanceId: "codex",
+            modelSelection: body.modelSelection,
+            worktreePath: null,
+          },
+        },
+      };
+    };
+    const room = {
+      ...f.room(),
+      private: true,
+      goal: "title-fixture",
+      title: branch ? "custom-fixture" : "",
+    };
+    const j = {
+      packet,
+      text: "body-fixture",
+      person: { name: "agent-fixture" },
+      model: { wire: { instanceId: "codex", model: "demo" } },
+    };
+    await sendPacket(f.c, { room }, j);
+    assert.doesNotMatch(recorded.title, /fixture/u);
+    assert.equal(recorded.generateTitle, false);
+    assert.equal(recorded.initialMessage.text, "body-fixture");
+    await sendPacket(f.c, { room: { ...room, private: false } }, j);
+    assert.match(recorded.title, /agent-fixture/u);
+  }
+});
+
+function groupFixture(t) {
+  const f = fixture(t);
+  const members = [route.member, alternate.member];
+  f.c.store.save({
+    ...f.room(),
+    direct: false,
+    agents: [],
+    groupId: uuid(),
+    groupMembers: members,
+    groupName: "模拟双人群聊",
+  });
+  for (const provider of f.c.cfg.providers) {
+    provider.models[0].capabilities = {
+      optionDescriptors: [
+        {
+          id: provider.driver === "codex" ? "reasoningEffort" : "thought_level",
+          role: "reasoning",
+          type: "select",
+          options: [{ id: "low", isDefault: true }, { id: "high" }],
+        },
+      ],
+    };
+  }
+  function complete(dest, effort = "high") {
+    const p = f.add(dest);
+    const r = f.room();
+    const saved = r.entries.at(-1).packets[0];
+    delete saved.agentId;
+    delete saved.chatModel;
+    if (effort) saved.effort = effort;
+    else delete saved.effort;
+    const provider = f.c.cfg.providers.find((pr) => pr.driver === dest.member);
+    saved.connection = connectionStamp(f.home, provider);
+    f.c.store.save(r);
+    return p;
+  }
+  return { ...f, complete };
+}
+
+test("both built-in group members retain the actual effort across pages and chair turns", async (t) => {
+  const { proposeRound, sendPacket } = await import("./macos/native/proposal.mjs");
+  for (const dest of [route, alternate]) {
+    const f = groupFixture(t),
+      id = dest.member;
+    const input = (fields) => f.input({ mode: "both", selected: [id], ...fields });
+    const preview = (routes) => proposeRound(f.c, input({ routes }), project);
+    assert.deepEqual(published(f).memberRoutes, {});
+    const first = preview({ [id]: { ...dest, effort: "high" } });
+    assert.equal(first.preview.cards[0].effort, "high");
+    const original = f.complete(dest);
+    const other = dest === route ? alternate : route;
+    for (const count of [0, 85]) {
+      for (let i = 0; i < count; i++) f.complete(other, "low");
+      if (count) {
+        const r = f.room();
+        const chair = {
+          ...r.entries.at(-1).packets[0],
+          messageId: uuid(),
+          to: id,
+          chairModel: "chair",
+          effort: "low",
+          model: "chair",
+          threadId: uuid(),
+          historical: true,
+        };
+        r.entries.push({
+          id: uuid(),
+          text: "主持",
+          kind: "outline",
+          time: r.created + 900000,
+          packets: [chair],
+        });
+        f.c.store.save(r);
+      }
+      const state = published(f);
+      assert.deepEqual(state.memberRoutes[id], { ...dest, effort: "high" });
+      if (count) {
+        assert.ok(state.earlier > 0);
+        assert.ok(!state.rows.some((r) => r.id === original.messageId));
+      }
+      const { batch, preview: card } = preview({ [id]: { ...dest } });
+      const j = batch.jobs[0];
+      assert.equal(j.packet.threadId, original.threadId);
+      assert.equal(card.cards[0].effort, "high");
+      assert.equal(card.cards[0].effortLabel, "高");
+      assert.equal(j.packet.effort, "high");
+      const calls = [];
+      f.c.rpc.request = async (name, params) => calls.push([name, params]);
+      await sendPacket(f.c, batch, { ...j, text: "模拟" });
+      assert.equal(calls[0][0], "orchestration.dispatchCommand");
+      assert.deepEqual(calls[0][1].modelSelection.options, [
+        { id: id === "codex" ? "reasoningEffort" : "thought_level", value: "high" },
+      ]);
+      const explicitDefault = preview({ [id]: { ...dest, effort: "" } });
+      assert.equal(explicitDefault.preview.cards[0].effort, "");
+      assert.equal(explicitDefault.preview.cards[0].effortLabel, "默认 · 低");
+      const cleared = explicitDefault.batch.jobs[0];
+      await sendPacket(f.c, explicitDefault.batch, { ...cleared, text: "重置" });
+      assert.deepEqual(
+        calls[1][1].modelSelection.options,
+        id === "antigravity" ? [{ id: "thought_level", value: "low" }] : undefined,
+      );
+    }
+    const branch = f.complete(dest, "low");
+    const room = f.room();
+    room.entries.at(-1).packets[0].branch = "fresh";
+    f.c.store.save(room);
+    assert.notEqual(branch.threadId, original.threadId);
+    assert.deepEqual(published(f).memberRoutes[id], { ...dest, effort: "low" });
+    const next = preview({ [id]: { ...dest } });
+    assert.equal(next.batch.jobs[0].packet.threadId, branch.threadId);
+    assert.equal(next.preview.cards[0].effort, "low");
+    f.c.selected = "";
+    assert.deepEqual(published(f).memberRoutes, {});
+  }
+});
+
+test("ACP default is resolved per model and checked again at confirmation", async (t) => {
+  const { proposeRound, recheckBatch } = await import("./macos/native/proposal.mjs");
+  const f = groupFixture(t);
+  const choice = f.c.cfg.providers.find((p) => p.driver === "antigravity").models[0].capabilities
+    .optionDescriptors[0];
+  choice.options = [{ id: "low" }, { id: "medium" }, { id: "high" }];
+  const input = (effort) =>
+    f.input({
+      mode: "both",
+      selected: ["antigravity"],
+      routes: { antigravity: { ...alternate, effort } },
+    });
+  const preview = () => proposeRound(f.c, input(""), project);
+  assert.equal(preview().batch.jobs[0].model.wire.options, undefined);
+  f.complete(alternate, "low");
+  assert.throws(preview, /默认.*手动/u);
+  choice.currentValue = "medium";
+  const { batch, preview: card } = preview();
+  assert.equal(card.cards[0].effortLabel, "默认 · 中");
+  assert.deepEqual(batch.jobs[0].model.wire.options, [{ id: "thought_level", value: "medium" }]);
+  recheckBatch(f.c, batch);
+  choice.currentValue = "low";
+  assert.throws(() => recheckBatch(f.c, batch), /重新核对/u);
+  choice.options[2].isDefault = true;
+  const selected = preview();
+  assert.equal(selected.preview.cards[0].effortLabel, "默认 · 高");
+  assert.deepEqual(selected.batch.jobs[0].model.wire.options, [
+    { id: "thought_level", value: "high" },
+  ]);
+  const explicit = proposeRound(f.c, input("medium"), project);
+  assert.deepEqual(explicit.batch.jobs[0].model.wire.options, [
+    { id: "thought_level", value: "medium" },
+  ]);
+  assert.deepEqual(f.calls, []);
+});
+
+test("cursor and carriage returns keep distinct rows without inventing an error", async (t) => {
+  const f = fixture(t),
+    p = f.add();
+  command(f, p, "progress\rsummary 0\x1b[2Cfailed\rcomplete", 0);
+  const { items } = await f.context({ route: alternate });
+  const proof = items.find((i) => i.kind === "evidence").text;
+  assert.match(proof, /未识别到错误行/u);
+  assert.match(proof, /0 +failed\ncomplete/u);
+  assert.doesNotMatch(proof, /[\x1b\r]/u);
+});
+
+test("a long direct message with duties returns a bounded notice before any delivery", async (t) => {
+  const f = fixture(t),
+    room = f.room();
+  const person = { ...primary, id: uuid(), name: "示例", duty: "只检查格式" };
+  room.agents = [person];
+  f.c.store.save(room);
+  await f.c.receive(f.input({ op: "begin", assistant: person.id, text: "字".repeat(23998) }));
+  assert.match(lastIssue(f.events)?.text ?? "", /职责.*24,000/u);
+  assert.deepEqual(f.calls, []);
+  assert.ok(!f.c.batch && !f.c.preparing);
+});
+
+test("invalid room migrations and agent records never surface arbitrary text", async (t) => {
+  for (const format of ["divano-desk/room/1", "divano-desk/room/2"]) {
+    const f = fixture(t),
+      room = f.room();
+    delete room.direct;
+    room.agents = [{ name: "fixture never print" }];
+    await f.c.receive({ op: "import", kind: "room", text: JSON.stringify({ format, room }) });
+    assert.match(lastIssue(f.events)?.text ?? "", /记录不完整/u);
+    assert.doesNotMatch(lastIssue(f.events).text, /fixture/u);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("startup timeout matches the service and never echoes the original error", () => {
+  assert.equal(safeStartupError(new Error("本机服务启动超时")), "本机服务连接超时，请重试。");
+  assert.doesNotMatch(safeStartupError(new Error("本机服务启动超时 /fixture")), /fixture/u);
+});
+
+test("group goals and repairs respect accepted routes and an explicit failed default", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const f = groupFixture(t);
+  f.c.cfg.providers[0].slashCommands = [{ name: "goal" }];
+  const first = f.complete(route, "high");
+  const r = f.room(),
+    entry = r.entries.at(-1);
+  const failed = { ...entry.packets[0], state: "failed", messageId: uuid(), error: "test" };
+  delete failed.effort;
+  delete failed.receipt;
+  delete failed.completedAt;
+  r.entries.push({ ...entry, id: uuid(), time: entry.time + 1, packets: [failed] });
+  f.c.store.save(r);
+  const view = published(f);
+  const actor = view.goalActors.find((a) => a.id === route.member);
+  assert.equal(actor?.effort, "high");
+  const goal = (effort) =>
+    proposeRound(
+      f.c,
+      f.input({
+        mode: "goal",
+        goalAction: "set",
+        assistant: route.member,
+        route: { ...route, effort },
+        acceptance: "已复核",
+        routes: { codex: { ...route, effort: "low" } },
+      }),
+      project,
+    );
+  assert.throws(() => goal(""), /核对目标助手/u);
+  const set = goal("high");
+  assert.equal(set.preview.cards[0].effort, "high");
+  assert.equal(set.batch.jobs[0].packet.threadId, first.threadId);
+  const row = view.rows.find((x) => x.id === failed.messageId);
+  assert.ok(row?.canRepair);
+  const redo = proposeRound(
+    f.c,
+    f.input({ mode: "repair", message: row.id, issueToken: row.issueToken }),
+    project,
+  );
+  assert.equal(redo.preview.cards[0].effort, "");
+  assert.equal(redo.batch.jobs[0].packet.effort, undefined);
+  const onlyFailed = f.room();
+  onlyFailed.entries.shift();
+  f.c.store.save(onlyFailed);
+  assert.equal(published(f).goalActors.length, 0);
+});
+
+test("ACP goals cannot silently keep an old, unknown thought level", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const f = fixture(t),
+    provider = f.c.cfg.providers[1];
+  provider.slashCommands = [{ name: "goal" }];
+  const option = {
+    id: "thought_level",
+    role: "reasoning",
+    type: "select",
+    options: [{ id: "low" }, { id: "high" }],
+  };
+  provider.models[0].capabilities = { optionDescriptors: [option] };
+  const initial = f.add(alternate),
+    room = f.room();
+  const p = room.entries[0].packets[0];
+  p.connection = connectionStamp(f.home, provider);
+  p.effort = "high";
+  f.c.store.save(room);
+  const goal = (effort) =>
+    proposeRound(
+      f.c,
+      f.input({
+        mode: "goal",
+        goalAction: "set",
+        acceptance: "一项结果",
+        route: { ...alternate, effort },
+      }),
+      project,
+    );
+  assert.throws(() => goal(""), /默认强度.*手动/u);
+  assert.equal(f.room().entries.length, 1);
+  assert.deepEqual(f.calls, []);
+  assert.equal(goal("high").batch.jobs[0].packet.threadId, initial.threadId);
+  option.currentValue = "low";
+  const reset = goal("");
+  assert.deepEqual(reset.batch.jobs[0].model.wire.options, [{ id: "thought_level", value: "low" }]);
+  assert.equal(reset.preview.cards[0].effortLabel, "默认 · 低");
+});
+
+test("acknowledged interrupted legacy runs cannot start a different thread when the projection goes stale", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const { previousPacket } = await import("./macos/native/context.mjs");
+  const { storedRoom } = await import("../packages/client-runtime/src/divano/transfer.ts");
+  for (const status of ["interrupted", "failed", "cancelled", "rolled_back"]) {
+    const f = fixture(t);
+    const msg = f.add();
+    const room = storedRoom(f.room());
+    const legacy = room.entries[0].packets[0];
+    assert.equal(legacy.state, "sent");
+    assert(!legacy.commandId && !legacy.receipt);
+    f.c.store.save(room);
+    const projection = f.c.projected.get(msg.threadId);
+    projection.runs[0].status = status;
+    const row = f.c.view(f.room()).rows.find((item) => item.id === msg.messageId);
+    assert.equal(row.state, status);
+    assert.ok(row.issueToken);
+    await handle(f.c, {
+      op: "resolve",
+      id: room.id,
+      message: msg.messageId,
+      token: row.issueToken,
+    });
+    assert(f.c.view(f.room()).rows.find((item) => item.id === msg.messageId).handled);
+    f.c.projected.delete(msg.threadId);
+    f.c.stale.add(msg.threadId);
+    assert.throws(() => proposeRound(f.c, f.input(), project), /连接待核实/u);
+    assert.equal(previousPacket(f.c, f.room(), msg)?.threadId, msg.threadId);
+    assert.equal(published(f).contexts[0]?.usage.kind, "unknown");
+    assert.deepEqual(f.calls, []);
+    f.c.rpc.request = async (name) => {
+      f.calls.push([name]);
+      throw new Error("offline");
+    };
+    await f.c.receive(f.input({ op: "begin" }));
+    assert.match(lastIssue(f.events)?.text ?? "", /连接待核实/u);
+    assert(!f.c.batch && !f.c.preparing);
+    assert(!f.events.some(([type]) => type === "prepared" || type === "preview"));
+    assert.deepEqual(f.calls, [["orchestration.getThreadProjection"]]);
+    assert.equal(f.room().entries.length, 1);
+    assert.equal(f.room().entries[0].packets[0].threadId, msg.threadId);
+  }
+});
+
+test("a late receipt for a dismissed migrated delivery survives the next offline launch", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const { storedRoom } = await import("../packages/client-runtime/src/divano/transfer.ts");
+  const f = fixture(t);
+  const msg = f.add();
+  const projection = f.c.projected.get(msg.threadId);
+  f.c.projected.delete(msg.threadId);
+  const room = storedRoom(f.room());
+  f.c.store.save(room);
+  const row = f.c.view(f.room()).rows.find((item) => item.id === msg.messageId);
+  assert.equal(row.state, "unverified");
+  await handle(f.c, { op: "resolve", id: room.id, message: msg.messageId, token: row.issueToken });
+  assert.equal(published(f).contexts[0]?.usage.kind, "new");
+  f.c.rpc.request = async () => projection;
+  await f.c.fetchThread(msg.threadId, true);
+  assert.deepEqual(f.room().entries[0].packets[0].receipt, msg.receipt);
+  assert.equal(published(f).contexts[0]?.usage.percent, 80);
+  f.c.projected.delete(msg.threadId);
+  f.c.stale.add(msg.threadId);
+  assert.throws(() => proposeRound(f.c, f.input(), project), /连接待核实/u);
+  assert.equal(published(f).contexts[0]?.usage.kind, "unknown");
+});
+
+test("acknowledged missing deliveries resume only within the same confirmed thread", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  for (const dest of [route, alternate])
+    for (const mode of ["follow", "first", "empty", "fresh", "unknown-thread", "failed-branch"]) {
+      const f = groupFixture(t),
+        id = dest.member;
+      const one = f.complete(dest);
+      const r = f.room(),
+        base = r.entries.at(-1);
+      const p = {
+        ...base.packets[0],
+        messageId: uuid(),
+        state: mode === "failed-branch" ? "failed" : "unknown",
+        effort: "low",
+      };
+      delete p.receipt;
+      delete p.completedAt;
+      if (mode !== "follow") p.threadId = uuid();
+      if (mode === "empty" || mode === "fresh") p.branch = mode;
+      if (mode === "failed-branch") p.branch = "empty";
+      if (mode === "first") r.entries = [];
+      r.entries.push({ ...base, id: uuid(), time: base.time + 100, packets: [p] });
+      f.c.store.save(r);
+      const run = (extra = {}) =>
+        proposeRound(
+          f.c,
+          f.input({ mode: "both", selected: [id], routes: { [id]: dest }, ...extra }),
+          project,
+        );
+      if (mode === "follow") assert.throws(run, /尚未确认送达/u);
+      const row = f.c.view(f.room()).rows.find((x) => x.id === p.messageId);
+      assert.ok(row.issueToken);
+      await handle(f.c, {
+        op: "resolve",
+        id: f.c.selected,
+        message: p.messageId,
+        token: row.issueToken,
+      });
+      const snap = published(f);
+      const usage = snap.contexts.find(
+        (item) => item.id === id + ":" + id + ":" + dest.model + ":team",
+      )?.usage;
+      assert.equal(usage?.kind, mode === "follow" ? "service" : "new", mode);
+      const job = run().batch.jobs[0];
+      if (mode === "follow") {
+        assert.equal(usage.percent, 80);
+        assert.equal(usage.last, one.completedAt);
+        assert.equal(snap.memberRoutes[id]?.effort, "high");
+        assert.equal(snap.goalActors.find((a) => a.id === id)?.effort, "high");
+        assert.equal(job.packet.threadId, one.threadId);
+        assert.equal(job.packet.effort, "high");
+        // New upstream evidence wins over the earlier local disposition.
+        const pr = f.c.projected.get(one.threadId);
+        pr.runs.push({ ...pr.runs[0], id: uuid(), userMessageId: p.messageId });
+        assert.equal(published(f).memberRoutes[id]?.effort, "low");
+      } else {
+        assert.equal(snap.memberRoutes[id], undefined, mode);
+        assert(!snap.goalActors.some((a) => a.id === id));
+        assert.notEqual(job.packet.threadId, one.threadId);
+        assert.notEqual(job.packet.threadId, p.threadId);
+      }
+      assert.deepEqual(f.calls, []);
+    }
+});
+
+async function activeGroupGoal(t, initial, last) {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const f = groupFixture(t);
+  f.c.cfg.providers[0].slashCommands = [{ name: "goal" }];
+  const first = f.complete(route, initial);
+  const set = proposeRound(
+    f.c,
+    f.input({
+      assistant: "codex",
+      mode: "goal",
+      goalAction: "set",
+      acceptance: "输出",
+      route: { ...route, effort: initial },
+    }),
+    project,
+  );
+  const job = set.batch.jobs[0];
+  const marker = f.complete(route, initial);
+  const r = f.room();
+  const packet = r.entries.at(-1).packets[0];
+  packet.control = job.packet.control;
+  f.c.store.save(r);
+  const pr = f.c.projected.get(first.threadId);
+  const g = { objective: job.controlText.slice("/goal ".length), status: "paused" };
+  pr.providerThreads[0].goal = g;
+  const original = published(f).goals[0];
+  assert.ok(original?.canControl);
+  assert.equal(original.id, marker.threadId);
+  f.complete(route, last);
+  return { f, g, first, original };
+}
+
+test("Goal controls follow the original target without rolling back the last ordinary effort", async (t) => {
+  const { proposeRound, recheckBatch } = await import("./macos/native/proposal.mjs");
+  for (const [initial, last] of [
+    ["high", "low"],
+    ["high", ""],
+    ["", "high"],
+  ]) {
+    const { f, g, first, original } = await activeGroupGoal(t, initial, last);
+    for (const op of ["resume", "pause", "clear"]) {
+      g.status = op === "resume" ? "paused" : "active";
+      const card = published(f).goals[0];
+      assert.equal(card.effort ?? "", last);
+      const input = f.input({
+        assistant: card.owner,
+        mode: "goal",
+        goalAction: op,
+        thread: card.id,
+        goalKey: card.key,
+        text: "",
+        route: { ...route, effort: original.effort },
+      });
+      const preview = (changes = {}) => proposeRound(f.c, { ...input, ...changes }, project);
+      const checked = preview();
+      assert.equal(checked.batch.jobs[0].packet.threadId, first.threadId);
+      assert.equal(checked.preview.cards[0].effort, last);
+      assert.equal(checked.batch.jobs[0].packet.effort ?? "", last);
+      recheckBatch(f.c, checked.batch);
+      for (const wrong of [
+        { assistant: "antigravity" },
+        { thread: uuid() },
+        { goalKey: uuid() },
+        { route: { ...route, model: "bad" } },
+      ])
+        assert.throws(() => preview(wrong));
+      const prev = g.status;
+      g.status = "complete";
+      assert.throws(() => recheckBatch(f.c, checked.batch));
+      g.status = prev;
+    }
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("terminal receipt boundaries preserve numbered failures and reject cursor-split digits", async (t) => {
+  for (const [output, expected] of [
+    ["case-0 failed", /首错第 1 行/u],
+    ["step 0 failed", /首错第 1 行/u],
+    ["summary: 0 failed", /未识别到错误行/u],
+    ["[0 failures]", /未识别到错误行/u],
+    ["23 passed, 0 failed", /未识别到错误行/u],
+    ["suite (0 failures) case-0 failed", /首错第 1 行/u],
+    ["12\x1b[2K34ms", /隐私内容已排除/u],
+    ["#12\x1b[2K34", /隐私内容已排除/u],
+    ["1234\x1b[0mms", /1234ms/u],
+  ]) {
+    const f = fixture(t),
+      p = f.add();
+    command(f, p, output);
+    const proof = (await f.context({ route: alternate })).items.find(
+      (i) => i.kind === "evidence",
+    ).text;
+    assert.match(proof, expected);
+  }
+});
+
+test("offline receipt overrides an older dismissal and is checked after reconnect", async (t) => {
+  const { storedRoom } = await import("../packages/client-runtime/src/divano/transfer.ts");
+  for (const migrated of [true, false])
+    for (const status of ["active", "completed"]) {
+      const f = fixture(t);
+      const p = f.add();
+      const pr = f.c.projected.get(p.threadId);
+      pr.runs[0].status = status;
+      f.c.projected.delete(p.threadId);
+      const r = migrated ? storedRoom(f.room()) : f.room();
+      const packet = r.entries[0].packets[0];
+      if (!migrated) {
+        delete packet.receipt;
+        packet.commandId = uuid();
+        packet.state = "unknown";
+      }
+      f.c.store.save(r);
+      const row = () => f.c.view(f.room()).rows.find((item) => item.id === p.messageId);
+      const token = row().issueToken;
+      await handle(f.c, { op: "resolve", id: r.id, message: p.messageId, token });
+      assert(row().handled);
+      f.c.rpc.request = async (name, params) => {
+        assert.equal(name, "orchestration.getThreadProjection");
+        assert.equal(params.threadId, p.threadId);
+        f.calls.push([name]);
+        return pr;
+      };
+      await f.c.fetchThread(p.threadId, true);
+      const current = f.room();
+      const saved = current.entries[0].packets[0];
+      assert.deepEqual(saved.receipt, { id: p.receipt.id, status });
+      const priorResolution = saved.resolution;
+      // A disk record from an earlier version can still contain both values.
+      saved.resolution = token;
+      f.c.store.save(current);
+      f.c.projected.delete(p.threadId);
+      f.c.stale.add(p.threadId);
+      assert.equal(row().handled, false);
+      assert.equal(row().stale, true);
+      assert.equal(row().issueToken, "");
+      assert.equal(row().problem, "待核实");
+      assert.equal(priorResolution, undefined);
+      assert.deepEqual(f.c.pendingThreads(), [p.threadId]);
+      const reads = new Map();
+      f.c.later = (name, _time, work) => reads.set(name, work);
+      f.c.watch = () => {};
+      await handle(f.c, { op: "network", online: false });
+      await handle(f.c, { op: "network", online: true });
+      const check = reads.get("check-thread:" + p.threadId);
+      assert.equal(typeof check, "function");
+      pr.runs[0].status = "completed";
+      await check();
+      assert.deepEqual(f.c.pendingThreads(), []);
+      assert.equal(row().state, "completed");
+      assert.equal(row().stale, false);
+      assert.equal(f.calls.length, 2);
+      assert.equal(f.room().entries.length, 1);
+    }
+});
+
+function interruptedConversation(t, dest, target) {
+  const f = fixture(t);
+  const original = f.add(dest);
+  const room = f.room();
+  const packet = room.entries[0].packets[0];
+  if (target !== "direct") delete packet.chatModel;
+  if (target === "builtin") delete packet.agentId;
+  if (target === "custom") {
+    const assistant = { ...primary, ...dest, id: uuid(), name: "评审" };
+    room.agents.push(assistant);
+    packet.agentId = assistant.id;
+  }
+  packet.connection = connectionStamp(
+    f.home,
+    f.c.cfg.providers.find((p) => p.driver === dest.member),
+  );
+  packet.receipt.status = "interrupted";
+  f.c.store.save(room);
+  const pr = f.c.projected.get(original.threadId);
+  const run = pr.runs[0];
+  run.status = "interrupted";
+  pr.providerThreads[0].providerSessionId = "s";
+  pr.providerSessions = [
+    {
+      id: "s",
+      providerInstanceId: dest.member,
+      capabilities: { turns: { supportsNativeResume: true } },
+    },
+  ];
+  pr.attempts = [{ runId: run.id, id: "a", attemptOrdinal: 1 }];
+  pr.providerTurns = [{ runAttemptId: "a", promptDropped: false }];
+  const row = f.c.view(f.room()).rows.find((r) => r.id === packet.messageId);
+  assert.ok(row?.canRepair && row.resumable, target);
+  return { f, packet, row, run };
+}
+
+test("direct window repairs and continuations preserve each collaboration thread", async (t) => {
+  const { proposeRound, recheckBatch } = await import("./macos/native/proposal.mjs");
+  for (const [dest, target] of [
+    [route, "builtin"],
+    [alternate, "builtin"],
+    [route, "custom"],
+    [route, "primary"],
+    [route, "direct"],
+  ]) {
+    const { f, packet, row, run } = interruptedConversation(t, dest, target);
+    for (const mode of ["repair", "resume"]) {
+      const a = f.input({ mode, message: packet.messageId, issueToken: row.issueToken });
+      const result = proposeRound(f.c, a, project);
+      const { jobs } = result.batch;
+      assert.equal(jobs.length, 1);
+      assert.equal(jobs[0].packet.threadId, packet.threadId);
+      assert.equal(jobs[0].packet.chatModel, packet.chatModel);
+      assert.equal(jobs[0].packet.agentId, packet.agentId);
+      assert.equal(jobs[0].packet.to, dest.member);
+      assert.equal(jobs[0].packet.continuation, mode === "resume" ? run.id : undefined);
+      assert.equal(result.preview.manual, true);
+      recheckBatch(f.c, result.batch);
+    }
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("migrated API context counts match the direct badge and remain bound to the selected model", async (t) => {
+  const { storedRoom } = await import("../packages/client-runtime/src/divano/transfer.ts");
+  const f = fixture(t);
+  f.add(api);
+  const room = storedRoom(f.room());
+  const packet = room.entries[0].packets[0];
+  assert.equal(packet.model, undefined);
+  assert.equal(packet.chatModel, api.model);
+  f.c.store.save(room);
+  const usage = (await f.context({ route: api })).usage;
+  assert.equal(usage.kind, "api");
+  assert.equal(usage.included, 1);
+  assert.deepEqual(published(f).contexts[0].usage, usage);
+  f.c.profiles = [];
+  assert.equal(published(f).contexts[0].usage.kind, "unknown");
+});
+
+test("goal badges use the same latest delivery as the context panel", async (t) => {
+  for (const firstGoal of [true, false]) {
+    const f = fixture(t);
+    const one = f.add();
+    const r = f.room();
+    const prev = r.entries[0].packets[0];
+    if (firstGoal) prev.control = { type: "set", objective: "example" };
+    f.c.store.save(r);
+    assert.equal(published(f).contexts[0]?.usage.percent, 80);
+    const next = { ...prev, messageId: uuid(), state: "unknown" };
+    delete next.receipt;
+    delete next.completedAt;
+    if (firstGoal) delete next.control;
+    else next.control = { type: "pause" };
+    const updated = f.room();
+    updated.entries.push({
+      ...r.entries[0],
+      id: uuid(),
+      time: one.completedAt + 1,
+      packets: [next],
+    });
+    f.c.store.save(updated);
+    const current = () => published(f).contexts[0]?.usage;
+    assert.equal(current()?.kind, "unknown");
+    const row = f.c.view(f.room()).rows.find((x) => x.id === next.messageId);
+    await handle(f.c, { op: "resolve", id: r.id, message: next.messageId, token: row.issueToken });
+    assert.equal(current()?.percent, 80);
+    assert.deepEqual(current(), (await f.context()).usage);
+  }
+});
+
+test("API dismissal cannot restore an earlier turn as the active thread", async (t) => {
+  const { previousPacket } = await import("./macos/native/context.mjs");
+  const f = fixture(t);
+  f.add(api);
+  const a = pendingAPI(f);
+  await handle(f.c, { ...a, failure: "timeout" });
+  const row = f.c.view(f.room()).rows.find((r) => r.id === a.message);
+  await handle(f.c, { op: "resolve", id: f.c.selected, message: a.message, token: row.issueToken });
+  const p = f.room().entries.at(-1).packets[0];
+  assert.equal(previousPacket(f.c, f.room(), p), undefined);
+  assert.equal(published(f).contexts[0]?.usage.kind, "new");
+  assert.equal((await f.context({ route: api })).usage.kind, "new");
+});
+
+test("missing effort level does not prevent a verified goal from being paused or cleared", async (t) => {
+  const { proposeRound, recheckBatch } = await import("./macos/native/proposal.mjs");
+  const { f, g, first } = await activeGroupGoal(t, "low", "high");
+  const provider = f.c.cfg.providers[0];
+  provider.models[0].capabilities.optionDescriptors[0].options.pop();
+  for (const op of ["pause", "clear", "resume"]) {
+    g.status = op === "resume" ? "paused" : "active";
+    const card = published(f).goals[0];
+    const input = f.input({
+      assistant: card.owner,
+      mode: "goal",
+      goalAction: op,
+      thread: card.id,
+      goalKey: card.key,
+      text: "",
+      route,
+    });
+    const preview = () => proposeRound(f.c, input, project);
+    if (op === "resume") {
+      assert.throws(preview, /思考强度/u);
+      continue;
+    }
+    const { batch } = preview();
+    const [j] = batch.jobs;
+    assert.equal(j.packet.threadId, first.threadId);
+    assert.equal(j.packet.effort, undefined);
+    assert.equal(j.controlText, "/goal " + op);
+    recheckBatch(f.c, batch);
+    assert.throws(() => proposeRound(f.c, { ...input, goalKey: uuid() }, project));
+  }
+  assert.deepEqual(f.calls, []);
+});
+test("repair after a fresh branch cannot send the earlier issue to another thread", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const { f, packet, row } = interruptedConversation(t, route, "direct");
+  const original = f.room();
+  f.c.store.save({ ...original, entries: [] });
+  const fresh = f.add();
+  assert.notEqual(fresh.threadId, packet.threadId);
+  const next = f.room().entries[0];
+  next.packets[0].branch = "empty";
+  const combined = { ...f.room(), entries: [...original.entries, next] };
+  f.c.store.save(combined);
+  const input = f.input({ mode: "repair", message: packet.messageId, issueToken: row.issueToken });
+  assert.throws(() => proposeRound(f.c, input, project), /工作线程已变化/u);
+  assert.deepEqual(f.calls, []);
+});
+
+test("wire UUIDs accept Swift casing without widening persistent record keys", async () => {
+  const { recordId, protocolUUID } =
+    await import("../packages/client-runtime/src/divano/migration.ts");
+  const { isUUID } = await import("./macos/native/proposal.mjs");
+  const id = "ba0705cf-03e5-4cee-a198-55361c2271bd";
+  assert.equal(protocolUUID, isUUID);
+  assert.ok(isUUID(id) && recordId(id));
+  assert.ok(isUUID(id.toUpperCase()));
+  assert.equal(recordId(id.toUpperCase()), false);
+  for (const wrong of [0, null, {}, [id], id + "\n", id.slice(1), id.replace("a", "x")]) {
+    assert.equal(isUUID(wrong), false);
+    assert.equal(recordId(wrong), false);
+  }
 });

@@ -228,6 +228,7 @@ struct ModelPicker: View {
   @Binding var selected: String
   @Binding var effort: String
   var compact = false
+  var modelLocked = false
   var selectedModel: SineItem { models.first { $0.id == selected } ?? SineItem() }
   var label: String {
     let m = selectedModel
@@ -286,7 +287,9 @@ struct ModelPicker: View {
       ).accessibilityLabel("选择模型").help(
         [selectedModel["service"], selectedModel["name"], selectedModel["endpoint"]].filter {
           !$0.isEmpty
-        }.joined(separator: " · "))
+        }.joined(separator: " · ")
+      )
+      .disabled(modelLocked)
       let options = selectedModel.items("levels")
       if !options.isEmpty || !effort.isEmpty {
         Menu {
