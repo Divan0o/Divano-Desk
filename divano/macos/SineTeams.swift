@@ -22,7 +22,9 @@ struct TeamList: View {
             } label: {
               Image(systemName: "ellipsis")
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            Button("用于新对话") { model.useTeam(item.id) }.buttonStyle(QuietButton(hot: true))
+            Button("用模板建群") {
+              model.createLocalTopic(["name": book["name"], "team": item.id])
+            }.buttonStyle(QuietButton(hot: true))
           }
           Text(book.strings("steps").joined(separator: " → ")).foregroundStyle(Ink.sub)
             .font(.system(size: 15)).fixedSize(horizontal: false, vertical: true)
@@ -101,6 +103,7 @@ struct TeamEditor: View {
         Text("直接汇总").tag("none")
       }.frame(maxWidth: 350)
       Button("保存团队") {
+        guard model.online, !model.isCreating else { return }
         let fields: DeskObject = [
           "name": name, "codex": codex, "antigravity": agy,
           "steps": steps.split(separator: "\n").map(String.init),
@@ -109,7 +112,8 @@ struct TeamEditor: View {
         ]
         model.send("team", ["id": model.teamSeed.id, "book": fields])
       }.buttonStyle(QuietButton(prominent: true, pad: 15)).disabled(
-        name.trimmed.isEmpty || steps.trimmed.isEmpty || acceptance.trimmed.isEmpty)
+        !model.online || model.isCreating || name.trimmed.isEmpty || steps.trimmed.isEmpty
+          || acceptance.trimmed.isEmpty)
     }.onAppear {
       name = book["name"]
       codex = book["codex"]
@@ -160,15 +164,12 @@ struct CollaborationPanel: View {
     return model.state.items("teams").first { $0.id == template }?.child("book") ?? SineItem()
   }
   var roster: [SineItem] {
-    var result = [
-      SineItem([
-        "id": "codex", "member": "codex", "name": "Codex", "wave": "triangle", "face": "tide",
-      ]),
-      SineItem([
-        "id": "antigravity", "member": "antigravity", "name": "Antigravity", "wave": "pulse",
-        "face": "ember",
-      ]),
-    ]
+    var result = model.builtInMembers
+    let ids = model.state.strings("groupMembers")
+    if !ids.isEmpty {
+      let available = result + model.state.items("roster")
+      return ids.compactMap { id in available.first { $0.id == id } }
+    }
     let extras =
       model.state.items("roster") + selectedTeam.items("agents") + model.state.items("people")
     for p in extras where !result.contains(where: { $0.id == p.id }) { result.append(p) }
@@ -357,8 +358,9 @@ struct CollaborationPanel: View {
           )
           .disabled(current(id) != nil)
         } else if id != p["member"] {
-          Text(model.models.first { $0.id == p.routeID }?["name"] ?? "检查模型").font(.system(size: 14))
-            .foregroundStyle(Ink.sub).lineLimit(1)
+          let caption = model.modelCaption(p)
+          Text(verbatim: caption).font(.system(size: 14))
+            .foregroundStyle(Ink.sub).lineLimit(1).truncationMode(.middle).help(caption)
         }
       }
       if selected.contains(id) {

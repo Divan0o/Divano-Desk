@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { quoteText } from "../../../packages/client-runtime/src/divano/team.ts";
 import { sensitive } from "./archive.mjs";
@@ -53,12 +54,18 @@ function highlights(item) {
     : "退出码待核实";
   const output = item.output;
   if (item.outputOmitted || !output || typeof output !== "string") return status + " · " + missing;
-  if (sensitive(output) || sensitive(item.input) || sensitive(item.command))
+  const cleaned = NodeUtil.stripVTControlCharacters(output);
+  // Display text can reveal a keyword split by colors. Also scan hidden payloads
+  // (e.g. OSC URLs), separating color parameters from adjacent timings/ports.
+  if (
+    sensitive(item.input) ||
+    sensitive(item.command) ||
+    sensitive(cleaned) ||
+    (output !== cleaned && sensitive(output.replaceAll(/\x1b\[[0-9;:]*m/gu, " ")))
+  ) {
     return status + " · 隐私内容已排除";
-  const lines = output
-    .replaceAll(/\x1b\[[0-9;]*m/gu, "")
-    .trim()
-    .split(/\r?\n/u);
+  }
+  const lines = cleaned.trim().split(/\r?\n/u);
   const first = lines.findIndex((l) =>
     failed.test(l.replaceAll(/\b0 (?:failed|failures?|errors?)\b/giu, "")),
   );

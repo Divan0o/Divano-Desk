@@ -6,7 +6,7 @@ struct SineHome: View {
   var body: some View {
     GeometryReader { box in
       HStack(spacing: 0) {
-        SineSidebar(model: model).frame(width: min(268, max(214, box.size.width * 0.218)))
+        SineSidebar(model: model).frame(width: min(288, max(242, box.size.width * 0.23)))
         Rectangle().fill(Ink.hairline).frame(width: 1)
         VStack(spacing: 0) {
           header
@@ -67,7 +67,8 @@ struct SineHome: View {
       }.font(.system(size: 16)).foregroundStyle(Ink.text).tint(Ink.green)
         .sheet(
           isPresented: Binding(
-            get: { model.panel != nil }, set: { value in if !value { model.closePanel() } })
+            get: { model.panel != nil }, set: { value in if !value { model.closePanel() } }),
+          onDismiss: { if model.canEditDraft && model.panel == nil { model.focus += 1 } }
         ) {
           SinePanels(model: model)
         }
@@ -75,9 +76,54 @@ struct SineHome: View {
   }
   private var header: some View {
     HStack(spacing: 12) {
-      if !model.state.id.isEmpty {
-        Text(model.state["title"]).font(.system(size: 18, weight: .semibold)).lineLimit(1)
-          .truncationMode(.tail).help(model.state["title"])
+      if let contact = model.activeContact {
+        let topicTitle = model.currentTopicLabel.or("新话题")
+        Button {
+          model.showTopics(contact)
+        } label: {
+          HStack(spacing: 10) {
+            ContactFace(contact: contact, size: 32, active: contact.busy)
+            VStack(alignment: .leading, spacing: 1) {
+              HStack(spacing: 5) {
+                Text(contact.name)
+                  .font(.system(size: 17, weight: .semibold))
+                  .foregroundStyle(Ink.text)
+                  .lineLimit(1)
+                  .truncationMode(.tail)
+                if !model.state.id.isEmpty && model.room.flag("private") {
+                  Image(systemName: "lock")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Ink.sub)
+                }
+              }
+              HStack(spacing: 4) {
+                Text(topicTitle)
+                  .font(.system(size: 14))
+                  .foregroundStyle(Ink.sub)
+                  .lineLimit(1)
+                  .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                  .font(.system(size: 9.5, weight: .semibold))
+                  .foregroundStyle(Ink.sub)
+              }
+            }
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("查看\(contact.name)的话题")
+        .accessibilityLabel("\(contact.name)，\(topicTitle)，查看话题")
+        if !model.state.id.isEmpty && !model.state.child("book").empty {
+          Button {
+            model.show("steps")
+          } label: {
+            Label("流程", systemImage: "checklist")
+          }.buttonStyle(QuietButton(hot: true))
+        }
+      } else if !model.state.id.isEmpty {
+        Text(verbatim: model.currentTopicLabel).font(.system(size: 18, weight: .semibold))
+          .lineLimit(1)
+          .truncationMode(.tail).help(model.currentTopicLabel)
         if model.room.flag("private") {
           Image(systemName: "lock").font(.system(size: 13)).foregroundStyle(Ink.sub)
         }
@@ -89,7 +135,7 @@ struct SineHome: View {
           }.buttonStyle(QuietButton(hot: true))
         }
       }
-      Spacer()
+      Spacer(minLength: 8)
       if model.showTail {
         SineGlyph("arrow.down.to.line", "回到最新消息") { model.scrollRequest += 1 }
       }
@@ -100,6 +146,16 @@ struct SineHome: View {
           Label(model.computer, systemImage: "cursorarrow.motionlines")
         }
         .buttonStyle(QuietButton(hot: true)).help("查看电脑操作权限")
+      }
+      if let contact = model.activeContact {
+        Button {
+          model.showTopics(contact)
+        } label: {
+          Label("话题", systemImage: "clock.arrow.circlepath")
+        }
+        .buttonStyle(QuietButton(pad: 9))
+        .help("查看话题")
+        .accessibilityLabel("话题")
       }
       if !model.state.id.isEmpty {
         Menu {
@@ -112,16 +168,19 @@ struct SineHome: View {
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("对话选项")
       }
-    }.padding(.horizontal, 28).frame(height: 57)
+    }.padding(.horizontal, 24).frame(height: 60)
   }
   private var welcome: some View {
     VStack(spacing: 15) {
       Spacer()
-      Text("想和\(model.person["name"])聊什么？")
+      Text(model.state.flag("group") ? "想和大家讨论什么？" : "想和\(model.person["name"])聊什么？")
         .font(.system(size: 29 * min(model.scale, 1.22), weight: .semibold)).multilineTextAlignment(
           .center
         )
         .lineLimit(3).padding(.horizontal, 24)
+      if model.state.flag("group") {
+        Text("写好消息后，选择本轮收件人。").foregroundStyle(Ink.sub)
+      }
       if model.online && model.models.isEmpty {
         Button("查看模型连接") { model.show("connections") }.buttonStyle(QuietButton(hot: true))
       }
@@ -147,7 +206,9 @@ struct ConversationCommands: View {
       Button("移到已归档，仅本机") { model.archiveRoom(room.id) }.disabled(
         room.needsAttention)
     }
-    Button("导出对话引用…") { model.send("export", ["id": room.id, "kind": "room"]) }
+    if !room.flag("provisional") {
+      Button("导出对话引用…") { model.send("export", ["id": room.id, "kind": "room"]) }
+    }
   }
   func change(_ key: String) {
     model.send("flag", ["id": room.id, "key": key, "value": !room.flag(key)])
@@ -156,7 +217,46 @@ struct ConversationCommands: View {
 
 struct SineSidebar: View {
   @ObservedObject var model: SineSession
-  private var list: [SineItem] { model.rooms.filter { $0.flag("archived") == model.archived } }
+  private struct ContactSection: Identifiable {
+    let id: String
+    let title: String
+    let contacts: [SineContact]
+  }
+  private var sections: [ContactSection] {
+    var result: [ContactSection] = []
+    let pinned = model.contacts.filter { $0.pinned }
+    if !pinned.isEmpty {
+      result.append(ContactSection(id: "pinned", title: "置顶", contacts: pinned))
+    }
+    let unpinned = model.contacts.filter { !$0.pinned }
+    var recent: [SineContact] = []
+    var customOrder: [String] = []
+    var customMap: [String: [SineContact]] = [:]
+    for contact in unpinned {
+      let key = contact.section.trimmingCharacters(in: .whitespacesAndNewlines)
+      if key.isEmpty || key == "最近" {
+        recent.append(contact)
+      } else {
+        if customMap[key] == nil {
+          customOrder.append(key)
+          customMap[key] = []
+        }
+        customMap[key]?.append(contact)
+      }
+    }
+    if !recent.isEmpty {
+      result.append(ContactSection(id: "recent", title: "最近", contacts: recent))
+    }
+    for title in customOrder {
+      if let items = customMap[title], !items.isEmpty {
+        result.append(ContactSection(id: "custom:\(title)", title: title, contacts: items))
+      }
+    }
+    return result
+  }
+  private var archivedCount: Int {
+    model.rooms.filter { $0.flag("archived") }.count
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
@@ -168,64 +268,159 @@ struct SineSidebar: View {
         }
         Text("Sine").font(.system(size: 23, weight: .semibold, design: .rounded))
         Spacer()
-        SineGlyph("square.and.pencil", "新对话  ⌘N", size: 18) { model.newRoom() }
-      }.padding(.horizontal, 19).frame(height: 62)
-      Button {
-        model.choosePerson(model.primaryPerson)
-      } label: {
-        HStack(spacing: 12) {
-          PersonFace(
-            person: model.primaryPerson, size: 39,
-            active: model.rooms.contains {
-              $0["assistant"] == model.primary && $0["state"] == "running"
-            })
-          Text("小弦").font(.system(size: 18, weight: .medium))
-          Spacer()
-          if model.assistant != model.primary && !model.state.flag("group") {
-            Image(systemName: "arrow.uturn.backward").foregroundStyle(Ink.sub)
-          }
-        }.contentShape(Rectangle())
-      }.buttonStyle(.plain).padding(.horizontal, 21).padding(.top, 20).help("和小弦发起新对话")
-      HStack {
-        Text(model.archived ? "已归档" : "对话").font(.system(size: 15, weight: .medium))
-          .foregroundStyle(Ink.sub)
-        Spacer()
-        if !model.rooms.isEmpty {
-          SineGlyph("magnifyingglass", "搜索对话", size: 14) {
-            model.show(model.archived ? "archived" : "recent")
-          }
+        SineGlyph("square.and.pencil", "新话题  ⌘N", size: 18) { model.newRoom() }
+      }.padding(.horizontal, 18).frame(height: 60)
+      HStack(spacing: 8) {
+        SidebarActionButton(title: "新助手", symbol: "plus", accent: true) {
+          model.startPerson()
         }
-      }.padding(.horizontal, 21).padding(.top, 30).padding(.bottom, 7)
+        SidebarActionButton(title: "新群聊", symbol: "person.2", accent: false) {
+          model.show("newGroup")
+        }
+      }.padding(.horizontal, 14).padding(.top, 4)
+      SidebarSearchButton {
+        model.show("search")
+      }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 10)
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 4) {
-          ForEach(list) { r in ConversationLink(model: model, room: r) }
-          if list.isEmpty {
-            Text(model.archived ? "暂无归档" : "暂无对话").font(.system(size: 15)).foregroundStyle(Ink.sub)
-              .frame(maxWidth: .infinity, alignment: .leading).padding(11)
+        LazyVStack(alignment: .leading, spacing: 3) {
+          let groups = sections
+          ForEach(groups) { section in
+            Text(verbatim: section.title)
+              .font(.system(size: 14, weight: .medium))
+              .foregroundStyle(Ink.sub)
+              .padding(.horizontal, 10)
+              .padding(.top, section.id == groups.first?.id ? 4 : 14)
+              .padding(.bottom, 3)
+            ForEach(section.contacts) { contact in
+              ContactRow(model: model, contact: contact)
+            }
           }
-        }.padding(.horizontal, 11)
+          if groups.isEmpty {
+            Text("暂无助手或群聊")
+              .font(.system(size: 14))
+              .foregroundStyle(Ink.sub)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 14)
+          }
+        }.padding(.horizontal, 10).padding(.bottom, 10)
       }
-      Spacer(minLength: 8)
-      Button {
-        model.archived.toggle()
-      } label: {
-        HStack(spacing: 11) {
-          Image(systemName: model.archived ? "arrow.left" : "archivebox").font(.system(size: 15))
-          Text(model.archived ? "最近对话" : "已归档").font(.system(size: 15))
-          Spacer()
-          if !model.archived {
-            let count = model.rooms.filter { $0.flag("archived") }.count
-            if count > 0 { Text("\(count)").font(.system(size: 13)).monospacedDigit() }
-          }
-        }.foregroundStyle(Ink.sub).contentShape(Rectangle())
-      }.buttonStyle(.plain).padding(.horizontal, 23).padding(.vertical, 15)
-      Rectangle().fill(Ink.hairline).frame(height: 1).padding(.horizontal, 18)
+      Spacer(minLength: 4)
+      Rectangle().fill(Ink.hairline).frame(height: 1).padding(.horizontal, 16)
+      VStack(spacing: 2) {
+        SidebarFooterLink(title: "全部话题", symbol: "bubble.left.and.bubble.right") {
+          model.show("recent")
+        }
+        SidebarFooterLink(title: "已归档", symbol: "archivebox", badge: archivedCount) {
+          model.show("archived")
+        }
+      }.padding(.horizontal, 10).padding(.vertical, 8)
+      Rectangle().fill(Ink.hairline).frame(height: 1).padding(.horizontal, 16)
       HStack(spacing: 11) {
         ForEach(model.state.items("quotas")) { q in QuotaButton(model: model, account: q) }
         Spacer(minLength: 4)
         SineGlyph("gearshape", "设置  ⌘,", size: 19) { model.show("settings") }
-      }.padding(.horizontal, 17).padding(.vertical, 17)
+      }.padding(.horizontal, 17).padding(.vertical, 14)
     }.background(Ink.sidebar)
+  }
+}
+
+private struct SidebarActionButton: View {
+  let title: String
+  let symbol: String
+  let accent: Bool
+  let action: () -> Void
+  @SineState private var hover = false
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+        Text(title).font(.system(size: 15, weight: .medium)).lineLimit(1)
+      }
+      .foregroundStyle(accent ? Color.white : Ink.text)
+      .frame(maxWidth: .infinity)
+      .frame(height: 34)
+      .background(
+        accent
+          ? Ink.onGreen.opacity(hover ? 0.9 : 1)
+          : Ink.border.opacity(hover ? 0.42 : 0.24),
+        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .accessibilityLabel(title)
+  }
+}
+
+private struct SidebarSearchButton: View {
+  let action: () -> Void
+  @SineState private var hover = false
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 7) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 14, weight: .medium))
+          .foregroundStyle(Ink.sub)
+        Text("搜助手、群聊或话题")
+          .font(.system(size: 13))
+          .foregroundStyle(Ink.sub)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 4)
+        Text("⌘K")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Ink.sub.opacity(0.85))
+      }
+      .padding(.horizontal, 10)
+      .frame(height: 32)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        hover ? Ink.page : Ink.page.opacity(0.72),
+        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+          .stroke(hover ? Ink.border : Ink.hairline, lineWidth: 1)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help("搜助手、群聊或话题  ⌘K")
+    .accessibilityLabel("搜助手、群聊或话题 ⌘K")
+  }
+}
+
+private struct SidebarFooterLink: View {
+  let title: String
+  let symbol: String
+  var badge: Int = 0
+  let action: () -> Void
+  @SineState private var hover = false
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 10) {
+        Image(systemName: symbol).font(.system(size: 14)).frame(width: 18)
+        Text(title).font(.system(size: 14)).lineLimit(1)
+        Spacer(minLength: 4)
+        if badge > 0 {
+          Text("\(badge)").font(.system(size: 12)).monospacedDigit().foregroundStyle(Ink.sub)
+        }
+      }
+      .foregroundStyle(Ink.sub)
+      .padding(.horizontal, 10)
+      .frame(height: 32)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        hover ? Ink.border.opacity(0.32) : .clear,
+        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
   }
 }
 
@@ -241,7 +436,8 @@ struct ConversationLink: View {
       HStack(spacing: 7) {
         if room.flag("pinned") { Image(systemName: "pin.fill").font(.system(size: 11)) }
         if room.flag("private") { Image(systemName: "lock").font(.system(size: 12)) }
-        Text(room["title"]).lineLimit(1).font(
+        if room.flag("archived") { Image(systemName: "archivebox").font(.system(size: 13)) }
+        Text(verbatim: room.topicLabel).lineLimit(1).font(
           .system(size: 16 * min(1.14, model.scale), weight: selected ? .medium : .regular))
         Spacer(minLength: 0)
         if room.count("pending") > 0 || room.count("unresolved") > 0 {
@@ -263,8 +459,12 @@ struct ConversationLink: View {
           in: RoundedRectangle(cornerRadius: 10)
         )
         .contentShape(Rectangle())
-    }.buttonStyle(.plain).help(room["title"] + "  ·  " + room["project"])
-      .onHover { hover = $0 }.contextMenu { ConversationCommands(model: model, room: room) }
+    }.buttonStyle(.plain).help(
+      room.flag("private") ? "私密话题" : room["title"] + "  ·  " + room["project"]
+    )
+    .onHover { hover = $0 }.contextMenu {
+      if !room.id.isEmpty { ConversationCommands(model: model, room: room) }
+    }
   }
 }
 

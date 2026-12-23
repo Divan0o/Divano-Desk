@@ -8,6 +8,11 @@ export const digest = (data) => NodeCrypto.createHash("sha256").update(data).dig
 export const SINE_SERVER_ENTRY = "apps/sine/dist/bin.mjs";
 export const LEGACY_SERVER_ENTRY = "apps/server/dist/bin.mjs";
 
+// Application and rollback directories only accept a three-part release.
+export function isReleaseVersion(value) {
+  return typeof value === "string" && /^\d+\.\d+\.\d+$/u.test(value);
+}
+
 export function isBundledRoot(root) {
   const normalized = NodePath.resolve(root);
   return (

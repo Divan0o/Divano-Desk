@@ -451,6 +451,38 @@ test("handoff extracts the first error with nearby lines, distinct outcomes and 
   assert.ok(items.some((i) => i.kind === "next" && i.text.includes("检查回执")));
   assert.equal(f.c.projected.get(p.threadId).turnItems[1].output, log);
 });
+test("handoff removes terminal controls and hidden links before excerpting and rechecks visible text", async (t) => {
+  const f = fixture(t);
+  const p = f.add();
+  const raw = "\x1b[2KFAIL \x1b]8;;https://docs.invalid/doc\x07文档\x1b]8;;\x07\x1b[4D";
+  const original = command(f, p, raw);
+  command(f, p, "FAIL pass\x1b[32mword=fixture\x1b[0m");
+  const { items } = await f.context({ route: alternate });
+  const evidence = items.find((i) => i.kind === "evidence");
+  assert.ok(evidence);
+  assert.match(evidence.text, /FAIL 文档/u);
+  assert.doesNotMatch(evidence.text, /\x1b|\x07|docs\.invalid|fixture/u);
+  assert.equal(original.output, raw);
+});
+
+test("colored timings, ports and PR numbers survive without releasing hidden credentials", async (t) => {
+  const f = fixture(t);
+  const p = f.add();
+  command(
+    f,
+    p,
+    "FAIL \x1b[33m1234ms\x1b[0m \x1b[36mlocalhost:41873\x1b[0m \x1b[36mPR #1234\x1b[0m",
+  );
+  command(f, p, "FAIL \x1b]8;;https://docs.invalid/?token=secret\x07文档\x1b]8;;\x07");
+  command(f, p, "FAIL pass\x1b[32mword=fixture\x1b[0m");
+  command(f, p, "FAIL \x1b[32m654321\x1b[0m");
+  const { items } = await f.context({ route: alternate });
+  const evidence = items.find((i) => i.kind === "evidence");
+  assert.ok(evidence);
+  assert.match(evidence.text, /FAIL 1234ms localhost:41873 PR #1234/u);
+  assert.equal(evidence.text.split("隐私内容已排除").length - 1, 3);
+  assert.doesNotMatch(evidence.text, /654321|fixture|secret|文档|docs\.invalid|\x1b|\x07/u);
+});
 test("private, sensitive, partial and stale sources cannot be used even with a previous selection", async (t) => {
   const f = fixture(t);
   const p = f.add();

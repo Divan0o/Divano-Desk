@@ -57,7 +57,10 @@ struct TaskPanel: View {
     let older = rows.filter { item in item.problemOpen && !active.contains { $0.id == item.id } }
     VStack(alignment: .leading, spacing: 16) {
       HStack {
-        Text(model.state["summary"].or(model.state["title"])).fontWeight(.medium).lineLimit(2)
+        Text(
+          verbatim: model.room.flag("private")
+            ? "私密话题" : model.state["summary"].or(model.currentTopicLabel)
+        ).fontWeight(.medium).lineLimit(2)
         Spacer()
         Button {
           model.send("reconcile", ["id": model.state.id])

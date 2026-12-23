@@ -8,7 +8,9 @@ struct SinePanels: View {
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
     "teams": "团队与流程", "team": "编辑团队", "grants": "项目授权", "archive": "七天归档", "memory": "助手记忆",
-    "round": "协作", "confirm": "核对本轮", "recent": "最近对话", "archived": "已归档", "running": "进行中",
+    "round": "协作", "confirm": "核对本轮", "recent": "全部话题", "archived": "已归档", "running": "进行中",
+    "primaryTopic": "为小弦选择模型", "quickPerson": "新助手", "newGroup": "新群聊", "topics": "切换话题",
+    "search": "搜索", "section": "调整分区",
     "oldDrafts": "旧版未发送的草稿", "steps": "本轮流程", "rename": "重命名",
   ]
   var id: String { model.panel?.id ?? "" }
@@ -44,7 +46,15 @@ struct SinePanels: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }.font(.system(size: 16)).foregroundStyle(Ink.text).background(Ink.page).tint(Ink.green)
-      .frame(width: min(670, usable.width - 100), height: min(650, usable.height - 120))
+      .frame(
+        width: min(
+          ["quickPerson", "newGroup", "section", "primaryTopic"].contains(id) ? 510 : 670,
+          usable.width - 100),
+        height: min(
+          ["section", "primaryTopic"].contains(id)
+            ? 244 : id == "quickPerson" ? 422 : id == "newGroup" ? 570 : 650,
+          usable.height - 120)
+      )
       .interactiveDismissDisabled(
         id == "confirm" || id == "context" || !model.nonce.isEmpty
           || (id == "archive" && (model.archiveDirty || model.archivePreparing)))
@@ -62,6 +72,11 @@ struct SinePanels: View {
     case "confirm": RoundReview(model: model)
     case "people": PersonList(model: model)
     case "assistant": PersonEditor(model: model)
+    case "primaryTopic": PrimaryTopicPanel(model: model)
+    case "quickPerson": QuickPersonPanel(model: model)
+    case "newGroup": NewGroupPanel(model: model)
+    case "section": ContactSectionEditor(model: model)
+    case "topics", "search": TopicBrowser(model: model, scoped: id == "topics")
     case "teams": TeamList(model: model)
     case "team": TeamEditor(model: model)
     case "grants": grants
@@ -80,7 +95,7 @@ struct SinePanels: View {
       if model.state.items("oldDrafts").isEmpty { Text("草稿均已处理。") }
       ForEach(model.state.items("oldDrafts")) { draft in
         VStack(alignment: .leading, spacing: 8) {
-          Text(draft["title"]).fontWeight(.medium)
+          Text(draft.topicLabel.or("旧版草稿")).fontWeight(.medium)
           if draft.flag("attachment") { Text("附件引用保留在旧版记录里。").foregroundStyle(Ink.warning) }
           if model.oldDraft.id == draft.id {
             Text(verbatim: model.oldDraft["text"]).textSelection(.enabled).fixedSize(
@@ -195,14 +210,29 @@ struct ConversationList: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       TextField("搜索标题", text: $text).sineField()
-      let entries = model.rooms.filter { room in
+      let entries = model.directory.rooms.filter { room in
         (mode == "running"
           ? room.needsAttention
           : room.flag("archived") == (mode == "archived"))
-          && (text.isEmpty || room["title"].localizedCaseInsensitiveContains(text))
+          && model.directory.matches(room, query: text.trimmed)
       }
       if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
       ForEach(entries) { r in ConversationLink(model: model, room: r) }
+      if mode == "recent" {
+        let hidden = model.directory.all.filter { $0.hidden }
+        if !hidden.isEmpty {
+          Divider()
+          Text("已隐藏").foregroundStyle(Ink.sub)
+          ForEach(hidden) { contact in
+            HStack {
+              ContactFace(contact: contact, size: 30)
+              Text(verbatim: contact.name)
+              Spacer()
+              Button("恢复显示") { model.hideContact(contact) }.buttonStyle(QuietButton(hot: true))
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -268,7 +298,7 @@ struct ArchivePanel: View {
     let alreadyExcluded = r.flag("excluded")
     return HStack {
       VStack(alignment: .leading, spacing: 6) {
-        Text(r["title"].or("原对话")).lineLimit(2)
+        Text(r.topicLabel.or("原对话")).lineLimit(2)
         if r.flag("blocked") {
           Text(Self.displayReason(r["reason"])).foregroundStyle(Ink.warning).font(
             .system(size: 14))

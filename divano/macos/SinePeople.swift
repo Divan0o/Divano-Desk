@@ -8,8 +8,7 @@ struct PersonList: View {
         Text("同一账号可保存多位助手。").foregroundStyle(Ink.sub)
         Spacer()
         Button("添加助手") {
-          model.personSeed = SineItem()
-          model.show("assistant")
+          model.startPerson()
         }
         .buttonStyle(QuietButton(prominent: true, pad: 15))
       }
@@ -25,7 +24,10 @@ struct PersonList: View {
             .foregroundStyle(Ink.sub).font(.system(size: 14)).lineLimit(1)
           }
           Spacer()
-          Button("记忆") { model.saveMemory(person.id) }.buttonStyle(QuietButton(hot: true))
+          if !person.flag("unbound") {
+            Button("记忆") { model.saveMemory(person.id) }.buttonStyle(QuietButton(hot: true))
+          }
+          SineGlyph("doc.on.doc", "复制配置") { model.startPerson(copying: person) }
           if person.id != model.primary {
             SineGlyph("slider.horizontal.3", "助手设置") {
               model.personSeed = person
@@ -33,8 +35,9 @@ struct PersonList: View {
             }
           }
           Button("对话") {
-            model.panel = nil
-            model.choosePerson(person)
+            if let contact = model.directory.byId["person:" + person.id] {
+              model.openContact(contact)
+            }
           }.buttonStyle(QuietButton(hot: true))
         }.card()
       }
@@ -96,12 +99,17 @@ struct PersonEditor: View {
           }
         }
       }
+      if model.personSeed.flag("unbound") && model.models.isEmpty {
+        Button("先连接模型…") { model.show("connections") }.buttonStyle(QuietButton(hot: true))
+      }
       Text("默认模型与思考强度").fontWeight(.medium)
       ModelPicker(models: model.models, selected: $selected, effort: $effort)
       TextField("职责，例如检查交互和异常状态", text: $duty, axis: .vertical).lineLimit(3...8).sineField()
       HStack(spacing: 13) {
         Button("保存助手") {
-          guard let item = model.models.first(where: { $0.id == selected }) else { return }
+          guard model.online, !model.isCreating,
+            let item = model.models.first(where: { $0.id == selected })
+          else { return }
           model.send(
             "savePerson",
             [
@@ -111,15 +119,18 @@ struct PersonEditor: View {
               ]
             ])
         }.buttonStyle(QuietButton(prominent: true, pad: 16)).disabled(
-          name.trimmed.isEmpty || !model.models.contains { $0.id == selected })
+          !model.online || model.isCreating || name.trimmed.isEmpty
+            || !model.models.contains { $0.id == selected })
         Button("取消") { model.show("people") }.buttonStyle(QuietButton())
         Spacer()
         if existing {
           Button("移除助手", role: .destructive) { confirmRemove = true }
+            .disabled(!model.online || model.isCreating)
             .confirmationDialog(
               "移除助手和这位助手的记忆？已有对话与团队快照仍保留。", isPresented: $confirmRemove, titleVisibility: .visible
             ) {
               Button("移除", role: .destructive) {
+                guard model.online, !model.isCreating else { return }
                 model.send("deletePerson", ["person": model.personSeed.raw])
               }
               Button("取消", role: .cancel) {}
@@ -132,7 +143,7 @@ struct PersonEditor: View {
       duty = p["duty"]
       face = p["face"].or("fern")
       wave = p["wave"].or("sine")
-      selected = existing ? p.routeID : model.modelID
+      selected = p.flag("unbound") ? "" : (existing ? p.routeID : model.modelID)
       effort = existing ? p["effort"] : model.effort
     }
   }

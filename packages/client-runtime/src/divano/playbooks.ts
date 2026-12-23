@@ -1,5 +1,6 @@
 import { migratePlaybook } from "./migration.ts";
 import { copyAssistants, type Assistant } from "./profiles.ts";
+import { labelKey } from "./profileText.ts";
 
 // A playbook is deliberately smaller than a room. Never persist a message, grant,
 // project, conversation id or a completed checklist as part of a reusable team.
@@ -148,6 +149,6 @@ export function importPlaybook(raw: string) {
   }
   const legacy = data?.format === "divano-desk/team/1";
   if (!legacy && data?.format !== fileFormat) throw invalid();
-  if (!isPlaybook(data.book, legacy)) throw invalid();
+  if (!isPlaybook(data.book, legacy) || !labelKey(data.book.name)) throw invalid();
   return templateCopy(data.book, legacy);
 }

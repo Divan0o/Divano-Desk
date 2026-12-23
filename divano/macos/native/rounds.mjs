@@ -1,4 +1,5 @@
 import { connectionStamp, providerOf } from "./catalog.mjs";
+import { resolveRequestProject } from "./contacts.mjs";
 import { identity, verifyPacketIdentity } from "./context.mjs";
 import { uuid, need, localError } from "./store.mjs";
 import {
@@ -34,8 +35,8 @@ export async function begin(c, a) {
   c.preparing = true;
   try {
     const r = a.id ? c.store.room(a.id) : undefined;
-    const project = c.projects.get(r?.projectId ?? (a.project || c.scratch));
-    need(project, "请选择已连接的工作目录。");
+    if (a.id) need(r);
+    const project = resolveRequestProject(c, r, a.project);
     if (r) need(!r.archived && !r.imported && !r.historyOnly);
     const intent = a.mode === "direct" && !a.preview ? installationIntent(a.text) : null;
     if (a.mode === "check" || intent) {

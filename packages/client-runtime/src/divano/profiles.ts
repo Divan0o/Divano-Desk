@@ -1,3 +1,4 @@
+import { profileText, labelKey } from "./profileText.ts";
 import { recordId } from "./migration.ts";
 import type { Member } from "./team.ts";
 import { copyThinking, type Thinking } from "./effort.ts";
@@ -71,29 +72,21 @@ export function copyAssistants(value: unknown): Assistant[] {
       (assistant.member === "api" && !recordId(assistant.model.split("/")[0]))
     )
       throw new Error("请核对助手的编号、产品和模型。");
-    const { id, member, name, model, duty } = assistant;
-    if (
-      typeof name !== "string" ||
-      !name.trim() ||
-      name.length > 30 ||
-      /[@＠\p{Cc}\p{Cf}\u2028\u2029]/u.test(name)
-    )
-      throw new Error("助手名称需为 1 至 30 字，不能含点名符号或换行。");
-    const key = name.trim().normalize("NFKC").toLowerCase();
+    const { id, member, model } = assistant;
+    const { name, duty } = profileText(assistant.name, assistant.duty);
+    const key = labelKey(name);
     if (names.has(key)) throw new Error("助手名称重复，请换一个名称。");
-    if (typeof duty !== "string" || duty.length > 4000 || duty.includes("\0"))
-      throw new Error("助手职责最多 4,000 字。");
     ids.add(id);
     names.add(key);
     assistants.push({
       id,
       member,
-      name: name.trim(),
+      name,
       model,
       ...(assistant.face && faces.includes(assistant.face) ? { face: assistant.face } : {}),
       ...(assistant.wave && waves.includes(assistant.wave) ? { wave: assistant.wave } : {}),
       ...copyThinking(assistant),
-      duty: duty.trim(),
+      duty,
     });
   }
   return assistants;

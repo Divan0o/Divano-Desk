@@ -242,6 +242,7 @@ export class DesktopStore {
       this.listRaw = db.prepare(
         "SELECT data FROM native WHERE substr(key,1,length(?))=? ORDER BY rowid",
       );
+      this.listRange = db.prepare("SELECT data FROM native WHERE key>=? AND key<? ORDER BY rowid");
       this.environment = environment;
       this.transact(() => {
         if (this.get("migration")) {
@@ -305,6 +306,11 @@ export class DesktopStore {
     this.setItem(key, JSON.stringify(value));
   }
   list(prefix) {
+    if (typeof prefix === "string" && prefix.endsWith(":")) {
+      // Under SQLite's default binary collation, ';' is the next byte after ':'.
+      const upper = prefix.slice(0, -1) + ";";
+      return this.listRange.all(prefix, upper).map((r) => JSON.parse(r.data));
+    }
     return this.listRaw.all(prefix, prefix).map((r) => JSON.parse(r.data));
   }
   room(id) {

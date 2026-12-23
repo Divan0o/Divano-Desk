@@ -1,5 +1,6 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
+import { canChangeProject, createTopic, projectFields, updateContact } from "./contacts.mjs";
 import { resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -12,7 +13,11 @@ import { peers, titles, apiSlug, catalog, selection, resolvedModel } from "./cat
 import {
   primaryBotId,
   lockedProfiles,
+  faces,
+  waves,
+  look,
 } from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { profileText, labelKey } from "../../../packages/client-runtime/src/divano/profileText.ts";
 import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
 import {
   templateCopy,
@@ -147,19 +152,51 @@ function optionalRequestId(a, message = "操作标识无效。") {
 function person(c, a) {
   const requestId = optionalRequestId(a, "助手操作标识无效。");
   const saved = c.assistants();
+  const offline = c.store.get("unbound", []);
   const id = a.person.id || uuid();
-  const exists = saved.some((x) => x.id === id);
-  if (a.person.id) need(exists);
+  const existing = saved.find((x) => x.id === id);
+  const unbound = offline.find((x) => x.id === id);
+  if (a.person.id) need(existing || unbound);
   const others = saved.filter((p) => p.id !== id);
+  const waiting = offline.filter((p) => p.id !== id);
   if (a.op === "savePerson") {
-    need(a.person.name.trim() !== "小弦", "这个名称已被基础助手使用。");
     const p = { ...a.person, id };
-    if (!p.effort) delete p.effort;
-    selection(c.cfg, c.profiles, p);
-    others.push(p);
-  } else need(exists);
+    let fields;
+    try {
+      fields = profileText(p.name, p.duty);
+    } catch {
+      throw localError("助手名需为 1 至 30 字，不能含点名符号或换行，职责最多 4,000 字。");
+    }
+    const key = labelKey(fields.name);
+    need(
+      !["我", "小弦", ...peers].includes(key) &&
+        ![...others, ...waiting].some((item) => labelKey(item.name) === key),
+      "助手名称重复或已被占用，请换一个名称。",
+    );
+    if (p.unbound === true) {
+      need(
+        !a.person.id &&
+          !p.member &&
+          !p.model &&
+          !p.effort &&
+          faces.includes(p.face) &&
+          waves.includes(p.wave),
+        "请重新核对未连接的助手。",
+      );
+      waiting.push({ id, ...fields, unbound: true, ...look(p) });
+    } else {
+      if (unbound)
+        need(unbound.wave === p.wave && unbound.face === p.face, "已保存的头像不能修改。");
+      if (!p.effort) delete p.effort;
+      selection(c.cfg, c.profiles, p);
+      others.push(p);
+    }
+  } else need(existing || unbound);
   c.store.transact(() => {
     c.store.set("assistants", lockedProfiles(saved, others));
+    c.store.set("unbound", waiting);
+    if (!a.person.id)
+      c.store.set("contact:person:" + id, { id: "person:" + id, visited: Date.now() });
     if (a.op === "deletePerson") {
       c.store.removeItem(memoryKey(c.store.environment, id));
       c.store.removeItem(memoryBindings(memoryKey(c.store.environment, id)));
@@ -175,7 +212,12 @@ function person(c, a) {
       }
     }
   });
-  c.emit("saved", { op: a.op, id, ...(requestId ? { requestId } : {}) });
+  c.emit("saved", {
+    op: a.op,
+    id,
+    ...(a.person.unbound === true ? { unbound: true } : {}),
+    ...(requestId ? { requestId } : {}),
+  });
 }
 function flags(c, a) {
   const r = c.store.room(a.id);
@@ -363,6 +405,14 @@ export async function handle(c, a) {
       c.profiles = a.profiles;
       c.batch = null;
       break;
+    case "newTopic":
+      return createTopic(c, a);
+    case "contact": {
+      const requestId = optionalRequestId(a);
+      updateContact(c, a);
+      if (requestId) c.emit("saved", { op: a.op, id: a.contact, requestId });
+      break;
+    }
     case "select":
       c.select(a.id);
       return;
@@ -408,12 +458,20 @@ export async function handle(c, a) {
       if (id !== c.selected) return;
       const draftRevision = hasRevision ? a.draftRevision : undefined;
       const flushToken = hasFlushToken ? a.flushToken : undefined;
-      c.unsavedDrafts.add(id);
       const room = id ? c.store.room(id) : undefined;
-      const validProject =
-        typeof a.project === "string" && a.project && c.projects.has(a.project)
-          ? a.project
-          : undefined;
+      const editableProject = canChangeProject(c, room);
+      need(a.project == null || typeof a.project === "string", "请选择已连接的工作目录。");
+      const validProject = c.projects.has(a.project) ? a.project : undefined;
+      const changingProject = room?.provisional && a.project && a.project !== room.projectId;
+      // Reject invalid input before taking the write barrier. A previous
+      // failed transaction must still block switching until a real save.
+      if (changingProject) {
+        need(
+          validProject && editableProject && !c.batch && !c.preparing,
+          "项目已变化，请重新选择。",
+        );
+      }
+      c.unsavedDrafts.add(id);
       const validAssistant =
         typeof a.assistant === "string" &&
         a.assistant &&
@@ -462,7 +520,23 @@ export async function handle(c, a) {
         }
       }
       c.store.transact(() => {
+        if (changingProject) {
+          c.store.save({ ...room, ...projectFields(c.projects.get(validProject)) });
+        }
         const prev = c.store.get(draftKey);
+        const choice = "projectChoice:" + id;
+        // When no text is left there is no draft row. Keep an unresolved
+        // choice, or a blank conversation's selected folder, separately.
+        const project = editableProject
+          ? a.project == null
+            ? (prev?.project ?? c.store.get(choice))
+            : (validProject ?? "")
+          : undefined;
+        if (editableProject) {
+          if (!a.text.trim() && (project === "" || (!room && project != null)))
+            c.store.set(choice, project);
+          else c.store.removeItem(choice);
+        }
         if (clearRoute) c.store.removeItem(routeKey);
         else if (nextRoute) c.store.set(routeKey, nextRoute);
         else if (a.route === undefined && !c.store.get(routeKey)) {
@@ -473,11 +547,12 @@ export async function handle(c, a) {
           const sameIncarnation =
             prev &&
             prev.text === a.text &&
+            (prev.project ?? null) === (project ?? null) &&
             (prev.draftRevision ?? undefined) === (draftRevision ?? undefined) &&
             typeof prev.draftVersion === "string";
           c.store.set(draftKey, {
             text: a.text,
-            ...(validProject ? { project: validProject } : {}),
+            ...(project != null ? { project } : {}),
             ...(validAssistant ? { assistant: validAssistant } : {}),
             ...(pendingRoute ? { pendingRoute } : {}),
             ...(draftRevision ? { draftRevision } : {}),
@@ -560,6 +635,7 @@ export async function handle(c, a) {
       const id = a.id || uuid();
       if (a.id) need(c.store.get("team:" + id));
       const book = templateCopy(a.book);
+      need(labelKey(book.name), "团队名称不能包含不可见或控制字符。");
       c.store.set("team:" + id, { id, book });
       c.emit("saved", { op: "team", id, ...(requestId ? { requestId } : {}) });
       break;

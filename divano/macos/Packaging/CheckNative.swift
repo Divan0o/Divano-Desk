@@ -1673,6 +1673,7 @@ import SwiftUI
       SineItem([
         "id": id, "ready": true, "draft": "", "models": [codex], "route": codex,
         "people": [missing.raw], "project": "original",
+        "contacts": [["id": "person:" + missing.id, "assistant": missing.id, "name": "离线助手"]],
         "projects": [["id": "original"], ["id": "manual"], ["id": "late"]],
         "rooms": [["id": room, "title": "原对话"]],
       ])
@@ -1738,6 +1739,11 @@ import SwiftUI
       let m = start()
       m.show(edit)
       let old: DeskObject = ["op": op, "id": "first", "requestId": request(m, op)]
+      let n = sent.count
+      precondition(m.isCreating && !m.send(op) && sent.count == n)
+      if op != "team" {
+        precondition(!m.send(op == "savePerson" ? "deletePerson" : "savePerson") && sent.count == n)
+      }
       m.closePanel()
       m.show(edit)
       let fresh: DeskObject = ["op": op, "id": "current", "requestId": request(m, op)]
@@ -1752,15 +1758,23 @@ import SwiftUI
       m.receive("saved", late)
       precondition(m.panel?.id == "archive" && !m.archiveClosePrompt)
     }
-    for mode in ["select", "quit", "nonempty", "viaList"] {
-      let m = start(mode == "viaList" ? room : "")
-      m.choosePerson(missing)
-      if mode == "viaList" {
-        precondition(sent.last?["op"] == "select")
-        m.setState(state(""))
-        precondition(sent.last?["op"] == "draft")
-      }
+    do {
+      let m = start(room)
+      m.openContact(m.directory.byId["person:" + missing.id]!)
+      let req = sent.last!
+      precondition(req["op"] == "newTopic" && req["assistant"] == missing.id)
+      var next = state(req.id).raw
+      next["route"] = missing.raw
+      next["assistant"] = missing.id
+      m.setState(SineItem(next))
+      precondition(m.modelID == missing.routeID && m.hasUnavailableSelectedModel && !m.canSend)
+    }
+    for mode in ["select", "quit", "nonempty"] {
+      let m = start()
       if mode == "nonempty" { m.refreshDraft("still mine") }
+      m.choosePerson(missing)
+      precondition(!m.isSwitching && m.state.id.isEmpty && m.assistant == missing.id)
+      if mode == "nonempty" { precondition(m.draft == "still mine") }
       precondition(!m.canSend && m.modelID == missing.routeID)
       if mode == "quit" {
         var exited = false
@@ -1780,6 +1794,373 @@ import SwiftUI
     }
     print(
       "PASS delayed project and editor receipts, unavailable model with empty and non-empty drafts")
+  }
+
+  static func contactSample(_ state: DeskObject) -> DeskObject {
+    var s = state
+    let main = state["primary"] as! String
+    let room = state["id"] as! String
+    let a: DeskObject = [
+      "id": "test-a", "name": "界面设计", "model": "demo", "member": "codex", "face": "iris",
+      "wave": "triangle", "duty": "核对体验", "effort": "high",
+    ]
+    let b: DeskObject = [
+      "id": "test-b", "name": "回归测试", "member": "codex", "model": "demo", "face": "tide",
+      "wave": "square",
+    ]
+    let c: DeskObject = [
+      "id": "test-c", "name": "开发助手", "member": "antigravity", "model": "gemini-test",
+      "face": "ember", "wave": "saw",
+    ]
+    s["people"] = [a, b, c]
+    s["contacts"] =
+      [
+        ["id": "person:" + main, "assistant": main, "name": "小弦", "pinned": true, "visited": 10],
+        [
+          "id": "group:design", "name": "Sine 设计组", "group": true, "pinned": true,
+          "members": [a, b], "visited": 12, "last": "qa",
+        ],
+        [
+          "id": "person:test-a", "name": "界面设计", "assistant": "test-a", "last": "other",
+          "visited": 8,
+        ],
+        ["id": "person:test-b", "name": "回归测试", "assistant": "test-b", "visited": 7],
+        ["id": "person:test-c", "name": "开发助手", "assistant": "test-c", "visited": 6],
+      ] as [DeskObject]
+    s["rooms"] =
+      [
+        [
+          "id": room, "title": "检查开发环境", "contact": "person:" + main, "assistant": main, "time": 10,
+        ],
+        ["id": "other", "contact": "person:test-a", "title": "新建助手的布局", "draft": true, "time": 2],
+        ["id": "later", "contact": "person:test-a", "title": "字体大小", "time": 9],
+        [
+          "id": "qa", "contact": "group:design", "title": "确认分工", "group": true, "pending": 1,
+          "state": "waiting", "time": 12,
+        ],
+        ["id": "test", "contact": "person:test-b", "title": "断线后恢复", "time": 6],
+        [
+          "id": "private", "contact": "person:test-c", "title": "私密标题样本", "private": true,
+          "time": 4,
+        ],
+      ] as [DeskObject]
+    return s
+  }
+
+  static func checkDirectoryEdges(_ host: Workbench, state: DeskObject) {
+    let custom: DeskObject = [
+      "member": "api", "model": "local/demo", "id": "api:local/demo",
+      "name": "代测接口", "service": "演示", "endpoint": "https://example.invalid",
+    ]
+    let local: DeskObject = ["member": "codex", "model": "demo", "id": "codex:demo", "name": "测试"]
+    var data = contactSample(state)
+    data["id"] = "other"
+    data["assistant"] = "test-a"
+    data["models"] = [custom, local]
+    data["route"] = custom
+    data["primaryRoute"] = local
+    data["project"] = "scratch"
+    data["projects"] = [["id": "scratch"], ["id": "folder"]]
+    data["provisional"] = true
+    data["draft"] = ""
+    var sent = [SineItem]()
+    func session(_ seed: DeskObject) -> SineSession {
+      let m = SineSession(host, skillStore: nil)
+      sent = []
+      m.post = {
+        sent.append(SineItem($0))
+        return true
+      }
+      m.online = true
+      m.setState(SineItem(seed))
+      return m
+    }
+    for id in ["", "other"] {
+      var base = data
+      base["id"] = id
+      base["provisional"] = !id.isEmpty
+      var missing = base
+      missing["projects"] = [["id": "scratch"]]
+      var restored = missing
+      restored["draft"] = "目录已失效"
+      restored["project"] = ""
+      let stale = session(restored)
+      precondition(!stale.canSend && stale.message == SineSession.projectLostMessage)
+      // The failure can also arrive online, immediately before disconnection.
+      for scenario in ["empty", "text", "conflict"] {
+        let m = session(base)
+        let localText = scenario == "empty" ? "" : "保留原工作目标"
+        m.chooseProject("folder")
+        m.refreshDraft(localText)
+        m.receive("issue", ["op": "draft", "id": id, "text": "项目已变化"])
+        m.setState(SineItem(missing))
+        precondition(m.project.isEmpty && !m.canSend)
+        m.disconnect()
+        var resynced = missing
+        if scenario == "conflict" {
+          resynced["draft"] = "另一份草稿"
+          resynced["draftRevision"] = UUID().uuidString.lowercased()
+        }
+        m.online = true
+        m.setState(SineItem(resynced))
+        if scenario == "conflict" { precondition(m.restoreOfflineDraft(for: id)) }
+        precondition(m.draft == localText && m.project.isEmpty && !m.canSend)
+        precondition(m.message == SineSession.projectLostMessage)
+        m.chooseProject("scratch")
+        precondition(m.message != SineSession.projectLostMessage && m.canSend == !localText.isEmpty)
+      }
+      for sameRevision in [false, true] {
+        let m = session(base)
+        m.chooseProject("folder")
+        m.refreshDraft("断线前未确认")
+        let pending = sent.last!
+        precondition(pending["project"] == "folder" && pending["text"] == m.draft)
+        var reconnect = missing
+        if sameRevision {
+          reconnect["draft"] = m.draft
+          reconnect["draftRevision"] = pending["draftRevision"]
+        }
+        m.disconnect()
+        m.online = true
+        m.setState(SineItem(reconnect))
+        precondition(m.draft == "断线前未确认" && m.project.isEmpty && !m.canSend)
+        precondition(m.message == SineSession.projectLostMessage)
+        let n = sent.count
+        m.begin(["mode": "direct", "text": m.draft])
+        precondition(sent.count == n)
+        var flushed = false
+        m.flushDraftForTerminate { if case .flushed = $0 { flushed = true } }
+        let payload = sent.last!
+        precondition(
+          !payload["flushToken"].isEmpty && payload["project"].isEmpty && payload["text"] == m.draft
+        )
+        m.receive(
+          "draftFlushed",
+          [
+            "id": id, "flushToken": payload["flushToken"],
+            "draftRevision": payload["draftRevision"],
+          ])
+        precondition(flushed && !m.canSend)
+        m.chooseProject("scratch")
+        precondition(m.canSend && m.message != SineSession.projectLostMessage)
+      }
+    }
+    do {
+      var blank = data
+      blank["id"] = ""
+      blank["assistant"] = data["primary"]
+      blank["provisional"] = false
+      blank["models"] = [custom]
+      blank["primaryRoute"] = nil
+      let m = session(blank)
+      m.newDirectTopic(m.primary)
+      precondition(m.panel?.id == "primaryTopic" && sent.isEmpty)
+      blank["id"] = "other"
+      blank["blankDraft"] = true
+      let recent = session(blank)
+      precondition(
+        recent.directory.byId["person:" + recent.primary]?.last?.id == state["id"] as? String)
+    }
+    do {
+      let id = UUID().uuidString.lowercased()
+      var archive = data
+      archive["rooms"] = [["id": id, "title": "已设为私密的标题", "private": true] as DeskObject]
+      archive["candidates"] = [DeskObject]()
+      let m = session(archive)
+      m.archiveExcludedDraft = [id]
+      precondition(m.archiveHiddenExcludedRooms.first?.topicLabel == "私密话题")
+    }
+    do {
+      let m = session(data)
+      precondition(m.modelID == "api:local/demo")
+      m.newDirectTopic(m.primary)
+      precondition(sent.last?.child("route").routeID == "codex:demo")
+      m.receive("snapshotLost", [:])
+      m.setState(SineItem(data))
+      precondition(!m.isSwitching && sent.last?["op"] == "snapshot")
+      for editor in [
+        "memory", "team", "api", "goal", "round", "repair", "context", "rename", "newGroup",
+        "section", "quickPerson",
+      ] {
+        m.panel = SinePanel(id: editor)
+        let n = sent.count
+        m.newRoom()
+        precondition(m.panel?.id == editor && n == sent.count)
+      }
+    }
+    do {
+      var missing = data
+      missing["route"] = ["member": "api", "model": "gone/one"]
+      missing["archived"] = true
+      let m = session(missing)
+      precondition(m.model.empty && !m.models.isEmpty)
+      precondition(m.groupChoices.contains { $0.id == m.primary && !$0.flag("unbound") })
+      m.show("newGroup")
+      m.createGroup(name: "小组", members: [m.primary, "codex"])
+      precondition(sent.isEmpty && m.panel?.id == "newGroup")
+      m.createGroup(name: "小组", members: [m.primary, "codex"], primaryModel: "codex:demo")
+      precondition(sent.count == 1 && sent.last?.child("route").routeID == "codex:demo")
+    }
+    do {
+      var other = data
+      other["models"] = [custom]
+      let m = session(other)
+      m.newDirectTopic(m.primary)
+      precondition(m.panel?.id == "primaryTopic" && sent.isEmpty)
+    }
+    do {
+      let m = session(data)
+      m.chooseProject("folder")
+      m.refreshDraft("保留的项目草稿")
+      m.receive("issue", ["op": "draft", "id": "other", "text": "项目已变化"])
+      var removed = data
+      removed["projects"] = [["id": "scratch"]]
+      m.setState(SineItem(removed))
+      precondition(m.draft == "保留的项目草稿" && m.project.isEmpty && !m.canSend)
+      let before = sent.count
+      m.begin(["mode": "both", "text": "不应发送"])
+      precondition(sent.count == before)
+      m.select("next")
+      let flush = sent.last!
+      precondition(
+        flush["op"] == "draft" && flush["project"] != "folder" && flush["text"] == m.draft)
+      m.receive(
+        "draftFlushed",
+        ["id": "other", "draftRevision": flush["draftRevision"], "flushToken": flush["flushToken"]])
+      precondition(sent.last?["op"] == "select" && sent.last?.id == "next")
+    }
+    do {
+      var privateData = data
+      privateData["id"] = "private"
+      privateData["title"] = "私密标题样本"
+      privateData["group"] = true
+      let m = session(privateData)
+      precondition(m.currentTopicLabel == "私密话题" && m.offlineDraftTitle(for: "private") == "私密话题")
+      precondition(!m.canPickBlankAssistant && !m.canUseMemory("deleted"))
+      m.saveMemory("deleted")
+      precondition(m.panel == nil && sent.isEmpty)
+      let contact = m.contacts[0]
+      m.editSection(contact)
+      let update: DeskObject = ["key": "section", "contact": contact.id, "value": "新分区"]
+      precondition(m.send("contact", update))
+      precondition(m.isCreating && !m.send("contact", update))
+      let req = sent.last!
+      m.receive("saved", ["op": "contact", "id": contact.id, "requestId": "old"])
+      precondition(m.panel?.id == "section")
+      m.receive("issue", ["op": "contact", "requestId": req["requestId"], "text": "拒绝"])
+      precondition(m.panel?.id == "section" && !m.isCreating)
+      precondition(m.send("contact", ["key": "section", "contact": contact.id, "value": "另一区"]))
+      m.receive("saved", ["op": "contact", "id": contact.id, "requestId": sent.last!["requestId"]])
+      precondition(m.panel == nil)
+    }
+    print(
+      "PASS independent primary route, explicit group model, project loss, private titles, editor and snapshot guards, section receipt"
+    )
+  }
+
+  static func checkContacts(_ host: Workbench, state: DeskObject) {
+    let sample = contactSample(state)
+    let m = SineSession(host, skillStore: nil)
+    var sent = [SineItem]()
+    m.post = {
+      sent.append(SineItem($0))
+      return true
+    }
+    m.online = true
+    m.setState(SineItem(sample))
+    precondition(m.contacts.count == 5 && m.activeContact?.name == "小弦")
+    let first = m.directory.byId["person:test-a"]!
+    precondition(first.last?.id == "other" && first.topics.count == 2)
+    precondition(m.directory.byId["person:test-c"]!.subtitle == "私密话题")
+    precondition(!m.directory.matches(m.directory.rooms.last!, query: "私密标题样本"))
+    precondition(m.directory.matches(first.topics.first!, query: "界面设计"))
+    precondition(!m.contacts.first!.canHide && m.contacts.first!.attention?.id == "qa")
+    m.startPerson(copying: first.members[0])
+    let seed = m.personSeed
+    precondition(
+      seed.id.isEmpty && seed["model"] == "demo" && seed["effort"] == "high"
+        && seed["duty"] == "核对体验")
+    precondition(seed["name"] != first.name && m.panel?.id == "quickPerson")
+    func submit() {
+      m.createPerson(
+        name: "新助手", face: "tide", wave: "triangle", route: "codex:demo", effort: "high",
+        duty: "仅测试")
+    }
+    submit()
+    submit()
+    let request = sent.last!
+    precondition(
+      sent.count == 1 && request["op"] == "savePerson" && request.child("person").id.isEmpty)
+    precondition(
+      Set(request.child("person").raw.keys)
+        == Set(["name", "face", "wave", "member", "model", "effort", "duty"]))
+    m.receive("saved", ["op": "savePerson", "requestId": "wrong", "id": "unrelated"])
+    precondition(m.isCreating && sent.count == 1)
+    m.closePanel()
+    m.receive("saved", ["op": "savePerson", "requestId": request["requestId"], "id": "too-late"])
+    precondition(!m.isSwitching && sent.count == 1)
+    m.refreshDraft("旧话题的草稿")
+    m.startPerson()
+    submit()
+    let next = sent.last!
+    m.receive("saved", ["op": "savePerson", "id": "created", "requestId": next["requestId"]])
+    let draft = sent.last!
+    precondition(draft["op"] == "draft" && !draft["flushToken"].isEmpty && !m.isSwitching)
+    m.receive(
+      "issue",
+      ["op": "draft", "id": draft.id, "draftRevision": draft["draftRevision"], "text": "模拟保存错误"])
+    precondition(!m.isSwitching && m.draft == "旧话题的草稿" && !sent.contains { $0["op"] == "newTopic" })
+    m.openContact(first)
+    let flush = sent.last!
+    m.receive(
+      "draftFlushed",
+      ["id": flush.id, "draftRevision": flush["draftRevision"], "flushToken": flush["flushToken"]])
+    precondition(m.isSwitching && sent.last?["op"] == "select" && sent.last?.id == "other")
+    var previouslyRead = sample
+    previouslyRead["id"] = "other"
+    previouslyRead["draft"] = "原来的话题"
+    previouslyRead["assistant"] = "test-a"
+    m.setState(SineItem(previouslyRead))
+    precondition(m.activeContact?.id == first.id && m.draft == "原来的话题")
+    m.startPerson()
+    submit()
+    m.receive("saved", ["op": "savePerson", "id": "created", "requestId": sent.last!["requestId"]])
+    let open = sent.last!
+    precondition(
+      open["op"] == "newTopic" && open["origin"] == "other" && open["assistant"] == "created")
+    m.receive("issue", ["op": "newTopic", "id": "obsolete", "text": "旧错误"])
+    precondition(m.isSwitching)
+    var created = sample
+    created["id"] = open.id
+    created["assistant"] = "created"
+    created["provisional"] = true
+    let oldFocus = m.focus
+    m.setState(SineItem(created))
+    precondition(m.panel == nil && m.draft.isEmpty && m.canPickProject && m.focus > oldFocus)
+    m.show("newGroup")
+    m.createGroup(name: "组", members: ["test-a", "test-b"])
+    let rejected = sent.last!
+    precondition(m.panel?.id == "newGroup" && m.isCreating)
+    m.receive("issue", ["op": "newTopic", "id": rejected.id, "text": "群成员已变化。"])
+    precondition(!m.isCreating && m.panel?.id == "newGroup" && m.message == "群成员已变化。")
+    m.createGroup(name: "另一个名称", members: ["test-a", "test-b"])
+    let group = sent.last!
+    m.createGroup(name: "重复点击", members: ["test-a", "test-b"])
+    precondition(group.id != rejected.id && sent.last!.id == group.id)
+    precondition(group["op"] == "newTopic" && group.strings("members") == ["test-a", "test-b"])
+    m.receive("issue", ["op": "newTopic", "id": rejected.id, "text": "迟到错误"])
+    precondition(m.isCreating && m.panel?.id == "newGroup")
+    var accepted = created
+    accepted["id"] = group.id
+    accepted["group"] = true
+    m.setState(SineItem(accepted))
+    precondition(m.panel == nil && !m.isCreating && m.message.isEmpty)
+    precondition(
+      group.strings("selected").isEmpty
+        && !sent.contains { ["begin", "dispatch", "confirm"].contains($0["op"]) })
+    print(
+      "PASS contact identity, private search, quick create, duplicate/late receipts, draft failure, focus and zero dispatch"
+    )
   }
 
   static func main() throws {
@@ -1922,6 +2303,8 @@ import SwiftUI
       "title": "检查开发环境", "project": "scratch",
       "projects": [["id": "scratch", "name": "临时工作区", "scratch": true]], "activity": "waiting",
     ]
+    checkContacts(host, state: state)
+    checkDirectoryEdges(host, state: state)
     checkSkills(host, state: state)
     checkEditingBoundaries(host, state: state)
     checkMemoryEditor()
@@ -2061,6 +2444,11 @@ import SwiftUI
     ]
     client.setState(SineItem(state))
     try draw("light")
+    let directorySample = contactSample(state)
+    client.setState(SineItem(directorySample))
+    try draw("contacts")
+    try draw("contacts-narrow", 854, 575, dark: true)
+    client.setState(SineItem(state))
 
     func editor(in target: NSView) -> SineTextView? {
       if let found = target as? SineTextView { return found }
@@ -2258,6 +2646,7 @@ import SwiftUI
     window.contentView = panels
     window.setContentSize(NSSize(width: 670, height: 650))
     for sample in [
+      "quickPerson", "newGroup", "search", "topics", "section",
       "assistant", "settings", "round", "connections", "goal", "repair", "tasks", "renewal",
       "context", "materials", "context-api", "context-group", "skills", "skill-handoff",
       "skill-fresh", "skill-compact", "skill-pin",
@@ -2269,6 +2658,16 @@ import SwiftUI
           ? "round"
           : sample == "materials" || sample == "context-api" || sample.hasPrefix("skill-")
             ? "context" : sample
+      if ["quickPerson", "newGroup", "search", "topics", "section"].contains(key) {
+        client.setState(SineItem(directorySample))
+        client.contactSelection = "person:test-a"
+        client.message = ""
+        client.notice = ""
+        if key == "quickPerson" { client.startPerson() }
+      } else if key == "assistant" {
+        client.personSeed = SineItem()
+        client.setState(SineItem(state))
+      }
       if key == "context" {
         client.setState(SineItem(progress))
         report["token"] = sample

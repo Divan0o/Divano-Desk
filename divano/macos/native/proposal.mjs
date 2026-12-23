@@ -1,4 +1,5 @@
 import rules from "./rules.json" with { type: "json" };
+import { roomBase, rememberVisit, resolveRequestProject } from "./contacts.mjs";
 import { objective, prepareGoal, validateGoal, goalActors } from "./goals.mjs";
 import {
   bindNotes,
@@ -146,17 +147,7 @@ export function freshRoom(c, a, project) {
     book?.agents ?? saved.filter((x) => a.roster?.includes(x.id) || a.selected?.includes(x.id));
   const agents = direct ? [person] : others;
   return {
-    id: uuid(),
-    revision: "",
-    entries: [],
-    goal: graphemePrefix(a.text.trim(), 4000) || book?.name || "协作分工",
-    projectId: project.id,
-    projectName: project.name,
-    workspace: project.workspaceRoot,
-    scratch: project.scratch,
-    created: Date.now(),
-    archived: false,
-    environmentId: c.store.environment,
+    ...roomBase(c, project, graphemePrefix(a.text.trim(), 4000) || book?.name || "协作分工"),
     ...(book ? { playbook: book, checked: [] } : {}),
     ...(direct ? { direct: true } : {}),
     agents: copyAssistants(agents),
@@ -207,6 +198,12 @@ function propose(c, room, a) {
     );
   }
   need(a.selected?.length && new Set(a.selected).size === a.selected.length, "请指定本轮收件人。");
+  if (room.groupMembers) {
+    need(
+      a.selected.every((id) => room.groupMembers.includes(id)),
+      "请只选择本群成员。",
+    );
+  }
   const all = new Map((room.agents ?? []).map((p) => [p.id, p]));
   for (const person of c.assistants())
     if (!all.has(person.id) && a.selected.includes(person.id)) all.set(person.id, person);
@@ -291,7 +288,9 @@ function job(c, room, a, m, reading = false) {
   }
   const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
   const ownerIdentity = identity(c, route, model.profile);
-  const key = memoryOwner(room, m, c.assistants());
+  // A named group is a new audience. Personal memory may contain private
+  // information and must not flow into assignments or change personal bindings.
+  const key = room.groupId ? undefined : memoryOwner(room, m, c.assistants());
   const owner = key && memoryKey(room.environmentId, key);
   const notes =
     owner && a.mode !== "goal" && a.mode !== "resume"
@@ -356,11 +355,12 @@ function job(c, room, a, m, reading = false) {
 }
 export function inspectContext(c, a) {
   need(a.id === c.selected && ["direct", "both"].includes(a.mode) && !c.batch && !c.preparing);
-  const project = c.projects.get(a.project || c.scratch);
-  need(project, "请选择已连接的工作目录。");
+  const existing = a.id ? c.store.room(a.id) : undefined;
+  if (a.id) need(existing);
+  const project = resolveRequestProject(c, existing, a.project);
   const input = { ...a, text: "核对上下文" };
-  const room = a.id ? c.store.room(a.id) : freshRoom(c, input, project);
-  need(room && room.projectId === project.id);
+  const room = existing ?? freshRoom(c, input, project);
+  need(room && room.projectId === project.id, "请选择已连接的工作目录。");
   c.checkProject(room);
   const { messages } = propose(c, room, input);
   need(messages.length === 1);
@@ -542,6 +542,9 @@ export function recheckBatch(c, batch) {
     "本次发送已过期或对话有新内容，请重新核对。",
   );
   need(batch.personDigest === digest(JSON.stringify(c.assistants())), "助手已更改，请重新核对。");
+  if (!batch.origin || room.provisional) {
+    resolveRequestProject(c, batch.origin ? room : undefined, room.projectId);
+  }
   c.checkProject(room);
   for (const j of batch.jobs) {
     const current = selection(c.cfg, c.profiles, j.route);
@@ -687,11 +690,17 @@ export function recordBatch(c, batch) {
       room.restricted = true;
       room.restrictedReason = mergeSensitiveReason(room.restrictedReason, nextReason);
     }
+    if (room.provisional) {
+      room.goal = graphemePrefix(entry.text.trim(), 4000) || room.playbook?.name || "协作分工";
+      delete room.provisional;
+    }
     room.entries.push(entry);
     room.archived = false;
     c.store.save(room);
     c.store.set("selected", room.id);
-    if (batch.direct) c.store.set("lastChoice", batch.jobs[0].route);
+    rememberVisit(c, room);
+    if (batch.direct && room.agents?.[0]?.id === primaryBotId)
+      c.store.set("primaryChoice", batch.jobs[0].route);
     const draftKey = "draft:" + batch.origin;
     const draft = c.store.get(draftKey);
     const pending = batch.pendingDraft;
@@ -716,12 +725,15 @@ export function recordBatch(c, batch) {
       c.store.removeItem("draft:");
     }
     if (!batch.origin) {
+      c.store.removeItem("projectChoice:");
       const originRoute = c.store.get("route:");
       if (originRoute) {
         if (draft && !matchesPending && !c.store.get("route:" + room.id))
           c.store.set("route:" + room.id, originRoute);
         c.store.removeItem("route:");
       }
+    } else {
+      c.store.removeItem("projectChoice:" + room.id);
     }
   });
   if (consumedText !== null) batch.consumedText = consumedText;

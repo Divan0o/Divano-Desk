@@ -87,6 +87,11 @@ struct SinePanel: Identifiable { let id: String }
     show("round")
   }
   @Published var personSeed = SineItem()
+  private(set) var directory = TopicDirectory()
+  var contactSelection = ""
+  var isCreating: Bool {
+    pendingChoice != nil || isSwitching || pendingDraftFlush != nil
+  }
   @Published var teamSeed = SineItem()
   @Published var teamID = ""
   @Published var intent = "both"
@@ -143,10 +148,6 @@ struct SinePanel: Identifiable { let id: String }
     case terminate
     case action
   }
-  private enum SelectFollowUp {
-    case person(SineItem)
-    case team(String)
-  }
   private struct PendingDraftFlush {
     let token: String
     let roomId: String
@@ -172,6 +173,7 @@ struct SinePanel: Identifiable { let id: String }
   private var draftProjectChanged = false
   private var draftAssistantChanged = false
   private var draftRouteChanged = false
+  private(set) var routeWasExplicitlyChosen = false
   private var draftFromSentClear = false
   private var preClearDraftRevision = ""
   private var preClearDraftText = ""
@@ -180,7 +182,7 @@ struct SinePanel: Identifiable { let id: String }
   @Published private(set) var offlineConflicts: Set<String> = []
   private var pendingDraftFlush: PendingDraftFlush?
   private var draftFlushTimeout: DispatchWorkItem?
-  private var pendingChoice: PendingChoice?
+  @Published private var pendingChoice: PendingChoice?
   var isDraftOverLimit: Bool { draft.utf16.count > Self.maxDraftUTF16Length }
   var isStagedOverLimit: Bool { (staged?.text.utf16.count ?? 0) > Self.maxDraftUTF16Length }
   var hasCurrentOfflineConflict: Bool { offlineConflicts.contains(state.id) }
@@ -208,15 +210,18 @@ struct SinePanel: Identifiable { let id: String }
       && !context.saving && !isAuthorizingOrConfirming && !isArchiveEditingOrPreparing
       && pendingDraftFlush == nil
   }
+  var canPickProject: Bool { state.id.isEmpty || state.flag("provisional") }
   var canEditBlankProject: Bool {
-    acceptsChoice && panel == nil && state.id.isEmpty && canEditDraft && staged == nil
+    acceptsChoice && panel == nil && canPickProject && canEditDraft && staged == nil
   }
   private func choiceOrigin(_ op: String) -> String? {
     guard acceptsChoice else { return nil }
     switch op {
     case "folder": return canEditBlankProject ? project : nil
+    case "savePerson" where panel?.id == "quickPerson": return ""
     case "savePerson", "deletePerson": return panel?.id == "assistant" ? personSeed.id : nil
     case "team": return panel?.id == "team" ? teamSeed.id : nil
+    case "contact": return panel?.id == "section" ? contactSelection : nil
     default: return nil
     }
   }
@@ -259,7 +264,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   func offlineDraftTitle(for roomId: String) -> String {
     if roomId.isEmpty { return "新对话" }
-    if let title = rooms.first(where: { $0.id == roomId })?["title"].trimmed, !title.isEmpty {
+    if let title = rooms.first(where: { $0.id == roomId })?.topicLabel.trimmed, !title.isEmpty {
       return title
     }
     return "原对话"
@@ -315,9 +320,10 @@ struct SinePanel: Identifiable { let id: String }
     offlineConflicts.remove(roomId)
     skillMenu = nil
     applyOfflineDraft(offline, serverState: state)
-    focus += 1
     if isDraftOverLimit {
       note(draftOverLimitMessage)
+    } else if needsProjectSelection {
+      note(Self.projectLostMessage)
     } else if hasUnavailableSelectedModel {
       note(Self.unavailableSelectedModelMessage)
     } else if offlineDrafts.isEmpty {
@@ -386,23 +392,23 @@ struct SinePanel: Identifiable { let id: String }
     let serverRev = s["draftRevision"]
     let pref = s.child("route")
     let serverModelID = pref.empty ? "" : pref.routeID
+    let projectMatches = !offline.projectChanged || s["project"] == offline.project
+    let assistantMatches =
+      !offline.assistantChanged || s["assistant"].or(primary) == offline.assistant
     let routeMatches =
       !offline.routeChanged
       || (serverModelID == offline.modelID && pref["effort"] == offline.effort)
     if !offline.draftRevision.isEmpty && serverRev == offline.draftRevision
       && serverDraft == offline.text
     {
-      // Identical bytes are not a receipt for a different model or effort.
-      return routeMatches ? .alreadySaved : .restore
+      // Identical bytes are not a receipt for a different destination or route.
+      return (projectMatches && assistantMatches && routeMatches) ? .alreadySaved : .restore
     }
     if offline.text.trimmed.isEmpty && serverDraft.trimmed.isEmpty && serverRev.isEmpty {
       if !offline.projectChanged && !offline.assistantChanged && !offline.routeChanged {
         return .alreadySaved
       }
-      let projectOK = !offline.projectChanged || s["project"] == offline.project
-      let assistantOK =
-        !offline.assistantChanged || s["assistant"].or(primary) == offline.assistant
-      return (projectOK && assistantOK && routeMatches) ? .alreadySaved : .restore
+      return (projectMatches && assistantMatches && routeMatches) ? .alreadySaved : .restore
     }
     if serverRev == offline.baseDraftRevision && serverDraft == offline.baseDraftText {
       return .restore
@@ -431,8 +437,15 @@ struct SinePanel: Identifiable { let id: String }
     draftProjectChanged = offline.projectChanged
     draftAssistantChanged = offline.assistantChanged
     draftRouteChanged = offline.routeChanged
-    if offline.projectChanged, s.items("projects").contains(where: { $0.id == offline.project }) {
-      project = offline.project
+    routeWasExplicitlyChosen = offline.routeChanged
+    if offline.projectChanged && canPickProject {
+      if !offline.project.isEmpty,
+        s.items("projects").contains(where: { $0.id == offline.project })
+      {
+        project = offline.project
+      } else {
+        project = ""
+      }
     }
     if offline.assistantChanged,
       offline.assistant == primary
@@ -480,7 +493,7 @@ struct SinePanel: Identifiable { let id: String }
   private struct Navigation {
     let op: String
     let destination: String?
-    let followUp: SelectFollowUp?
+    let jumpToAttention: Bool
   }
   @Published private var choosing: Navigation?
   var isSwitching: Bool { choosing != nil }
@@ -499,13 +512,17 @@ struct SinePanel: Identifiable { let id: String }
   var primaryPerson: SineItem {
     SineItem(["id": primary, "name": "小弦", "wave": "sine", "face": "fern"])
   }
-  var people: [SineItem] { [primaryPerson] + state.items("people") }
+  var people: [SineItem] { [primaryPerson] + state.items("people") + state.items("unbound") }
   var person: SineItem {
     if let item = people.first(where: { $0.id == assistant }) { return item }
     let other = state.child("person")
     return other.empty ? primaryPerson : other
   }
   var projectInfo: SineItem { state.items("projects").first { $0.id == project } ?? SineItem() }
+  var needsProjectSelection: Bool {
+    canPickProject && state.raw["projects"] != nil && projectInfo.empty
+      && !state.flag("archived") && !state.flag("readonly")
+  }
   static func parseRouteID(_ id: String) -> (member: String, model: String)? {
     guard let colon = id.firstIndex(of: ":") else { return nil }
     let member = String(id[..<colon])
@@ -577,8 +594,11 @@ struct SinePanel: Identifiable { let id: String }
   func send(_ op: String, _ input: DeskObject = [:]) -> Bool {
     var body = input
     body["op"] = op
-    if ["folder", "savePerson", "deletePerson", "team"].contains(op) {
-      guard let origin = choiceOrigin(op) else { return false }
+    if ["folder", "savePerson", "deletePerson", "team"].contains(op)
+      || (op == "contact" && input["key"] as? String == "section")
+    {
+      // A single editor owns the receipt slot until it closes or gets an answer.
+      guard pendingChoice == nil, let origin = choiceOrigin(op) else { return false }
       let request = PendingChoice(op: op, origin: origin)
       pendingChoice = request
       body["requestId"] = request.requestID
@@ -875,20 +895,34 @@ struct SinePanel: Identifiable { let id: String }
   }
   // Do not let a queued mutation change the room before the current draft is durable.
   private func navigate(
-    _ action: String, _ fields: DeskObject, to destination: String?, followUp: SelectFollowUp? = nil
+    _ action: String, _ fields: DeskObject, to destination: String?, jumpToAttention: Bool = false
   ) {
+    let originPanel = panel?.id
     afterSavingCurrentDraft { [weak self] in
-      guard let self else { return }
+      guard let self, self.panel?.id == originPanel else { return }
       self.pendingChoice = nil
-      self.choosing = Navigation(op: action, destination: destination, followUp: followUp)
+      self.choosing = Navigation(
+        op: action, destination: destination, jumpToAttention: jumpToAttention)
       guard self.send(action, fields) else { return }
       self.cancelSkills()
       if self.panel?.id == "archive" { self.exitArchivePanel() }
+      // Keep the form (and its selection) until storage accepts this exact group.
+      if action == "newTopic" && ["newGroup", "primaryTopic"].contains(originPanel) { return }
       self.panel = nil
     }
   }
   func select(_ id: String) {
     navigate("select", ["id": id], to: id)
+  }
+  func navigateToAttention(_ id: String) {
+    navigate("select", ["id": id], to: id, jumpToAttention: true)
+  }
+  func createLocalTopic(_ options: DeskObject) {
+    let id = UUID().uuidString.lowercased()
+    var fields = options
+    fields["origin"] = state.id
+    fields["id"] = id
+    navigate("newTopic", fields, to: id)
   }
   func restoreRoom(_ id: String) {
     navigate("restore", ["id": id], to: id)
@@ -906,12 +940,24 @@ struct SinePanel: Identifiable { let id: String }
   }
   func newRoom() {
     if app.window?.attachedSheet != nil && panel == nil { return }
+    if let editor = panel?.id,
+      !["topics", "search", "recent", "running", "archived", "archive"].contains(editor)
+    {
+      return
+    }
     if panel?.id == "archive", archiveDirty || archivePreparing {
       requestArchiveLeave(.newRoom)
       return
     }
-    select("")
+    if let contact = activeContact, contact.canCreate {
+      newTopic(for: contact)
+    } else if !models.isEmpty && !directory.all.isEmpty {
+      newDirectTopic(primary)
+    } else {
+      select("")
+    }
   }
+  static let projectLostMessage = "所选项目已不可用，草稿仍保留。请重新选择工作目录。"
   func chooseProject(_ id: String) {
     guard canEditBlankProject, !id.isEmpty,
       state.items("projects").contains(where: { $0.id == id })
@@ -920,46 +966,36 @@ struct SinePanel: Identifiable { let id: String }
     guard project != id else { return }
     dropContext(explain: true)
     project = id
+    if message == Self.projectLostMessage { message = "" }
     draftProjectChanged = true
     markDraftChanged()
   }
-  private func acceptsPerson(_ p: SineItem) -> Bool {
-    guard !p.id.isEmpty, p.id == primary || Self.isValidRouteID(p.routeID) else {
-      note("这位助手的模型设置无效，请先重新选择模型。")
-      return false
-    }
-    return true
-  }
-  @discardableResult
-  private func applyPersonSelection(_ p: SineItem) -> Bool {
-    guard acceptsPerson(p) else { return false }
-    let assistantDidChange = assistant != p.id
-    let routeDidChange =
-      p.id != primary && (modelID != p.routeID || effort != p["effort"])
-    let didChange = assistantDidChange || routeDidChange
-    if assistantDidChange && !updating { dropContext(explain: true) }
-    assistant = p.id
-    if p.id != primary {
-      modelID = p.routeID
-      effort = p["effort"]
-    }
-    if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
-    if didChange {
-      if assistantDidChange { draftAssistantChanged = true }
-      if routeDidChange { draftRouteChanged = true }
-      if updating { reviseDraft() } else { markDraftChanged() }
-    }
-    return didChange
-  }
+  // This menu only changes the addressee of the unsent blank draft. Contact
+  // rows, including Settings → My Assistants, always resume a separate topic.
   func choosePerson(_ p: SineItem) {
-    guard online, !isSwitching, nonce.isEmpty, !app.pendingTerminate, !p.id.isEmpty else { return }
-    if !state.id.isEmpty {
-      guard acceptsPerson(p) else { return }
-      navigate("select", ["id": ""], to: "", followUp: .person(p))
+    guard canPickBlankAssistant, canEditDraft, !p.id.isEmpty, !p.flag("unbound"),
+      let target = people.first(where: { $0.id == p.id && !$0.flag("unbound") })
+    else { return }
+    let next = target.id == primary ? primaryTopicRoute : target
+    guard let next, Self.isValidRouteID(next.routeID) else {
+      note("请先为助手选择可用的模型。")
       return
     }
-    guard canEditDraft else { return }
-    applyPersonSelection(p)
+    let changedOwner = assistant != target.id
+    let changedRoute = modelID != next.routeID || effort != next["effort"]
+    if changedOwner || changedRoute {
+      dropContext(explain: true)
+      assistant = target.id
+      modelID = next.routeID
+      effort = next["effort"]
+      if changedOwner { draftAssistantChanged = true }
+      if changedRoute {
+        draftRouteChanged = true
+        routeWasExplicitlyChosen = true
+      }
+      markDraftChanged()
+    }
+    if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
     focus += 1
   }
   func chooseModel(_ id: String) {
@@ -968,6 +1004,7 @@ struct SinePanel: Identifiable { let id: String }
     if modelID != id { dropContext(explain: true) }
     modelID = id
     effort = ""
+    routeWasExplicitlyChosen = true
     if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
     if changed {
       draftRouteChanged = true
@@ -981,27 +1018,9 @@ struct SinePanel: Identifiable { let id: String }
     dropContext(explain: true)
     effort = value
     draftRouteChanged = true
+    routeWasExplicitlyChosen = true
     markDraftChanged()
     focus += 1
-  }
-  func useTeam(_ id: String) {
-    guard online, !isSwitching, nonce.isEmpty, !app.pendingTerminate else { return }
-    if !state.id.isEmpty {
-      navigate("select", ["id": ""], to: "", followUp: .team(id))
-      return
-    }
-    guard pendingDraftFlush == nil else {
-      note("正在保存当前草稿，请稍候。", temporary: true)
-      return
-    }
-    guard validateDraft() else { return }
-    if blocksDirectContext(for: .team) { return }
-    roundSkill = nil
-    roundDraft = nil
-    source = SineItem()
-    teamID = id
-    intent = "both"
-    show("round")
   }
   func round(_ mode: String, source row: SineItem = SineItem(), skill: BuiltInSkill? = nil) {
     guard validateDraft() else { return }
@@ -1037,12 +1056,12 @@ struct SinePanel: Identifiable { let id: String }
     if shouldStashUnconfirmedOnReconnect {
       stashOfflineDraft()
     }
-    let followUp = choosing?.destination == s.id ? choosing?.followUp : nil
+    let jumpToAttention = choosing?.destination == s.id && choosing?.jumpToAttention == true
     var offlineSuccessNotice: String?
-    var pendingPersonSeedToPersist = false
     if changed || reconnectingThisRoom || locked { pendingChoice = nil }
     updating = true
     state = s
+    directory = TopicDirectory(state: s, people: people)
     archived = s.flag("archived")
     if changed || locked {
       skillMenu = nil
@@ -1064,6 +1083,11 @@ struct SinePanel: Identifiable { let id: String }
         roundSkill = nil
         context = ContextSession()
         if roundDraft?.room != s.id { roundDraft = nil }
+        if choosing?.op == "newTopic", choosing?.destination == s.id,
+          ["newGroup", "primaryTopic"].contains(panel?.id)
+        {
+          panel = nil
+        }
         choosing = nil
         goalCommandDraft = ""
         goalCommandRevision = ""
@@ -1079,6 +1103,7 @@ struct SinePanel: Identifiable { let id: String }
       draftDirty = false
       draftSaveFailed = false
       resetDraftChangeFlags()
+      routeWasExplicitlyChosen = false
       project = s["project"]
       assistant = s["assistant"].or(primary)
       let pref = s.child("route")
@@ -1086,7 +1111,6 @@ struct SinePanel: Identifiable { let id: String }
         modelID = pref.empty ? "" : pref.routeID
         effort = pref["effort"]
       }
-      var restoredOffline = false
       if let offline = offlineDrafts[s.id] {
         if locked {
           offlineConflicts.insert(s.id)
@@ -1096,11 +1120,12 @@ struct SinePanel: Identifiable { let id: String }
             offlineDrafts.removeValue(forKey: s.id)
             offlineConflicts.remove(s.id)
           case .restore:
-            restoredOffline = true
             offlineDrafts.removeValue(forKey: s.id)
             offlineConflicts.remove(s.id)
             applyOfflineDraft(offline, serverState: s)
-            if !isDraftOverLimit && offlineDrafts.isEmpty && !hasUnavailableSelectedModel {
+            if !isDraftOverLimit && !needsProjectSelection && offlineDrafts.isEmpty
+              && !hasUnavailableSelectedModel
+            {
               offlineSuccessNotice = "已恢复离线草稿，尚未保存。"
             }
           case .conflict:
@@ -1110,35 +1135,13 @@ struct SinePanel: Identifiable { let id: String }
           }
         }
       }
-      if changed && s.id.isEmpty && !locked && !offlineConflicts.contains(s.id) {
-        switch followUp {
-        case .person(let p):
-          if !restoredOffline && panel == nil { personSeed = p }
-        case .team(let id):
-          roundSkill = nil
-          roundDraft = nil
-          source = SineItem()
-          teamID = id
-          intent = "new-team"
-        case nil:
-          break
-        }
-      }
       if !isDraftOverLimit && !offlineConflicts.contains(s.id) {
         clearDraftLimitMessageIfNeeded()
       }
-      if changed && !restoredOffline && !offlineConflicts.contains(s.id)
-        && !personSeed.empty && s.id.isEmpty && !locked && panel == nil
-      {
-        let p = personSeed
-        personSeed = SineItem()
-        pendingPersonSeedToPersist = applyPersonSelection(p)
+      if changed {
+        focus += 1
+        if jumpToAttention { focusAttention() }
       }
-      if changed && intent == "new-team" && s.id.isEmpty && !locked {
-        intent = "both"
-        show("round")
-      }
-      if changed { focus += 1 }
     } else if !locked {
       if sameRoomOnline,
         !draftDirty,
@@ -1152,6 +1155,14 @@ struct SinePanel: Identifiable { let id: String }
       {
         loadedDraftRevision = draftRevision
         loadedDraftText = serverDraft
+      }
+      if canPickProject, !project.isEmpty, s.raw["projects"] != nil, projectInfo.empty {
+        // Losing a folder is an explicit empty binding. Preserve it across
+        // disconnects, even before the store has acknowledged the new choice.
+        project = ""
+        draftProjectChanged = true
+        if !s["project"].isEmpty && !hasUnconfirmedCurrentDraft { reviseDraft() }
+        note(Self.projectLostMessage)
       }
       refreshStageValidity()
     }
@@ -1172,19 +1183,21 @@ struct SinePanel: Identifiable { let id: String }
     locks.formIntersection(valid)
     updating = false
     syncEditingState()
-    let personSeedSaved =
-      pendingPersonSeedToPersist && canEditDraft && !app.pendingTerminate ? saveDraft() : true
+    let changedSelection = changed || reconnectingThisRoom
+    if changedSelection && needsProjectSelection { project = "" }
     if let offlineSuccessNotice { note(offlineSuccessNotice, temporary: true) }
-    if personSeedSaved {
-      if (changed || reconnectingThisRoom) && isDraftOverLimit {
-        note(draftOverLimitMessage)
-      } else if (changed || reconnectingThisRoom) && hasUnavailableSelectedModel {
-        note(Self.unavailableSelectedModelMessage)
-      } else if !changed && !reconnectingThisRoom && message == Self.unavailableSelectedModelMessage
-        && !model.empty
-      {
-        message = ""
-      }
+    if (changed || reconnectingThisRoom) && isDraftOverLimit {
+      note(draftOverLimitMessage)
+    } else if changedSelection && needsProjectSelection {
+      note(Self.projectLostMessage)
+    } else if (changed || reconnectingThisRoom) && hasUnavailableSelectedModel {
+      note(Self.unavailableSelectedModelMessage)
+    } else if message == Self.projectLostMessage && !needsProjectSelection {
+      message = ""
+    } else if !changed && !reconnectingThisRoom && message == Self.unavailableSelectedModelMessage
+      && !model.empty
+    {
+      message = ""
     }
     if shouldAbandon { abandon() }
     app.busy = rooms.reduce(0) { $0 + max($1.count("active"), $1.count("pending")) }
@@ -1250,6 +1263,10 @@ struct SinePanel: Identifiable { let id: String }
   }
   func begin(_ fields: DeskObject) {
     guard canEditDraft, validateDraft() else { return }
+    if needsProjectSelection {
+      note(Self.projectLostMessage)
+      return
+    }
     if let text = fields["text"] as? String, text.utf16.count > Self.maxDraftUTF16Length {
       note(draftOverLimitMessage(for: text))
       return
@@ -1357,6 +1374,10 @@ struct SinePanel: Identifiable { let id: String }
     if panel?.id == "confirm" { panel = nil }
   }
   func saveMemory(_ owner: String, text: String = "", route: String = "") {
+    guard canUseMemory(owner) else {
+      note("这位助手已移除或未连接，无法打开记忆。")
+      return
+    }
     memoryRoute = route
     memory = SineItem(["owner": owner])
     memorySeed = text
@@ -1401,6 +1422,7 @@ struct SinePanel: Identifiable { let id: String }
       draftDirty = false
       draftSaveFailed = false
       resetDraftChangeFlags()
+      routeWasExplicitlyChosen = false
     }
     awaitingReconnectState = state.flag("ready")
     context = ContextSession()
@@ -1451,6 +1473,8 @@ struct SinePanel: Identifiable { let id: String }
       guard online || app.waitingForView else { return }
       setState(s)
     case "snapshotLost":
+      pendingChoice = nil
+      choosing = nil
       let contextAffected = context.loading || context.saving
       context.loading = false
       context.saving = false
@@ -1516,12 +1540,20 @@ struct SinePanel: Identifiable { let id: String }
         return
       }
       if let current = choosing, op == current.op {
-        if op == "select", !s.id.isEmpty, s.id != current.destination { return }
+        if ["select", "newTopic"].contains(op), !s.id.isEmpty, s.id != current.destination {
+          return
+        }
         choosing = nil
         note(s["text"])
         return
       }
-      if op == "select" { return }
+      if ["select", "newTopic"].contains(op) { return }
+      if ["savePerson", "deletePerson", "team", "folder", "contact"].contains(op)
+        && !s["requestId"].isEmpty
+      {
+        guard pendingChoice?.requestID == s["requestId"] else { return }
+        pendingChoice = nil
+      }
       if !s["nonce"].isEmpty && s["nonce"] != nonce { return }
       if s["nonce"] == nonce && !nonce.isEmpty { abandon() }
       if ["response", "checkDecision"].contains(op) {
@@ -1552,6 +1584,7 @@ struct SinePanel: Identifiable { let id: String }
           return
         }
         if !routeSaved {
+          routeWasExplicitlyChosen = false
           let canFinishEmptyUnavailableRoute =
             draft.trimmed.isEmpty && Self.isValidRouteID(modelID)
             && hasUnavailableSelectedModel
@@ -1641,7 +1674,17 @@ struct SinePanel: Identifiable { let id: String }
     case "saved":
       let op = s["op"]
       guard op != "folder", consumeChoice(s, op: op) else { return }
-      if op == "team" {
+      if op == "contact" {
+        closePanel()
+      } else if op == "savePerson" && (panel?.id == "quickPerson" || personSeed.flag("unbound")) {
+        personSeed = SineItem()
+        closePanel()
+        if s.flag("unbound") {
+          note("助手已保存。点侧栏头像，选好模型后即可聊天。", temporary: true)
+        } else {
+          newDirectTopic(s.id)
+        }
+      } else if op == "team" {
         teamSeed = SineItem()
         show("teams")
       } else {

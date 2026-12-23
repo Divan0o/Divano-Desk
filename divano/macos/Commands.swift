@@ -3,6 +3,7 @@ import AppKit
 // Reserve only native panel shortcuts. Text editing stays with the first responder.
 @MainActor final class WorkbenchWindow: NSWindow {
   enum PanelCommand: String {
+    case group = "n"
     case form = "f"
     case computer = "c"
     case notes = "k"
@@ -24,6 +25,7 @@ import AppKit
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
     switch command {
+    case .group: desk.newGroup()
     case .form: desk.showPrivateForm()
     case .computer: desk.showComputer()
     case .notes: desk.showKnowledge()
@@ -64,11 +66,17 @@ extension Workbench {
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新对话", #selector(newRoom), "n"), ("进行中", #selector(board), "1"),
-      ("最近对话", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
+      ("新话题", #selector(newRoom), "n"), ("搜索助手、群聊与话题…", #selector(searchTopics), "k"),
+      ("进行中", #selector(board), "1"),
+      ("全部话题", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
       ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
       ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
+    let group = work.addItem(withTitle: "新群聊…", action: #selector(newGroup), keyEquivalent: "n")
+    group.keyEquivalentModifierMask = [.command, .shift]
+    group.target = self
+    work.addItem(withTitle: "新助手…", action: #selector(newAssistant), keyEquivalent: "").target =
+      self
     work.addItem(.separator())
     let form = work.addItem(
       withTitle: "安全表单…", action: #selector(showPrivateForm), keyEquivalent: "f")
@@ -129,6 +137,8 @@ extension Workbench {
     tell(
       "在对话里工作",
       """
+      点「新助手」取名后按回车。点侧栏继续聊天，点标题切换话题。
+
       选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
 
       输入 / 或点「＋」打开内置技能。用 ↑↓ 选择，回车打开，Esc 收起。安装检查、主持等在「更多工具」。收件人由你选择。
@@ -136,7 +146,8 @@ extension Workbench {
       输入框的圆环显示上下文用量。左下角的圆环显示剩余额度。点「设置 → 内置技能」调整常用顺序和历史轮数。
 
       ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
-      ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
+      ⌘N 新话题　⇧⌘N 新群聊　⌘K 搜索　⌘2 全部话题
+      ⌘5 团队与流程　⇧⌘K 本地知识库
       ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
       """)
   }
@@ -152,19 +163,38 @@ extension Workbench {
     reveal()
     session.newRoom()
   }
+  @objc func searchTopics() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.show("search")
+  }
+  @objc func newGroup() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.show("newGroup")
+  }
+  @objc func newAssistant() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.startPerson()
+  }
   @objc func settings() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("settings")
   }
   @objc func board() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("running")
   }
   @objc func team() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("recent")
   }
   @objc func teams() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("teams")
   }

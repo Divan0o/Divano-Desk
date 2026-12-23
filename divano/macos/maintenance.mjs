@@ -5,7 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { identityFor, probeRuntime, digest } from "./runtime.mjs";
+import { identityFor, probeRuntime, digest, isReleaseVersion } from "./runtime.mjs";
 import { root, base, localPort, codexBinary } from "../start.mjs";
 
 const { join, resolve, basename } = NodePath;
@@ -46,7 +46,7 @@ export async function bundleVersion(app) {
   if (
     info.CFBundleIdentifier !== "com.divano.desk.mac" ||
     info.CFBundleExecutable !== "DivanoDesk" ||
-    !/^\d+\.\d+\.\d+$/u.test(info.CFBundleShortVersionString)
+    !isReleaseVersion(info.CFBundleShortVersionString)
   )
     throw new Error("不匹配的应用");
   return info.CFBundleShortVersionString;
@@ -75,6 +75,7 @@ export async function verify() {
         "divano/native-archive.test.mjs",
         "divano/native-recovery.test.mjs",
         "divano/native-context.test.mjs",
+        "divano/native-contacts.test.mjs",
       ],
       20000,
     );
@@ -174,10 +175,7 @@ export async function inspect() {
     return { ...report, status: "error" };
   }
   const fallback = release?.previous;
-  const oldPath =
-    typeof fallback === "string" && /^\d+\.\d+\.\d+$/u.test(fallback)
-      ? join(base, "版本备份", fallback)
-      : null;
+  const oldPath = isReleaseVersion(fallback) ? join(base, "版本备份", fallback) : null;
   const [version, live, verification, old] = await Promise.all([
     signedBundle(application),
     probeRuntime(localPort, identity, true),

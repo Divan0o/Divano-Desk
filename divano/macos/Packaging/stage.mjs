@@ -5,7 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { root } from "../../start.mjs";
 import * as NodeChildProcess from "node:child_process";
-import { buildIdentity, digest } from "../runtime.mjs";
+import { buildIdentity, digest, isReleaseVersion } from "../runtime.mjs";
 import { brandAssets, recoveryScript } from "./activate.mjs";
 import { bundleAgent } from "./bundle-agent.mjs";
 import { bundleNative } from "./bundle-native.mjs";
@@ -103,12 +103,14 @@ for (const file of [
   "divano/native-archive.test.mjs",
   "divano/native-recovery.test.mjs",
   "divano/native-context.test.mjs",
+  "divano/native-contacts.test.mjs",
   "packages/client-runtime/src/divano/team.ts",
   "packages/client-runtime/src/divano/compose.ts",
   "packages/client-runtime/src/divano/direct.ts",
   "packages/client-runtime/src/divano/computerStep.ts",
   "packages/client-runtime/src/divano/chair.ts",
   "packages/client-runtime/src/divano/profiles.ts",
+  "packages/client-runtime/src/divano/profileText.ts",
   "packages/client-runtime/src/divano/presence.ts",
   "packages/client-runtime/src/divano/memory.ts",
   "packages/client-runtime/src/divano/effort.ts",
@@ -133,7 +135,7 @@ const plist = (key) =>
   ).trim();
 const bundleVersion = plist("CFBundleShortVersionString");
 const serviceVersion = manifest(sine).version;
-if (typeof serviceVersion !== "string" || !/^\d+\.\d+\.\d+$/u.test(serviceVersion)) {
+if (!isReleaseVersion(serviceVersion)) {
   throw new Error("Invalid Sine service version: " + String(serviceVersion));
 }
 if (serviceVersion !== bundleVersion) {

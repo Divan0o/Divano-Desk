@@ -13,12 +13,24 @@ struct ComputerOperators {
       guard let raw = row["thread"] as? String, let thread = UUID(uuidString: raw),
         let product = row["product"] as? String, ["api", "antigravity", "codex"].contains(product),
         let name = row["alias"] as? String, !name.isEmpty, name.utf16.count <= 30,
-        !name.contains("@"), !name.contains("＠"), Self.plain(name) == name
+        !name.contains("@"), !name.contains("＠"), Self.alias(name) == name
       else { continue }
       if names[thread] != nil { conflicted.insert(thread) }
       names[thread] = (product, name)
     }
     for id in conflicted { names[id] = nil }
+  }
+  // Profile validation checks exact RGI sequences. At this display boundary
+  // allow only joiners between pictographs, keeping the ordinary control and
+  // whitespace checks on everything else, including the application name.
+  private static let pictograph =
+    #"(?:\p{Emoji_Modifier_Base}\p{Emoji_Modifier}|\p{Extended_Pictographic}\uFE0F|[\p{Extended_Pictographic}&&\p{Emoji_Presentation}])"#
+  static func alias(_ text: String) -> String? {
+    guard text.unicodeScalars.contains("\u{200D}") else { return plain(text) }
+    let checked = text.replacingOccurrences(
+      of: #"\#(pictograph)(?:\u200D\#(pictograph))+"#, with: "●", options: .regularExpression
+    )
+    return plain(checked) == nil ? nil : text
   }
   static func plain(_ text: String) -> String? {
     guard text == text.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
@@ -67,7 +79,7 @@ struct ComputerActivity {
     phase: Phase = .preparing
   ) {
     self.id = id
-    self.actor = ComputerOperators.plain(actor).map { String($0.prefix(52)) } ?? "当前助手"
+    self.actor = ComputerOperators.alias(actor).map { String($0.prefix(52)) } ?? "当前助手"
     self.action = action
     self.phase = phase
     if action == .apps {

@@ -448,6 +448,88 @@ try {
   const people = state.people;
   await assert.rejects(act({ op: "savePerson", person: { ...people[0], wave: "sine" } }));
   const ids = ["codex", ...people.map((p) => p.id)];
+  // Exercise creation and the first real round through the packaged local service.
+  // The providers are isolated fixtures. Only the two explicitly picked people should run.
+  const fresh = async (fields) => {
+    const id = crypto.randomUUID();
+    await act({ op: "newTopic", origin: state.id, id, ...fields });
+    assert.equal(state.id, id);
+    assert.equal(state.provisional, true);
+    assert.equal(state.draft, "");
+    assert.equal(state.rows.length, 0);
+    return id;
+  };
+  const initialCount = count();
+  const firstChat = await fresh({ assistant: ids[1] });
+  await act({
+    op: "draft",
+    id: firstChat,
+    text: "保留在单聊",
+    route: codex,
+    project: shared,
+    assistant: ids[1],
+  });
+  const firstGroup = await fresh({ name: "设计组", members: ids });
+  const contact = state.rooms.find((r) => r.id === firstGroup).contact;
+  const secondGroup = await fresh({ source: firstGroup, contact });
+  assert.equal(state.rooms.find((r) => r.id === secondGroup).contact, contact);
+  assert.deepEqual(state.groupMembers, ids);
+  assert.equal(count(), initialCount);
+  await act({ op: "memory", owner: ids[1] });
+  const localMemory = take("memory");
+  await act({
+    op: "saveMemory",
+    owner: ids[1],
+    note: "",
+    text: "新群不可见的个人记忆",
+    remember: true,
+    route: codex,
+    version: localMemory.version,
+  });
+  assert(take("memory").notes[0].bound);
+  await send("只分给指定两人", { mode: "both", selected: ids.slice(1) }, (preview) => {
+    assert.deepEqual(
+      preview.cards.map((card) => card.name),
+      people.map((p) => p.name),
+    );
+    assert(preview.cards.every((card) => !card.notes.length));
+    assert.equal(count(), initialCount);
+  });
+  await waitFor(
+    () => state.rows.length === 3 && state.rows.slice(1).every((r) => r.state === "completed"),
+    "named group replies",
+  );
+  assert.equal(count(), initialCount + 2);
+  assert(!NodeFS.readFileSync(calls + ".inputs", "utf8").includes("新群不可见的个人记忆"));
+  assert.equal(state.title, "只分给指定两人");
+  assert.equal(state.provisional, false);
+  assert.equal(state.id, secondGroup);
+  const groupThreads = state.rows.slice(1).map((r) => r.thread);
+  assert.equal(new Set(groupThreads).size, 2);
+  await act({ op: "select", id: firstChat });
+  assert.equal(state.project, shared);
+  assert.equal(state.draft, "保留在单聊");
+  assert.equal(state.route.effort, "high");
+  await send("保留在单聊", { assistant: ids[1] });
+  await waitFor(done, "first pre-created private reply");
+  assert.equal(state.id, firstChat);
+  assert.equal(state.title, "保留在单聊");
+  assert(!groupThreads.includes(state.rows.at(-1).thread));
+  await act({ op: "memory", owner: ids[1] });
+  const cleanupNotes = take("memory");
+  await act({
+    op: "dropMemory",
+    owner: ids[1],
+    version: cleanupNotes.version,
+    note: cleanupNotes.notes[0].id,
+  });
+  take("memory");
+  await act({ op: "select", id: firstGroup });
+  assert.equal(state.rows.length, 0);
+  await act({ op: "select", id: "" });
+  console.log(
+    "PASS named group 2 of 3, no creation calls, private memory and project isolation, first sends and independent threads",
+  );
   const assignments = Object.fromEntries(ids.map((key, n) => [key, "任务 " + n]));
   const jobCount = count();
   await send(

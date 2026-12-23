@@ -142,8 +142,19 @@ export function configure(home, binaries = {}) {
       claudeAgent: { driver: "claudeAgent", enabled: false, config: { enabled: false } },
     },
   };
-  writeFileSync(file + ".new", JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
-  renameSync(file + ".new", file);
+  // Keep the staged file private and on the same volume as settings.json.
+  const temp = NodeFS.mkdtempDisposableSync(join(dir, ".sine-settings-"));
+  try {
+    const next = join(temp.path, "settings.json");
+    writeFileSync(next, JSON.stringify(settings, null, 2) + "\n", {
+      mode: 0o600,
+      flag: "wx",
+      flush: true,
+    });
+    renameSync(next, file);
+  } finally {
+    temp.remove();
+  }
 }
 export async function live(port, signal) {
   if (signal?.aborted) return false;

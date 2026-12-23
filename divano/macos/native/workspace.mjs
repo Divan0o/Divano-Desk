@@ -1,3 +1,4 @@
+import { contactKey, directory, rememberVisit, resolveDraftProject } from "./contacts.mjs";
 import { DesktopStore, safeIssue, need, digest, uuid } from "./store.mjs";
 import { catalog, peers, quotas, preferred, authLink } from "./catalog.mjs";
 import {
@@ -407,7 +408,9 @@ export class Workspace {
     need(!this.unsavedDrafts.has(this.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
     const result = this.store.transact(() => {
       const value = change?.();
-      need(!id || this.store.room(id), "找不到这段对话。");
+      const room = id && this.store.room(id);
+      need(!id || room, "找不到这段对话。");
+      if (room) rememberVisit(this, room);
       this.store.set("selected", id);
       return value;
     });
@@ -706,6 +709,8 @@ export class Workspace {
           draft: !!this.draft(r) || r.legacyDraft === true,
           project: r.projectName,
           group: !r.direct,
+          contact: contactKey(this, r),
+          provisional: !!r.provisional,
           assistant: person?.id ?? "",
           ...(person ? portrait(person) : {}),
         };
@@ -729,17 +734,37 @@ export class Workspace {
     if (busyIndex !== -1) start = Math.min(start, busyIndex);
     const currentPerson = room?.direct ? room.agents[0] : undefined;
     const draft = this.draft(room);
+    // lastChoice in older versions could belong to any custom assistant.
+    // Only use a verified primary conversation or a primary-only preference.
+    const primaryKey = "person:" + primaryBotId;
+    const lastID = this.store.get("contact:" + primaryKey)?.last;
+    const lastPrimary =
+      lastID && rooms.find((r) => r.id === lastID && contactKey(this, r) === primaryKey);
+    const primaryRoute = [
+      lastPrimary &&
+        (normalizeRoute(this.route(lastPrimary)) ?? chatChoice(lastPrimary.agents[0], lastPrimary)),
+      normalizeRoute(this.store.get("primaryChoice")),
+      preferred(all, "codex", this.store.get("divano:setting:codex")),
+      preferred(all, "antigravity", this.store.get("divano:setting:antigravity")),
+      preferred(all, "codex"),
+      preferred(all, "antigravity"),
+    ].find(
+      (p) =>
+        p &&
+        all.some(
+          (m) =>
+            m.member === p.member &&
+            m.model === p.model &&
+            (!p.effort || m.levels.some((l) => l.id === p.effort)),
+        ),
+    );
     const savedRoute = normalizeRoute(this.route(room));
     const draftRoute = normalizeRoute(draft?.route);
     const route =
       normalizeRoute(draft?.pendingRoute) ??
       savedRoute ??
       draftRoute ??
-      (currentPerson
-        ? chatChoice(currentPerson, room)
-        : (room?.chair ?? this.store.get("lastChoice")));
-    const validDraftProject =
-      draft?.project && this.projects.has(draft.project) ? draft.project : undefined;
+      (currentPerson ? chatChoice(currentPerson, room) : (room?.chair ?? primaryRoute));
     const validDraftAssistant =
       draft?.assistant &&
       (draft.assistant === primaryBotId || this.assistants().some((p) => p.id === draft.assistant))
@@ -748,8 +773,15 @@ export class Workspace {
     const data = {
       id: this.selected,
       primary: primaryBotId,
+      primaryRoute,
       ready: true,
       rooms: summaries,
+      contacts: directory(this, rooms),
+      blankDraft: !!this.draft(),
+      blankAssistant: this.draft()?.assistant ?? primaryBotId,
+      unbound: this.store.get("unbound", []),
+      provisional: !!room?.provisional,
+      groupMembers: room?.groupMembers ?? [],
       models: all,
       presets: presets
         .filter(([, base]) => base)
@@ -765,7 +797,7 @@ export class Workspace {
       draft: draft?.text ?? "",
       draftRevision: draft?.draftRevision ?? "",
       route: route ?? preferred(all, "codex", this.store.get("divano:setting:codex")) ?? all[0],
-      project: room?.projectId ?? validDraftProject ?? this.scratch,
+      project: resolveDraftProject(this, room, draft),
       title: room ? titleOf(room) : "",
       group: !!room && !room.direct,
       person: currentPerson,
@@ -790,11 +822,14 @@ export class Workspace {
       oldDrafts: this.store
         .list("oldDraft:")
         .filter((d) => !d.reviewed)
-        .map((d) => ({
-          id: d.id,
-          title: summaries.find((r) => r.id === d.room)?.title ?? "旧版草稿",
-          attachment: d.attachment,
-        })),
+        .map((d) => {
+          const linked = summaries.find((r) => r.id === d.room);
+          return {
+            id: d.id,
+            title: linked ? (linked.private ? "私密话题" : linked.title) : "旧版草稿",
+            attachment: d.attachment,
+          };
+        }),
       migration: this.store.get("migration"),
     };
     const hash = digest(JSON.stringify(data));
@@ -810,6 +845,7 @@ export class Workspace {
       const issue = {
         nonce: typeof a?.nonce === "string" ? a.nonce : "",
         op: a?.op,
+        ...(isUUID(a?.requestId) ? { requestId: a.requestId } : {}),
         text: safeIssue(error),
       };
       if (typeof a?.id === "string") issue.id = a.id;

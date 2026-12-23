@@ -62,6 +62,16 @@ import Foundation
     precondition(
       actor == "界面设计 · Codex"
         && people.label(thread: thread, product: "antigravity") == "Antigravity")
+    for (name, valid) in [
+      ("👩🏽‍💻研发", true), ("🏳️‍🌈测试", true), ("👨‍👩‍👧‍👧设计", true),
+      ("\u{200D}伪造", false), ("A\u{200D}B", false), ("👩\u{200D}", false),
+      ("👩\u{200D}\u{200D}💻", false), ("伪造\u{202E}标题", false),
+    ] {
+      people.replace([["alias": name, "thread": thread, "product": "codex"]])
+      let label = people.label(thread: thread, product: "codex")
+      let step = ComputerActivity(id: thread, actor: label, applicationName: "本机测试", action: .type)
+      precondition(step.actor == (valid ? name + " · Codex" : "Codex"))
+    }
     people.replace([row, row])
     precondition(people.label(thread: thread, product: "codex") == "Codex")
     people.replace([["alias": "伪造\n标题", "thread": thread, "product": "codex"]])
@@ -195,6 +205,10 @@ import Foundation
     precondition(Shortcut.match("c", flags: [.command]) == nil)
     precondition(Shortcut.match("C", flags: [.command, .shift]) == .computer)
     precondition(Shortcut.match("K", flags: [.command, .shift]) == .notes)
+    precondition(Shortcut.match("N", flags: [.command, .shift]) == .group)
+    precondition(Shortcut.match("n", flags: [.command, .shift, .capsLock]) == .group)
+    precondition(Shortcut.match("n", flags: [.command]) == nil)
+    precondition(Shortcut.match("k", flags: [.command]) == nil)
     precondition(Shortcut.match("U", flags: [.command, .shift]) == .maintenance)
     precondition(Shortcut.match(".", flags: [.command, .option]) == .pause)
     print("PASS native panel shortcuts and editing keys remain distinct")

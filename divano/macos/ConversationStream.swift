@@ -39,20 +39,31 @@ struct ConversationStream: View {
             }
             .onChange(of: following) { _, tracking in model.showTail = !tracking }
         }
-      }.onAppear { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
-        .onChange(of: tailKey) { _, _ in
-          if following { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
-        }.onChange(of: model.focusReply) { _, id in
-          guard !id.isEmpty else { return }
-          following = false
-          DispatchQueue.main.async {
-            proxy.scrollTo(id, anchor: .top)
+      }.onAppear {
+        let target = model.focusReply
+        DispatchQueue.main.async {
+          if target.isEmpty {
+            proxy.scrollTo("bottom", anchor: .bottom)
+          } else if model.focusReply == target {
+            following = false
+            proxy.scrollTo(target, anchor: .top)
             model.focusReply = ""
           }
-        }.onChange(of: model.scrollRequest) { _, _ in
-          following = true
-          DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
         }
+      }
+      .onChange(of: tailKey) { _, _ in
+        if following { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
+      }.onChange(of: model.focusReply) { _, id in
+        guard !id.isEmpty else { return }
+        following = false
+        DispatchQueue.main.async {
+          proxy.scrollTo(id, anchor: .top)
+          model.focusReply = ""
+        }
+      }.onChange(of: model.scrollRequest) { _, _ in
+        following = true
+        DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+      }
     }
   }
 }
@@ -74,7 +85,7 @@ private struct ChatRow: View {
   }
   private var owner: String { row["owner"] }
   private var canRemember: Bool {
-    model.people.contains { $0.id == owner } || ["codex", "antigravity"].contains(owner)
+    model.canUseMemory(owner)
   }
   var body: some View {
     if row["role"] == "user" {
