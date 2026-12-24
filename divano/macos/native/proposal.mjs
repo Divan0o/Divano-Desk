@@ -1,5 +1,6 @@
 import rules from "./rules.json" with { type: "json" };
 import { roomBase, rememberVisit, resolveRequestProject } from "./contacts.mjs";
+import { cardBrief, requestsCard } from "./cards.mjs";
 import { objective, prepareGoal, validateGoal, goalActors, goalsFor } from "./goals.mjs";
 import {
   bindNotes,
@@ -333,6 +334,7 @@ function job(c, room, a, m, reading = false) {
     notes.confirmed = true;
   const packet = {
     ...m,
+    ...(requestsCard(a, id) ? { replyCard: 1 } : {}),
     messageId: uuid(),
     commandId: uuid(),
     threadId: prior?.threadId ?? uuid(),
@@ -536,6 +538,7 @@ export function proposeRound(c, a, project) {
     id: j.packet.messageId,
     name: j.person.name,
     body: j.packet.body + (j.attachment ?? ""),
+    ...(j.packet.replyCard ? { replyCard: true } : {}),
     usage: j.usage,
     mode: j.packet.branch ?? "continue",
     service: j.model.picked.service,
@@ -568,7 +571,8 @@ export function proposeRound(c, a, project) {
             ? a.goalAction === "set"
               ? brief + " 仅此目标生效，不附加助手记忆。授权后可能持续消耗额度。"
               : "只操作已核对的目标，不会作为聊天发送。继续目标可能消耗额度。"
-            : brief,
+            : brief +
+              (jobs.some((j) => j.packet.replyCard) ? " 已请求交互卡片，只能填入草稿。" : ""),
       manual:
         jobs.some(
           (j) =>
@@ -651,7 +655,8 @@ export function prepareDelivery(c, batch, picks) {
     const p = j.packet,
       plan = j.notes;
     let body = p.body + (j.attachment ?? "");
-    if (!j.controlText && !p.continuation) checkSize(brief + "\n\n" + body);
+    const instructions = p.replyCard ? brief + "\n\n" + cardBrief : brief;
+    if (!j.controlText && !p.continuation) checkSize(instructions + "\n\n" + body);
     if (plan) {
       const ownerIdentity = identity(c, j.route, j.model.profile);
       if (picks) {
@@ -673,7 +678,7 @@ export function prepareDelivery(c, batch, picks) {
     }
     j.text = p.continuation
       ? "Continue where you left off."
-      : (j.controlText ?? brief + "\n\n" + body);
+      : (j.controlText ?? instructions + "\n\n" + body);
     checkSize(j.text);
     if (p.to === "api")
       turns.push({

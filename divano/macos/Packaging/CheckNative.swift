@@ -1,4 +1,5 @@
 import AppKit
+import SineCards
 import Combine
 import Foundation
 import SwiftUI
@@ -247,7 +248,9 @@ import SwiftUI
     precondition(model.handleSkillKey(126) && model.activeSkill == .goal)
     precondition(model.handleSkillKey(125) && model.activeSkill == .context)
     model.toggleCatalog()
-    precondition(model.skillResults.count == 9 && Set(model.skillResults).count == 9)
+    precondition(
+      model.skillResults.count == BuiltInSkill.allCases.count
+        && Set(model.skillResults) == Set(BuiltInSkill.allCases))
     precondition(model.handleSkillKey(53) && model.skillMenu == nil && model.draft == previous)
     model.editComposer("/")
     model.editComposer("/sxw")
@@ -2401,6 +2404,77 @@ import SwiftUI
     )
   }
 
+  static let samples = [
+    #""component":"Choice","title":"优先优化哪一项？","items":["更快切换话题，保留当前进度","提升滚动流畅度，优先处理长列表"]"#,
+    #""component":"Form","title":"配置本轮验收","fields":[{"label":"项目名称","type":"text"},{"label":"测试轮数","type":"number"},{"label":"主题","type":"select","options":["浅色","深色"],"required":false}]"#,
+    #""component":"Tasks","title":"选择验收项目","items":["核对切换后草稿","测试连续跨页滚动","验证恢复后不会重复派单"]"#,
+  ]
+
+  static func reply(_ properties: String) -> String {
+    "可以先核对以下内容。\n```a2ui\n"
+      + #"{"version":"1.0","createSurface":{"surfaceId":"reply","catalogId":"sine.cards.v1","components":[{"id":"root","#
+      + properties + "}]}}\n```"
+  }
+
+  static func checkCards(_ host: Workbench, state: DeskObject) {
+    let a = reply(samples[0]), b = reply(samples[1]), c = reply(samples[2])
+    let cards = [a, b, c].compactMap(ReplyCard.init)
+    precondition(cards.count == 3)
+    precondition(cards[0].answer(selected: [0, 1], values: [:]) == nil)
+    precondition(cards[0].answer(selected: [1], values: [:])?.contains("流畅度") == true)
+    precondition(cards[2].answer(selected: [1, 0], values: [:])?.hasSuffix("跨页滚动") == true)
+    precondition(cards[2].answer(selected: [-1], values: [:]) == nil)
+    for number in ["", "NaN", "inf", "三", "3\nok", "1e9999"] {
+      precondition(cards[1].answer(selected: [], values: [0: "验收", 1: number]) == nil)
+    }
+    precondition(cards[1].answer(selected: [], values: [0: "验收", 1: "3", 2: "其他"]) == nil)
+    precondition(cards[1].answer(selected: [], values: [0: "验收", 1: "3"]) != nil)
+    for invalid in [
+      String(a.dropLast()), a + a, a + "说明",
+      "引用" + a.replacingOccurrences(of: "可以先核对以下内容。\n", with: ""),
+      b.replacingOccurrences(of: "主题", with: "密码"), b.replacingOccurrences(of: "主题", with: "项目名称"),
+      a.replacingOccurrences(of: "1.0", with: "v0.9"),
+      a.replacingOccurrences(of: "Choice", with: "Button"),
+      a.replacingOccurrences(of: "sine.cards.v1", with: "other"),
+      reply(samples[0] + #","action":"send""#),
+      a.replacingOccurrences(of: "\"surfaceId\"", with: "\"sendDataModel\":true,\"surfaceId\""),
+      String(repeating: "a", count: 16500) + b,
+    ] { precondition(ReplyCard(invalid) == nil) }
+
+    let model = SineSession(host, skillStore: nil)
+    var calls = [String]()
+    model.post = {
+      calls.append(SineItem($0)["op"]); return true
+    }
+    model.online = true
+    var snapshot = state
+    var row: DeskObject = [
+      "id": "ui-1", "role": "assistant", "state": "completed", "replyCard": true, "body": c,
+    ]
+    snapshot["rows"] = [row]
+    model.setState(SineItem(snapshot))
+    let source = CardSource(model, SineItem(row))!
+    model.refreshDraft("已有草稿")
+    precondition(!model.useCard(source, selected: [1], values: [:]) && model.draft == "已有草稿")
+    model.refreshDraft("")
+    model.editComposer("/ui")
+    precondition(model.activeSkill == .ui && model.interceptSkill() && model.draft.contains("交互卡片"))
+    model.refreshDraft("")
+    precondition(model.useCard(source, selected: [2], values: [:]))
+    precondition(model.draft.hasSuffix("重复派单") && !calls.contains("begin"))
+    model.refreshDraft("")
+    for key in ["partial", "stale", "localOnly"] {
+      row[key] = true
+      precondition(CardSource(model, SineItem(row)) == nil)
+      row[key] = nil
+    }
+    row["body"] = a
+    snapshot["rows"] = [row]
+    model.setState(SineItem(snapshot))
+    precondition(!model.useCard(source, selected: [0], values: [:]) && model.draft.isEmpty)
+    print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
+  }
+
   static func main() throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -2546,6 +2620,7 @@ import SwiftUI
     checkDirectoryEdges(host, state: state)
     checkSkills(host, state: state)
     checkEditingBoundaries(host, state: state)
+    checkCards(host, state: state)
     checkMemoryEditor()
     checkLifecycleAndFlush(state)
     checkOfflineDraftAndTerminateGuard(state)
@@ -2678,6 +2753,21 @@ import SwiftUI
       try image.write(to: output.appendingPathComponent(file + ".png"))
       print("PASS native render", file, width, height)
     }
+    let priorRows = state["rows"]
+    let priorActivity = state["activity"]
+    state["activity"] = "completed"
+    for (index, sample) in samples.enumerated() {
+      var cardRow: DeskObject = [
+        "role": "assistant", "state": "completed", "body": reply(sample),
+        "replyCard": true, "id": "card-\(index)", "name": "小弦", "owner": assistant,
+      ]
+      cardRow["wave"] = "sine"
+      state["rows"] = [cardRow]
+      client.setState(SineItem(state))
+      try draw("card-\(index)", index == 2 ? 950 : 1160, 800, dark: index == 1)
+    }
+    state["rows"] = priorRows
+    state["activity"] = priorActivity
     state["contexts"] = [
       ["id": assistant + ":" + client.modelID, "usage": usage, "count": 1] as DeskObject
     ]

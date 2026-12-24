@@ -660,6 +660,21 @@ export function viewOf(
           !p.control &&
           !p.chairModel &&
           !p.historical,
+        ...(p.replyCard === 1 &&
+        !p.historical &&
+        !p.control &&
+        !p.stop &&
+        !p.chairModel &&
+        !room.imported &&
+        !room.historyOnly &&
+        !staleRow &&
+        !partial &&
+        state === "completed" &&
+        !cards.length &&
+        !failure &&
+        reply?.includes("```a2ui")
+          ? { replyCard: true }
+          : {}),
         partial: partial && !!reply,
         followUp,
         stopNote: p.stop && state === "completed" ? "停止前已完成，已保留结果。" : "",

@@ -208,7 +208,7 @@ struct ConversationList: View {
   let mode: String
   @SineState private var text = ""
   var body: some View {
-    LazyVStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 10) {
       TextField("搜索标题", text: $text).sineField()
       let entries = model.directory.rooms.filter { room in
         (mode == "running"
@@ -217,7 +217,7 @@ struct ConversationList: View {
           && model.directory.matches(room, query: text.trimmed)
       }
       if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
-      ForEach(entries) { r in ConversationLink(model: model, room: r) }
+      if !entries.isEmpty { TopicRows(model: model, rooms: entries) }
       if mode == "recent" {
         let hidden = model.directory.all.filter { $0.hidden }
         if !hidden.isEmpty {

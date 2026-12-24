@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import SineCards
 
 struct ConversationStream: View {
   @ObservedObject var model: SineSession
@@ -141,7 +142,12 @@ private struct ChatRow: View {
           if row.flag("partial") {
             Label("仅收到部分内容", systemImage: "text.badge.minus").foregroundStyle(Ink.warning)
           }
-          if !row["body"].isEmpty {
+          if let source = CardSource(model, row), let card = ReplyCard(source.body) {
+            if !card.intro.isEmpty {
+              MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
+            }
+            ReplyCardView(model: model, source: source, card: card).id(source)
+          } else if !row["body"].isEmpty {
             MessageText(
               value: row["body"], font: size,
               expand: row.flag("expanded") || busy || !row["error"].isEmpty || row.flag("localOnly")

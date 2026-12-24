@@ -400,15 +400,7 @@ struct TopicBrowser: View {
       if !topics.isEmpty {
         Text("话题").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
           .top, 12)
-        ForEach(topics) { room in
-          HStack {
-            ConversationLink(model: model, room: room)
-            if !scoped, let contact = model.directory.byId[room["contact"]] {
-              Text(verbatim: contact.name).font(.system(size: 14)).foregroundStyle(Ink.sub)
-                .lineLimit(1)
-            }
-          }
-        }
+        TopicRows(model: model, rooms: topics, spacing: 8, showContact: !scoped)
       } else if contacts.isEmpty {
         Text("没有匹配的话题").foregroundStyle(Ink.sub).padding(.top, 16)
       }

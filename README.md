@@ -6,7 +6,7 @@
 
 Sine 是一款原生 macOS 工作台。你可以在输入框里切换 Codex、Antigravity 和通过 API 接入的模型，让一位助手写代码，另一位检查遗漏。回复、工具审批和执行结果都留在原对话里。谁参与、能看到哪些材料、什么时候发送，都由你决定。
 
-**0.14.1** · Apple 芯片 · macOS 14 及以上
+**0.15.0** · Apple 芯片 · macOS 14 及以上
 
 [本机构建](#本机构建) · [使用说明](./使用说明.md) · [内置技能](./使用说明.md#内置技能) · [快捷键](./使用说明.md#窗口和快捷键) · [许可](#许可与声明)
 
@@ -15,6 +15,10 @@ Sine 是一款原生 macOS 工作台。你可以在输入框里切换 Codex、An
 点侧栏 **新助手**，起名后按回车。想再加一位同账号助手，右键已有头像，选 **复制配置**。新助手有自己的对话和记忆。
 
 一位助手或一个群在侧栏只占一行。点名字继续上次查看的话题，点窗口顶部的标题切换历史。按 **⌘N** 新开独立话题，按 **⌘K** 搜助手、群聊和话题。新话题默认使用临时工作区，首次发送前可以更换项目。
+
+## 在回复里做选择
+
+输入 `/ui`，按回车选中「交互卡片」，补上「给我三种发布方案」并发送。也可以直接要求参数表单或可勾选的任务清单。拿到卡片后，选择方案、填参数或勾选任务，点 **放入草稿**。核对文字和接收人后再发送。[试用三种卡片](./使用说明.md#交互卡片)
 
 ## 试一次分工和互评
 
@@ -46,7 +50,7 @@ Sine 是一款原生 macOS 工作台。你可以在输入框里切换 Codex、An
 
 Sine 使用 SwiftUI 和 AppKit。随应用启动的[本机服务](./apps/sine/src/main.ts)只监听回环地址。源码包含[原生客户端](./divano/macos)和[会话逻辑](./packages/client-runtime/src/divano)，不含已签名的应用、模型工具或账号。
 
-在 Apple 芯片 Mac 上准备带 macOS 27.3 SDK 的 Xcode 命令行工具、官方 arm64 版 Node.js 26.14.0 和 pnpm 12.26.0。请先按[本机维护说明](./使用说明.md#本机维护)放好 Node.js 发行包。需要沿用本机签名身份时，先阅读[签名说明](./使用说明.md#本机签名)。
+在 Apple 芯片 Mac 上准备带 macOS 27.3 SDK 的 Xcode 命令行工具、官方 arm64 版 Node.js 26.14.0 和 pnpm 12.26.0。首次打包时 Swift Package Manager 需要联网拉取锁定的 A2UI 依赖。请先按[本机维护说明](./使用说明.md#本机维护)放好 Node.js 发行包。需要沿用本机签名身份时，先阅读[签名说明](./使用说明.md#本机签名)。
 
 在独立目录中运行以下命令。目标 `~/Downloads/Sine.app` 必须尚不存在。
 
@@ -68,4 +72,4 @@ Sine 由 Divan0o 独立维护，与原项目及模型服务商无隶属或背书
 
 - Divan0o 有权授权的 Sine 原创部分采用 [MITNC-1.0](./LICENSES/MITNC-1.0.txt)。这是一份源码可见许可，排除部分指定主体。适用范围及既有授权见 [LICENSE](./LICENSE)。
 - 沿用的代码保留原始 MIT 许可和版权声明，见[许可原文](./LICENSES)和[商标条款](./TRADEMARK.md)。
-- OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方代码、素材和标识沿用各自条款。
+- 交互卡片使用 [A2UI Swift Core](https://github.com/a2ui-project/a2ui) 解析消息。应用内保留 A2UI、Swift Collections 和 Swift JSON Schema 的许可。\n- OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方代码、素材和标识沿用各自条款。

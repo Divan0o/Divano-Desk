@@ -2,7 +2,7 @@ import Foundation
 
 // A fixed set of local entry points. No prompt templating, plug-in execution or automatic dispatch.
 enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
-  case context, handoff, kb, team, review, goal, pin, compact, fresh
+  case context, handoff, kb, team, review, goal, pin, compact, fresh, ui
   var id: String { rawValue }
   var command: String { "/" + id }
 
@@ -10,6 +10,7 @@ enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
     switch self {
     case .context: return ("上下文管理", "square.3.layers.3d", "上下文 用量 shangxiawen sxw ctx")
     case .handoff: return ("交接给助手", "arrow.left.arrow.right", "转交 交接 jiaojie jj zhushou")
+    case .ui: return ("交互卡片", "rectangle.on.rectangle", "方案 表单 清单 卡片 kapian genui a2ui")
     case .kb: return ("引用笔记", "book", "知识库 笔记 引用 搜索 biji bj zhishiku zsk")
     case .team: return ("多人分工", "person.2", "协作 分开写 团队 分工 fengong fg tuandui")
     case .review:
@@ -24,7 +25,7 @@ enum BuiltInSkill: String, CaseIterable, Codable, Identifiable {
   var icon: String { metadata.1 }
   var terms: [String] { [id, title] + metadata.2.split(separator: " ").map(String.init) }
   static let groups: [(String, [Self])] = [
-    ("对话与资料", [.context, .kb]), ("协作与目标", [.handoff, .team, .review, .goal]),
+    ("对话与资料", [.context, .kb, .ui]), ("协作与目标", [.handoff, .team, .review, .goal]),
     ("上下文快捷操作", [.pin, .compact, .fresh]),
   ]
 
@@ -274,6 +275,19 @@ extension SineSession {
     }
     if blocksDirectContext(for: skill) { return false }
     switch skill {
+    case .ui:
+      let request = "请用交互卡片呈现"
+      let text = clearDraft ? "" : draft
+      guard !text.trimmed.hasPrefix("/"), !text.hasPrefix(request),
+        (request + " " + text).utf16.count <= Self.maxDraftUTF16Length
+      else {
+        note("请先核对输入框内容，原草稿已保留。", temporary: true)
+        return false
+      }
+      refreshDraft(request + " " + text)
+      focus += 1
+      note("写下要比较的方案、要填写的参数或可勾选的任务，再发送。", temporary: true)
+      return true
     case .kb:
       if clearDraft { refreshDraft("") }
       app.showKnowledge()

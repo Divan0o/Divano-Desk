@@ -425,11 +425,12 @@ private struct SidebarFooterLink: View {
 }
 
 struct ConversationLink: View {
-  @ObservedObject var model: SineSession
+  let model: SineSession
   let room: SineItem
+  let selected: Bool
+  let scale: CGFloat
   @SineState private var hover = false
   var body: some View {
-    let selected = room.id == model.state.id
     Button {
       model.select(room.id)
     } label: {
@@ -438,7 +439,7 @@ struct ConversationLink: View {
         if room.flag("private") { Image(systemName: "lock").font(.system(size: 12)) }
         if room.flag("archived") { Image(systemName: "archivebox").font(.system(size: 13)) }
         Text(verbatim: room.topicLabel).lineLimit(1).font(
-          .system(size: 16 * min(1.14, model.scale), weight: selected ? .medium : .regular))
+          .system(size: 16 * min(1.14, scale), weight: selected ? .medium : .regular))
         Spacer(minLength: 0)
         if room.count("pending") > 0 || room.count("unresolved") > 0 {
           Circle().fill(Color.orange).frame(width: 8, height: 8).help("等待你确认")

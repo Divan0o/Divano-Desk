@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import { DesktopStore, localError, safeIssue, uuid } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
+import { viewOf } from "./macos/native/timeline.mjs";
 import { handle } from "./macos/native/actions.mjs";
 import { desktopPacket, nextProbeState, safeStartupError } from "./macos/host.mjs";
 import { examples } from "../packages/client-runtime/src/divano/playbooks.ts";
@@ -255,6 +256,47 @@ async function plan(f, changes = {}, choice) {
   await handle(f.c, a);
   return f.c.batch;
 }
+test("only completed requested replies surface a card on Codex, Antigravity and API", (t) => {
+  const f = fixture(t);
+  for (const dest of [route, alternate, api]) {
+    const p = f.add(dest, "答复\\n```a2ui\\n{}\\n```");
+    const room = f.room();
+    const packet = room.entries.at(-1).packets[0];
+    const row = (state = {}) =>
+      viewOf(room, f.c.projected, { loaded: true, ...state }).rows.find(
+        (r) => r.id === p.messageId,
+      );
+    assert.equal(row().replyCard, undefined);
+    packet.replyCard = 1;
+    f.c.store.save(room);
+    assert.equal(
+      viewOf(f.room(), f.c.projected, { loaded: true }).rows.find((r) => r.id === p.messageId)
+        .replyCard,
+      true,
+    );
+    if (dest !== api) assert.equal(row({ stale: new Set([p.threadId]) }).replyCard, undefined);
+    packet.historical = true;
+    assert.equal(row().replyCard, undefined);
+    room.imported = true;
+    delete packet.historical;
+    assert.equal(row().replyCard, undefined);
+  }
+});
+
+test("card format stays turn-local, never becomes a tool or an implicit follow-up", async (t) => {
+  const f = fixture(t);
+  for (const text of ["请用交互卡片呈现三种选项", "给我参数表单", "可勾选的任务", "普通回复"]) {
+    const batch = await plan(f, { text, route: api });
+    const requested = text !== "普通回复";
+    assert.equal(batch.entry.text, text);
+    assert.equal(batch.jobs[0].packet.replyCard === 1, requested);
+    assert.equal(batch.jobs[0].text.includes("sine.cards.v1"), requested);
+    assert.equal(f.events.at(-1)[1].turns.length, 1);
+    assert.ok(!batch.jobs[0].packet.body.includes("sine.cards.v1"));
+    f.c.batch = null;
+  }
+});
+
 test("built-in skills never fall through to an assistant, but paths and quoted text stay messages", async (t) => {
   const f = fixture(t);
   f.add();
@@ -268,6 +310,7 @@ test("built-in skills never fall through to an assistant, but paths and quoted t
     "pin",
     "compact",
     "fresh",
+    "ui",
     "未知技能",
   ]) {
     await assert.rejects(plan(f, { text: "  /" + key + " 核对" }), /技能|目标/);
