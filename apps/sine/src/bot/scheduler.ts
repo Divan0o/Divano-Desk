@@ -53,6 +53,15 @@ export class Routines {
     need(r, invalid);
     return r;
   }
+  resetSlots(botId: string, now: number) {
+    for (const r of this.list())
+      if (r.botId === botId && r.enabled)
+        this.engine.s.run(
+          "UPDATE bot_routines SET next_fire_at=? WHERE routine_id=?",
+          next(r, now),
+          r.id,
+        );
+  }
   arm(input: Arm) {
     const { s, clock } = this.engine;
     const { botId, enabled, queued_job_policy } = input;
@@ -76,11 +85,7 @@ export class Routines {
         ))
           this.engine.stop(j.job_id, now);
       }
-      if (enabled && !b.auto_trigger_enabled)
-        for (const r of this.list()) {
-          if (r.botId === botId && r.enabled)
-            s.run("UPDATE bot_routines SET next_fire_at=? WHERE routine_id=?", next(r, now), r.id);
-        }
+      if (enabled && !b.auto_trigger_enabled) this.resetSlots(botId, now);
       s.event("bot", botId, enabled ? "armed" : "disarmed", now);
     });
     this.sync();

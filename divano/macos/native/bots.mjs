@@ -103,10 +103,28 @@ class Inbox {
           model: a.model,
           files: a.files,
           sandbox: a.sandbox,
+          controlled: a.controlled,
+          thinking_level: a.thinking_level,
           fanout: a.fanout,
         };
         if (a.method === "bots.update")
           Object.assign(payload, { id: a.botId, generation: a.generation });
+        break;
+      case "bots.updateUiSynth": {
+        const { op: _op, method: _method, requestId: _request, botId, ...appearance } = a;
+        const keys = Object.keys(appearance);
+        need(
+          isUUID(botId) &&
+            keys.length > 0 &&
+            keys.every((k) => ["waveform", "track_order", "color"].includes(k)),
+          messages[0],
+        );
+        payload = { botId, ...appearance };
+        break;
+      }
+      case "bots.setStatus":
+        need(isUUID(a.botId) && ["active", "paused", "archived"].includes(a.status), messages[0]);
+        payload = { botId: a.botId, generation: a.generation, status: a.status };
         break;
       case "bots.setAutoTrigger":
         payload = {

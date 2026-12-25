@@ -1,3 +1,4 @@
+import { appearance, updateUiSynth } from "./tracks.ts";
 import type { JobCli } from "./cli.ts";
 import { runCode } from "./codeJob.ts";
 import type { Projects } from "./worktree.ts";
@@ -36,6 +37,8 @@ export type Settings = {
   files: boolean;
   sandbox?: boolean | undefined;
   fanout?: number | undefined;
+  thinking_level?: string | undefined;
+  controlled?: boolean | undefined;
 };
 export type Dispatch = { botId: string; prompt: string; key: string; depth?: number };
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
@@ -51,6 +54,38 @@ export class BotEngine extends Executions {
   private writers = new VaultWriters();
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
+  }
+  updateUiSynth(input: unknown) {
+    return updateUiSynth(this.s, input, this.clock);
+  }
+  private stopBot(id: string, now: number, release: string[]) {
+    for (const { job_id } of this.s.all<Job>(
+      "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
+      id,
+    )) {
+      if (
+        ["queued", "running", "blocked", "needs_approval"].includes(jobFor(this.s, job_id).status)
+      )
+        this.cascade(job_id, now, release);
+    }
+  }
+  setStatus(input: { botId: string; generation: number; status: string }) {
+    const { botId, generation, status } = input;
+    need(["active", "paused", "archived"].includes(status), invalid);
+    const release: string[] = [];
+    this.s.tx(() => {
+      const previous = botFor(this.s, botId);
+      need(previous.auth_generation === generation, stale);
+      if (previous.status === status) return;
+      const now = this.clock();
+      if (status === "archived") this.stopBot(botId, now, release);
+      if (status === "active") this.routines.resetSlots(botId, now);
+      this.s.run("UPDATE bots SET status=?,updated_at=? WHERE bot_id=?", status, now, botId);
+      this.s.event("bot", botId, status, now);
+    });
+    for (const id of release) this.release(id);
+    this.routines.sync();
+    return botId;
   }
   configure(input: Settings, id?: string, generation?: number) {
     const s = this.s;
@@ -71,22 +106,36 @@ export class BotEngine extends Executions {
         sameBinding(binding, binding),
       unavailable,
     );
-    const limit = input.fanout ?? 4;
+    const limit =
+      input.fanout ?? (id ? JSON.parse(botFor(s, id).budget_json).fanout : undefined) ?? 4;
     need(
       Number.isInteger(limit) && limit >= 1 && limit <= 8 && (!input.sandbox || input.files),
       invalid,
     );
-    const tier = input.sandbox ? "L1B_SANDBOX_EXEC" : input.files ? "L1A_FILE_IO" : "L0_READONLY";
+    need(!input.controlled || (input.files && !input.sandbox), invalid);
+    const tier = input.controlled
+      ? "L2_CONTROLLED"
+      : input.sandbox
+        ? "L1B_SANDBOX_EXEC"
+        : input.files
+          ? "L1A_FILE_IO"
+          : "L0_READONLY";
     const cap = JSON.stringify({ fileIO: input.files });
     const botId = id ?? NodeCrypto.randomUUID();
     const release: string[] = [];
     s.tx(() => {
       const now = this.clock();
+      const thinking = input.thinking_level ?? (id ? botFor(s, id).thinking_level : "medium");
+      need(["low", "medium", "high", "xhigh"].includes(thinking), invalid);
       if (id) {
         const b = botFor(s, id);
         need(generation === b.auth_generation, stale);
         const revoke =
-          b.vault_dir_rel !== slug || b.autonomy_tier !== tier || !sameBinding(b, binding);
+          b.vault_dir_rel !== slug ||
+          b.autonomy_tier !== tier ||
+          b.thinking_level !== thinking ||
+          (JSON.parse(b.budget_json).fanout ?? 4) !== limit ||
+          !sameBinding(b, binding);
         if (revoke) {
           s.run(
             "UPDATE bots SET auto_trigger_enabled=0,auto_trigger_meta=? WHERE bot_id=?",
@@ -99,15 +148,7 @@ export class BotEngine extends Executions {
             id,
           );
           s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
-          for (const { job_id } of s.all<Job>(
-            "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
-            id,
-          )) {
-            if (
-              ["queued", "running", "blocked", "needs_approval"].includes(jobFor(s, job_id).status)
-            )
-              this.cascade(job_id, now, release);
-          }
+          this.stopBot(id, now, release);
         }
         s.run(
           "UPDATE bots SET display_name=?,slug=?,vault_dir_rel=?,provider_id=?,model_id=?,connection_stamp=?,account_stamp=?,autonomy_tier=?,capability_json=?,auth_generation=auth_generation+?,updated_at=? WHERE bot_id=?",
@@ -143,7 +184,8 @@ export class BotEngine extends Executions {
         );
       }
       s.run(
-        "UPDATE bots SET budget_json=json_set(budget_json,'$.fanout',?) WHERE bot_id=?",
+        "UPDATE bots SET thinking_level=?,budget_json=json_set(budget_json,'$.fanout',?) WHERE bot_id=?",
+        thinking,
         limit,
         botId,
       );
@@ -494,17 +536,34 @@ export class BotEngine extends Executions {
           "SELECT thread_id id FROM job_runs JOIN runlog_entries USING(job_id) WHERE thread_id IS NOT NULL",
         )
         .map((r) => r.id),
-      bots: s.all<(typeof BotSnapshot.Type)["bots"][number]>(
-        "SELECT bot_id id,display_name name,slug,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,coalesce(json_extract(budget_json,'$.fanout'),4) fanout FROM bots ORDER BY updated_at DESC",
+      handoffs: s.all<(typeof BotSnapshot.Type)["handoffs"][number]>(
+        `SELECT handoff_id id,from_job_id fromJob,to_job_id toJob,from_bot_id fromBot,to_bot_id toBot,status,updated_at updatedAt
+         FROM handoff_edges WHERE status IN ('dispatched','accepted') OR handoff_id IN
+         (SELECT handoff_id FROM handoff_edges ORDER BY updated_at DESC,rowid DESC LIMIT 64)
+         ORDER BY updated_at DESC,rowid DESC`,
       ),
+      bots: s
+        .all<
+          Omit<(typeof BotSnapshot.Type)["bots"][number], "ui_synth_json"> & {
+            ui_synth_json: string;
+          }
+        >(
+          "SELECT bot_id id,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,coalesce(json_extract(budget_json,'$.fanout'),4) fanout FROM bots ORDER BY created_at,rowid",
+        )
+        .map((b) => ({ ...b, ui_synth_json: appearance(b.ui_synth_json) }))
+        .sort((a, b) => a.ui_synth_json.track_order - b.ui_synth_json.track_order),
       jobs: s.all<
         (typeof BotSnapshot.Type)["jobs"][number]
-      >(`SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode workspaceMode,COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
+      >(`SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode workspaceMode,COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.created_at createdAt,j.updated_at updatedAt,j.routine_id routineId,
+     CASE WHEN json_extract(j.artifacts_json,'$[0].name')='result.md' THEN 'result.md'
+        WHEN j.status='completed' AND a.action_kind='worktree.merge' THEN '已合并改动'
+        WHEN j.status='completed' AND a.action_kind='memory.append' THEN 'MEMORY.md' ELSE NULL END artifact,
+     j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
      a.action_id actionId,a.attempt_count attempt,a.status execution,CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop' THEN 'manual' ELSE 'provider' END receipt
      FROM job_runs j LEFT JOIN action_executions a ON a.rowid=(SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)
      WHERE j.status IN ('running','queued','needs_approval','needs_verification','blocked')
      OR j.job_id IN (SELECT job_id FROM job_runs ORDER BY updated_at DESC LIMIT 32)
-     ORDER BY j.updated_at DESC`),
+     ORDER BY j.updated_at DESC,j.rowid DESC`),
       tickets: s.all<(typeof BotSnapshot.Type)["tickets"][number]>(
         `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
      FROM approval_tickets t JOIN job_runs j ON j.job_id=t.job_id JOIN bots b ON b.bot_id=t.bot_id
