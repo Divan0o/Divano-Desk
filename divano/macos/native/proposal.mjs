@@ -461,16 +461,21 @@ export function proposeRound(c, a, project, draftContext) {
       : c.store.get("draft:" + (a.id || ""));
   const hasExplicitCard =
     a.replyToCard !== undefined && a.replyToCard !== null && a.replyToCard !== "";
+  const isGoalControl = a.mode === "goal" && a.goalAction !== "set";
+  const allowsCardReply = ["direct", "both"].includes(a.mode);
+  const blocksSavedCardDraft = !rework && !isGoalControl && !allowsCardReply;
   const matchesSavedCardDraft =
     !!saved?.replyToCard &&
-    (saved.text === a.text || (isUUID(a.draftRevision) && saved.draftRevision === a.draftRevision));
-  if (rework || (a.mode === "goal" && a.goalAction !== "set")) {
-    need(!hasExplicitCard, "卡片答复只能直接发送或在群聊中按原正文发送，请先修改或清空草稿。");
-  } else if (!["direct", "both"].includes(a.mode)) {
-    need(!hasExplicitCard, "卡片答复只能直接发送或在群聊中按原正文发送，请先修改或清空草稿。");
+    (saved.text === a.text ||
+      (a.mode === "goal" &&
+        a.goalAction === "set" &&
+        typeof a.goalCommandDraft === "string" &&
+        saved.text === a.goalCommandDraft) ||
+      (isUUID(a.draftRevision) && saved.draftRevision === a.draftRevision));
+  if (!allowsCardReply) {
     need(
-      a.mode !== "split" || !matchesSavedCardDraft,
-      "卡片答复不能拆分发送，请先修改或清空草稿。",
+      !hasExplicitCard && !(blocksSavedCardDraft && matchesSavedCardDraft),
+      "卡片答复只能直接发送或在群聊中按原正文发送，请先修改或清空草稿。",
     );
   }
   const replyID =
@@ -561,7 +566,13 @@ export function proposeRound(c, a, project, draftContext) {
         goalCommand: true,
       };
     }
-  } else if (!rework && currentDraft && currentDraft.text === a.text) {
+  } else if (
+    !rework &&
+    !isGoalControl &&
+    currentDraft &&
+    (!currentDraft.replyToCard || !!replying) &&
+    currentDraft.text === a.text
+  ) {
     const hasRev =
       a.draftRevision !== undefined && a.draftRevision !== null && a.draftRevision !== "";
     const revMatches =
@@ -899,6 +910,7 @@ export function recordBatch(c, batch) {
       !!pending &&
       pending.key === draftKey &&
       draft.text === pending.text &&
+      (!draft.replyToCard || batch.cardDraft?.replyToCard === draft.replyToCard) &&
       (pending.goalCommand
         ? isGoalCommandWithArgs(draft.text) &&
           isUUID(pending.draftRevision) &&

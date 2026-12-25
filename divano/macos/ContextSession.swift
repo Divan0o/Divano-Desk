@@ -49,6 +49,10 @@ extension SineSession {
       note("请先核对或移除当前技能草稿。", temporary: true)
       return
     }
+    if owner == "direct" && !replyToCard.isEmpty {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     if owner == "direct" && state.flag("group") {
       round("both")
       return

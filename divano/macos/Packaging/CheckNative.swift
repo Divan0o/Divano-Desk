@@ -2742,6 +2742,65 @@ import SwiftUI
     ] {
       precondition(SineRules.isPrivateLabel(blocked), blocked)
     }
+    // Item 1 regression: built-in /pin and dependency pinning stay allowed; restored English credentials and strict PIN variants stay blocked.
+    for allowed in ["内置技能 /pin", "使用 /pin 固定边界", "/pin", "pin 依赖版本", "是否 pin 依赖版本"] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+      let form = b.replacingOccurrences(of: "主题", with: allowed)
+      let parsed = cache.entry(SineItem(["id": "ok-" + allowed, "body": form]))
+      precondition(!parsed.blocked && parsed.card != nil, allowed)
+    }
+    for blocked in [
+      "email", "E-mail", "passphrase", "credential", "one-time code", "verification code",
+      "recovery code", "backup code", "mnemonic", "seed phrase", "cvc", "C-V-C",
+      "pin", "Pin", "PIN 依赖版本", "ｐｉｎ 依赖版本", "p-i-n 依赖版本",
+      "pin 码", "/pin 码", "/pin 1234", "/PIN", "／pin", "api/pin", "pin 依赖版本与 PIN",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-" + blocked, "body": form]))
+      precondition(parsed.blocked && parsed.card == nil, blocked)
+    }
+    // Item 4 regression: detachCardDraft honors editability guards, preserves text, rotates revision and never sends.
+    let detach = session(snapshot)
+    let detachSource = CardSource(detach, SineItem(row))!
+    precondition(detach.useCard(detachSource, selected: [0], values: [:]))
+    let detachText = detach.draft
+    let detachRev = detach.draftRevision
+    detach.online = false
+    precondition(!detach.detachCardDraft() && detach.replyToCard == detachSource.message)
+    detach.online = true
+    detach.nonce = "sending"
+    precondition(!detach.detachCardDraft() && detach.replyToCard == detachSource.message)
+    detach.nonce = ""
+    var readonlySnap = snapshot
+    readonlySnap["readonly"] = true
+    let readonlyCard = session(readonlySnap)
+    readonlyCard.replyToCard = detachSource.message
+    precondition(!readonlyCard.detachCardDraft() && readonlyCard.replyToCard == detachSource.message)
+    let conflictCard = session(snapshot)
+    let conflictSource = CardSource(conflictCard, SineItem(row))!
+    precondition(conflictCard.useCard(conflictSource, selected: [0], values: [:]))
+    conflictCard.disconnect()
+    conflictCard.online = true
+    var conflictServer = snapshot
+    conflictServer["draft"] = "远端冲突稿"
+    conflictServer["draftRevision"] = "rev-other"
+    conflictServer["replyToCard"] = conflictSource.message
+    conflictCard.setState(SineItem(conflictServer))
+    let conflictBefore = recorded.count
+    precondition(
+      conflictCard.hasCurrentOfflineConflict && !conflictCard.detachCardDraft()
+        && conflictCard.replyToCard == conflictSource.message && recorded.count == conflictBefore)
+    let detachBefore = recorded.count
+    precondition(detach.detachCardDraft())
+    precondition(
+      detach.replyToCard.isEmpty && detach.draft == detachText && detach.draftRevision != detachRev
+        && recorded.count == detachBefore + 1 && recorded.last?["op"] == "draft"
+        && recorded.last?.raw["replyToCard"] == nil && recorded.last?["text"] == detachText)
+    detach.sendMessage()
+    precondition(
+      recorded.last?["op"] == "begin" && recorded.last?.raw["replyToCard"] == nil
+        && recorded.last?["mode"] == "direct")
     print("PASS source routing, privacy, cache, history, staged goal and same-topic handoff")
     print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
   }

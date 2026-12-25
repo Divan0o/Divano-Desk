@@ -82,6 +82,24 @@ struct SineRules: Decodable, Sendable {
     }
   }
 
+  private static func hasOnlySafePinOccurrences(in value: String, expectedCount: Int) -> Bool {
+    // Allow only exact ASCII lowercase "/pin" skill and "pin 依赖/版本" wording;
+    // uppercase PIN, fullwidth and separated spellings never qualify.
+    let skill =
+      #"(?<![A-Za-z0-9_/.-])/pin(?![A-Za-z0-9_/.:=：\p{M}-]|[ \t]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号))"#
+    let dep = #"(?<![A-Za-z0-9_/.-])pin(?![\p{M}])[ \t]*(?:依赖|版本)"#
+    let pattern = skill + "|" + dep
+    var count = 0
+    var start = value.startIndex
+    while let range = value.range(
+      of: pattern, options: .regularExpression, range: start..<value.endIndex)
+    {
+      count += 1
+      start = range.upperBound
+    }
+    return count == expectedCount
+  }
+
   static func isPrivateLabel(_ value: String) -> Bool {
     let words = value.precomposedStringWithCompatibilityMapping.lowercased()
     let folded = words.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
@@ -92,6 +110,17 @@ struct SineRules: Decodable, Sendable {
         .joined(separator: #"[\W_]*"#)
       let pattern = "(?<![a-z])" + body + "(?![a-z])"
       var searchStart = words.startIndex
+      if word == "pin" {
+        var count = 0
+        while let range = words.range(
+          of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
+        {
+          count += 1
+          searchStart = range.upperBound
+        }
+        if count > 0 && !hasOnlySafePinOccurrences(in: value, expectedCount: count) { return true }
+        continue
+      }
       while let range = words.range(
         of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
       {

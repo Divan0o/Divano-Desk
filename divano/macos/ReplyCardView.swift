@@ -68,6 +68,7 @@ extension SineSession {
     if !online { return "等待重新连接" }
     if hasCurrentOfflineConflict { return "请先核对离线草稿" }
     if staged != nil { return "请先处理暂存的技能草稿" }
+    if !state.flag("group") && !context.direct.empty { return "请先核对或取消本轮交接" }
     if !draft.isEmpty { return "请先处理输入框里的草稿" }
     if skillMenu != nil { return "请先收起技能菜单" }
     if !canBrowseSkills || app.pendingTerminate { return "请先完成当前操作" }
@@ -94,7 +95,7 @@ extension SineSession {
       confirmed || !(source.redirect || source.previous), let card = replyCache.entry(row).card,
       let answer = card.answer(selected: selected, values: values)
     else {
-      note("卡片或草稿已变化，请核对当前对话。", temporary: true)
+      note(cardBlockReason ?? "卡片或草稿已变化，请核对当前对话。", temporary: true)
       return false
     }
     replyToCard = source.message
@@ -119,6 +120,60 @@ struct ReplyCardView: View {
     case .Form: return "填写参数"
     case .Tasks: return "任务清单 · 已选 \(selected.count)/\(card.items.count)"
     }
+  }
+
+  private func readableName(_ value: String) -> String? {
+    let text = value.trimmed
+    guard !text.isEmpty, UUID(uuidString: text) == nil else { return nil }
+    return text
+  }
+
+  private func serviceName(_ member: String) -> String {
+    Ink.letters[member] ?? readableName(member) ?? "助手"
+  }
+
+  private func readableModel(member: String, model slug: String, route: String) -> String {
+    if let item = model.models.first(where: { $0.id == route }),
+      let name = readableName(item["name"])
+    {
+      return name
+    }
+    if member == "api", let slash = slug.firstIndex(of: "/"),
+      UUID(uuidString: String(slug[..<slash])) != nil
+    {
+      return readableName(String(slug[slug.index(after: slash)...])) ?? serviceName(member)
+    }
+    return readableName(slug) ?? serviceName(member)
+  }
+
+  private var sourceSummary: String {
+    let service = serviceName(source.member)
+    let rowName = model.rows.first(where: { $0.id == source.message }).flatMap {
+      readableName($0["name"])
+    }
+    let ownerName = model.people.first(where: { $0.id == source.owner }).flatMap {
+      readableName($0["name"])
+    }
+    let name = rowName ?? ownerName ?? service
+    let modelLabel = readableModel(
+      member: source.member, model: source.model, route: source.member + ":" + source.model)
+    let routeLabel = modelLabel == service ? service : "\(service) / \(modelLabel)"
+    return name == service ? routeLabel : "\(name) · \(routeLabel)"
+  }
+
+  private var targetSummary: String {
+    let parsed = SineSession.parseRouteID(source.route)
+    let member = parsed?.member ?? ""
+    let slug = parsed?.model ?? ""
+    let service = serviceName(member)
+    let currentName = readableName(model.person.id == source.assistant ? model.person["name"] : "")
+    let listedName = model.people.first(where: { $0.id == source.assistant }).flatMap {
+      readableName($0["name"])
+    }
+    let name = currentName ?? listedName ?? service
+    let modelLabel = readableModel(member: member, model: slug, route: source.route)
+    let routeLabel = modelLabel == service ? service : "\(service) / \(modelLabel)"
+    return name == service ? routeLabel : "\(name) · \(routeLabel)"
   }
 
   private func apply(_ confirmed: Bool) {
@@ -170,8 +225,8 @@ struct ReplyCardView: View {
             Button("取消", role: .cancel) {}
           } message: {
             Text(verbatim: (source.previous ? "这是旧回合的卡片。\n" : "") +
-              "来源为 \(source.owner) · \(source.member) / \(source.model)\n" +
-              (source.group ? "请在分工面板中指定接收人。" : "当前接收人为 \(source.assistant) · \(source.route)"))
+              "来源为 \(sourceSummary)\n" +
+              (source.group ? "请在分工面板中指定接收人。" : "当前接收人为 \(targetSummary)"))
           }
       }
     }.font(.system(size: 16 * model.scale)).padding(16)

@@ -842,6 +842,14 @@ struct SinePanel: Identifiable { let id: String }
     }
   }
   @discardableResult
+  func detachCardDraft() -> Bool {
+    guard canEditDraft, staged == nil, !replyToCard.isEmpty else { return false }
+    replyToCard = ""
+    markDraftChanged()
+    focus += 1
+    return true
+  }
+  @discardableResult
   func saveDraft() -> Bool {
     guard canEditDraft else { return false }
     if draftRevision.isEmpty { draftRevision = UUID().uuidString.lowercased() }
@@ -981,7 +989,7 @@ struct SinePanel: Identifiable { let id: String }
       self.panel = nil
     }
   }
-  static let cardDraftBusyMessage = "当前有卡片答复草稿，请先在输入框修改或清空后再操作。"
+  static let cardDraftBusyMessage = "当前有卡片答复草稿，请先清空或转为普通草稿后再操作。"
   func select(_ id: String) {
     if id == state.id && state.flag("ready") {
       guard !isSwitching && canNavigatePanel() else { return }
@@ -1129,6 +1137,11 @@ struct SinePanel: Identifiable { let id: String }
     let reconnectingThisRoom = awaitingReconnectState && s.id == state.id
     let fromSend = !nonce.isEmpty && (dispatched || !prepared) && state.id != s.id
     let locked = s.flag("readonly") || s.flag("archived")
+    let restoredFromArchived =
+      !changed && !reconnectingThisRoom && !isSwitching
+      && state.id == s.id && state.flag("ready") && state.flag("archived")
+      && !locked && !hasUnconfirmedCurrentDraft
+    let reloadDraft = changed || reconnectingThisRoom || restoredFromArchived
     let sameRoomOnline =
       online && !awaitingReconnectState && !changed && !reconnectingThisRoom && !locked
       && !isSwitching && state.id == s.id && state.flag("ready") && s.flag("ready")
@@ -1159,7 +1172,7 @@ struct SinePanel: Identifiable { let id: String }
       goalSeed = ""
       if ["context", "round", "goal", "confirm"].contains(panel?.id) { panel = nil }
     }
-    if changed || reconnectingThisRoom {
+    if reloadDraft {
       awaitingReconnectState = false
       if changed {
         cancelDraftFlush(failReason: "对话已切换，已取消退出。")
@@ -1268,18 +1281,18 @@ struct SinePanel: Identifiable { let id: String }
     locks.formIntersection(valid)
     updating = false
     syncEditingState()
-    let changedSelection = changed || reconnectingThisRoom
+    let changedSelection = reloadDraft
     if changedSelection && needsProjectSelection { project = "" }
     if let offlineSuccessNotice { note(offlineSuccessNotice, temporary: true) }
-    if (changed || reconnectingThisRoom) && isDraftOverLimit {
+    if changedSelection && isDraftOverLimit {
       note(draftOverLimitMessage)
     } else if changedSelection && needsProjectSelection {
       note(Self.projectLostMessage)
-    } else if (changed || reconnectingThisRoom) && hasUnavailableSelectedModel {
+    } else if changedSelection && hasUnavailableSelectedModel {
       note(Self.unavailableSelectedModelMessage)
     } else if message == Self.projectLostMessage && !needsProjectSelection {
       message = ""
-    } else if !changed && !reconnectingThisRoom && message == Self.unavailableSelectedModelMessage
+    } else if !changedSelection && message == Self.unavailableSelectedModelMessage
       && !model.empty
     {
       message = ""

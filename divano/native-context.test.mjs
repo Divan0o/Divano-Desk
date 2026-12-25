@@ -717,6 +717,94 @@ test("card draft enforces mode, rejects unrelated explicit replyToCard, and keep
   ).batch;
   assert.ok(repaired && repaired.cardDraft === null);
   assert.equal(f.c.store.get("draft:" + f.c.selected)?.replyToCard, card.messageId);
+  // Implicit saved card draft matches by text, revision or goalCommandDraft must block non-card modes.
+  for (const blocked of [
+    { mode: "outline", text: "回复卡片" },
+    { mode: "digest", text: "回复卡片" },
+    { mode: "review", text: "回复卡片", selected: [primary.id], source: card.messageId },
+    { mode: "ask", text: "回复卡片", selected: [primary.id], source: card.messageId },
+    { mode: "answer", text: "回复卡片", selected: [primary.id], source: card.messageId },
+    {
+      mode: "split",
+      text: "回复卡片",
+      selected: [primary.id],
+      assignments: { [primary.id]: "任务" },
+    },
+    { mode: "goal", goalAction: "set", text: "回复卡片" },
+    { mode: "outline", text: "其他文本", draftRevision: rev },
+    { mode: "digest", text: "其他文本", draftRevision: rev },
+    {
+      mode: "review",
+      text: "其他文本",
+      draftRevision: rev,
+      selected: [primary.id],
+      source: card.messageId,
+    },
+    {
+      mode: "ask",
+      text: "其他文本",
+      draftRevision: rev,
+      selected: [primary.id],
+      source: card.messageId,
+    },
+    {
+      mode: "answer",
+      text: "其他文本",
+      draftRevision: rev,
+      selected: [primary.id],
+      source: card.messageId,
+    },
+    {
+      mode: "split",
+      text: "其他文本",
+      draftRevision: rev,
+      selected: [primary.id],
+      assignments: { [primary.id]: "任务" },
+    },
+    { mode: "goal", goalAction: "set", text: "其他目标", draftRevision: rev },
+    { mode: "goal", goalAction: "set", text: "其他目标", goalCommandDraft: "回复卡片" },
+  ]) {
+    assert.throws(() => proposeRound(f.c, f.input(blocked), project), /卡片答复只能直接发送/u);
+  }
+  assert.equal(f.c.store.get("draft:" + f.c.selected)?.replyToCard, card.messageId);
+  assert.equal(f.c.store.get("draft:" + f.c.selected)?.text, "回复卡片");
+  // Ordinary non-card pendingDraft must never be created for or consume a replyToCard record.
+  const { prepareDelivery, recordBatch } = await import("./macos/native/proposal.mjs");
+  const clean = fixture(t);
+  const cleanCard = clean.add(route, "说明\n```a2ui\n{}\n```");
+  const cleanRoom = clean.room();
+  cleanRoom.entries.at(-1).packets[0].replyCard = 1;
+  clean.c.store.save(cleanRoom);
+  const cleanRev = uuid();
+  await handle(
+    clean.c,
+    clean.input({
+      op: "draft",
+      text: "回复卡片",
+      replyToCard: cleanCard.messageId,
+      draftRevision: cleanRev,
+    }),
+  );
+  const cleanDraft = clean.c.store.get("draft:" + clean.c.selected);
+  const detached = proposeRound(
+    clean.c,
+    clean.input({ mode: "direct", text: "回复卡片", draftRevision: cleanRev }),
+    project,
+    { savedDraft: cleanDraft, replyID: undefined },
+  ).batch;
+  assert.equal(detached.pendingDraft, null);
+  prepareDelivery(clean.c, detached);
+  recordBatch(clean.c, {
+    ...detached,
+    pendingDraft: {
+      key: "draft:" + clean.c.selected,
+      text: cleanDraft.text,
+      draftRevision: cleanDraft.draftRevision,
+      draftVersion: cleanDraft.draftVersion,
+      goalCommand: false,
+    },
+  });
+  assert.equal(clean.c.store.get("draft:" + clean.c.selected)?.replyToCard, cleanCard.messageId);
 });
 
 test("invalid draft replyToCard fails before unsavedDrafts barrier without clearing existing barrier", async (t) => {

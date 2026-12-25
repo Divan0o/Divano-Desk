@@ -36,8 +36,16 @@ struct Composer: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if !model.replyToCard.isEmpty && model.staged == nil {
-        Label("卡片答复 · 发送前核对接收人和模型", systemImage: "person.crop.circle.badge.checkmark")
-          .font(.system(size: 14)).foregroundStyle(Ink.sub)
+        HStack(spacing: 8) {
+          Label("卡片答复 · 清空或转为普通草稿才解绑", systemImage: "person.crop.circle.badge.checkmark")
+            .font(.system(size: 14)).foregroundStyle(Ink.sub)
+          Spacer(minLength: 0)
+          Button("转为普通草稿") {
+            model.detachCardDraft()
+          }.buttonStyle(QuietButton())
+            .font(.system(size: 13))
+            .disabled(!model.canEditDraft)
+        }
       }
       if model.isSwitching {
         Label("正在切换对话…", systemImage: "arrow.triangle.2.circlepath")
@@ -230,6 +238,10 @@ struct ComposerActions: View {
       Divider()
       Button("持续目标…") {
         guard !model.blocksDirectContext(for: .goal) else { return }
+        guard model.replyToCard.isEmpty else {
+          model.note(SineSession.cardDraftBusyMessage, temporary: true)
+          return
+        }
         model.goalSeed = ""
         model.goalCommandDraft = ""
         model.goalCommandRevision = ""
