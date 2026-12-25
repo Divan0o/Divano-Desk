@@ -2543,6 +2543,205 @@ import SwiftUI
     staged.stageGoal("保留我", actor:staged.assistant, checks:"验证", budget:"2")
     staged.select(staged.state.id)
     precondition(staged.staged?.text == "保留我" && !staged.isSwitching)
+    // Item 1: quote only lines containing @, fullwidth ＠, 【Codex】 or 【Antigravity】 without pseudo-escaping @.
+    var mentionSnap = snapshot
+    let mentionChoice = reply(
+      #""component":"Choice","title":"选择 @ops 方案","items":["联系 【codex】 和 ＠bob","普通方案"]"#
+    )
+    var mentionRow = row
+    mentionRow["id"] = "ui-mention"
+    mentionRow["name"] = "小弦"
+    mentionRow["body"] = mentionChoice
+    mentionSnap["rows"] = [mentionRow]
+    let mentionSession = session(mentionSnap)
+    let mentionSource = CardSource(mentionSession, SineItem(mentionRow))!
+    precondition(mentionSession.useCard(mentionSource, selected: [0], values: [:]))
+    precondition(
+      mentionSession.draft == "> 回复「小弦」的「选择 @ops 方案」\n> 我选择的方案是「联系 【codex】 和 ＠bob」。")
+    mentionSession.refreshDraft("")
+    precondition(mentionSession.useCard(mentionSource, selected: [1], values: [:]))
+    precondition(
+      mentionSession.draft == "> 回复「小弦」的「选择 @ops 方案」\n我选择的方案是「普通方案」。")
+    var taskMentionRow = mentionRow
+    taskMentionRow["id"] = "ui-task-mention"
+    taskMentionRow["body"] = reply(
+      #""component":"Tasks","title":"选择验收项目","items":["检查 @ops","普通任务","同步 【Antigravity】"]"#
+    )
+    mentionSnap["rows"] = [taskMentionRow]
+    mentionSession.setState(SineItem(mentionSnap))
+    let taskMentionSource = CardSource(mentionSession, SineItem(taskMentionRow))!
+    mentionSession.refreshDraft("")
+    precondition(mentionSession.useCard(taskMentionSource, selected: [0, 1, 2], values: [:]))
+    precondition(
+      mentionSession.draft
+        == "回复「小弦」的「选择验收项目」\n我选中的任务如下\n> • 检查 @ops\n• 普通任务\n> • 同步 【Antigravity】")
+    var formMentionRow = mentionRow
+    formMentionRow["id"] = "ui-form-mention"
+    formMentionRow["body"] = b
+    mentionSnap["rows"] = [formMentionRow]
+    mentionSession.setState(SineItem(mentionSnap))
+    let formMentionSource = CardSource(mentionSession, SineItem(formMentionRow))!
+    mentionSession.refreshDraft("")
+    precondition(
+      mentionSession.useCard(formMentionSource, selected: [], values: [0: "@alice", 1: "2"]))
+    precondition(
+      mentionSession.draft
+        == "回复「小弦」的「配置本轮验收」\n我填写的参数如下\n> • 项目名称  @alice\n• 测试轮数  2")
+    precondition(
+      SineSession.quoteCardDraft("> 回复「小弦」的「@a」") == "> 回复「小弦」的「@a」")
+    // Item 2: card draft isolation across direct, group both, split, skills, /ui, and goal/recovery.
+    let directCard = session(snapshot)
+    let directSource = CardSource(directCard, SineItem(row))!
+    precondition(directCard.useCard(directSource, selected: [0], values: [:]))
+    directCard.refreshDraft("  " + directCard.draft + "  ")
+    let spacedDirect = directCard.draft
+    for blockedSkill in [BuiltInSkill.ui, .team, .goal, .context, .handoff, .pin, .compact, .fresh]
+    {
+      precondition(!directCard.openSkill(blockedSkill))
+      precondition(
+        directCard.draft == spacedDirect && directCard.replyToCard == directSource.message
+          && directCard.notice == SineSession.cardDraftBusyMessage)
+      directCard.notice = ""
+    }
+    precondition(!directCard.openSkill(.kb, clearDraft: true))
+    precondition(directCard.draft == spacedDirect && directCard.replyToCard == directSource.message)
+    directCard.notice = ""
+    directCard.round("both")
+    precondition(directCard.panel == nil && directCard.notice == SineSession.cardDraftBusyMessage)
+    directCard.round("split")
+    precondition(directCard.panel == nil)
+    directCard.round("review", source: SineItem(row))
+    precondition(directCard.panel == nil)
+    let beforeBlocked = recorded.count
+    directCard.begin(["mode": "split", "text": spacedDirect, "selected": ["codex"]])
+    directCard.begin(["mode": "both", "text": spacedDirect, "selected": ["codex"]])
+    directCard.begin(["mode": "goal", "goalAction": "set", "text": "新目标"])
+    directCard.begin(["mode": "direct", "text": spacedDirect.trimmed])
+    directCard.begin(["mode": "direct", "text": spacedDirect + "x"])
+    precondition(
+      recorded.count == beforeBlocked && directCard.nonce.isEmpty
+        && directCard.draft == spacedDirect && directCard.replyToCard == directSource.message
+        && directCard.message == SineSession.cardDraftBusyMessage)
+    directCard.begin([
+      "mode": "goal", "goalAction": "pause", "thread": "t", "goalKey": "k", "text": "",
+    ])
+    precondition(
+      !directCard.nonce.isEmpty && recorded.last?["op"] == "begin"
+        && recorded.last?.raw["replyToCard"] == nil)
+    directCard.abandon()
+    directCard.begin(["mode": "direct", "text": spacedDirect])
+    precondition(
+      recorded.last?["op"] == "begin" && recorded.last?["replyToCard"] == directSource.message
+        && recorded.last?.flag("preview") == true && recorded.last?["text"] == spacedDirect)
+    directCard.abandon()
+    directCard.refreshDraft("/goal 尝试替换")
+    directCard.sendMessage()
+    precondition(
+      directCard.panel == nil && directCard.replyToCard == directSource.message
+        && directCard.notice == SineSession.cardDraftBusyMessage)
+    var groupSnap = snapshot
+    groupSnap["group"] = true
+    let groupCard = session(groupSnap)
+    let groupSource = CardSource(groupCard, SineItem(row))!
+    precondition(groupCard.useCard(groupSource, selected: [0], values: [:]))
+    groupCard.refreshDraft("  " + groupCard.draft + "  ")
+    let spacedGroup = groupCard.draft
+    groupCard.round("split")
+    precondition(groupCard.panel == nil)
+    groupCard.round("both", skill: .team)
+    precondition(groupCard.panel == nil)
+    groupCard.round("both")
+    precondition(groupCard.panel?.id == "round" && groupCard.intent == "both")
+    groupCard.roundSkill = .team
+    groupCard.roundDraft = SineRoundDraft(
+      room: groupCard.state.id, mode: "both", goal: spacedGroup, template: "", chair: "",
+      thinking: "", selected: ["codex"], tasks: [:], sources: [:], routes: [:], efforts: [:])
+    groupCard.stageRound()
+    precondition(
+      groupCard.staged == nil && groupCard.notice == SineSession.cardDraftBusyMessage)
+    groupCard.panel = SinePanel(id: "goal")
+    groupCard.stageGoal("目标", actor: "codex", checks: "无", budget: "")
+    precondition(groupCard.staged == nil)
+    groupCard.panel = SinePanel(id: "round")
+    let groupBefore = recorded.count
+    groupCard.begin(["mode": "split", "text": spacedGroup, "selected": ["codex"]])
+    groupCard.begin(["mode": "both", "text": "改后的分工文案", "selected": ["codex"]])
+    groupCard.begin(["mode": "both", "text": spacedGroup.trimmed, "selected": ["codex"]])
+    precondition(
+      recorded.count == groupBefore && groupCard.nonce.isEmpty
+        && groupCard.draft == spacedGroup && groupCard.replyToCard == groupSource.message)
+    groupCard.begin(["mode": "both", "text": spacedGroup, "selected": ["codex"]])
+    precondition(
+      recorded.last?["op"] == "begin" && recorded.last?["mode"] == "both"
+        && recorded.last?["replyToCard"] == groupSource.message
+        && recorded.last?.flag("preview") == true && recorded.last?["text"] == spacedGroup
+        && recorded.last?.raw["requestCard"] == nil)
+    // Item 4: same-topic reselect includes ready + empty id unsent drafts without affecting navigation or creation.
+    var blankSnapshot = snapshot
+    blankSnapshot["id"] = ""
+    let blank = session(blankSnapshot)
+    blank.show("goal")
+    blank.stageGoal("保留空白草稿", actor: blank.assistant, checks: "验证", budget: "2")
+    blank.context.choices["direct"] = SineItem(["id": "keep"])
+    blank.show("recent")
+    let blankFocus = blank.focus
+    let blankPosted = recorded.count
+    blank.select("")
+    precondition(!blank.context.direct.empty && blank.staged?.text == "保留空白草稿")
+    precondition(
+      blank.panel == nil && !blank.isSwitching && blank.focus > blankFocus
+        && recorded.count == blankPosted)
+    blank.select("other")
+    precondition(
+      blank.isSwitching && recorded.last?["op"] == "select" && recorded.last?.id == "other")
+    let blankCreate = session(blankSnapshot)
+    blankCreate.createLocalTopic(["assistant": blankCreate.assistant])
+    precondition(
+      recorded.last?["op"] == "newTopic" && recorded.last?["origin"] == "")
+    // Item 5: CardSource.identity binds only room, message and exact body UTF-8 bytes.
+    let idCheck = session(snapshot)
+    let idBase = CardSource(idCheck, SineItem(row))!
+    idCheck.chooseModel("codex:demo")
+    let idRoute = CardSource(idCheck, SineItem(row))!
+    precondition(idBase.identity == idRoute.identity && idBase != idRoute)
+    var idMeta = snapshot
+    var idMetaRow = row
+    idMetaRow["previousCard"] = true
+    idMetaRow["owner"] = "other-owner"
+    idMetaRow["member"] = "codex"
+    idMetaRow["model"] = "other-model"
+    idMeta["group"] = true
+    idMeta["rows"] = [idMetaRow]
+    idCheck.setState(SineItem(idMeta))
+    let idMetaSource = CardSource(idCheck, SineItem(idMetaRow))!
+    precondition(idBase.identity == idMetaSource.identity && idBase != idMetaSource)
+    var idRoom = snapshot
+    idRoom["id"] = "other-room"
+    idCheck.setState(SineItem(idRoom))
+    precondition(idBase.identity != CardSource(idCheck, SineItem(row))!.identity)
+    var idMessage = row
+    idMessage["id"] = "other-msg"
+    idCheck.setState(SineItem(snapshot))
+    precondition(idBase.identity != CardSource(idCheck, SineItem(idMessage))!.identity)
+    var idBody = row
+    idBody["body"] = a + " "
+    precondition(idBase.identity != CardSource(idCheck, SineItem(idBody))!.identity)
+    // Item 7: Token budget and iPhone adaptation stay allowed; credential/contact words stay blocked.
+    for allowed in ["Token 预算", "token预算", "每轮 Token 预算", "Token budget", "iPhone 适配", "iPhone 16"]
+    {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+      let form = b.replacingOccurrences(of: "主题", with: allowed)
+      let parsed = cache.entry(SineItem(["id": "ok-" + allowed, "body": form]))
+      precondition(!parsed.blocked && parsed.card != nil, allowed)
+    }
+    for blocked in [
+      "token", "Token", "t-o-k-e-n", "t o k e n", "Ｔｏｋｅｎ", "Access Token", "access_token",
+      "API Token 预算", "Auth-Token 预算", "Token 预算与 Token", "t-o-k-e-n 预算", "输入 Token",
+      "Token 值", "phone", "Phone", "p_h_o_n_e", "p-h-o-n-e", "Ｐｈｏｎｅ", "Phone Number",
+      "手机号", "手机", "PIN", "P-I-N", "ＰＩＮ", "OTP", "O-T-P", "ＯＴＰ",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
     print("PASS source routing, privacy, cache, history, staged goal and same-topic handoff")
     print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
   }

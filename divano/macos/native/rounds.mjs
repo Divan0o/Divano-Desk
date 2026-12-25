@@ -31,9 +31,13 @@ export async function begin(c, a) {
       !a.text.includes("\0"),
     "请核对当前对话，消息最多 24,000 字。",
   );
+  if (c.batch && !c.batch.delivery && !c.batch.confirming && c.batch.expires <= Date.now()) {
+    c.batch = null;
+  }
   need(!c.preparing && !c.batch, "上一条消息仍在核对。");
   need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
-  c.preparing = true;
+  const token = { nonce: a.nonce, abandoned: false };
+  c.preparing = token;
   try {
     const r = a.id ? c.store.room(a.id) : undefined;
     if (a.id) need(r);
@@ -49,17 +53,41 @@ export async function begin(c, a) {
       return;
     }
     if (["goal", "resume", "repair"].includes(a.mode)) await c.refreshConfig();
+    if (token.abandoned || c.preparing !== token) return;
     if (r) await c.refreshRoom(r, false);
+    if (token.abandoned || c.preparing !== token) return;
     need(a.id === c.selected && !c.closed);
-    const { batch, preview } = proposeRound(c, a, project, { savedDraft, replyID });
+    need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
+    const currentDraft = c.store.get("draft:" + (a.id || ""));
+    const currentReplyID = cardReplyId(a, currentDraft);
+    if (!["resume", "repair"].includes(a.mode) && !(a.mode === "goal" && a.goalAction !== "set")) {
+      if (savedDraft?.replyToCard) {
+        need(
+          currentDraft &&
+            currentDraft.replyToCard === savedDraft.replyToCard &&
+            currentDraft.draftRevision === savedDraft.draftRevision &&
+            currentDraft.draftVersion === savedDraft.draftVersion &&
+            currentDraft.text === savedDraft.text &&
+            currentReplyID === replyID,
+          "卡片草稿已变化，请重新核对。",
+        );
+      } else if (currentDraft?.replyToCard) {
+        need(false, "卡片草稿已变化，请重新核对。");
+      }
+    }
+    const { batch, preview } = proposeRound(c, a, project, {
+      savedDraft: currentDraft,
+      replyID: currentReplyID,
+    });
     c.batch = batch;
     if (preview.manual) c.emit("preview", preview);
     else c.emit("prepared", prepareDelivery(c, batch));
   } catch (e) {
-    c.batch = null;
+    if (c.preparing === token) c.batch = null;
+    if (token.abandoned) return;
     throw e;
   } finally {
-    c.preparing = false;
+    if (c.preparing === token) c.preparing = false;
   }
 }
 export async function confirm(c, a) {

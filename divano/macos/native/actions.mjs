@@ -1,7 +1,7 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
 import { canChangeProject, createTopic, projectFields, updateContact } from "./contacts.mjs";
-import { resolveIssue } from "./timeline.mjs";
+import { packets, resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -488,6 +488,13 @@ export async function handle(c, a) {
           "项目已变化，请重新选择。",
         );
       }
+      if (a.replyToCard !== undefined) {
+        const replying =
+          isUUID(a.replyToCard) && room
+            ? packets(room).find((packet) => packet.messageId === a.replyToCard)
+            : undefined;
+        need(replying?.replyCard === 1 && !replying.historical, "卡片来源已变化，请重新核对。");
+      }
       c.unsavedDrafts.add(id);
       const validAssistant =
         typeof a.assistant === "string" &&
@@ -497,8 +504,6 @@ export async function handle(c, a) {
           : undefined;
       const draftKey = "draft:" + id;
       const routeKey = "route:" + id;
-      if (a.replyToCard !== undefined)
-        need(isUUID(a.replyToCard) && room, "卡片来源已变化，请重新核对。");
       const existingRoute = normalizeRoute(c.store.get(routeKey) ?? c.store.get(draftKey)?.route);
       const roomRoute = room?.direct
         ? room.agents?.[0]
@@ -619,6 +624,10 @@ export async function handle(c, a) {
       return dispatch(c, a);
     case "abandon":
       if (a.nonce === c.batch?.nonce) c.batch = null;
+      if (a.nonce && c.preparing?.nonce === a.nonce) {
+        c.preparing.abandoned = true;
+        c.preparing = false;
+      }
       return;
     case "apiResult":
       return recordAPI(c, a);

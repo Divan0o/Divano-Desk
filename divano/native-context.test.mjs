@@ -569,6 +569,318 @@ test("card preview binds source and draftVersion across clear, swap, edit, proje
   }
 });
 
+test("card quoted lines pass direct and group both manual preview while unquoted mentions stay rejected", async (t) => {
+  const quoted =
+    "> 回复「小弦」的「选择 @ops 方案」\n> 我选择的方案是「联系 【Codex】 和 ＠bob」。\n> • 核对 【antigravity】";
+  // Direct room manual preview accepts quoted lines, rejects unquoted @unknown or added @unknown.
+  {
+    const f = fixture(t);
+    const card = f.add(route, "说明\n```a2ui\n{}\n```");
+    const room = f.room();
+    room.entries[0].packets[0].replyCard = 1;
+    f.c.store.save(room);
+    const rev = uuid();
+    await handle(
+      f.c,
+      f.input({ op: "draft", text: quoted, replyToCard: card.messageId, draftRevision: rev }),
+    );
+    const batch = await plan(f, {
+      text: quoted,
+      replyToCard: card.messageId,
+      draftRevision: rev,
+      preview: true,
+    });
+    assert.equal(f.events.at(-1)[0], "preview");
+    assert.ok(batch.cardDraft);
+    f.c.batch = null;
+    await assert.rejects(plan(f, { text: "普通消息 @unknown" }));
+    await assert.rejects(plan(f, { text: quoted + "\n@unknown" }));
+    await assert.rejects(plan(f, { text: quoted + "\n＠unknown" }));
+  }
+  // Group both manual preview accepts quoted lines, enforces exact text, binds pendingDraft and clears on dispatch.
+  {
+    const f = fixture(t);
+    const card = f.add(route, "说明\n```a2ui\n{}\n```");
+    const room = f.room();
+    room.direct = false;
+    room.groupId = uuid();
+    room.groupMembers = ["codex", "antigravity"];
+    room.agents = [];
+    room.entries[0].packets[0].replyCard = 1;
+    delete room.entries[0].packets[0].agentId;
+    delete room.entries[0].packets[0].chatModel;
+    f.c.store.save(room);
+    const padded = "  " + quoted + "  ";
+    const rev = uuid();
+    await handle(
+      f.c,
+      f.input({ op: "draft", text: padded, replyToCard: card.messageId, draftRevision: rev }),
+    );
+    await assert.rejects(
+      plan(f, { mode: "both", selected: ["codex"], text: quoted, draftRevision: rev }),
+    );
+    await assert.rejects(
+      plan(f, {
+        mode: "split",
+        selected: ["codex"],
+        assignments: { codex: "任务" },
+        text: padded,
+        draftRevision: rev,
+      }),
+    );
+    await assert.rejects(
+      plan(f, {
+        mode: "split",
+        selected: ["codex"],
+        assignments: { codex: "任务" },
+        text: "其他",
+        replyToCard: card.messageId,
+        draftRevision: rev,
+      }),
+    );
+    await assert.rejects(
+      plan(f, { mode: "direct", text: padded, replyToCard: card.messageId, draftRevision: rev }),
+    );
+    const batch = await plan(f, {
+      mode: "both",
+      selected: ["codex"],
+      text: padded,
+      draftRevision: rev,
+      preview: false,
+    });
+    assert.equal(f.events.at(-1)[0], "preview");
+    assert.ok(batch.cardDraft && batch.pendingDraft);
+    assert.equal(batch.pendingDraft.text, padded);
+    await handle(f.c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} });
+    await handle(f.c, { op: "dispatch", nonce: batch.nonce, token: batch.delivery });
+    assert.equal(f.c.store.get("draft:" + f.c.selected), null);
+    await assert.rejects(
+      plan(f, { mode: "both", selected: ["codex"], text: quoted + "\n@unknown" }),
+    );
+  }
+});
+
+test("card draft enforces mode, rejects unrelated explicit replyToCard, and keeps resume/repair unaffected", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const { f, packet } = interruptedConversation(t, route, "direct");
+  const card = f.add(alternate, "说明\n```a2ui\n{}\n```");
+  const room = f.room();
+  room.entries.at(-1).packets[0].replyCard = 1;
+  f.c.store.save(room);
+  const rev = uuid();
+  await handle(
+    f.c,
+    f.input({ op: "draft", text: "回复卡片", replyToCard: card.messageId, draftRevision: rev }),
+  );
+  const currentRow = f.c.view(f.room()).rows.find((r) => r.id === packet.messageId);
+  assert.ok(currentRow?.canRepair && currentRow.resumable && currentRow.issueToken);
+  // Direct room cannot send card reply via mode "both", and unrelated modes reject explicit replyToCard.
+  await assert.rejects(
+    plan(f, { mode: "both", selected: ["codex"], text: "回复卡片", draftRevision: rev }),
+  );
+  await assert.rejects(
+    plan(f, { mode: "outline", text: "拆解", replyToCard: card.messageId, draftRevision: rev }),
+  );
+  assert.throws(
+    () =>
+      proposeRound(
+        f.c,
+        f.input({
+          mode: "resume",
+          message: packet.messageId,
+          issueToken: currentRow.issueToken,
+          replyToCard: card.messageId,
+        }),
+        project,
+      ),
+    /卡片答复只能直接发送/u,
+  );
+  // Leftover card draft does not block ordinary resume or repair.
+  const resumed = proposeRound(
+    f.c,
+    f.input({
+      mode: "resume",
+      message: packet.messageId,
+      issueToken: currentRow.issueToken,
+    }),
+    project,
+  ).batch;
+  assert.ok(resumed && resumed.cardDraft === null);
+  const repaired = proposeRound(
+    f.c,
+    f.input({
+      mode: "repair",
+      message: packet.messageId,
+      issueToken: currentRow.issueToken,
+    }),
+    project,
+  ).batch;
+  assert.ok(repaired && repaired.cardDraft === null);
+  assert.equal(f.c.store.get("draft:" + f.c.selected)?.replyToCard, card.messageId);
+});
+
+test("invalid draft replyToCard fails before unsavedDrafts barrier without clearing existing barrier", async (t) => {
+  const f = fixture(t);
+  const normal = f.add(route, "普通消息");
+  const histCard = f.add(route, "旧卡\n```a2ui\n{}\n```");
+  const validCard = f.add(route, "有效卡\n```a2ui\n{}\n```");
+  const foreignId = uuid();
+  const foreignCardId = uuid();
+  const room = f.room();
+  room.entries[1].packets[0].replyCard = 1;
+  room.entries[1].packets[0].historical = true;
+  room.entries[2].packets[0].replyCard = 1;
+  f.c.store.save(room);
+  f.c.store.save({
+    ...room,
+    id: foreignId,
+    revision: "",
+    entries: [
+      {
+        id: uuid(),
+        time: room.created,
+        text: "外房间",
+        kind: "follow",
+        packets: [{ ...room.entries[2].packets[0], messageId: foreignCardId, threadId: uuid() }],
+      },
+    ],
+  });
+  for (const bad of ["not-a-uuid", foreignCardId, normal.messageId, histCard.messageId]) {
+    await assert.rejects(
+      handle(f.c, f.input({ op: "draft", text: "草稿", replyToCard: bad })),
+      /卡片/,
+    );
+    assert.equal(f.c.unsavedDrafts.has(f.c.selected), false, bad);
+  }
+  // Existing barrier survives invalid replyToCard.
+  f.c.unsavedDrafts.add(f.c.selected);
+  await assert.rejects(
+    handle(f.c, f.input({ op: "draft", text: "草稿", replyToCard: foreignCardId })),
+    /卡片/,
+  );
+  assert.equal(f.c.unsavedDrafts.has(f.c.selected), true);
+  f.c.unsavedDrafts.delete(f.c.selected);
+  // Real I/O failure with valid replyToCard still keeps barrier.
+  const originalTransact = f.c.store.transact.bind(f.c.store);
+  f.c.store.transact = () => {
+    throw new Error("disk failure");
+  };
+  try {
+    await assert.rejects(
+      handle(f.c, f.input({ op: "draft", text: "草稿", replyToCard: validCard.messageId })),
+    );
+  } finally {
+    f.c.store.transact = originalTransact;
+  }
+  assert.equal(f.c.unsavedDrafts.has(f.c.selected), true);
+});
+
+test("abandon during deferred refreshRoom cancels preparation, concurrent card edit rejects, and only idle expired previews recycle", async (t) => {
+  // Deterministic deferred refreshRoom + matching abandon allows immediate next send.
+  {
+    const f = fixture(t);
+    f.add(route, "旧回复");
+    let releaseFirst;
+    let firstStarted;
+    const started = new Promise((resolve) => {
+      firstStarted = resolve;
+    });
+    const gate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const origRefresh = f.c.refreshRoom.bind(f.c);
+    let callCount = 0;
+    f.c.refreshRoom = async (...args) => {
+      callCount++;
+      if (callCount === 1) {
+        firstStarted();
+        await gate;
+      }
+      return origRefresh(...args);
+    };
+    const nonceA = uuid();
+    const first = handle(
+      f.c,
+      f.input({ op: "begin", text: "第一条", preview: true, nonce: nonceA }),
+    );
+    await started;
+    // Non-matching abandon must not cancel the in-flight preparation.
+    await handle(f.c, { op: "abandon", nonce: uuid() });
+    assert.equal(f.c.preparing?.nonce, nonceA);
+    assert.equal(f.c.preparing?.abandoned, false);
+    await handle(f.c, { op: "abandon", nonce: nonceA });
+    assert.equal(f.c.preparing, false);
+    // Next begin succeeds even before the abandoned refreshRoom resolves.
+    const nonceB = uuid();
+    await handle(f.c, f.input({ op: "begin", text: "第二条", preview: true, nonce: nonceB }));
+    assert.equal(f.c.batch?.nonce, nonceB);
+    releaseFirst();
+    await first;
+    assert.equal(f.c.batch?.nonce, nonceB);
+    assert.equal(f.events.filter(([name]) => name === "preview").length, 1);
+    assert.equal(f.events.at(-1)[1].nonce, nonceB);
+    assert.equal(
+      f.events.some(([name]) => name === "prepared"),
+      false,
+    );
+  }
+  // Concurrent card draft edit during await refreshRoom rejects stale card without install check bypass.
+  {
+    const f = fixture(t);
+    const card = f.add(route, "说明\n```a2ui\n{}\n```");
+    const room = f.room();
+    room.entries[0].packets[0].replyCard = 1;
+    f.c.store.save(room);
+    const rev = uuid();
+    const text = "检查 Codex 的安装状态";
+    await handle(
+      f.c,
+      f.input({ op: "draft", text, replyToCard: card.messageId, draftRevision: rev }),
+    );
+    let release;
+    let entered;
+    const ready = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    f.c.refreshRoom = async () => {
+      entered();
+      await gate;
+    };
+    const pending = handle(f.c, f.input({ op: "begin", text, draftRevision: rev, preview: false }));
+    await ready;
+    await handle(f.c, f.input({ op: "draft", text: "", draftRevision: uuid() }));
+    release();
+    await assert.rejects(pending, /卡片草稿已变化/u);
+    assert.equal(f.c.batch, null);
+    assert.equal(f.c.preparing, false);
+    assert.equal(f.room().local, undefined);
+    assert.equal(
+      f.events.some(([name]) => name === "preview" || name === "prepared"),
+      false,
+    );
+  }
+  // Recycle only expired previews that are neither confirming nor delivering.
+  {
+    const f = fixture(t);
+    const first = await plan(f, { text: "待过期", preview: true });
+    first.expires = 1;
+    first.confirming = true;
+    await assert.rejects(plan(f, { text: "不能回收confirming" }), /仍在核对/u);
+    assert.equal(f.c.batch, first);
+    first.confirming = false;
+    first.delivery = uuid();
+    await assert.rejects(plan(f, { text: "不能回收delivery" }), /仍在核对/u);
+    assert.equal(f.c.batch, first);
+    delete first.delivery;
+    const next = await plan(f, { text: "可回收过期预览", preview: true });
+    assert.notEqual(next, first);
+    assert.equal(f.c.batch, next);
+  }
+});
+
 test("steps use independent edits and reject stale, archived and read-only rooms", async (t) => {
   for (const flags of [
     { archived: true },

@@ -400,7 +400,7 @@ export function inspectContext(c, a) {
 }
 
 export function cardReplyId(a, saved) {
-  if (!["direct", "both", "split"].includes(a.mode)) return undefined;
+  if (!["direct", "both"].includes(a.mode)) return undefined;
   if (a.replyToCard) return a.replyToCard;
   return saved?.replyToCard &&
     (saved.text === a.text || (isUUID(a.draftRevision) && saved.draftRevision === a.draftRevision))
@@ -459,6 +459,20 @@ export function proposeRound(c, a, project, draftContext) {
     draftContext && Object.hasOwn(draftContext, "savedDraft")
       ? draftContext.savedDraft
       : c.store.get("draft:" + (a.id || ""));
+  const hasExplicitCard =
+    a.replyToCard !== undefined && a.replyToCard !== null && a.replyToCard !== "";
+  const matchesSavedCardDraft =
+    !!saved?.replyToCard &&
+    (saved.text === a.text || (isUUID(a.draftRevision) && saved.draftRevision === a.draftRevision));
+  if (rework || (a.mode === "goal" && a.goalAction !== "set")) {
+    need(!hasExplicitCard, "卡片答复只能直接发送或在群聊中按原正文发送，请先修改或清空草稿。");
+  } else if (!["direct", "both"].includes(a.mode)) {
+    need(!hasExplicitCard, "卡片答复只能直接发送或在群聊中按原正文发送，请先修改或清空草稿。");
+    need(
+      a.mode !== "split" || !matchesSavedCardDraft,
+      "卡片答复不能拆分发送，请先修改或清空草稿。",
+    );
+  }
   const replyID =
     draftContext && Object.hasOwn(draftContext, "replyID")
       ? draftContext.replyID
@@ -466,14 +480,17 @@ export function proposeRound(c, a, project, draftContext) {
   let replying;
   let replyingRow;
   if (replyID) {
+    const expectedMode = room.direct ? "direct" : "both";
     replying = packets(room).find((packet) => packet.messageId === replyID);
     replyingRow = c.view(room).rows.find((row) => row.id === replyID);
     need(
-      isUUID(replyID) &&
+      a.mode === expectedMode &&
+        isUUID(replyID) &&
         replying?.replyCard === 1 &&
         !replying.historical &&
         replyingRow?.replyCard === true &&
         saved?.replyToCard === replyID &&
+        saved.text === a.text &&
         isUUID(saved.draftRevision) &&
         saved.draftRevision === a.draftRevision &&
         isUUID(saved.draftVersion),
@@ -530,6 +547,7 @@ export function proposeRound(c, a, project, draftContext) {
       isGoalCommandWithArgs(a.goalCommandDraft) &&
       isUUID(a.draftRevision) &&
       currentDraft &&
+      !currentDraft.replyToCard &&
       currentDraft.text === a.goalCommandDraft &&
       isGoalCommandWithArgs(currentDraft.text) &&
       isUUID(currentDraft.draftRevision) &&
@@ -557,6 +575,17 @@ export function proposeRound(c, a, project, draftContext) {
         goalCommand: false,
       };
     }
+  }
+  if (replying) {
+    need(
+      pendingDraft &&
+        pendingDraft.key === draftKey &&
+        pendingDraft.text === saved.text &&
+        pendingDraft.draftRevision === saved.draftRevision &&
+        pendingDraft.draftVersion === saved.draftVersion &&
+        pendingDraft.goalCommand === false,
+      "卡片来源已变化，请重新核对草稿。",
+    );
   }
   const batch = {
     room,
@@ -666,9 +695,16 @@ export function recheckBatch(c, batch) {
   c.checkProject(room);
   if (batch.cardDraft) {
     const cd = batch.cardDraft;
+    const pending = batch.pendingDraft;
     const currentDraft = c.store.get(cd.key);
     need(
-      currentDraft &&
+      pending &&
+        pending.key === cd.key &&
+        pending.text === cd.text &&
+        pending.draftRevision === cd.draftRevision &&
+        pending.draftVersion === cd.draftVersion &&
+        pending.goalCommand === false &&
+        currentDraft &&
         currentDraft.replyToCard === cd.replyToCard &&
         isUUID(currentDraft.draftRevision) &&
         currentDraft.draftRevision === cd.draftRevision &&

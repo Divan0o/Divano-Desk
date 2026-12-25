@@ -152,7 +152,7 @@ private struct ChatRow: View {
                 MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
               }
               if let source = CardSource(model, row) {
-                ReplyCardView(model: model, source: source, card: card).id(source)
+                ReplyCardView(model: model, source: source, card: card).id(source.identity)
               } else {
                 Label("只读卡片", systemImage: "lock").foregroundStyle(Ink.sub)
                 Text(verbatim: card.labels.joined(separator: " · ")).textSelection(.enabled)

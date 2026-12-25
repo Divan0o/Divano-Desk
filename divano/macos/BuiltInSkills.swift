@@ -273,6 +273,10 @@ extension SineSession {
       if staged.skill == skill { editStage() } else { note("请先核对或移除当前技能草稿。", temporary: true) }
       return false
     }
+    if !replyToCard.isEmpty, skill != .kb || clearDraft {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return false
+    }
     if blocksDirectContext(for: skill) { return false }
     switch skill {
     case .ui:

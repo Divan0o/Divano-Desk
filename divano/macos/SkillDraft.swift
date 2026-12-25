@@ -202,7 +202,7 @@ extension SineSession {
     originDraft: String = "", originDraftRevision: String = ""
   ) -> Bool {
     guard online, !isSwitching, nonce.isEmpty, !state.flag("archived"),
-      !state.flag("readonly"), context.direct.empty
+      !state.flag("readonly"), context.direct.empty, replyToCard.isEmpty
     else { return false }
     staged = SkillDraft(
       skill: skill, scope: skillScope(payload), text: text, needsRecheck: false,
@@ -225,6 +225,10 @@ extension SineSession {
       let skill = roundSkill, [.handoff, .team, .review].contains(skill),
       !blocksDirectContext(for: skill)
     else { return }
+    guard replyToCard.isEmpty else {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     let choices = context.choices.filter { setup.selected.contains($0.key) && $0.key != "direct" }
     if skill == .handoff && !canStageHandoff(setup.selected) { return }
     stage(skill, text: setup.goal, payload: .round(setup, choices))
@@ -234,6 +238,10 @@ extension SineSession {
     guard panel?.id == "goal", nonce.isEmpty, !isSwitching, !state.flag("archived"),
       !state.flag("readonly"), !blocksDirectContext(for: .goal)
     else { return }
+    guard replyToCard.isEmpty else {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     let target = state.flag("group") ? actor : assistant
     guard !target.isEmpty else { return }
     let keepOrigin =

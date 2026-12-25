@@ -18,6 +18,8 @@ struct SineRules: Decodable, Sendable {
 
   let uiPrompt: String
   let privateLabels: [String: [String]]
+  let privateLabelWords: [String]
+  let safeTokenSuffixes: [String]
   let slashExamples: [String: Bool]
   let skills: Set<String>
   let pathRoots: Set<String>
@@ -29,7 +31,8 @@ struct SineRules: Decodable, Sendable {
   static let genericArchiveError = "写入或核对失败，原对话已保留。"
 
   private static let fallback = SineRules(
-    uiPrompt: "", privateLabels: [:], slashExamples: [:], skills: [],
+    uiPrompt: "", privateLabels: [:], privateLabelWords: [], safeTokenSuffixes: [],
+    slashExamples: [:], skills: [],
     pathRoots: [],
     api: [:],
     archiveErrors: [:],
@@ -53,13 +56,50 @@ struct SineRules: Decodable, Sendable {
     return (decoded, true)
   }()
 
+  private static func isSafeTokenOccurrence(in words: String, range: Range<String.Index>) -> Bool {
+    guard words[range] == "token" else { return false }
+    var before = range.lowerBound
+    while before > words.startIndex {
+      let prev = words.index(before: before)
+      let ch = words[prev]
+      if ch == " " || ch == "\t" {
+        before = prev
+        continue
+      }
+      if (ch.isASCII && (ch.isLetter || ch.isNumber)) || "_-/.".contains(ch) { return false }
+      break
+    }
+    var after = range.upperBound
+    while after < words.endIndex && (words[after] == " " || words[after] == "\t") {
+      after = words.index(after: after)
+    }
+    let tail = words[after...]
+    return shared.safeTokenSuffixes.contains { suffix in
+      guard tail.hasPrefix(suffix) else { return false }
+      guard suffix.allSatisfy(\.isASCII) else { return true }
+      let end = tail.index(tail.startIndex, offsetBy: suffix.count)
+      return end == tail.endIndex || !tail[end].isLetter
+    }
+  }
+
   static func isPrivateLabel(_ value: String) -> Bool {
     let words = value.precomposedStringWithCompatibilityMapping.lowercased()
     let folded = words.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
     let terms = shared.privateLabels.values.joined()
-    return terms.contains { folded.contains($0) }
-      || words.range(of: #"(?<![a-z])(?:p[\W_]*i[\W_]*n|o[\W_]*t[\W_]*p)(?![a-z])"#,
-        options: .regularExpression) != nil
+    if terms.contains(where: { folded.contains($0) }) { return true }
+    for word in shared.privateLabelWords where !word.isEmpty {
+      let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
+        .joined(separator: #"[\W_]*"#)
+      let pattern = "(?<![a-z])" + body + "(?![a-z])"
+      var searchStart = words.startIndex
+      while let range = words.range(
+        of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
+      {
+        if word != "token" || !isSafeTokenOccurrence(in: words, range: range) { return true }
+        searchStart = range.upperBound
+      }
+    }
+    return false
   }
 
   static var shared: SineRules { loaded.rules }

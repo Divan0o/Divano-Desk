@@ -981,8 +981,9 @@ struct SinePanel: Identifiable { let id: String }
       self.panel = nil
     }
   }
+  static let cardDraftBusyMessage = "当前有卡片答复草稿，请先在输入框修改或清空后再操作。"
   func select(_ id: String) {
-    if !id.isEmpty && id == state.id && state.flag("ready") {
+    if id == state.id && state.flag("ready") {
       guard !isSwitching && canNavigatePanel() else { return }
       if panel != nil { closePanel() }
       focus += 1
@@ -1030,7 +1031,7 @@ struct SinePanel: Identifiable { let id: String }
     } else if !models.isEmpty && !directory.all.isEmpty {
       newDirectTopic(primary)
     } else {
-      select("")
+      navigate("select", ["id": ""], to: "")
     }
   }
   static let projectLostMessage = "所选项目已不可用，草稿仍保留。请重新选择工作目录。"
@@ -1103,6 +1104,12 @@ struct SinePanel: Identifiable { let id: String }
     guard staged == nil else {
       note("请先核对或移除当前技能草稿。", temporary: true)
       return
+    }
+    if !replyToCard.isEmpty {
+      guard state.flag("group"), mode == "both", skill == nil, row.empty else {
+        note(Self.cardDraftBusyMessage, temporary: true)
+        return
+      }
     }
     let guardedSkill: BuiltInSkill? =
       skill
@@ -1305,6 +1312,10 @@ struct SinePanel: Identifiable { let id: String }
           show("tasks")
         }
       } else {
+        guard replyToCard.isEmpty else {
+          note(Self.cardDraftBusyMessage, temporary: true)
+          return
+        }
         guard !blocksDirectContext(for: .goal) else { return }
         if draftRevision.isEmpty { draftRevision = UUID().uuidString }
         goalSeed = value
@@ -1400,6 +1411,27 @@ struct SinePanel: Identifiable { let id: String }
         }
       }
     }
+    let attachCardReply: Bool
+    if !replyToCard.isEmpty {
+      let isCardReplyMode = state.flag("group") ? mode == "both" : mode == "direct"
+      let isUnrelated =
+        ["direct", "both", "split", "outline", "digest", "review", "ask", "answer"].contains(mode)
+        || isGoalSet
+      if isCardReplyMode {
+        guard staged == nil, let text = fields["text"] as? String, text == draft else {
+          note(Self.cardDraftBusyMessage)
+          return
+        }
+        attachCardReply = true
+      } else if isUnrelated {
+        note(Self.cardDraftBusyMessage)
+        return
+      } else {
+        attachCardReply = false
+      }
+    } else {
+      attachCardReply = false
+    }
     cancelSkills()
     message = ""
     let includeGoalCommand =
@@ -1427,12 +1459,13 @@ struct SinePanel: Identifiable { let id: String }
     let currentRoute = route
     if !currentRoute.isEmpty { a["route"] = currentRoute }
     for (k, v) in fields { a[k] = v }
-    if ["direct", "both", "split"].contains(mode) {
-      if !replyToCard.isEmpty {
-        a.removeValue(forKey: "requestCard")
-        a["replyToCard"] = replyToCard
-        a["preview"] = true
-      } else if SineRules.isLoaded,
+    if attachCardReply {
+      a.removeValue(forKey: "requestCard")
+      a["replyToCard"] = replyToCard
+      a["preview"] = true
+    } else {
+      a.removeValue(forKey: "replyToCard")
+      if ["direct", "both", "split"].contains(mode), SineRules.isLoaded,
         let text = fields["text"] as? String, text.trimmed.hasPrefix(SineRules.shared.uiPrompt)
       {
         a["requestCard"] = true

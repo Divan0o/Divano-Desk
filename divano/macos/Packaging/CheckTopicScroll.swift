@@ -21,27 +21,40 @@ import SwiftUI
     NSApplication.shared.setActivationPolicy(.prohibited)
     let host = Workbench()
     let m = SineSession(host, skillStore: nil)
+    let search = CommandLine.arguments.contains("--search")
+    let accessible = CommandLine.arguments.contains("--accessible")
+    let contactsMode = CommandLine.arguments.contains("--contacts")
     let rooms: [DeskObject] = (0..<500).map { i in
       [
-        "id": "test-\(i)", "title": "界面测试任务 · 第 \(i) 个话题", "contact": "one", "draft": i % 9 == 0,
+        "id": "test-\(i)", "title": "界面测试任务 · 第 \(i) 个话题",
+        "contact": contactsMode ? "contact-\(i % 50)" : "one", "draft": i % 9 == 0,
         "pending": i % 13 == 0 ? 1 : 0,
       ]
     }
     m.post = { _ in true }
     m.online = true
-    let search = CommandLine.arguments.contains("--search")
-    let accessible = CommandLine.arguments.contains("--accessible")
     TopicScrollMode.forceAccessible = accessible
-    let mode = (search ? "search" : "recent") + (accessible ? "-accessible" : "")
-    let contacts: [DeskObject] = [["id": "one", "name": "验收助手", "assistant": "a", "canCreate": true]]
+    let mode =
+      (search ? "search" : "recent") + (contactsMode ? "-contacts" : "")
+      + (accessible ? "-accessible" : "")
+    let contacts: [DeskObject] =
+      contactsMode
+      ? (0..<50).map { i in
+        [
+          "id": "contact-\(i)", "name": "验收助手 \(i)", "assistant": "a-\(i)", "canCreate": true,
+          "visited": 500 - i,
+        ]
+      }
+      : [["id": "one", "name": "验收助手", "assistant": "a", "canCreate": true]]
     let sample = "```a2ui\n" + #"{"version":"1.0","createSurface":{"surfaceId":"reply","catalogId":"sine.cards.v1","components":[{"id":"root","component":"Choice","title":"测试卡片","items":["一","二"]}]}}"# + "\n```"
     func snapshot(_ i: Int) -> SineItem {
+      let owner = contactsMode ? "a-\(i % 50)" : "a"
       let row: DeskObject = [
         "id":"answer-\(i)", "role":"assistant", "state":"completed", "replyCard":true,
-        "owner":"a", "member":"codex", "model":"demo", "body":sample, "name":"验收助手",
+        "owner":owner, "member":"codex", "model":"demo", "body":sample, "name":"验收助手",
       ]
       return SineItem(["id":"test-\(i)", "ready":true, "rooms":rooms, "contacts":contacts,
-        "rows":[row], "assistant":"a", "route":["member":"codex", "model":"demo"]])
+        "rows":[row], "assistant":owner, "route":["member":"codex", "model":"demo"]])
     }
     m.setState(snapshot(1))
     let stream = NSHostingView(rootView: ConversationStream(model: m))
@@ -80,22 +93,31 @@ import SwiftUI
       print("incomplete-rooms", m.directory.rooms.count)
       exit(1)
     }
+    if contactsMode && m.directory.all.count != 50 {
+      print("incomplete-contacts", m.directory.all.count)
+      exit(1)
+    }
     func p95(_ x: [Double]) -> Double { x.sorted()[Int(ceil(Double(x.count) * 0.95)) - 1] }
     let switching = (0..<21).map { i in
       let next = snapshot(i)
+      let expectedContact = contactsMode ? "contact-\(i % 50)" : "one"
       return ms {
         m.select(next.id)
         precondition(m.isSwitching)
         m.setState(next)
-        precondition(!m.isSwitching && m.state.id == next.id && m.directory.activeID == "one")
+        precondition(
+          !m.isSwitching && m.state.id == next.id && m.directory.activeID == expectedContact)
       }
     }
     let initial = m.replyCache.parseCount
+    var typing = [Double]()
     for _ in 0..<12 {
-      m.refreshDraft("临时输入")
-      layout()
-      m.refreshDraft("")
-      layout()
+      let sampleMs = ms {
+        m.refreshDraft("临时输入")
+        layout()
+        m.refreshDraft("")
+      }
+      if contactsMode { typing.append(sampleMs) }
     }
     precondition(initial > 0 && m.replyCache.parseCount == initial)
     let jumps = (0..<36).map { i in
@@ -114,7 +136,13 @@ import SwiftUI
     var reachedBottom = false
     var bottomMinY: CGFloat = -1
     if !accessible {
-      print("bench", mode, first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY, "cached", initial)
+      if contactsMode {
+        print(
+          "bench", mode, first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY,
+          "cached", initial, "contacts", m.directory.all.count, "typingP95Ms", p95(typing))
+      } else {
+        print("bench", mode, first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY, "cached", initial)
+      }
     }
     if accessible || dir != nil {
       for percent in [100, 50, 0] {

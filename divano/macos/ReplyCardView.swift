@@ -34,8 +34,13 @@ import SwiftUI
 }
 
 struct CardSource: Hashable {
+  struct Identity: Hashable {
+    let room, message: String
+    let body: Data
+  }
   let room, message, owner, member, model, body, route, assistant: String
   let previous, group: Bool
+  var identity: Identity { Identity(room: room, message: message, body: Data(body.utf8)) }
   var redirect: Bool { !group && (owner != assistant || member + ":" + model != route) }
   @MainActor init?(_ session: SineSession, _ row: SineItem) {
     guard row.flag("replyCard"), row["role"] == "assistant", row["state"] == "completed",
@@ -69,6 +74,19 @@ extension SineSession {
     return nil
   }
 
+  static func quoteCardDraft(_ text: String) -> String {
+    let pattern = #"@|＠|【(?:codex|antigravity)】"#
+    return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      .map { raw in
+        let line = String(raw)
+        guard line.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil,
+          !line.drop(while: { $0 == " " || $0 == "\t" }).hasPrefix("> ")
+        else { return line }
+        return "> " + line
+      }
+      .joined(separator: "\n")
+  }
+
   @discardableResult
   func useCard(_ source: CardSource, selected: Set<Int>, values: [Int: String], confirmed: Bool = false) -> Bool {
     guard cardBlockReason == nil, let row = rows.first(where: { $0.id == source.message }),
@@ -81,8 +99,8 @@ extension SineSession {
     }
     replyToCard = source.message
     let name = row["name"].or(source.member)
-    let caption = "回复「\(name)」的「\(card.title)」".replacingOccurrences(of: "@", with: "＠")
-    refreshDraft(caption + "\n" + answer)
+    let caption = "回复「\(name)」的「\(card.title)」"
+    refreshDraft(Self.quoteCardDraft(caption + "\n" + answer))
     focus += 1
     return true
   }
@@ -160,6 +178,7 @@ struct ReplyCardView: View {
       .background(Ink.page, in: RoundedRectangle(cornerRadius: 16))
       .overlay(RoundedRectangle(cornerRadius: 16).stroke(Ink.border))
       .tint(Ink.green)
+      .onChange(of: source) { _, _ in confirming = false }
   }
 
   private func option(_ index: Int) -> some View {
@@ -200,6 +219,8 @@ struct ReplyCardView: View {
         if !value.wrappedValue.isEmpty {
           Text(verbatim: value.wrappedValue).foregroundStyle(Ink.sub)
             .fixedSize(horizontal: false, vertical: true)
+        } else if field.required != false {
+          Text("必填").font(.system(size: 13)).foregroundStyle(Ink.sub)
         }
       } else {
         TextField(field.type == .number ? "输入数字" : "最多 240 字", text: value)
