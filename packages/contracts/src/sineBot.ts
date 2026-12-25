@@ -8,6 +8,8 @@ const settings = {
   model: Schema.String,
   provider: Schema.Literal("codex"),
   files: Schema.Boolean,
+  sandbox: Schema.optional(Schema.Boolean),
+  fanout: Schema.optional(Schema.Int),
 };
 const result = Schema.Struct({
   ok: Schema.Boolean,
@@ -71,6 +73,7 @@ export const BotSnapshot = Schema.Struct({
       generation: Schema.Number,
       tier: Schema.String,
       armed: Schema.Int,
+      fanout: Schema.Int,
     }),
   ),
   jobs: Schema.Array(
@@ -78,6 +81,9 @@ export const BotSnapshot = Schema.Struct({
       prompt: Schema.String,
       botId: Schema.String,
       threadId: Schema.String,
+      depth: Schema.Int,
+      workspaceMode: Schema.String,
+      effective: Schema.String,
       skip_seven_day_archive: Schema.Int,
       source: Schema.String,
       id: Schema.String,
@@ -114,6 +120,28 @@ export const SineBotRpcGroup = RpcGroup.make(
     payload: Schema.Struct({ ...settings, id: Schema.String, generation: Schema.Int }),
     success: result,
   }),
+  Rpc.make("jobs.dispatchCode", {
+    payload: Schema.Struct({
+      botId: Schema.String,
+      key: Schema.String,
+      repo: Schema.String,
+      check: Schema.Literals(["test", "build", "lint"]),
+    }),
+    success: result,
+  }),
+  Rpc.make("jobs.handoff", {
+    payload: Schema.Struct({
+      botId: Schema.String,
+      key: Schema.String,
+      parentId: Schema.String,
+      prompt: Schema.String,
+      requested: Schema.optional(
+        Schema.Literals(["L0_READONLY", "L1A_FILE_IO", "L1B_SANDBOX_EXEC"]),
+      ),
+    }),
+    success: result,
+  }),
+  Rpc.make("jobs.grantCli", { payload: Schema.Struct({ jobId: Schema.String }), success: result }),
   Rpc.make("jobs.dispatch", {
     payload: Schema.Struct({
       botId: Schema.String,

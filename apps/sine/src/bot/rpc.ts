@@ -15,6 +15,10 @@ import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
 import { extract, saveSkill, skills } from "./skills.ts";
+import { JobCli } from "./cli.ts";
+import { projectLayers } from "./projectLayers.ts";
+import { dispatchCode } from "./codeJob.ts";
+import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import { TextProvider } from "./provider.ts";
 import { badCheckpoint, invalid, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
@@ -51,6 +55,22 @@ export const layer = Layer.effect(
       (e) => Effect.sync(() => e?.close()),
     );
     if (!engine) return null;
+    const projects = yield* projectLayers(engine.s.root).pipe(Effect.orElseSucceed(() => null));
+    if (!projects) return null;
+    engine.projects = projects;
+    const cliTool = yield* Config.String("SINE_BOT_CLI").pipe(
+      Config.withDefault(""),
+      Effect.orElseSucceed(() => ""),
+    );
+    if (cliTool) {
+      const cli = new JobCli(engine, cliTool);
+      if (
+        yield* Effect.tryPromise({ try: () => cli.listen(), catch: safeIssue }).pipe(
+          Effect.isSuccess,
+        )
+      )
+        engine.cli = cli;
+    }
     const pending = yield* Effect.try({
       try: () =>
         engine.s.get(
@@ -116,6 +136,9 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     SineBotRpcGroup.of({
       "bots.create": (input) => run((e) => e.configure(input)),
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
+      "jobs.dispatchCode": (input) => run((e) => dispatchCode(e, input)),
+      "jobs.handoff": (input) => run((e) => delegate(e, input)),
+      "jobs.grantCli": (input) => run((e) => e.grantCli(input.jobId)),
       "jobs.dispatch": (input) => run((e) => e.dispatch(input)),
       "jobs.cancel": (input) => run((e) => e.cancel(input.jobId), false),
       "approvals.decide": (input) => run((e) => e.decide(input), input.decision === "approve"),
