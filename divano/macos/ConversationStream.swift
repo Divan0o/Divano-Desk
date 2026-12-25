@@ -92,6 +92,25 @@ struct ConversationStream: View {
     }
   }
 }
+extension ConversationStream {
+  // Bot threads belong to the daemon. Reuse the native reader without
+  // manufacturing a conversation, a routable reply card or a draft.
+  @MainActor static func botContext(_ model: SineSession, _ job: SineItem) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      ForEach(["user", "assistant"], id: \.self) { role in
+        let body = job[role == "user" ? "prompt" : "reply"]
+        if !body.isEmpty {
+          let row = SineItem(["id":job.id + role, "role":role, "name":job["name"],
+            "body":body, "member":"codex", "model":job["model"], "expanded":true,
+            "state":"completed", "time":job.number("updatedAt"), "localOnly":true])
+          ChatRow(model:model, stream:model.streamSlice, cardGeneration:0, row:row,
+            roomID:job["threadId"], readonly:true, archived:false, isGroup:false,
+            scale:model.scale, computerBeat:"", canRemember:false)
+        }
+      }
+    }
+  }
+}
 private struct BottomMark: PreferenceKey {
   static var defaultValue: CGFloat = -1
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }

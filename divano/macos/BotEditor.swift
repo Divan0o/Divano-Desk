@@ -19,10 +19,15 @@ struct BotEditor: View {
           }.buttonStyle(.plain)
           Spacer()
           Text(verbatim: bot["model"]).foregroundStyle(Ink.sub)
-          Button("编辑") { bots.editor = bot }.buttonStyle(QuietButton())
+          if bot["status"] == "archived" {
+            Button("恢复为静音轨道") { bots.setTrack(model,bot,"paused") }
+          } else {
+            if bot["status"] == "paused" { Text("已静音").foregroundStyle(Ink.warning) }
+            Button("编辑") { bots.editor = bot }.buttonStyle(QuietButton())
+          }
         }.card(Ink.chip)
       }
-      if let selected = bots.bots.first(where: { $0.id == bots.selectedBot }) {
+      if let selected = bots.bots.first(where: { $0.id == bots.selectedBot && $0["status"] == "active" }) {
         Divider()
         Text(verbatim: "派给 " + selected["name"]).fontWeight(.medium)
         TextField("输入单次任务，最多 4096 个字符", text: $bots.prompt, axis: .vertical)
@@ -48,8 +53,7 @@ private struct BotSettings: View {
   @SineState private var name = ""
   @SineState private var slug = ""
   @SineState private var selection = ""
-  @SineState private var files = false
-  @SineState private var sandbox = false
+  @SineState private var gate = BotGate.read
   @SineState private var fanout = 4
   @SineState private var confirm = false
   var choices: [SineItem] { model.models.filter { $0["member"] == "codex" } }
@@ -62,19 +66,14 @@ private struct BotSettings: View {
         ForEach(choices) { item in Text(verbatim: item["name"]).tag(item["model"]) }
       }
       Text("仅支持能核实账号的 Codex 连接。模型不可用时将暂停任务。").foregroundStyle(Ink.sub)
-      Toggle("允许隔离文件读写（L1a）", isOn: $files)
-      Text(files ? "完成后在隔离目录保存 result.md 并追加 RUNLOG.md。" : "只在任务库保留回执和回复，不写入工作文件。")
-        .foregroundStyle(Ink.sub)
-      if files {
-        Toggle("允许在系统沙箱内自动检查代码（L1b）", isOn: $sandbox)
-        if sandbox {
-          Text("仅运行隔离工作树中的测试、构建和静态检查。禁止联网，合并须另行审批。")
-            .foregroundStyle(Ink.warning)
-        }
+      Picker("自治等级", selection:$gate) {
+        ForEach(BotGate.allCases,id:\.self) { item in Text(item.title).tag(item) }
       }
+      Text(gate.detail).foregroundStyle(Ink.sub)
+      LockedDelivery()
       Stepper("每个根任务最多委派 "+String(fanout)+" 次", value: $fanout, in: 1...8)
       if !current.id.isEmpty {
-        Text("更改目录、权限、账号或模型会撤销在途审批。").foregroundStyle(Ink.warning)
+        Text("更改目录、权限、预算、账号或模型会停止在途任务、撤销审批并关闭自动触发。").foregroundStyle(Ink.warning)
       }
       HStack {
         Button("取消") { bots.editor = nil }.buttonStyle(QuietButton())
@@ -85,20 +84,17 @@ private struct BotSettings: View {
             Button("确认保存") {
               bots.send(model, current.id.isEmpty ? "bots.create" : "bots.update",
                 ["botId":current.id, "generation":current.count("generation"), "name":name.trimmed,
-                 "slug":slug.trimmed, "files":files, "sandbox":files && sandbox, "fanout":fanout, "provider":"codex", "model":selection])
+                 "slug":slug.trimmed, "fanout":fanout, "provider":"codex", "model":selection]
+                  .merging(gate.flags) { _, new in new })
             }
           } message: {
-            if files && sandbox {
-              Text("L1b 允许在隔离工作树内自动运行 test.mjs、build.mjs 或检查 index.js，程序可读写工作树。外发和合并仍需确认。")
-            }
-            Text(verbatim: "Codex · " + selection + "\n" + slug + (files ? " · 允许隔离文件读写" : " · 只读"))
+            Text(verbatim: "Codex · " + selection + "\n" + slug + "\n" + gate.comparison(from:current.trackGate))
           }
       }
     }.onAppear {
       name = current["name"]
       slug = current["slug"]
-      sandbox = current["tier"] == "L1B_SANDBOX_EXEC"
-      files = current["tier"] == "L1A_FILE_IO" || sandbox
+      gate = current.trackGate
       fanout = current.count("fanout") > 0 ? current.count("fanout") : 4
       selection = current["model"]
     }
@@ -130,23 +126,13 @@ private struct RoutineControls: View {
   @SineState private var skill = ""
   @SineState private var prompt = ""
   @SineState private var files = false
-  @SineState private var disarm = false
   private var armed: Bool { bot.count("armed") == 1 }
-  private func arm(_ enabled: Bool, _ queue: String) {
-    bots.send(model, "bots.setAutoTrigger", ["botId":bot.id,"generation":bot.count("generation"),
-      "enabled":enabled,"queued_job_policy":queue])
-  }
   var body: some View {
     Divider()
     HStack {
       Text("自动触发").font(.headline)
       Spacer()
-      Button(armed ? "关闭 ARM…" : "开启 ARM") {
-        if armed { disarm = true } else { arm(true, "drain") }
-      }.confirmationDialog("如何处理已排队任务？", isPresented: $disarm, titleVisibility: .visible) {
-        Button("继续处理") { arm(false, "drain") }
-        Button("取消尚未开始的任务", role: .destructive) { arm(false, "cancel_queued") }
-      }
+      TrackArm(model:model,bots:bots,bot:bot)
     }
     Text("触发后仍需在 Needs You 批准。上次任务结束前不会重复排队。").foregroundStyle(Ink.sub)
     ForEach(bots.routines.filter { $0["botId"] == bot.id }) { rule in
@@ -168,7 +154,7 @@ private struct RoutineControls: View {
   private var form: some View {
     VStack(alignment: .leading, spacing: 10) {
       TextField("任务名称", text: $name).sineField()
-      if ["L1A_FILE_IO", "L1B_SANDBOX_EXEC"].contains(bot["tier"]) {
+      if bot.trackGate != .read {
         Toggle("监听隔离目录中的 inbox", isOn: $files)
       }
       if files {
