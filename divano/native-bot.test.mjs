@@ -5,6 +5,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import * as NodeWorkerThreads from "node:worker_threads";
+import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
+import { extract, saveSkill } from "../apps/sine/src/bot/skills.ts";
+import { agentPlist, validatePlist, resident } from "./macos/native/resident.mjs";
+import { openBots, handleBot } from "./macos/native/bots.mjs";
+import { eligible } from "./macos/native/archive.mjs";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
@@ -446,5 +451,367 @@ NodeTest.test(
     );
     NodeAssert.equal(f.engine().s.get("SELECT count(*) n FROM runlog_entries").n, 1);
     NodeAssert.equal(JSON.parse(f.job(id).checkpoint_json).provider_thread_id, receipt.id);
+  },
+);
+
+function plan(f, overrides = {}) {
+  return {
+    botId: f.botId,
+    generation: 1,
+    name: "日报",
+    enabled: true,
+    trigger_type: "cron",
+    expression: "* * * * *",
+    timezone: "Asia/Shanghai",
+    missed_run_policy: "coalesce",
+    prompt: "整理摘要",
+    ...overrides,
+  };
+}
+function arm(f, enabled = true, queued_job_policy = "drain") {
+  f.engine().routines.arm({ botId: f.botId, generation: 1, enabled, queued_job_policy });
+}
+function approveLive(e, id) {
+  const ticket = e.snapshot().tickets.find((row) => row.jobId === id);
+  NodeAssert.ok(ticket);
+  e.decide({ ticketId: ticket.id, token: ticket.token, decision: "approve" });
+  return e.active.get(id);
+}
+
+for (const policy of ["skip", "coalesce", "run_once"]) {
+  NodeTest.test(
+    "cron explicit zone, missed " + policy + ", atomic slot after wake and restart",
+    async (t) => {
+      const f = fixture(t);
+      const r = f.engine().routines;
+      NodeAssert.throws(() => r.upsert(plan(f, { timezone: "" })));
+      NodeAssert.throws(() => r.upsert(plan(f, { timezone: "Local/Fake" })));
+      const id = r.upsert(plan(f, { expression: "0 9 * * *", missed_run_policy: policy }));
+      arm(f);
+      const due = r.list()[0].next;
+      NodeAssert.equal(new Date(due).getUTCHours(), 1);
+      f.now = due + 3 * 86400000 + 120000;
+      const queued = r.collect();
+      NodeAssert.equal(queued.length, policy === "skip" ? 0 : 1);
+      if (queued.length) {
+        const job = f.job(queued[0].job_id);
+        NodeAssert.equal(
+          job.idempotency_key,
+          id + ":cron:" + (policy === "run_once" ? due : due + 3 * 86400000),
+        );
+        NodeAssert.equal(job.trigger_source, "routine_cron");
+        NodeAssert.equal(job.depth, 0);
+      }
+      await f.restart();
+      const e = f.engine();
+      NodeAssert.equal(e.routines.collect().length, 0);
+      NodeAssert.equal(e.snapshot().tickets.length, queued.length);
+      NodeAssert.equal(f.sent.length, 0);
+      if (queued.length) e.cancel(queued[0].job_id);
+      e.s.run("UPDATE bot_routines SET next_fire_at=?", due);
+      NodeAssert.deepEqual(e.routines.collect(), []);
+      f.now = e.routines.list()[0].next;
+      NodeAssert.equal(e.routines.collect().length, 1);
+      NodeAssert.equal(
+        e.s.get("SELECT concurrency_policy FROM bot_routines").concurrency_policy,
+        "forbid",
+      );
+    },
+  );
+}
+for (const policy of ["drain", "cancel_queued"]) {
+  NodeTest.test(
+    "ARM " + policy + " gates new triggers and preserves unrelated manual jobs",
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        r = e.routines;
+      const id = r.upsert(plan(f));
+      const key = NodeCrypto.randomUUID();
+      NodeAssert.throws(() => r.triggerNow(id, key));
+      arm(f);
+      f.now = r.list()[0].next;
+      const [{ job_id }] = r.collect();
+      const manual = e.s.tx(() => e.enqueue(f.input));
+      arm(f, false, policy);
+      NodeAssert.equal(f.job(job_id).status, policy === "drain" ? "queued" : "cancelled");
+      NodeAssert.equal(f.job(manual).status, "queued");
+      NodeAssert.deepEqual(
+        JSON.parse(e.s.get("SELECT auto_trigger_meta FROM bots").auto_trigger_meta),
+        { scope: f.botId, operator: "desktop", effective_at: f.now, queued_job_policy: policy },
+      );
+      f.now += 360000;
+      NodeAssert.throws(() => r.triggerNow(id, key));
+      await f.restart();
+      NodeAssert.equal(f.job(job_id).status, policy === "drain" ? "needs_approval" : "cancelled");
+      NodeAssert.equal(f.engine().routines.collect().length, 0);
+      NodeAssert.equal(f.sent.length, 0);
+    },
+  );
+}
+
+NodeTest.test(
+  "two approved MEMORY writers serialize, rebase, reapprove and log once",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      source = f.run();
+    await approveLive(e, source);
+    const path = NodePath.join(e.s.root, "demo", "MEMORY.md");
+    const one = e.proposeMemory(source, "甲的偏好");
+    const two = e.proposeMemory(source, "乙的偏好");
+    const old = e.snapshot().tickets.find((x) => x.jobId === two);
+    await Promise.all([approveLive(e, one), approveLive(e, two)]);
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), "甲的偏好\n");
+    NodeAssert.equal(f.job(two).status, "needs_approval");
+    NodeAssert.equal(
+      e.s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", old.id).status,
+      "conflict",
+    );
+    NodeAssert.match(f.ticket().prompt, /甲的偏好\n\+ 乙的偏好/u);
+    NodeAssert.notEqual(f.ticket().token, old.token);
+    await approveLive(e, two);
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), "甲的偏好\n乙的偏好\n");
+    NodeAssert.equal(f.job(two).status, "completed");
+    NodeAssert.equal(e.trackSnapshot().data.loggedThreads.includes(f.job(two).thread_id), true);
+    await f.restart();
+    NodeAssert.equal(f.sent.length, 1);
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(e.s.root, "demo", "RUNLOG.md"), "utf8").match(/job_id=/gu)
+        .length,
+      3,
+    );
+  },
+);
+NodeTest.test(
+  "manual changes after approval survive restart, conflict and new diff without sending",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      source = f.run();
+    await approveLive(e, source);
+    const path = NodePath.join(e.s.root, "demo", "MEMORY.md");
+    NodeFS.writeFileSync(path, "原文");
+    const id = e.proposeMemory(source, "新增内容");
+    const ticket = f.ticket();
+    NodeAssert.equal(
+      e.s.get("SELECT base_file_sha256 h FROM approval_tickets WHERE ticket_id=?", ticket.id).h,
+      NodeCrypto.createHash("sha256").update("原文").digest("hex"),
+    );
+    f.approve();
+    NodeFS.writeFileSync(path, "用户手改");
+    await f.restart();
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), "用户手改");
+    NodeAssert.equal(f.job(id).status, "needs_approval");
+    NodeAssert.match(f.ticket().prompt, /用户手改\n\+ 新增内容/u);
+    NodeAssert.equal(f.sent.length, 1);
+    NodeAssert.throws(() => f.engine().proposeMemory(source, "token=private"));
+  },
+);
+
+NodeTest.test(
+  "FSEvents authorized inbox, 3000ms quiet, stable stats, hash replay, revocation",
+  async (t) => {
+    let watch;
+    t.mock.method(StableFiles.prototype, "start", function () {
+      watch = this;
+    });
+    const f = fixture(t),
+      e = f.engine(),
+      r = e.routines;
+    const id = r.upsert(plan(f, { trigger_type: "fsevents" }));
+    arm(f);
+    const inbox = NodePath.join(e.s.root, "demo", "inbox");
+    const file = NodePath.join(inbox, "input.txt");
+    const write = (value) => NodeFS.writeFileSync(file, value);
+    const poll = (delay) => {
+      f.now += delay;
+      return r.collect();
+    };
+    write("甲");
+    watch.changed("input.txt");
+    NodeAssert.deepEqual(poll(2900), []);
+    watch.changed("input.txt");
+    NodeAssert.deepEqual(poll(2999), []);
+    NodeAssert.deepEqual(poll(1), []);
+    write("甲乙");
+    NodeAssert.deepEqual(poll(500), []);
+    NodeAssert.deepEqual(poll(2999), []);
+    const [{ job_id }] = poll(1);
+    NodeAssert.equal(f.job(job_id).input_prompt, "整理摘要\n甲乙");
+    NodeAssert.equal(f.job(job_id).routine_id, id);
+    e.begin(job_id);
+    NodeAssert.equal(f.sent.length, 0);
+    await approveLive(e, job_id);
+    NodeAssert.equal(
+      e.s.get("SELECT trigger_source FROM runlog_entries").trigger_source,
+      "routine_fsevents",
+    );
+    await f.restart();
+    f.engine().routines.sync();
+    NodeFS.symlinkSync(file, NodePath.join(inbox, "link.txt"));
+    for (const name of ["input.txt", "link.txt", "../input.txt", "SOUL.md"]) watch.changed(name);
+    f.now += 3000;
+    f.engine().routines.collect();
+    f.now += 500;
+    NodeAssert.deepEqual(f.engine().routines.collect(), []);
+    NodeAssert.equal(f.sent.length, 1);
+    f.engine().configure({ ...settings, files: false }, f.botId, 1);
+    NodeAssert.throws(() =>
+      f.engine().routines.upsert(plan(f, { trigger_type: "fsevents", generation: 2 })),
+    );
+    NodeAssert.equal(f.engine().snapshot().bots[0].armed, 0);
+  },
+);
+NodeTest.test(
+  "Skill extraction and save enforce redaction, owner, tools and digest at dispatch",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      id = f.run();
+    NodeAssert.throws(() => extract(e.s, id));
+    await approveLive(e, id);
+    const draft = extract(e.s, id);
+    e.s.run("UPDATE job_runs SET summary_md=? WHERE job_id=?", "1. token=private", id);
+    const redacted = extract(e.s, id);
+    NodeAssert.doesNotMatch(JSON.stringify(redacted), /private/u);
+    NodeAssert.throws(() => saveSkill(e.s, redacted, f.now));
+    for (const tools of [["shell"], ["provider.send", "fs.write"], []])
+      NodeAssert.throws(() => saveSkill(e.s, { ...draft, required_tools: tools }, f.now));
+    const skillId = saveSkill(e.s, draft, f.now);
+    const rule = e.routines.upsert(plan(f, { prompt: "", skillId }));
+    arm(f);
+    const key = NodeCrypto.randomUUID();
+    const next = e.routines.triggerNow(rule, key);
+    NodeAssert.equal(e.routines.triggerNow(rule, key), next);
+    NodeAssert.equal(f.job(next).input_prompt, draft.steps);
+    NodeAssert.throws(() => e.routines.triggerNow(rule, NodeCrypto.randomUUID()));
+    e.cancel(next);
+    NodeFS.writeFileSync(NodePath.join(e.s.root, "demo", "skills", skillId + ".md"), "手改");
+    NodeAssert.throws(() => e.routines.triggerNow(rule, NodeCrypto.randomUUID()));
+    e.routines.setEnabled(rule, false);
+  },
+);
+NodeTest.test(
+  "LaunchAgent is opt-in, canonical XML only, WAL checkpoint and epoch across release",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const root = "/Applications/A & B.app/Contents/Resources";
+    NodeAssert.equal(resident(f.home, 1234), false);
+    const xml = agentPlist(root);
+    validatePlist(root, xml);
+    NodeAssert.doesNotMatch(xml, /token|password|--lan|shell/iu);
+    NodeAssert.throws(() => validatePlist(root, xml.replace("MacOS/node", "MacOS/sh")));
+    NodeAssert.equal(e.s.get("PRAGMA journal_mode").journal_mode, "wal");
+    const wal = NodePath.join(e.s.root, "sine-daemon.sqlite-wal");
+    f.run();
+    NodeAssert.ok(NodeFS.statSync(wal).size > 0);
+    e.s.checkpoint();
+    NodeAssert.equal(NodeFS.statSync(wal).size, 0);
+    const dir = NodeFS.mkdtempSync(NodePath.join(f.home, "build-"));
+    const start = (build) => new BotEngine(dir, f.provider, () => f.now, build.repeat(64));
+    const a = start("a"),
+      cursor = a.s.cursor();
+    a.close();
+    const b = start("a");
+    NodeAssert.equal(b.s.epoch, cursor.daemon_epoch);
+    b.close();
+    const c = start("b");
+    NodeAssert.notEqual(c.s.epoch, cursor.daemon_epoch);
+    c.close();
+    const rollback = start("a");
+    NodeAssert.notEqual(rollback.s.epoch, cursor.daemon_epoch);
+    rollback.close();
+  },
+);
+NodeTest.test("cursor expires after retention and archive excludes only logged threads", (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    s = e.s;
+  const head = s.cursor();
+  const cursor = { daemon_epoch: head.daemon_epoch, after_seq: head.cursor_seq };
+  s.tx(() => {
+    for (let i = 0; i < 1030; i++) s.event("job", f.botId, "fixture", f.now);
+  });
+  NodeAssert.equal(s.events(cursor).resync_required, true);
+  NodeAssert.equal(s.events({ ...cursor, after_seq: s.cursor().cursor_seq - 1 }).events.length, 1);
+  NodeAssert.equal(s.events({ ...cursor, daemon_epoch: "other" }).resync_required, true);
+  const ctx = { loggedThreads: new Set(["logged"]) };
+  const view = { rows: [{}], time: 1 };
+  NodeAssert.equal(eligible({ id: "logged" }, view, f.now, false, ctx), false);
+  NodeAssert.equal(
+    eligible(
+      { id: "other", entries: [{ packets: [{ threadId: "logged" }] }] },
+      view,
+      f.now,
+      false,
+      ctx,
+    ),
+    false,
+  );
+  NodeAssert.equal(eligible({ id: "normal" }, view, f.now, false, ctx), true);
+});
+
+NodeTest.test(
+  "offline completion and revoked approvals catch up in one projection without adding rooms",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const first = f.run();
+    const second = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+    const projections = [];
+    let notify,
+      cursor,
+      fills = 0;
+    const desktop = {
+      extra: new Set(),
+      emit: (name, value) => {
+        if (name === "botInbox") projections.push(value);
+      },
+      rpc: {
+        supportsBots: true,
+        request: async (method, input) => {
+          if (method === "jobs.getTrackSnapshot") return e.trackSnapshot();
+          NodeAssert.equal(method, "jobs.listEventsSince");
+          fills++;
+          return e.s.events(input);
+        },
+        subscribe: (_method, from, callback) => {
+          notify = callback;
+          cursor = from;
+          return () => {};
+        },
+      },
+    };
+    await openBots(desktop);
+    const stale = projections[0].tickets.find((t) => t.jobId === second);
+    const threads = projections[0].jobs.map((j) => j.threadId).sort();
+    await approveLive(e, first);
+    e.cancel(second);
+    NodeAssert.equal(
+      e.s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", stale.id).status,
+      "revoked",
+    );
+    const backlog = e.s.events(cursor);
+    await notify({ ...backlog, events: backlog.events.slice(-1) });
+    await notify(backlog);
+    NodeAssert.equal(fills, 1);
+    NodeAssert.equal(projections.length, 2);
+    NodeAssert.deepEqual(projections[1].jobs.map((j) => j.threadId).sort(), threads);
+    NodeAssert.deepEqual(projections[1].jobs.map((j) => j.status).sort(), [
+      "cancelled",
+      "completed",
+    ]);
+    NodeAssert.deepEqual(projections[1].tickets, []);
+    await handleBot(desktop, {
+      requestId: NodeCrypto.randomUUID(),
+      method: "approvals.decide",
+      ticketId: stale.id,
+      ref: stale.ref,
+      decision: "approve",
+    });
+    NodeAssert.equal(f.sent.length, 1);
+    NodeAssert.deepEqual(projections.at(-1).tickets, []);
   },
 );
