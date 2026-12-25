@@ -30,15 +30,28 @@ struct Composer: View {
       return "打开技能"
     }
     if model.staged != nil { return "重新核对技能草稿" }
+    if !model.replyToCard.isEmpty { return "核对卡片答复的接收人" }
     return model.state.flag("group") ? "核对本轮分工" : "发送"
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if !model.replyToCard.isEmpty && model.staged == nil {
+        HStack(spacing: 8) {
+          Label("卡片答复 · 清空或转为普通草稿才解绑", systemImage: "person.crop.circle.badge.checkmark")
+            .font(.system(size: 14)).foregroundStyle(Ink.sub)
+          Spacer(minLength: 0)
+          Button("转为普通草稿") {
+            model.detachCardDraft()
+          }.buttonStyle(QuietButton())
+            .font(.system(size: 13))
+            .disabled(!model.canEditDraft)
+        }
+      }
       if model.isSwitching {
         Label("正在切换对话…", systemImage: "arrow.triangle.2.circlepath")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).accessibilityLabel("正在切换对话")
       }
-      if !model.state.id.isEmpty && !model.projectInfo.flag("scratch") {
+      if !model.canPickProject && !model.projectInfo.flag("scratch") {
         Label(model.projectInfo["name"].or("项目不可用"), systemImage: "folder")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).help(model.projectInfo["workspaceRoot"])
       }
@@ -122,7 +135,7 @@ struct Composer: View {
               || model.state.flag("archived") || model.state.flag("readonly"))
         }
         Spacer(minLength: 0)
-        if model.state.id.isEmpty && model.staged == nil {
+        if model.canPickProject && model.staged == nil {
           Menu {
             ForEach(model.state.items("projects")) { p in
               Button {
@@ -186,9 +199,9 @@ struct ComposerActions: View {
   @ObservedObject var model: SineSession
   var body: some View {
     Menu {
-      if model.state.id.isEmpty {
+      if model.canPickBlankAssistant {
         Menu("和谁聊") {
-          ForEach(model.people) { p in
+          ForEach(model.people.filter { !$0.flag("unbound") }) { p in
             Button {
               model.cancelSkills()
               model.choosePerson(p)
@@ -201,6 +214,8 @@ struct ComposerActions: View {
             }
           }
         }
+      }
+      if model.canPickProject {
         Button("选择项目文件夹…") {
           model.cancelSkills()
           model.selectProject()
@@ -216,11 +231,17 @@ struct ComposerActions: View {
           model.cancelSkills()
           model.sendMessage(preview: true)
         }.disabled(!model.canSend)
-        Button("助手记忆…") { model.saveMemory(model.assistant) }
+        if model.canUseMemory(model.assistant) {
+          Button("助手记忆…") { model.saveMemory(model.assistant) }
+        }
       }
       Divider()
       Button("持续目标…") {
         guard !model.blocksDirectContext(for: .goal) else { return }
+        guard model.replyToCard.isEmpty else {
+          model.note(SineSession.cardDraftBusyMessage, temporary: true)
+          return
+        }
         model.goalSeed = ""
         model.goalCommandDraft = ""
         model.goalCommandRevision = ""

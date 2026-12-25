@@ -24,19 +24,146 @@ extension String {
 }
 struct SinePanel: Identifiable { let id: String }
 
+struct CachedCard {
+  let entry: ReplyCache.Entry
+  let source: CardSource?
+  let identity: CardSource.Identity?
+  let generation: UInt64
+}
+
+@MainActor final class TailSlice: ObservableObject {
+  @Published var showTail = false
+}
+
+@MainActor final class DirectorySlice: ObservableObject {
+  @Published fileprivate(set) var directory = TopicDirectory()
+  @Published fileprivate(set) var selectedID = ""
+  @Published fileprivate(set) var scale: CGFloat = 1
+  @Published fileprivate(set) var contactSelection = ""
+  @Published fileprivate(set) var quotas: [SineItem] = []
+
+  func updateContactSelection(_ value: String) {
+    if contactSelection != value { contactSelection = value }
+  }
+}
+
+@MainActor final class StreamSlice: ObservableObject {
+  #if SINE_CHECKS
+    static var cardSourceBuildCount = 0
+  #endif
+  @Published fileprivate(set) var roomID = ""
+  @Published fileprivate(set) var rows: [SineItem] = []
+  @Published fileprivate(set) var cardGeneration: UInt64 = 0
+  @Published fileprivate(set) var earlier = 0
+  @Published fileprivate(set) var readonly = false
+  @Published fileprivate(set) var archived = false
+  @Published fileprivate(set) var isGroup = false
+  @Published fileprivate(set) var scale: CGFloat = 1
+  @Published fileprivate(set) var computerBeat = ""
+  @Published fileprivate(set) var focusReply = ""
+  @Published fileprivate(set) var focusReplyToken: UInt64 = 0
+  @Published fileprivate(set) var scrollRequest = 0
+  @Published fileprivate(set) var tailKey = ""
+  @Published fileprivate(set) var memoryOwners = Set<String>(["codex", "antigravity"])
+  fileprivate var rawRows: [DeskObject]?
+  fileprivate var lastModelID = ""
+  fileprivate var lastAssistant = ""
+  fileprivate var hasCardRows = false
+  fileprivate var cardCache = [String: CachedCard]()
+
+  func cachedCard(for rowID: String) -> CachedCard? { cardCache[rowID] }
+
+  func cardInfo(for row: SineItem, session: SineSession) -> CachedCard {
+    let rid = row.id
+    if let cached = cardCache[rid], cached.generation == cardGeneration,
+      cached.entry.body.utf8.elementsEqual(row["body"].utf8)
+    {
+      return cached
+    }
+    let entry = session.replyCache.entry(row)
+    let candidate = (!entry.blocked && entry.card != nil) ? CardSource(session, row) : nil
+    if let prev = cardCache[rid], prev.entry === entry, prev.source == candidate {
+      let refreshed = CachedCard(
+        entry: prev.entry, source: prev.source, identity: prev.identity, generation: cardGeneration)
+      cardCache[rid] = refreshed
+      return refreshed
+    }
+    let identity = candidate.map { $0.identity(bodyData: entry.bodyData) }
+    let built = CachedCard(
+      entry: entry, source: candidate, identity: identity, generation: cardGeneration)
+    cardCache[rid] = built
+    #if SINE_CHECKS
+      StreamSlice.cardSourceBuildCount += 1
+    #endif
+    return built
+  }
+
+  func updateComputerBeat(_ value: String) {
+    if computerBeat != value { computerBeat = value }
+  }
+  func updateFocusReply(_ value: String, token: UInt64) {
+    if focusReply != value { focusReply = value }
+    if focusReplyToken != token { focusReplyToken = token }
+  }
+  func updateScrollRequest(_ value: Int) {
+    if scrollRequest != value { scrollRequest = value }
+  }
+}
+
+struct CardDraft: Equatable {
+  var selected: Set<Int> = []
+  var values: [Int: String] = [:]
+  var confirmingSource: CardSource? = nil
+  var hasInput: Bool { !selected.isEmpty || !values.isEmpty }
+  var isEmpty: Bool { !hasInput && confirmingSource == nil }
+}
+
+@MainActor final class CardSlice: ObservableObject {
+  @Published fileprivate(set) var blockReason: String?
+  @Published fileprivate(set) var scale: CGFloat = 1
+  @Published fileprivate(set) var labelVersion: UInt64 = 0
+  @Published fileprivate(set) var drafts = [String: [CardSource.Identity: CardDraft]]()
+  @Published fileprivate(set) var isEditable = false
+}
+
 @MainActor final class SineSession: ObservableObject {
   unowned let app: Workbench
-  @Published var state = SineItem()
-  @Published var online = false
-  @Published var draft = ""
+  let tailSlice = TailSlice()
+  let directorySlice = DirectorySlice()
+  let streamSlice = StreamSlice()
+  let cardSlice = CardSlice()
+  @Published var state = SineItem() {
+    didSet {
+      if !updating {
+        let changes = syncStateCaches(from: state)
+        directory = directory.updating(state: state, people: _cachedPeople)
+        syncViewSlices(
+          labelsChanged: changes.labelsChanged, quotasChanged: changes.quotasChanged)
+      }
+    }
+  }
+  @Published var online = false {
+    didSet { if !updating && oldValue != online { syncCardSlice() } }
+  }
+  @Published var draft = "" {
+    didSet { if !updating && oldValue.isEmpty != draft.isEmpty { syncCardSlice() } }
+  }
+  @Published var replyToCard = ""
+  let replyCache = ReplyCache()
   @Published var skillMenu: SkillMenu? {
     didSet {
-      if !updating && (oldValue == nil) != (skillMenu == nil) { syncEditingState() }
+      if !updating && (oldValue == nil) != (skillMenu == nil) {
+        syncEditingState()
+        syncCardSlice()
+      }
     }
   }
   @Published var staged: SkillDraft? {
     didSet {
-      if !updating && (oldValue == nil) != (staged == nil) { syncEditingState() }
+      if !updating && (oldValue == nil) != (staged == nil) {
+        syncEditingState()
+        syncCardSlice()
+      }
       if !updating {
         if let text = staged?.text, text.utf16.count > Self.maxDraftUTF16Length {
           note(draftOverLimitMessage(for: text))
@@ -54,23 +181,42 @@ struct SinePanel: Identifiable { let id: String }
   private let skillStore: UserDefaults?
   var roundSkill: BuiltInSkill?
   @Published var project = ""
-  @Published var assistant = ""
-  @Published var modelID = ""
+  @Published var assistant = "" {
+    didSet { if !updating && oldValue != assistant { syncStreamSlice() } }
+  }
+  @Published var modelID = "" {
+    didSet { if !updating && oldValue != modelID { syncStreamSlice() } }
+  }
   @Published var effort = ""
   @Published var computer = "电脑"
-  @Published var computerBeat = ""
-  @Published var scale: CGFloat = 1
+  @Published var computerBeat = "" {
+    didSet {
+      if !updating && oldValue != computerBeat { streamSlice.updateComputerBeat(computerBeat) }
+    }
+  }
+  @Published var scale: CGFloat = 1 {
+    didSet { if !updating && oldValue != scale { syncScaleSlices() } }
+  }
   @Published var archived = false
   @Published var panel: SinePanel? {
     // A new editor can have the same name as the one whose receipt is still in flight.
-    didSet { pendingChoice = nil }
+    didSet {
+      pendingChoice = nil
+      if panel?.id != "memory" { memoryRequest = nil }
+      if !updating && oldValue?.id != panel?.id {
+        syncEditingState()
+        syncCardSlice()
+      }
+    }
   }
   @Published var message = ""
   @Published var notice = ""
   @Published var profiles = [APIProfile]()
   @Published var previous = SineItem()
   @Published var oldDraft = SineItem()
-  @Published var context = ContextSession()
+  @Published var context = ContextSession() {
+    didSet { if !updating { syncCardSlice() } }
+  }
   @Published var preview = SineItem()
   @Published var memory = SineItem()
   @Published var source = SineItem()
@@ -87,14 +233,59 @@ struct SinePanel: Identifiable { let id: String }
     show("round")
   }
   @Published var personSeed = SineItem()
+  private(set) var directory = TopicDirectory()
+  var contactSelection = "" {
+    didSet {
+      if !updating && oldValue != contactSelection {
+        directorySlice.updateContactSelection(contactSelection)
+      }
+    }
+  }
+  var isCreating: Bool {
+    pendingChoice != nil || isSwitching || pendingDraftFlush != nil
+  }
+  struct TeamCreationDraft {
+    let creationId: String
+    let book: SineItem
+  }
   @Published var teamSeed = SineItem()
+  @Published var teamCreationDraft: TeamCreationDraft?
+  var createdTeam: SineItem? {
+    guard let draft = teamCreationDraft else { return nil }
+    return state.items("teams").first { $0.id == draft.creationId }
+  }
   @Published var teamID = ""
   @Published var intent = "both"
-  @Published var nonce = ""
+  @Published var nonce = "" {
+    didSet {
+      if !updating && oldValue != nonce {
+        syncEditingState()
+        syncCardSlice()
+      }
+    }
+  }
   @Published var locks = Set<String>()
   @Published var focus = 0
-  @Published var scrollRequest = 0
-  @Published var focusReply = ""
+  @Published var scrollRequest = 0 {
+    didSet {
+      if !updating && oldValue != scrollRequest { streamSlice.updateScrollRequest(scrollRequest) }
+    }
+  }
+  @Published var focusReply = "" {
+    didSet {
+      if !focusReply.isEmpty { focusReplyToken &+= 1 }
+      if !updating && (oldValue != focusReply || !focusReply.isEmpty) {
+        streamSlice.updateFocusReply(focusReply, token: focusReplyToken)
+      }
+    }
+  }
+  private(set) var focusReplyToken: UInt64 = 0
+  func consumeFocusReply(_ target: String, roomID: String, token: UInt64) -> Bool {
+    guard !target.isEmpty, state.id == roomID, focusReply == target, focusReplyToken == token
+    else { return false }
+    focusReply = ""
+    return true
+  }
   @Published var recoverySource = SineItem()
   @Published var goalSeed = ""
   var goalCommandDraft = ""
@@ -119,6 +310,7 @@ struct SinePanel: Identifiable { let id: String }
     let projectChanged: Bool
     let assistantChanged: Bool
     let routeChanged: Bool
+    var replyToCard: String = ""
   }
   struct OfflineDraftSnapshot: Equatable {
     let roomId: String
@@ -143,16 +335,13 @@ struct SinePanel: Identifiable { let id: String }
     case terminate
     case action
   }
-  private enum SelectFollowUp {
-    case person(SineItem)
-    case team(String)
-  }
   private struct PendingDraftFlush {
     let token: String
     let roomId: String
     let draftRevision: String
     let epoch: UUID
     let purpose: DraftFlushPurpose
+    let explicitRoute: Bool
     let completion: (DraftFlushOutcome) -> Void
   }
   // Only one folder picker or editor can own the active UI at a time.
@@ -160,6 +349,7 @@ struct SinePanel: Identifiable { let id: String }
     let requestID = UUID().uuidString.lowercased()
     let op: String
     let origin: String
+    let creationID: String?
   }
   private static let unavailableSelectedModelMessage =
     "已保留所选模型，但该模型暂不可用，请手动选择可用模型后再发送。"
@@ -172,15 +362,262 @@ struct SinePanel: Identifiable { let id: String }
   private var draftProjectChanged = false
   private var draftAssistantChanged = false
   private var draftRouteChanged = false
+  private(set) var routeWasExplicitlyChosen = false
   private var draftFromSentClear = false
   private var preClearDraftRevision = ""
   private var preClearDraftText = ""
-  private var awaitingReconnectState = false
+  private var awaitingReconnectState = false {
+    didSet { if !updating && oldValue != awaitingReconnectState { syncCardSlice() } }
+  }
+  var isAwaitingReconnectState: Bool { awaitingReconnectState }
+  private var renameDrafts: [String: String] = [:]
+  private var sectionDrafts: [String: String] = [:]
+  var canToggleSteps: Bool {
+    online && !awaitingReconnectState && !isSwitching && state.flag("ready")
+      && !state.id.isEmpty && !state.flag("readonly") && !state.flag("archived")
+      && !state["bookVersion"].isEmpty
+  }
+  @discardableResult
+  func toggleStep(roomID: String, index: Int, on: Bool, bookVersion: String) -> Bool {
+    guard canToggleSteps, state.id == roomID, !bookVersion.isEmpty,
+      state["bookVersion"] == bookVersion,
+      state.child("book").strings("steps").indices.contains(index)
+    else { return false }
+    return send("steps", [
+      "id": roomID, "index": index, "on": on, "bookVersion": bookVersion,
+    ])
+  }
+  func isRoomLockedForRename(_ id: String) -> Bool {
+    if id.isEmpty { return true }
+    if id == state.id && (state.flag("archived") || state.flag("readonly")) { return true }
+    if let room = directory.rawRoomById[id], room.flag("archived") || room.flag("readonly") {
+      return true
+    }
+    if selectedRoom.id == id, selectedRoom.flag("archived") || selectedRoom.flag("readonly") {
+      return true
+    }
+    return false
+  }
+  func initialRenameDraft(for room: SineItem) -> String {
+    guard !room.id.isEmpty else { return "" }
+    return renameDrafts[room.id] ?? room["title"]
+  }
+  func saveRenameDraft(_ value: String, for roomID: String) {
+    guard !roomID.isEmpty else { return }
+    let original = directory.rawRoomById[roomID]?["title"]
+      ?? (selectedRoom.id == roomID ? selectedRoom["title"] : nil)
+    if let original, value == original {
+      renameDrafts.removeValue(forKey: roomID)
+    } else {
+      renameDrafts[roomID] = value
+    }
+  }
+  static func sectionValidationError(_ value: String) -> String? {
+    if let error = SineRules.validateLabel(value, maxUTF16: 24, allowEmpty: true, name: "分区名") {
+      return error
+    }
+    if value.trimmed == "置顶" {
+      return "「置顶」是内置分区，请换一个名称。"
+    }
+    return nil
+  }
+  func initialSectionDraft(for contact: SineContact) -> String {
+    sectionDrafts[contact.id] ?? contact.section
+  }
+  func saveSectionDraft(_ value: String, for contactID: String) {
+    guard !contactID.isEmpty else { return }
+    if let existing = directory.byId[contactID], value == existing.section {
+      sectionDrafts.removeValue(forKey: contactID)
+    } else {
+      sectionDrafts[contactID] = value
+    }
+  }
+  func cardDraft(for identity: CardSource.Identity) -> CardDraft {
+    cardSlice.drafts[identity.room]?[identity] ?? CardDraft()
+  }
+  func hasActiveCardEdits(in roomID: String) -> Bool {
+    guard !roomID.isEmpty, let bucket = cardSlice.drafts[roomID] else { return false }
+    return bucket.values.contains { !$0.isEmpty }
+  }
+  private func isLiveCardRow(_ source: CardSource, exact: Bool = false) -> Bool {
+    guard let row = rows.first(where: { $0.id == source.message }),
+      row["body"].utf8.elementsEqual(source.body.utf8),
+      let current = CardSource(self, row),
+      !exact || current == source,
+      !replyCache.entry(row).blocked,
+      replyCache.entry(row).card != nil
+    else { return false }
+    return true
+  }
+  private func updateCardDraft(
+    _ source: CardSource,
+    clearing: Bool,
+    canWrite: () -> Bool,
+    mutate: (inout CardDraft) -> Bool
+  ) {
+    let id = source.identity
+    if clearing {
+      guard var bucket = cardSlice.drafts[id.room], var draft = bucket[id], mutate(&draft) else {
+        return
+      }
+      if draft.isEmpty { bucket.removeValue(forKey: id) } else { bucket[id] = draft }
+      if bucket.isEmpty {
+        cardSlice.drafts.removeValue(forKey: id.room)
+      } else {
+        cardSlice.drafts[id.room] = bucket
+      }
+      syncEditingState()
+      return
+    }
+    guard canWrite() else { return }
+    var bucket = cardSlice.drafts[id.room] ?? [:]
+    var draft = bucket[id] ?? CardDraft()
+    guard mutate(&draft) else { return }
+    bucket[id] = draft
+    cardSlice.drafts[id.room] = bucket
+    syncEditingState()
+  }
+  func setCardSelected(_ source: CardSource, selected: Set<Int>) {
+    updateCardDraft(
+      source,
+      clearing: selected.isEmpty,
+      canWrite: { cardSlice.isEditable && source.room == state.id && isLiveCardRow(source) }
+    ) { draft in
+      guard draft.selected != selected else { return false }
+      draft.selected = selected
+      return true
+    }
+  }
+  func setCardFieldValue(_ source: CardSource, index: Int, value: String) {
+    updateCardDraft(
+      source,
+      clearing: value.isEmpty,
+      canWrite: { cardSlice.isEditable && source.room == state.id && isLiveCardRow(source) }
+    ) { draft in
+      if value.isEmpty { return draft.values.removeValue(forKey: index) != nil }
+      guard draft.values[index] != value else { return false }
+      draft.values[index] = value
+      return true
+    }
+  }
+  func setCardConfirming(_ source: CardSource, active: Bool) {
+    updateCardDraft(
+      source,
+      clearing: !active,
+      canWrite: {
+        cardBlockReason == nil && source.room == state.id && isLiveCardRow(source, exact: true)
+      }
+    ) { draft in
+      if !active {
+        guard draft.confirmingSource == source else { return false }
+        draft.confirmingSource = nil
+        return true
+      }
+      guard draft.confirmingSource != source else { return false }
+      draft.confirmingSource = source
+      return true
+    }
+  }
+  func clearCardDraft(_ identity: CardSource.Identity) {
+    guard var bucket = cardSlice.drafts[identity.room],
+      bucket.removeValue(forKey: identity) != nil
+    else { return }
+    if bucket.isEmpty {
+      cardSlice.drafts.removeValue(forKey: identity.room)
+    } else {
+      cardSlice.drafts[identity.room] = bucket
+    }
+    syncEditingState()
+  }
+  func clearCardDrafts(in roomID: String? = nil) {
+    if let roomID {
+      guard cardSlice.drafts.removeValue(forKey: roomID) != nil else { return }
+    } else {
+      guard !cardSlice.drafts.isEmpty else { return }
+      cardSlice.drafts.removeAll()
+    }
+    syncEditingState()
+  }
+  @discardableResult
+  private func clearCardConfirmationsLocked(notify: Bool) -> Bool {
+    var changed = false
+    for roomID in Array(cardSlice.drafts.keys) {
+      guard var bucket = cardSlice.drafts[roomID] else { continue }
+      var roomChanged = false
+      for id in Array(bucket.keys) {
+        guard var draft = bucket[id], draft.confirmingSource != nil else { continue }
+        draft.confirmingSource = nil
+        roomChanged = true
+        if draft.isEmpty {
+          bucket.removeValue(forKey: id)
+        } else {
+          bucket[id] = draft
+        }
+      }
+      if roomChanged {
+        changed = true
+        if bucket.isEmpty {
+          cardSlice.drafts.removeValue(forKey: roomID)
+        } else {
+          cardSlice.drafts[roomID] = bucket
+        }
+      }
+    }
+    if changed && notify { syncEditingState() }
+    return changed
+  }
+  private func pruneCardDrafts(in roomID: String, hasEarlier: Bool) {
+    guard var bucket = cardSlice.drafts[roomID], !bucket.isEmpty else { return }
+    var changed = false
+    for id in Array(bucket.keys) {
+      guard var draft = bucket[id] else { continue }
+      if let row = rows.first(where: { $0.id == id.message }) {
+        guard row["body"].utf8.elementsEqual(id.body),
+          let currentSource = CardSource(self, row),
+          !replyCache.entry(row).blocked,
+          replyCache.entry(row).card != nil
+        else {
+          bucket.removeValue(forKey: id)
+          changed = true
+          continue
+        }
+        if let confirming = draft.confirmingSource, confirming != currentSource {
+          draft.confirmingSource = nil
+          if draft.isEmpty {
+            bucket.removeValue(forKey: id)
+          } else {
+            bucket[id] = draft
+          }
+          changed = true
+        }
+      } else if !hasEarlier {
+        bucket.removeValue(forKey: id)
+        changed = true
+      } else if draft.confirmingSource != nil {
+        draft.confirmingSource = nil
+        if draft.isEmpty {
+          bucket.removeValue(forKey: id)
+        } else {
+          bucket[id] = draft
+        }
+        changed = true
+      }
+    }
+    if changed {
+      if bucket.isEmpty {
+        cardSlice.drafts.removeValue(forKey: roomID)
+      } else {
+        cardSlice.drafts[roomID] = bucket
+      }
+    }
+  }
   @Published private(set) var offlineDrafts: [String: OfflineDraft] = [:]
-  @Published private(set) var offlineConflicts: Set<String> = []
+  @Published private(set) var offlineConflicts: Set<String> = [] {
+    didSet { if !updating && oldValue != offlineConflicts { syncCardSlice() } }
+  }
   private var pendingDraftFlush: PendingDraftFlush?
   private var draftFlushTimeout: DispatchWorkItem?
-  private var pendingChoice: PendingChoice?
+  @Published private var pendingChoice: PendingChoice?
   var isDraftOverLimit: Bool { draft.utf16.count > Self.maxDraftUTF16Length }
   var isStagedOverLimit: Bool { (staged?.text.utf16.count ?? 0) > Self.maxDraftUTF16Length }
   var hasCurrentOfflineConflict: Bool { offlineConflicts.contains(state.id) }
@@ -208,15 +645,21 @@ struct SinePanel: Identifiable { let id: String }
       && !context.saving && !isAuthorizingOrConfirming && !isArchiveEditingOrPreparing
       && pendingDraftFlush == nil
   }
+  var canPickProject: Bool { state.id.isEmpty || state.flag("provisional") }
   var canEditBlankProject: Bool {
-    acceptsChoice && panel == nil && state.id.isEmpty && canEditDraft && staged == nil
+    acceptsChoice && panel == nil && canPickProject && canEditDraft && staged == nil
   }
   private func choiceOrigin(_ op: String) -> String? {
     guard acceptsChoice else { return nil }
     switch op {
     case "folder": return canEditBlankProject ? project : nil
+    case "savePerson" where panel?.id == "quickPerson": return ""
     case "savePerson", "deletePerson": return panel?.id == "assistant" ? personSeed.id : nil
     case "team": return panel?.id == "team" ? teamSeed.id : nil
+    case "contact": return panel?.id == "section" && !contactSelection.isEmpty ? contactSelection : nil
+    case "rename":
+      return panel?.id == "rename" && !selectedRoom.id.isEmpty
+        && !isRoomLockedForRename(selectedRoom.id) ? selectedRoom.id : nil
     default: return nil
     }
   }
@@ -224,9 +667,26 @@ struct SinePanel: Identifiable { let id: String }
     guard let pending = pendingChoice, pending.op == op,
       reply["requestId"] == pending.requestID
     else { return false }
+    if let id = pending.creationID, reply["creationId"] != id || reply.id != id { return false }
     pendingChoice = nil
     guard !reply.id.isEmpty, choiceOrigin(op) == pending.origin else { return false }
     return op == "folder" || pending.origin.isEmpty || reply.id == pending.origin
+  }
+  // Keep one creation identity until its receipt is known or the user starts over.
+  // The next state already contains the team list, so recovery needs no write.
+  func saveTeam(_ book: DeskObject) {
+    guard !isCreating, choiceOrigin("team") != nil else { return }
+    if !teamSeed.id.isEmpty {
+      send("team", ["id": teamSeed.id, "book": book])
+      return
+    }
+    guard createdTeam == nil else {
+      note("团队已保存，可返回团队列表查看。")
+      return
+    }
+    let id = teamCreationDraft?.creationId ?? UUID().uuidString.lowercased()
+    teamCreationDraft = TeamCreationDraft(creationId: id, book: SineItem(book))
+    send("team", ["creationId": id, "book": book])
   }
   private var canFlushCurrentDraft: Bool { canEditDraft && !isDraftOverLimit }
   var canFlushDraft: Bool {
@@ -259,7 +719,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   func offlineDraftTitle(for roomId: String) -> String {
     if roomId.isEmpty { return "新对话" }
-    if let title = rooms.first(where: { $0.id == roomId })?["title"].trimmed, !title.isEmpty {
+    if let title = rooms.first(where: { $0.id == roomId })?.topicLabel.trimmed, !title.isEmpty {
       return title
     }
     return "原对话"
@@ -315,9 +775,10 @@ struct SinePanel: Identifiable { let id: String }
     offlineConflicts.remove(roomId)
     skillMenu = nil
     applyOfflineDraft(offline, serverState: state)
-    focus += 1
     if isDraftOverLimit {
       note(draftOverLimitMessage)
+    } else if needsProjectSelection {
+      note(Self.projectLostMessage)
     } else if hasUnavailableSelectedModel {
       note(Self.unavailableSelectedModelMessage)
     } else if offlineDrafts.isEmpty {
@@ -376,7 +837,7 @@ struct SinePanel: Identifiable { let id: String }
       effort: effort,
       projectChanged: draftProjectChanged,
       assistantChanged: draftAssistantChanged,
-      routeChanged: draftRouteChanged
+      routeChanged: draftRouteChanged, replyToCard: replyToCard
     )
   }
   private func classifyOfflineDraft(_ offline: OfflineDraft, serverState s: SineItem)
@@ -386,23 +847,26 @@ struct SinePanel: Identifiable { let id: String }
     let serverRev = s["draftRevision"]
     let pref = s.child("route")
     let serverModelID = pref.empty ? "" : pref.routeID
+    let projectMatches = !offline.projectChanged || s["project"] == offline.project
+    let assistantMatches =
+      !offline.assistantChanged || s["assistant"].or(primary) == offline.assistant
     let routeMatches =
       !offline.routeChanged
       || (serverModelID == offline.modelID && pref["effort"] == offline.effort)
+    let cardMatches = s["replyToCard"] == offline.replyToCard
     if !offline.draftRevision.isEmpty && serverRev == offline.draftRevision
       && serverDraft == offline.text
     {
-      // Identical bytes are not a receipt for a different model or effort.
-      return routeMatches ? .alreadySaved : .restore
+      // Identical bytes are not a receipt for a different destination, route or card source.
+      return (projectMatches && assistantMatches && routeMatches && cardMatches)
+        ? .alreadySaved : .restore
     }
     if offline.text.trimmed.isEmpty && serverDraft.trimmed.isEmpty && serverRev.isEmpty {
       if !offline.projectChanged && !offline.assistantChanged && !offline.routeChanged {
-        return .alreadySaved
+        return cardMatches ? .alreadySaved : .restore
       }
-      let projectOK = !offline.projectChanged || s["project"] == offline.project
-      let assistantOK =
-        !offline.assistantChanged || s["assistant"].or(primary) == offline.assistant
-      return (projectOK && assistantOK && routeMatches) ? .alreadySaved : .restore
+      return (projectMatches && assistantMatches && routeMatches && cardMatches)
+        ? .alreadySaved : .restore
     }
     if serverRev == offline.baseDraftRevision && serverDraft == offline.baseDraftText {
       return .restore
@@ -416,6 +880,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   private func applyOfflineDraft(_ offline: OfflineDraft, serverState s: SineItem) {
     draft = offline.text
+    replyToCard = offline.replyToCard
     draftRevision =
       (offline.draftRevision.isEmpty || offline.draftRevision == s["draftRevision"])
       ? UUID().uuidString.lowercased()
@@ -431,8 +896,15 @@ struct SinePanel: Identifiable { let id: String }
     draftProjectChanged = offline.projectChanged
     draftAssistantChanged = offline.assistantChanged
     draftRouteChanged = offline.routeChanged
-    if offline.projectChanged, s.items("projects").contains(where: { $0.id == offline.project }) {
-      project = offline.project
+    routeWasExplicitlyChosen = offline.routeChanged
+    if offline.projectChanged && canPickProject {
+      if !offline.project.isEmpty,
+        s.items("projects").contains(where: { $0.id == offline.project })
+      {
+        project = offline.project
+      } else {
+        project = ""
+      }
     }
     if offline.assistantChanged,
       offline.assistant == primary
@@ -448,13 +920,30 @@ struct SinePanel: Identifiable { let id: String }
   }
   private var sentDraftRevision = ""
   private var sentOriginRoom = ""
+  private var hasSentOrigin = false
   private var sentGoalCommand = false
+  private static let editingPanels: Set<String> = [
+    "goal", "context", "round", "confirm", "steps", "repair", "tasks",
+  ]
   private var reportedEditingRoom: String?
+  private var syncingEditing = false
+  private var shouldReportEditing: Bool {
+    online && !awaitingReconnectState && state.flag("ready")
+      && !state.id.isEmpty && !state.flag("archived") && !state.flag("readonly")
+      && (staged != nil || skillMenu != nil
+        || hasActiveCardEdits(in: state.id)
+        || (!nonce.isEmpty && (!hasSentOrigin || sentOriginRoom == state.id))
+        || Self.editingPanels.contains(panel?.id ?? "")
+        || (panel?.id == "rename" && selectedRoom.id == state.id))
+  }
   func locate(_ row: SineItem) {
     closePanel()
     focusReply = row.id
   }
-  @Published var showTail = false
+  var showTail: Bool {
+    get { tailSlice.showTail }
+    set { if tailSlice.showTail != newValue { tailSlice.showTail = newValue } }
+  }
   @Published var selectedRoom = SineItem()
   @Published var choosingArchive = false
   let libraryFile: URL
@@ -473,39 +962,75 @@ struct SinePanel: Identifiable { let id: String }
   @Published var archivePrepareRequest: ArchivePrepareRequest?
   var archivePrepareTimeout: Task<Void, Never>?
   var archiveLoadToken = UUID()
+  private static let memoryOps = ["memory", "saveMemory", "dropMemory"]
+  // Only correlation metadata lives here. A snapshot must never replay a write.
+  @Published private var memoryRequest: SineItem?
+  var readingMemory: Bool { memoryRequest?["op"] == "memory" }
+  private func consumeMemory(_ reply: SineItem) -> Bool {
+    guard let request = memoryRequest, panel?.id == "memory", online,
+      reply["owner"] == memory["owner"], reply["owner"] == request["owner"],
+      reply["op"] == request["op"], reply["requestId"] == request["requestId"]
+    else { return false }
+    memoryRequest = nil
+    return true
+  }
   @Published var savedMemoryCounter = 0
+  @Published var lastMemoryIssue = SineItem()
+  @Published var memoryIssueCounter = 0
   var post: ((DeskObject) -> Bool)?
   var ticketByJob = [String: String]()
+  private var pendingDispatchTickets: (nonce: String, tickets: [String: String])?
   private var updating = false
   private struct Navigation {
     let op: String
     let destination: String?
-    let followUp: SelectFollowUp?
+    let jumpToAttention: Bool
   }
-  @Published private var choosing: Navigation?
+  @Published private var choosing: Navigation? {
+    didSet { if !updating && (oldValue == nil) != (choosing == nil) { syncCardSlice() } }
+  }
   var isSwitching: Bool { choosing != nil }
   private var sentDraft = ""
   private var dispatched = false
   private var prepared = false
+  private var dispatchedTimeoutChecked = false
+  private var confirmationTimeoutTask: Task<Void, Never>?
   private var lastNotice: Task<Void, Never>?
   private(set) var epoch = UUID()
+  private var _rawRows: [DeskObject]?
+  private var _cachedRows: [SineItem] = []
+  private var _rawModels: [DeskObject]?
+  private var _cachedModels: [SineItem] = []
+  private var _rawPeople: [DeskObject]?
+  private var _rawUnbound: [DeskObject]?
+  private var _rawPrimary = ""
+  private var _cachedPeople: [SineItem] = []
+  private var _cachedMemoryOwners = Set<String>(["codex", "antigravity"])
+  private var _rawQuotas: [DeskObject]?
+  private var _cachedQuotas: [SineItem] = []
+  private var _rawPersonName = ""
+  private var _rawPersonID = ""
   var primary: String { state["primary"].or("051e0000-0000-4000-8000-000000000001") }
-  var models: [SineItem] { state.items("models") }
+  var models: [SineItem] { _cachedModels }
   var model: SineItem { models.first { $0.id == modelID } ?? SineItem() }
-  var rooms: [SineItem] { state.items("rooms") }
-  var room: SineItem { rooms.first { $0.id == state.id } ?? SineItem() }
-  var rows: [SineItem] { state.items("rows") }
+  var rooms: [SineItem] { directory.rawRoomItems }
+  var room: SineItem { directory.rawRoomById[state.id] ?? SineItem() }
+  var rows: [SineItem] { _cachedRows }
   var isWorking: Bool { ["running", "waiting"].contains(state["activity"]) }
   var primaryPerson: SineItem {
     SineItem(["id": primary, "name": "小弦", "wave": "sine", "face": "fern"])
   }
-  var people: [SineItem] { [primaryPerson] + state.items("people") }
+  var people: [SineItem] { _cachedPeople }
   var person: SineItem {
     if let item = people.first(where: { $0.id == assistant }) { return item }
     let other = state.child("person")
     return other.empty ? primaryPerson : other
   }
   var projectInfo: SineItem { state.items("projects").first { $0.id == project } ?? SineItem() }
+  var needsProjectSelection: Bool {
+    canPickProject && state.raw["projects"] != nil && projectInfo.empty
+      && !state.flag("archived") && !state.flag("readonly")
+  }
   static func parseRouteID(_ id: String) -> (member: String, model: String)? {
     guard let colon = id.firstIndex(of: ":") else { return nil }
     let member = String(id[..<colon])
@@ -544,6 +1069,142 @@ struct SinePanel: Identifiable { let id: String }
     skillPreferences = .read(skillStore)
     let v = UserDefaults.standard.double(forKey: "deskTextScale")
     scale = min(1.5, max(1, v))
+    _cachedPeople = [primaryPerson]
+    syncScaleSlices()
+    syncCardSlice()
+  }
+  private func syncStateCaches(from s: SineItem) -> (labelsChanged: Bool, quotasChanged: Bool) {
+    var labelsChanged = false
+    var quotasChanged = false
+    let nextRawRows = s.raw["rows"] as? [DeskObject]
+    if !TopicDirectory.sameDeskArray(_rawRows, nextRawRows) {
+      _rawRows = nextRawRows
+      _cachedRows = (nextRawRows ?? []).map(SineItem.init)
+      labelsChanged = true
+    }
+    let nextRawModels = s.raw["models"] as? [DeskObject]
+    if !TopicDirectory.sameDeskArray(_rawModels, nextRawModels) {
+      _rawModels = nextRawModels
+      _cachedModels = (nextRawModels ?? []).map(SineItem.init)
+      labelsChanged = true
+    }
+    let nextRawPeople = s.raw["people"] as? [DeskObject]
+    let nextRawUnbound = s.raw["unbound"] as? [DeskObject]
+    let nextPrimary = s["primary"].or("051e0000-0000-4000-8000-000000000001")
+    if !TopicDirectory.sameDeskArray(_rawPeople, nextRawPeople)
+      || !TopicDirectory.sameDeskArray(_rawUnbound, nextRawUnbound)
+      || _rawPrimary != nextPrimary
+    {
+      _rawPeople = nextRawPeople
+      _rawUnbound = nextRawUnbound
+      _rawPrimary = nextPrimary
+      let p = SineItem(["id": nextPrimary, "name": "小弦", "wave": "sine", "face": "fern"])
+      let list = [p] + (nextRawPeople ?? []).map(SineItem.init)
+        + (nextRawUnbound ?? []).map(SineItem.init)
+      _cachedPeople = list
+      var owners = Set<String>(["codex", "antigravity"])
+      for person in list where !person.flag("unbound") { owners.insert(person.id) }
+      _cachedMemoryOwners = owners
+      labelsChanged = true
+    }
+    let nextRawQuotas = s.raw["quotas"] as? [DeskObject]
+    if !TopicDirectory.sameDeskArray(_rawQuotas, nextRawQuotas) {
+      _rawQuotas = nextRawQuotas
+      _cachedQuotas = (nextRawQuotas ?? []).map(SineItem.init)
+      quotasChanged = true
+    }
+    let personChild = s.child("person")
+    let nextPersonID = personChild.id
+    let nextPersonName = personChild["name"]
+    if _rawPersonID != nextPersonID || _rawPersonName != nextPersonName {
+      _rawPersonID = nextPersonID
+      _rawPersonName = nextPersonName
+      labelsChanged = true
+    }
+    return (labelsChanged, quotasChanged)
+  }
+  private func syncScaleSlices() {
+    if directorySlice.scale != scale { directorySlice.scale = scale }
+    if streamSlice.scale != scale { streamSlice.scale = scale }
+    if cardSlice.scale != scale { cardSlice.scale = scale }
+  }
+  private func syncDirectorySlice(quotasChanged: Bool = false) {
+    if directorySlice.directory.version != directory.version {
+      directorySlice.directory = directory
+    }
+    if directorySlice.selectedID != state.id { directorySlice.selectedID = state.id }
+    if directorySlice.scale != scale { directorySlice.scale = scale }
+    if directorySlice.contactSelection != contactSelection {
+      directorySlice.contactSelection = contactSelection
+    }
+    if quotasChanged { directorySlice.quotas = _cachedQuotas }
+  }
+  private func syncStreamSlice() {
+    let nextRoomID = state.id
+    let nextEarlier = state.count("earlier")
+    let nextReadonly = state.flag("readonly")
+    let nextArchived = state.flag("archived")
+    let nextGroup = state.flag("group")
+    let rowsChanged = !TopicDirectory.sameDeskArray(streamSlice.rawRows, _rawRows)
+    let roomChanged = streamSlice.roomID != nextRoomID
+    let flagsChanged =
+      streamSlice.readonly != nextReadonly || streamSlice.archived != nextArchived
+      || streamSlice.isGroup != nextGroup
+    let routeChanged = streamSlice.lastModelID != modelID || streamSlice.lastAssistant != assistant
+    if roomChanged || rowsChanged {
+      streamSlice.cardCache.removeAll(keepingCapacity: true)
+      streamSlice.hasCardRows = _cachedRows.contains {
+        $0.flag("replyCard") || $0.flag("cardSummary")
+      }
+      streamSlice.cardGeneration &+= 1
+    } else if (flagsChanged || routeChanged) && streamSlice.hasCardRows {
+      streamSlice.cardGeneration &+= 1
+    }
+    if routeChanged {
+      streamSlice.lastModelID = modelID
+      streamSlice.lastAssistant = assistant
+    }
+    if roomChanged { streamSlice.roomID = nextRoomID }
+    if rowsChanged {
+      streamSlice.rawRows = _rawRows
+      streamSlice.rows = _cachedRows
+      let last = _cachedRows.last ?? SineItem()
+      let nextTailKey = [
+        last.id, last["state"], String(last["body"].utf16.count),
+        String(last.items("requests").count),
+      ].joined(separator: "/")
+      if streamSlice.tailKey != nextTailKey { streamSlice.tailKey = nextTailKey }
+    }
+    if streamSlice.earlier != nextEarlier { streamSlice.earlier = nextEarlier }
+    if streamSlice.readonly != nextReadonly { streamSlice.readonly = nextReadonly }
+    if streamSlice.archived != nextArchived { streamSlice.archived = nextArchived }
+    if streamSlice.isGroup != nextGroup { streamSlice.isGroup = nextGroup }
+    if streamSlice.scale != scale { streamSlice.scale = scale }
+    if streamSlice.computerBeat != computerBeat { streamSlice.computerBeat = computerBeat }
+    if streamSlice.focusReply != focusReply || streamSlice.focusReplyToken != focusReplyToken {
+      streamSlice.updateFocusReply(focusReply, token: focusReplyToken)
+    }
+    if streamSlice.scrollRequest != scrollRequest { streamSlice.scrollRequest = scrollRequest }
+    if streamSlice.memoryOwners != _cachedMemoryOwners {
+      streamSlice.memoryOwners = _cachedMemoryOwners
+    }
+  }
+  private func syncCardSlice(bumpLabels: Bool = false) {
+    let reason = cardBlockReason
+    let clearedConfirm = reason != nil && clearCardConfirmationsLocked(notify: false)
+    if cardSlice.blockReason != reason { cardSlice.blockReason = reason }
+    let editable =
+      online && !awaitingReconnectState && !state.id.isEmpty && state.flag("ready")
+      && !state.flag("archived") && !state.flag("readonly")
+    if cardSlice.isEditable != editable { cardSlice.isEditable = editable }
+    if cardSlice.scale != scale { cardSlice.scale = scale }
+    if bumpLabels { cardSlice.labelVersion &+= 1 }
+    if clearedConfirm && !updating { syncEditingState() }
+  }
+  private func syncViewSlices(labelsChanged: Bool = false, quotasChanged: Bool = false) {
+    syncDirectorySlice(quotasChanged: quotasChanged)
+    syncStreamSlice()
+    syncCardSlice(bumpLabels: labelsChanged)
   }
   func note(_ text: String, temporary: Bool = false) {
     lastNotice?.cancel()
@@ -558,34 +1219,77 @@ struct SinePanel: Identifiable { let id: String }
     }
   }
   private func syncEditingState() {
-    let active = online && !state.id.isEmpty && (staged != nil || skillMenu != nil)
-    if active {
-      if let oldRoom = reportedEditingRoom, oldRoom != state.id {
+    guard !syncingEditing else { return }
+    syncingEditing = true
+    defer { syncingEditing = false }
+    var steps = 0
+    while steps < 4 {
+      steps += 1
+      let active = shouldReportEditing
+      let currentRoom = state.id
+      if active {
+        if let oldRoom = reportedEditingRoom, oldRoom != currentRoom {
+          reportedEditingRoom = nil
+          if !send("editing", ["id": oldRoom, "active": false]) { break }
+          continue
+        }
+        if reportedEditingRoom != currentRoom {
+          reportedEditingRoom = currentRoom
+          if !send("editing", ["id": currentRoom, "active": true]) { break }
+          continue
+        }
+      } else if let oldRoom = reportedEditingRoom {
         reportedEditingRoom = nil
-        send("editing", ["id": oldRoom, "active": false])
+        if online, !send("editing", ["id": oldRoom, "active": false]) {
+          if oldRoom == currentRoom { reportedEditingRoom = oldRoom }
+          break
+        }
+        continue
       }
-      if reportedEditingRoom != state.id {
-        reportedEditingRoom = state.id
-        send("editing", ["id": state.id, "active": true])
-      }
-    } else if let oldRoom = reportedEditingRoom {
-      reportedEditingRoom = nil
-      if online { send("editing", ["id": oldRoom, "active": false]) }
+      break
     }
   }
   @discardableResult
   func send(_ op: String, _ input: DeskObject = [:]) -> Bool {
     var body = input
     body["op"] = op
-    if ["folder", "savePerson", "deletePerson", "team"].contains(op) {
-      guard let origin = choiceOrigin(op) else { return false }
-      let request = PendingChoice(op: op, origin: origin)
+    if Self.memoryOps.contains(op) {
+      let req = SineItem(body)
+      guard memoryRequest == nil, online, panel?.id == "memory",
+        UUID(uuidString: req["requestId"]) != nil, !req["owner"].isEmpty,
+        req["owner"] == memory["owner"], canUseMemory(req["owner"]),
+        op == "memory" || (!memory["version"].isEmpty && req["version"] == memory["version"])
+      else { return false }
+      memoryRequest = SineItem(["op": op, "owner": req["owner"], "requestId": req["requestId"]])
+    }
+    if ["folder", "savePerson", "deletePerson", "team", "rename"].contains(op)
+      || (op == "contact" && input["key"] as? String == "section")
+    {
+      // A single editor owns the receipt slot until it closes or gets an answer.
+      guard pendingChoice == nil, let origin = choiceOrigin(op) else { return false }
+      if op == "rename", let targetID = input["id"] as? String, targetID != origin {
+        return false
+      }
+      if op == "contact", let targetContact = input["contact"] as? String,
+        targetContact != origin
+      {
+        return false
+      }
+      let creationID = op == "team" && origin.isEmpty ? (input["creationId"] as? String) : nil
+      let request = PendingChoice(op: op, origin: origin, creationID: creationID)
       pendingChoice = request
       body["requestId"] = request.requestID
     }
     let ok = post?(body) ?? app.service.send(body)
     if !ok {
-      if pendingChoice?.op == op { pendingChoice = nil }
+      if Self.memoryOps.contains(op) {
+        memoryRequest = nil
+        note("记忆操作未发送，请先检查本机服务连接。")
+        return false
+      }
+      if let request = body["requestId"] as? String, pendingChoice?.requestID == request {
+        pendingChoice = nil
+      }
       if op == "draft" {
         draftSaveFailed = true
         draftDirty = true
@@ -602,11 +1306,33 @@ struct SinePanel: Identifiable { let id: String }
         note("未连接本机服务，归档操作未确认，自动归档已暂停。")
       } else if op == "archiveAck" || op == "snapshot" {
         return false
-      } else {
-        context.saving = false
-        context.loading = false
+      } else if ["context", "applyContext", "locateContext"].contains(op) {
+        if let req = input["nonce"] as? String, !req.isEmpty, req == context.request {
+          context.saving = false
+          context.loading = false
+          context.locating = false
+          context.request = ""
+        }
         message = "未连接本机服务，请重新连接。"
-        resetPendingTurn()
+      } else if ["response", "checkDecision"].contains(op) {
+        let sameRoom = (input["id"] as? String).map({ $0.isEmpty || $0 == state.id }) ?? true
+        if sameRoom, let token = input["token"] as? String, !token.isEmpty {
+          locks.remove(token)
+        }
+        message = "未连接本机服务，请重新连接。"
+      } else if ["begin", "confirm", "dispatch", "abandon"].contains(op) {
+        if let targetNonce = input["nonce"] as? String, !targetNonce.isEmpty,
+          targetNonce == nonce
+        {
+          if op == "dispatch" { revokePendingDispatchTickets(for: targetNonce) }
+          resetPendingTurn()
+          if panel?.id == "confirm" { panel = nil }
+        }
+        if op != "abandon" {
+          message = "未连接本机服务，请重新连接。"
+        }
+      } else {
+        message = "未连接本机服务，请重新连接。"
       }
     }
     return ok
@@ -637,7 +1363,20 @@ struct SinePanel: Identifiable { let id: String }
       return
     }
     guard online || ["settings", "skills", "connections"].contains(id) else { return }
+    if ["steps", "repair", "tasks"].contains(id) {
+      guard !awaitingReconnectState, !state.id.isEmpty, state.flag("ready"),
+        !state.flag("archived"), !state.flag("readonly")
+      else { return }
+    }
+    if id == "rename", isRoomLockedForRename(selectedRoom.id) {
+      note("已归档或只读的对话不能重命名。", temporary: true)
+      return
+    }
     if ["goal", "round", "context"].contains(id), !validateDraft() { return }
+    if id == "context", !replyToCard.isEmpty {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     if id == "goal", blocksDirectContext(for: .goal) { return }
     if id == "round",
       blocksDirectContext(for: roundSkill ?? (intent == "review" ? .review : .team))
@@ -713,8 +1452,13 @@ struct SinePanel: Identifiable { let id: String }
       "id": state.id, "text": draft, "project": project,
       "assistant": assistant, "draftRevision": draftRevision,
     ]
-    let currentRoute = route
-    if !currentRoute.isEmpty { payload["route"] = currentRoute }
+    let isImplicitGroupRoute =
+      state.flag("group") && !draftRouteChanged && !routeWasExplicitlyChosen
+    if !isImplicitGroupRoute {
+      let currentRoute = route
+      if !currentRoute.isEmpty { payload["route"] = currentRoute }
+    }
+    if !replyToCard.isEmpty { payload["replyToCard"] = replyToCard }
     if let flushToken { payload["flushToken"] = flushToken }
     if !send("draft", payload) { return false }
     draftSaveFailed = false
@@ -745,11 +1489,20 @@ struct SinePanel: Identifiable { let id: String }
     skillMenu = nil
     let changed = !value.utf8.elementsEqual(draft.utf8)
     draft = value
+    if value.trimmed.isEmpty { replyToCard = "" }
     if changed {
       goalCommandDraft = ""
       goalCommandRevision = ""
       if !updating { markDraftChanged() }
     }
+  }
+  @discardableResult
+  func detachCardDraft() -> Bool {
+    guard canEditDraft, staged == nil, !replyToCard.isEmpty else { return false }
+    replyToCard = ""
+    markDraftChanged()
+    focus += 1
+    return true
   }
   @discardableResult
   func saveDraft() -> Bool {
@@ -803,6 +1556,7 @@ struct SinePanel: Identifiable { let id: String }
       draftRevision: revision,
       epoch: flushEpoch,
       purpose: purpose,
+      explicitRoute: draftRouteChanged || routeWasExplicitlyChosen,
       completion: completion
     )
     guard sendDraftPayload(flushToken: token) else {
@@ -875,20 +1629,41 @@ struct SinePanel: Identifiable { let id: String }
   }
   // Do not let a queued mutation change the room before the current draft is durable.
   private func navigate(
-    _ action: String, _ fields: DeskObject, to destination: String?, followUp: SelectFollowUp? = nil
+    _ action: String, _ fields: DeskObject, to destination: String?, jumpToAttention: Bool = false
   ) {
+    let originPanel = panel?.id
     afterSavingCurrentDraft { [weak self] in
-      guard let self else { return }
+      guard let self, self.panel?.id == originPanel else { return }
       self.pendingChoice = nil
-      self.choosing = Navigation(op: action, destination: destination, followUp: followUp)
+      self.choosing = Navigation(
+        op: action, destination: destination, jumpToAttention: jumpToAttention)
       guard self.send(action, fields) else { return }
       self.cancelSkills()
       if self.panel?.id == "archive" { self.exitArchivePanel() }
+      // Keep the form (and its selection) until storage accepts this exact group.
+      if action == "newTopic" && ["newGroup", "primaryTopic"].contains(originPanel) { return }
       self.panel = nil
     }
   }
+  static let cardDraftBusyMessage = "当前有卡片答复草稿，请先清空或转为普通草稿后再操作。"
   func select(_ id: String) {
+    if id == state.id && state.flag("ready") {
+      guard !isSwitching && canNavigatePanel() else { return }
+      if panel != nil { closePanel() }
+      focus += 1
+      return
+    }
     navigate("select", ["id": id], to: id)
+  }
+  func navigateToAttention(_ id: String) {
+    navigate("select", ["id": id], to: id, jumpToAttention: true)
+  }
+  func createLocalTopic(_ options: DeskObject) {
+    let id = UUID().uuidString.lowercased()
+    var fields = options
+    fields["origin"] = state.id
+    fields["id"] = id
+    navigate("newTopic", fields, to: id)
   }
   func restoreRoom(_ id: String) {
     navigate("restore", ["id": id], to: id)
@@ -906,12 +1681,24 @@ struct SinePanel: Identifiable { let id: String }
   }
   func newRoom() {
     if app.window?.attachedSheet != nil && panel == nil { return }
+    if let editor = panel?.id,
+      !["topics", "search", "recent", "running", "archived", "archive"].contains(editor)
+    {
+      return
+    }
     if panel?.id == "archive", archiveDirty || archivePreparing {
       requestArchiveLeave(.newRoom)
       return
     }
-    select("")
+    if let contact = activeContact, contact.canCreate {
+      newTopic(for: contact)
+    } else if !models.isEmpty && !directory.all.isEmpty {
+      newDirectTopic(primary)
+    } else {
+      navigate("select", ["id": ""], to: "")
+    }
   }
+  static let projectLostMessage = "所选项目已不可用，草稿仍保留。请重新选择工作目录。"
   func chooseProject(_ id: String) {
     guard canEditBlankProject, !id.isEmpty,
       state.items("projects").contains(where: { $0.id == id })
@@ -920,46 +1707,36 @@ struct SinePanel: Identifiable { let id: String }
     guard project != id else { return }
     dropContext(explain: true)
     project = id
+    if message == Self.projectLostMessage { message = "" }
     draftProjectChanged = true
     markDraftChanged()
   }
-  private func acceptsPerson(_ p: SineItem) -> Bool {
-    guard !p.id.isEmpty, p.id == primary || Self.isValidRouteID(p.routeID) else {
-      note("这位助手的模型设置无效，请先重新选择模型。")
-      return false
-    }
-    return true
-  }
-  @discardableResult
-  private func applyPersonSelection(_ p: SineItem) -> Bool {
-    guard acceptsPerson(p) else { return false }
-    let assistantDidChange = assistant != p.id
-    let routeDidChange =
-      p.id != primary && (modelID != p.routeID || effort != p["effort"])
-    let didChange = assistantDidChange || routeDidChange
-    if assistantDidChange && !updating { dropContext(explain: true) }
-    assistant = p.id
-    if p.id != primary {
-      modelID = p.routeID
-      effort = p["effort"]
-    }
-    if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
-    if didChange {
-      if assistantDidChange { draftAssistantChanged = true }
-      if routeDidChange { draftRouteChanged = true }
-      if updating { reviseDraft() } else { markDraftChanged() }
-    }
-    return didChange
-  }
+  // This menu only changes the addressee of the unsent blank draft. Contact
+  // rows, including Settings → My Assistants, always resume a separate topic.
   func choosePerson(_ p: SineItem) {
-    guard online, !isSwitching, nonce.isEmpty, !app.pendingTerminate, !p.id.isEmpty else { return }
-    if !state.id.isEmpty {
-      guard acceptsPerson(p) else { return }
-      navigate("select", ["id": ""], to: "", followUp: .person(p))
+    guard canPickBlankAssistant, canEditDraft, !p.id.isEmpty, !p.flag("unbound"),
+      let target = people.first(where: { $0.id == p.id && !$0.flag("unbound") })
+    else { return }
+    let next = target.id == primary ? primaryTopicRoute : target
+    guard let next, Self.isValidRouteID(next.routeID) else {
+      note("请先为助手选择可用的模型。")
       return
     }
-    guard canEditDraft else { return }
-    applyPersonSelection(p)
+    let changedOwner = assistant != target.id
+    let changedRoute = modelID != next.routeID || effort != next["effort"]
+    if changedOwner || changedRoute {
+      dropContext(explain: true)
+      assistant = target.id
+      modelID = next.routeID
+      effort = next["effort"]
+      if changedOwner { draftAssistantChanged = true }
+      if changedRoute {
+        draftRouteChanged = true
+        routeWasExplicitlyChosen = true
+      }
+      markDraftChanged()
+    }
+    if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
     focus += 1
   }
   func chooseModel(_ id: String) {
@@ -968,6 +1745,7 @@ struct SinePanel: Identifiable { let id: String }
     if modelID != id { dropContext(explain: true) }
     modelID = id
     effort = ""
+    routeWasExplicitlyChosen = true
     if message == Self.unavailableSelectedModelMessage, !model.empty { message = "" }
     if changed {
       draftRouteChanged = true
@@ -981,33 +1759,21 @@ struct SinePanel: Identifiable { let id: String }
     dropContext(explain: true)
     effort = value
     draftRouteChanged = true
+    routeWasExplicitlyChosen = true
     markDraftChanged()
     focus += 1
-  }
-  func useTeam(_ id: String) {
-    guard online, !isSwitching, nonce.isEmpty, !app.pendingTerminate else { return }
-    if !state.id.isEmpty {
-      navigate("select", ["id": ""], to: "", followUp: .team(id))
-      return
-    }
-    guard pendingDraftFlush == nil else {
-      note("正在保存当前草稿，请稍候。", temporary: true)
-      return
-    }
-    guard validateDraft() else { return }
-    if blocksDirectContext(for: .team) { return }
-    roundSkill = nil
-    roundDraft = nil
-    source = SineItem()
-    teamID = id
-    intent = "both"
-    show("round")
   }
   func round(_ mode: String, source row: SineItem = SineItem(), skill: BuiltInSkill? = nil) {
     guard validateDraft() else { return }
     guard staged == nil else {
       note("请先核对或移除当前技能草稿。", temporary: true)
       return
+    }
+    if !replyToCard.isEmpty {
+      guard state.flag("group"), mode == "both", skill == nil, row.empty else {
+        note(Self.cardDraftBusyMessage, temporary: true)
+        return
+      }
     }
     let guardedSkill: BuiltInSkill? =
       skill
@@ -1023,10 +1789,18 @@ struct SinePanel: Identifiable { let id: String }
     show("round")
   }
   func setState(_ s: SineItem) {
+    let previousRoomID = state.id
+    let hasValidSnapshot = s.flag("ready")
+    let roomSwitched = state.flag("ready") && state.id != s.id
     let changed = state.id != s.id || !state.flag("ready") || choosing?.destination == s.id
     let reconnectingThisRoom = awaitingReconnectState && s.id == state.id
     let fromSend = !nonce.isEmpty && (dispatched || !prepared) && state.id != s.id
     let locked = s.flag("readonly") || s.flag("archived")
+    let restoredFromArchived =
+      !changed && !reconnectingThisRoom && !isSwitching
+      && state.id == s.id && state.flag("ready") && state.flag("archived")
+      && !locked && !hasUnconfirmedCurrentDraft
+    let reloadDraft = hasValidSnapshot && (changed || reconnectingThisRoom || restoredFromArchived)
     let sameRoomOnline =
       online && !awaitingReconnectState && !changed && !reconnectingThisRoom && !locked
       && !isSwitching && state.id == s.id && state.flag("ready") && s.flag("ready")
@@ -1037,33 +1811,54 @@ struct SinePanel: Identifiable { let id: String }
     if shouldStashUnconfirmedOnReconnect {
       stashOfflineDraft()
     }
-    let followUp = choosing?.destination == s.id ? choosing?.followUp : nil
+    let jumpToAttention = choosing?.destination == s.id && choosing?.jumpToAttention == true
     var offlineSuccessNotice: String?
-    var pendingPersonSeedToPersist = false
     if changed || reconnectingThisRoom || locked { pendingChoice = nil }
     updating = true
     state = s
-    archived = s.flag("archived")
+    let stateChanges = syncStateCaches(from: s)
+    directory = directory.updating(state: s, people: _cachedPeople)
+    let nextArchived = s.flag("archived")
+    if archived != nextArchived { archived = nextArchived }
     if changed || locked {
       skillMenu = nil
       staged = nil
     }
+    if roomSwitched {
+      cardSlice.drafts.removeValue(forKey: previousRoomID)
+    }
     if locked {
+      cardSlice.drafts.removeValue(forKey: s.id)
       context = ContextSession()
       roundDraft = nil
       roundSkill = nil
+      recoverySource = SineItem()
       goalCommandDraft = ""
       goalCommandRevision = ""
       goalSeed = ""
-      if ["context", "round", "goal", "confirm"].contains(panel?.id) { panel = nil }
+      if Self.editingPanels.contains(panel?.id ?? "") { panel = nil }
+    } else if roomSwitched && !fromSend {
+      recoverySource = SineItem()
+      if Self.editingPanels.contains(panel?.id ?? "") { panel = nil }
     }
-    if changed || reconnectingThisRoom {
+    if panel?.id == "rename", isRoomLockedForRename(selectedRoom.id) {
+      panel = nil
+    }
+    if !locked && hasValidSnapshot && (!changed || reconnectingThisRoom) {
+      pruneCardDrafts(in: s.id, hasEarlier: s.count("earlier") > 0)
+    }
+    if reloadDraft {
       awaitingReconnectState = false
       if changed {
         cancelDraftFlush(failReason: "对话已切换，已取消退出。")
         roundSkill = nil
         context = ContextSession()
         if roundDraft?.room != s.id { roundDraft = nil }
+        if choosing?.op == "newTopic", choosing?.destination == s.id,
+          ["newGroup", "primaryTopic"].contains(panel?.id)
+        {
+          panel = nil
+        }
         choosing = nil
         goalCommandDraft = ""
         goalCommandRevision = ""
@@ -1071,7 +1866,9 @@ struct SinePanel: Identifiable { let id: String }
         showTail = false
         focusReply = ""
       }
+      if changed { replyCache.reset() }
       draft = s["draft"]
+      replyToCard = draft.trimmed.isEmpty ? "" : s["replyToCard"]
       draftRevision = s["draftRevision"]
       lastConfirmedDraftRevision = s["draftRevision"]
       loadedDraftRevision = s["draftRevision"]
@@ -1079,6 +1876,7 @@ struct SinePanel: Identifiable { let id: String }
       draftDirty = false
       draftSaveFailed = false
       resetDraftChangeFlags()
+      routeWasExplicitlyChosen = false
       project = s["project"]
       assistant = s["assistant"].or(primary)
       let pref = s.child("route")
@@ -1086,7 +1884,6 @@ struct SinePanel: Identifiable { let id: String }
         modelID = pref.empty ? "" : pref.routeID
         effort = pref["effort"]
       }
-      var restoredOffline = false
       if let offline = offlineDrafts[s.id] {
         if locked {
           offlineConflicts.insert(s.id)
@@ -1096,11 +1893,12 @@ struct SinePanel: Identifiable { let id: String }
             offlineDrafts.removeValue(forKey: s.id)
             offlineConflicts.remove(s.id)
           case .restore:
-            restoredOffline = true
             offlineDrafts.removeValue(forKey: s.id)
             offlineConflicts.remove(s.id)
             applyOfflineDraft(offline, serverState: s)
-            if !isDraftOverLimit && offlineDrafts.isEmpty && !hasUnavailableSelectedModel {
+            if !isDraftOverLimit && !needsProjectSelection && offlineDrafts.isEmpty
+              && !hasUnavailableSelectedModel
+            {
               offlineSuccessNotice = "已恢复离线草稿，尚未保存。"
             }
           case .conflict:
@@ -1110,35 +1908,13 @@ struct SinePanel: Identifiable { let id: String }
           }
         }
       }
-      if changed && s.id.isEmpty && !locked && !offlineConflicts.contains(s.id) {
-        switch followUp {
-        case .person(let p):
-          if !restoredOffline && panel == nil { personSeed = p }
-        case .team(let id):
-          roundSkill = nil
-          roundDraft = nil
-          source = SineItem()
-          teamID = id
-          intent = "new-team"
-        case nil:
-          break
-        }
-      }
       if !isDraftOverLimit && !offlineConflicts.contains(s.id) {
         clearDraftLimitMessageIfNeeded()
       }
-      if changed && !restoredOffline && !offlineConflicts.contains(s.id)
-        && !personSeed.empty && s.id.isEmpty && !locked && panel == nil
-      {
-        let p = personSeed
-        personSeed = SineItem()
-        pendingPersonSeedToPersist = applyPersonSelection(p)
+      if changed {
+        focus += 1
+        if jumpToAttention { focusAttention() }
       }
-      if changed && intent == "new-team" && s.id.isEmpty && !locked {
-        intent = "both"
-        show("round")
-      }
-      if changed { focus += 1 }
     } else if !locked {
       if sameRoomOnline,
         !draftDirty,
@@ -1152,6 +1928,14 @@ struct SinePanel: Identifiable { let id: String }
       {
         loadedDraftRevision = draftRevision
         loadedDraftText = serverDraft
+      }
+      if canPickProject, !project.isEmpty, s.raw["projects"] != nil, projectInfo.empty {
+        // Losing a folder is an explicit empty binding. Preserve it across
+        // disconnects, even before the store has acknowledged the new choice.
+        project = ""
+        draftProjectChanged = true
+        if !s["project"].isEmpty && !hasUnconfirmedCurrentDraft { reviseDraft() }
+        note(Self.projectLostMessage)
       }
       refreshStageValidity()
     }
@@ -1172,24 +1956,29 @@ struct SinePanel: Identifiable { let id: String }
     locks.formIntersection(valid)
     updating = false
     syncEditingState()
-    let personSeedSaved =
-      pendingPersonSeedToPersist && canEditDraft && !app.pendingTerminate ? saveDraft() : true
+    syncViewSlices(
+      labelsChanged: stateChanges.labelsChanged, quotasChanged: stateChanges.quotasChanged)
+    let changedSelection = reloadDraft
+    if changedSelection && needsProjectSelection { project = "" }
     if let offlineSuccessNotice { note(offlineSuccessNotice, temporary: true) }
-    if personSeedSaved {
-      if (changed || reconnectingThisRoom) && isDraftOverLimit {
-        note(draftOverLimitMessage)
-      } else if (changed || reconnectingThisRoom) && hasUnavailableSelectedModel {
-        note(Self.unavailableSelectedModelMessage)
-      } else if !changed && !reconnectingThisRoom && message == Self.unavailableSelectedModelMessage
-        && !model.empty
-      {
-        message = ""
-      }
+    if changedSelection && isDraftOverLimit {
+      note(draftOverLimitMessage)
+    } else if changedSelection && needsProjectSelection {
+      note(Self.projectLostMessage)
+    } else if changedSelection && hasUnavailableSelectedModel {
+      note(Self.unavailableSelectedModelMessage)
+    } else if message == Self.projectLostMessage && !needsProjectSelection {
+      message = ""
+    } else if !changedSelection && message == Self.unavailableSelectedModelMessage
+      && !model.empty
+    {
+      message = ""
     }
     if shouldAbandon { abandon() }
-    app.busy = rooms.reduce(0) { $0 + max($1.count("active"), $1.count("pending")) }
+    app.busy = directory.busyCount
     app.computer.replaceOperators(s.items("owners").map(\.raw))
-    if app.waitingForView {
+    let finishedHandshake = app.waitingForView
+    if finishedHandshake {
       app.connected()
       if archiveConsent != nil { verifyArchiveLibrary() }
     }
@@ -1213,8 +2002,12 @@ struct SinePanel: Identifiable { let id: String }
           show("tasks")
         }
       } else {
+        guard replyToCard.isEmpty else {
+          note(Self.cardDraftBusyMessage, temporary: true)
+          return
+        }
         guard !blocksDirectContext(for: .goal) else { return }
-        if draftRevision.isEmpty { draftRevision = UUID().uuidString }
+        if draftRevision.isEmpty { draftRevision = UUID().uuidString.lowercased() }
         goalSeed = value
         goalCommandDraft = draft
         goalCommandRevision = draftRevision
@@ -1239,17 +2032,53 @@ struct SinePanel: Identifiable { let id: String }
     ])
   }
   private func resetPendingTurn() {
+    confirmationTimeoutTask?.cancel()
+    confirmationTimeoutTask = nil
+    pendingDispatchTickets = nil
     preview = SineItem()
     nonce = ""
     sentDraft = ""
     sentDraftRevision = ""
     sentOriginRoom = ""
+    hasSentOrigin = false
     sentGoalCommand = false
     prepared = false
     dispatched = false
+    dispatchedTimeoutChecked = false
+  }
+  func recordDispatchTickets(_ staged: [String: String], for dispatchNonce: String) {
+    guard !dispatchNonce.isEmpty else { return }
+    for (jobID, ticket) in staged { ticketByJob[jobID] = ticket }
+    pendingDispatchTickets = (nonce: dispatchNonce, tickets: staged)
+  }
+  private func revokePendingDispatchTickets(for targetNonce: String) {
+    guard !targetNonce.isEmpty, nonce == targetNonce,
+      let pending = pendingDispatchTickets, pending.nonce == targetNonce
+    else { return }
+    pendingDispatchTickets = nil
+    for (jobID, ticket) in pending.tickets where ticketByJob[jobID] == ticket {
+      ticketByJob.removeValue(forKey: jobID)
+    }
+  }
+  @discardableResult
+  func handleConfirmationTimeout(for id: String) -> Bool {
+    guard !id.isEmpty, nonce == id else { return false }
+    if dispatched {
+      if !dispatchedTimeoutChecked, send("snapshot", ["nonce": id, "origin": sentOriginRoom]) {
+        dispatchedTimeoutChecked = true
+      }
+      return false
+    }
+    abandon()
+    note("本轮确认已超时。请核对对话，未自动重发。")
+    return true
   }
   func begin(_ fields: DeskObject) {
     guard canEditDraft, validateDraft() else { return }
+    if needsProjectSelection {
+      note(Self.projectLostMessage)
+      return
+    }
     if let text = fields["text"] as? String, text.utf16.count > Self.maxDraftUTF16Length {
       note(draftOverLimitMessage(for: text))
       return
@@ -1304,6 +2133,32 @@ struct SinePanel: Identifiable { let id: String }
         }
       }
     }
+    let attachCardReply: Bool
+    if !replyToCard.isEmpty {
+      let isCardReplyMode = state.flag("group") ? mode == "both" : mode == "direct"
+      let isUnrelated =
+        ["direct", "both", "split", "outline", "digest", "review", "ask", "answer"].contains(mode)
+        || isGoalSet
+      if isCardReplyMode {
+        guard staged == nil, let text = fields["text"] as? String, text == draft else {
+          note(Self.cardDraftBusyMessage)
+          return
+        }
+        attachCardReply = true
+      } else if isUnrelated {
+        note(Self.cardDraftBusyMessage)
+        return
+      } else {
+        attachCardReply = false
+      }
+    } else {
+      attachCardReply = false
+    }
+    let choices = context.forTurn(fields, owner: assistant)
+    if attachCardReply && !choices.isEmpty {
+      note("卡片答复不能同时附带本轮上下文，请先取消交接或转为普通草稿。")
+      return
+    }
     cancelSkills()
     message = ""
     let includeGoalCommand =
@@ -1316,6 +2171,7 @@ struct SinePanel: Identifiable { let id: String }
     prepared = false
     nonce = UUID().uuidString
     sentOriginRoom = state.id
+    hasSentOrigin = true
     sentGoalCommand = includeGoalCommand
     if mode == "goal" {
       sentDraft = includeGoalCommand ? goalCommandDraft : ""
@@ -1331,22 +2187,37 @@ struct SinePanel: Identifiable { let id: String }
     let currentRoute = route
     if !currentRoute.isEmpty { a["route"] = currentRoute }
     for (k, v) in fields { a[k] = v }
+    if attachCardReply {
+      a.removeValue(forKey: "requestCard")
+      a["replyToCard"] = replyToCard
+      a["preview"] = true
+    } else {
+      a.removeValue(forKey: "replyToCard")
+      if ["direct", "both", "split"].contains(mode),
+        let text = fields["text"] as? String, SineRules.requestsCardPrompt(text)
+      {
+        a["requestCard"] = true
+      }
+    }
     if includeGoalCommand { a["goalCommandDraft"] = goalCommandDraft }
     a["historyLimit"] = skillPreferences.history
-    let choices = context.forTurn(fields, owner: assistant)
     if !choices.isEmpty { a["contexts"] = choices }
     send("begin", a)
+    confirmationTimeoutTask?.cancel()
     let id = nonce
-    Task { [weak self] in
+    let requestEpoch = epoch
+    confirmationTimeoutTask = Task { [weak self] in
       try? await Task.sleep(for: .seconds(182))
-      guard let self, self.nonce == id else { return }
-      self.abandon()
-      self.note("本轮确认已超时。请核对对话，未自动重发。")
+      guard let self, !Task.isCancelled, self.epoch == requestEpoch else { return }
+      self.handleConfirmationTimeout(for: id)
     }
   }
   func acceptPreview(_ picks: [String: [String]]) {
-    guard online, !isSwitching, !state.flag("archived"), !state.flag("readonly"),
-      nonce == preview["nonce"], !nonce.isEmpty, !dispatched, !prepared
+    guard online, !awaitingReconnectState, !isSwitching, !state.flag("archived"),
+      !state.flag("readonly"), nonce == preview["nonce"], !nonce.isEmpty, !dispatched, !prepared,
+      !hasSentOrigin || sentOriginRoom == state.id,
+      (preview.raw["id"] as? String) == state.id,
+      preview.raw["origin"] == nil || (preview.raw["origin"] as? String) == state.id
     else { return }
     prepared = true
     send("confirm", ["nonce": nonce, "token": preview["token"], "picks": picks])
@@ -1357,26 +2228,41 @@ struct SinePanel: Identifiable { let id: String }
     if panel?.id == "confirm" { panel = nil }
   }
   func saveMemory(_ owner: String, text: String = "", route: String = "") {
+    guard canUseMemory(owner) else {
+      note("这位助手已移除或未连接，无法打开记忆。")
+      return
+    }
+    show("memory")
+    guard panel?.id == "memory", online else { return }
+    memoryRequest = nil
     memoryRoute = route
     memory = SineItem(["owner": owner])
     memorySeed = text
-    send("memory", ["owner": owner, "requestId": UUID().uuidString.lowercased()])
-    show("memory")
+    reloadMemory()
+  }
+  func reloadMemory() {
+    send("memory", ["owner": memory["owner"], "requestId": UUID().uuidString.lowercased()])
   }
   func acceptPrepared(_ s: SineItem) throws {
-    guard !nonce.isEmpty, s["nonce"] == nonce, s["origin"] == state.id, !dispatched, online,
+    guard !nonce.isEmpty, s["nonce"] == nonce,
+      (s.raw["origin"] as? String) == state.id,
+      !hasSentOrigin || sentOriginRoom == state.id,
+      !dispatched, online, !awaitingReconnectState,
       !state.flag("archived"), !state.flag("readonly"), preview.empty || prepared
     else { throw DeskIssue.expired }
     let turns = try deskDecode([APITurn].self, s.raw["turns"] as Any)
+    let dispatchNonce = nonce
     if !turns.isEmpty {
       let saved = try APIConnections.load()
       guard saved == profiles else { throw DeskIssue.expired }
       let ticket = try app.tickets.stage(turns, profiles: saved)
       guard app.tickets.decide(ticket, allow: true) else { throw DeskIssue.expired }
-      for turn in turns { ticketByJob[turn.id] = ticket }
+      var stagedTickets = [String: String]()
+      for turn in turns { stagedTickets[turn.id] = ticket }
+      recordDispatchTickets(stagedTickets, for: dispatchNonce)
     }
     dispatched = true
-    send("dispatch", ["nonce": nonce, "token": s["token"]])
+    send("dispatch", ["nonce": dispatchNonce, "token": s["token"]])
   }
   func disconnect() {
     lastNotice?.cancel()
@@ -1401,11 +2287,14 @@ struct SinePanel: Identifiable { let id: String }
       draftDirty = false
       draftSaveFailed = false
       resetDraftChangeFlags()
+      routeWasExplicitlyChosen = false
     }
     awaitingReconnectState = state.flag("ready")
     context = ContextSession()
     epoch = UUID()
     roundDraft = nil
+    recoverySource = SineItem()
+    clearCardConfirmationsLocked(notify: false)
     locks = []
     resetPendingTurn()
     ticketByJob.removeAll()
@@ -1451,9 +2340,12 @@ struct SinePanel: Identifiable { let id: String }
       guard online || app.waitingForView else { return }
       setState(s)
     case "snapshotLost":
+      pendingChoice = nil
+      choosing = nil
       let contextAffected = context.loading || context.saving
       context.loading = false
       context.saving = false
+      context.locating = false
       context.request = ""
       // Preserve a visible review, and never replay an operation already dispatched.
       let cancelUnsent =
@@ -1461,17 +2353,30 @@ struct SinePanel: Identifiable { let id: String }
         && (prepared || preview.empty || preview["nonce"] != nonce)
       if cancelUnsent { abandon() }
       // DeskService already coalesces malformed frames until a valid state arrives.
-      let refreshing = send("snapshot")
+      let refreshing =
+        dispatched && !nonce.isEmpty
+        ? send("snapshot", ["nonce": nonce, "origin": sentOriginRoom])
+        : send("snapshot")
       var detail = "有一条本机响应无法读取。"
       if contextAffected { detail += "上下文更改未确认，请复查。" }
+      if let pending = memoryRequest {
+        memoryRequest = nil
+        memory = SineItem(["owner": pending["owner"]])
+        lastMemoryIssue = pending
+        memoryIssueCounter += 1
+        detail += "请重新读取记忆并核对结果。"
+      }
       if cancelUnsent { detail += "已取消未派单的请求。" }
       detail += refreshing ? "正在刷新，未重发任务。" : "请重新连接，未重发任务。"
       note(detail, temporary: true)
     case "context", "contextApplied": receiveContext(event, s)
     case "contextLocated":
-      if !context.request.isEmpty, s["nonce"] == context.request, s.id == state.id,
-        panel == nil || panel?.id == "context"
-      {
+      guard context.locating, !context.request.isEmpty, s["nonce"] == context.request,
+        s.id == state.id
+      else { return }
+      context.locating = false
+      context.request = ""
+      if !s["anchor"].isEmpty, panel == nil || panel?.id == "context" {
         locate(SineItem(["id": s["anchor"]]))
       }
     case "issue":
@@ -1480,13 +2385,21 @@ struct SinePanel: Identifiable { let id: String }
         guard !context.request.isEmpty, s["nonce"] == context.request,
           s.id.isEmpty || s.id == state.id
         else { return }
+        let matches =
+          (op == "context" && context.loading)
+          || (op == "applyContext" && context.saving)
+          || (op == "locateContext" && context.locating)
+        guard matches else { return }
         context.loading = false
         context.saving = false
+        context.locating = false
+        context.request = ""
         note(s["text"])
         return
       }
       if ["begin", "confirm", "dispatch", "abandon"].contains(op) {
         guard !nonce.isEmpty, s["nonce"] == nonce else { return }
+        if op == "dispatch" { revokePendingDispatchTickets(for: nonce) }
         abandon()
         note(s["text"])
         return
@@ -1516,12 +2429,31 @@ struct SinePanel: Identifiable { let id: String }
         return
       }
       if let current = choosing, op == current.op {
-        if op == "select", !s.id.isEmpty, s.id != current.destination { return }
+        if ["select", "newTopic"].contains(op), !s.id.isEmpty, s.id != current.destination {
+          return
+        }
         choosing = nil
         note(s["text"])
         return
       }
-      if op == "select" { return }
+      if ["select", "newTopic"].contains(op) { return }
+      if Self.memoryOps.contains(op) {
+        guard consumeMemory(s) else { return }
+        lastMemoryIssue = s
+        memoryIssueCounter += 1
+        note(s["text"])
+        return
+      }
+      if op == "editing" {
+        if s.id.isEmpty || s.id == reportedEditingRoom { reportedEditingRoom = nil }
+        return
+      }
+      if ["savePerson", "deletePerson", "team", "folder", "contact", "rename"].contains(op)
+        && !s["requestId"].isEmpty
+      {
+        guard pendingChoice?.op == op, pendingChoice?.requestID == s["requestId"] else { return }
+        pendingChoice = nil
+      }
       if !s["nonce"].isEmpty && s["nonce"] != nonce { return }
       if s["nonce"] == nonce && !nonce.isEmpty { abandon() }
       if ["response", "checkDecision"].contains(op) {
@@ -1552,9 +2484,12 @@ struct SinePanel: Identifiable { let id: String }
           return
         }
         if !routeSaved {
+          routeWasExplicitlyChosen = false
+          let isInvalidRoute =
+            Self.isValidRouteID(modelID) && availableRoute(modelID, effort: effort) == nil
           let canFinishEmptyUnavailableRoute =
-            draft.trimmed.isEmpty && Self.isValidRouteID(modelID)
-            && hasUnavailableSelectedModel
+            draft.trimmed.isEmpty
+            && (isInvalidRoute || (state.flag("group") && !pending.explicitRoute))
           if !canFinishEmptyUnavailableRoute {
             draftSaveFailed = true
             draftDirty = true
@@ -1580,7 +2515,10 @@ struct SinePanel: Identifiable { let id: String }
     case "folder":
       if consumeChoice(s, op: "folder") { chooseProject(s.id) }
     case "prepared":
-      guard !nonce.isEmpty, s["nonce"] == nonce, s["origin"] == state.id, !dispatched, online,
+      guard !nonce.isEmpty, s["nonce"] == nonce,
+        (s.raw["origin"] as? String) == state.id,
+        !hasSentOrigin || sentOriginRoom == state.id,
+        !dispatched, online, !awaitingReconnectState,
         !state.flag("archived"), !state.flag("readonly"), preview.empty || prepared
       else { return }
       do { try acceptPrepared(s) } catch {
@@ -1588,24 +2526,37 @@ struct SinePanel: Identifiable { let id: String }
         note(error.localizedDescription)
       }
     case "preview":
-      guard !nonce.isEmpty, s["nonce"] == nonce, !dispatched, !prepared, online, !isSwitching,
+      let previewID = s.raw["id"] as? String
+      let hasOrigin = s.raw["origin"] != nil
+      let previewOrigin = s.raw["origin"] as? String
+      guard !nonce.isEmpty, s["nonce"] == nonce, !dispatched, !prepared, online,
+        !awaitingReconnectState, !isSwitching,
         !state.flag("archived"), !state.flag("readonly"),
-        s["origin"].isEmpty || s["origin"] == state.id,
-        s.id.isEmpty || s.id == state.id
+        !hasSentOrigin || sentOriginRoom == state.id,
+        previewID == state.id,
+        !hasOrigin || previewOrigin == state.id
       else { return }
       preview = s
       show("confirm")
     case "sent":
       guard !nonce.isEmpty, s["nonce"] == nonce else { return }
+      if s.raw["text"] == nil && (!dispatched || (s.raw["origin"] as? String) != sentOriginRoom) {
+        return
+      }
       if !s["origin"].isEmpty && s["origin"] != state.id && s.id != state.id { return }
+      let matchesRecoveredText =
+        s.raw["text"] == nil && dispatched && (s.raw["origin"] as? String) == sentOriginRoom
+        && state.id == sentOriginRoom && !sentDraftRevision.isEmpty
+        && draftRevision == sentDraftRevision
+      let textMatches = s["text"] == sentDraft || matchesRecoveredText
       let shouldClearDraft =
         sentGoalCommand
         ? (state.id == sentOriginRoom
           && (s["origin"].isEmpty || s["origin"] == sentOriginRoom)
           && (s.id.isEmpty || s.id == sentOriginRoom)
-          && !sentDraft.isEmpty && s["text"] == sentDraft && draft == sentDraft
+          && !sentDraft.isEmpty && textMatches && draft == sentDraft
           && !sentDraftRevision.isEmpty && draftRevision == sentDraftRevision)
-        : (!sentDraft.isEmpty && s["text"] == sentDraft && draft == sentDraft
+        : (!sentDraft.isEmpty && textMatches && draft == sentDraft
           && (sentDraftRevision.isEmpty || draftRevision == sentDraftRevision))
       roundDraft = nil
       staged = nil
@@ -1621,6 +2572,7 @@ struct SinePanel: Identifiable { let id: String }
         draftAssistantChanged = false
         draftRouteChanged = false
         draft = ""
+        replyToCard = ""
         draftRevision = UUID().uuidString.lowercased()
         draftDirty = true
         cancelDraftFlush(failReason: "消息已发送并更新草稿，请重新确认退出。")
@@ -1635,13 +2587,30 @@ struct SinePanel: Identifiable { let id: String }
       app.apiTasks[s["message"]]?.cancel()
       app.computer.cancelRun(s["message"])
     case "memory":
-      if !memory["owner"].isEmpty && memory["owner"] != s["owner"] { return }
+      guard consumeMemory(s) else { return }
       memory = s
       savedMemoryCounter += 1
     case "saved":
       let op = s["op"]
       guard op != "folder", consumeChoice(s, op: op) else { return }
-      if op == "team" {
+      if op == "contact" {
+        sectionDrafts.removeValue(forKey: s.id)
+        closePanel()
+      } else if op == "rename" {
+        renameDrafts.removeValue(forKey: s.id)
+        closePanel()
+      } else if op == "savePerson" && (panel?.id == "quickPerson" || personSeed.flag("unbound")) {
+        personSeed = SineItem()
+        closePanel()
+        if s.flag("unbound") {
+          note("助手已保存。点侧栏头像，选好模型后即可聊天。", temporary: true)
+        } else {
+          newDirectTopic(s.id)
+        }
+      } else if op == "team" {
+        if !s["creationId"].isEmpty && teamCreationDraft?.creationId == s["creationId"] {
+          teamCreationDraft = nil
+        }
         teamSeed = SineItem()
         show("teams")
       } else {

@@ -81,6 +81,10 @@ export function startCheck(c, a, project) {
       path: grant.path,
     },
   };
+  if (room.provisional) {
+    room.goal = a.text.trim() || "安装检查";
+    delete room.provisional;
+  }
   room = c.store.save({ ...room, local: [...(room.local ?? []), user, row] });
   const draft = c.store.get("draft:" + (a.id || ""));
   if (draft?.text === a.text) c.store.removeItem("draft:" + (a.id || ""));

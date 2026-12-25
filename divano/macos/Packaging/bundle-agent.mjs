@@ -1,4 +1,5 @@
 import * as NodeFS from "node:fs";
+import { collectThirdPartyLicenses } from "./licenses.mjs";
 import * as NodePath from "node:path";
 import * as NodeModule from "node:module";
 
@@ -32,32 +33,13 @@ export async function bundleAgent(root, resources) {
       },
     ],
   });
-  const licenses = new Map();
-  for (const input of Object.keys(result.metafile.inputs)) {
-    if (!input.includes("node_modules")) continue;
-    let dir = NodePath.dirname(NodePath.resolve(root, input));
-    while (dir !== NodePath.dirname(dir)) {
-      const pkg = NodePath.join(dir, "package.json");
-      const license = NodeFS.readdirSync(dir).find((p) =>
-        /^licen[sc]e(?:\.(?:md|txt))?$/iu.test(p),
-      );
-      if (license && NodeFS.existsSync(pkg)) {
-        const { name, version } = JSON.parse(NodeFS.readFileSync(pkg, "utf8"));
-        if (name && version) {
-          licenses.set(
-            name + " " + version,
-            NodeFS.readFileSync(NodePath.join(dir, license), "utf8"),
-          );
-          break;
-        }
-      }
-      if (NodePath.basename(dir) === "node_modules")
-        throw new Error("Missing license for " + input);
-      dir = NodePath.dirname(dir);
-    }
-  }
+  const licenses = collectThirdPartyLicenses(root, result.metafile.inputs, { requireText: true });
   NodeFS.writeFileSync(
     NodePath.join(resources, "Agent-LICENSES.txt"),
-    Array.from(licenses, ([name, license]) => name + "\n\n" + license).join("\n\n"),
+    licenses
+      .map(({ name, version, text, notice }) =>
+        [name + " " + version, text, notice].filter(Boolean).join("\n\n"),
+      )
+      .join("\n\n"),
   );
 }

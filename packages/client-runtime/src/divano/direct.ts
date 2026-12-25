@@ -7,6 +7,7 @@ import {
   maxBody,
   recipients,
 } from "./team.ts";
+import { businessError } from "./businessIssue.ts";
 import { copyThinking } from "./effort.ts";
 import { validateAddresses } from "./compose.ts";
 import { type Assistant, primaryBotId } from "./profiles.ts";
@@ -39,14 +40,14 @@ export function validateDirect(text: string, person: Assistant, to: Packet["to"]
 }
 
 export function directProposal(text: string, person: Assistant, choice: Chair): Proposal {
-  if (!isChair(choice)) throw new Error("请先选择可用的模型。");
+  if (!isChair(choice)) throw businessError("INVALID_MODEL");
   const goal = text.trim();
-  if (!goal) throw new Error("请先填写消息。");
+  if (!goal) throw businessError("EMPTY_MESSAGE");
   validateDirect(goal, person, choice.member);
   const duty = person.duty.trim();
   const body = duty && goal !== duty ? goal + "\n\n你的职责\n" + duty : goal;
   if (body.length > maxBody || body.includes("\0"))
-    throw new Error("消息含职责在内最多 24,000 字。");
+    throw businessError("MESSAGE_TOO_LONG", "消息含职责在内最多 24,000 字。");
   return {
     kind: "follow",
     text: goal,

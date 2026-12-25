@@ -3,6 +3,7 @@ import AppKit
 // Reserve only native panel shortcuts. Text editing stays with the first responder.
 @MainActor final class WorkbenchWindow: NSWindow {
   enum PanelCommand: String {
+    case group = "n"
     case form = "f"
     case computer = "c"
     case notes = "k"
@@ -24,6 +25,7 @@ import AppKit
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
     switch command {
+    case .group: desk.newGroup()
     case .form: desk.showPrivateForm()
     case .computer: desk.showComputer()
     case .notes: desk.showKnowledge()
@@ -64,11 +66,17 @@ extension Workbench {
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新对话", #selector(newRoom), "n"), ("进行中", #selector(board), "1"),
-      ("最近对话", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
+      ("新话题", #selector(newRoom), "n"), ("搜索助手、群聊与话题…", #selector(searchTopics), "k"),
+      ("进行中", #selector(board), "1"),
+      ("全部话题", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
       ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
       ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
+    let group = work.addItem(withTitle: "新群聊…", action: #selector(newGroup), keyEquivalent: "n")
+    group.keyEquivalentModifierMask = [.command, .shift]
+    group.target = self
+    work.addItem(withTitle: "新助手…", action: #selector(newAssistant), keyEquivalent: "").target =
+      self
     work.addItem(.separator())
     let form = work.addItem(
       withTitle: "安全表单…", action: #selector(showPrivateForm), keyEquivalent: "f")
@@ -91,7 +99,7 @@ extension Workbench {
     health.keyEquivalentModifierMask = [.command, .shift]
     health.target = self
     work.addItem(withTitle: "刷新当前对话", action: #selector(refresh), keyEquivalent: "r").target = self
-    work.addItem(withTitle: "重新连接…", action: #selector(restart), keyEquivalent: "").target = self
+    work.addItem(withTitle: "重启本机连接…", action: #selector(restart), keyEquivalent: "").target = self
     work.addItem(
       withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let edit = menu("编辑")
@@ -129,6 +137,8 @@ extension Workbench {
     tell(
       "在对话里工作",
       """
+      点「新助手」取名后按回车。点侧栏继续聊天，点标题切换话题。
+
       选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
 
       输入 / 或点「＋」打开内置技能。用 ↑↓ 选择，回车打开，Esc 收起。安装检查、主持等在「更多工具」。收件人由你选择。
@@ -136,7 +146,8 @@ extension Workbench {
       输入框的圆环显示上下文用量。左下角的圆环显示剩余额度。点「设置 → 内置技能」调整常用顺序和历史轮数。
 
       ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
-      ⌘N 新对话　⌘5 团队与流程　⇧⌘K 本地知识库
+      ⌘N 新话题　⇧⌘N 新群聊　⌘K 搜索　⌘2 全部话题
+      ⌘5 团队与流程　⇧⌘K 本地知识库
       ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
       """)
   }
@@ -152,37 +163,74 @@ extension Workbench {
     reveal()
     session.newRoom()
   }
+  @objc func searchTopics() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.show("search")
+  }
+  @objc func newGroup() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.show("newGroup")
+  }
+  @objc func newAssistant() {
+    guard window?.attachedSheet == nil else { return }
+    reveal()
+    session.startPerson()
+  }
   @objc func settings() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("settings")
   }
   @objc func board() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("running")
   }
   @objc func team() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("recent")
   }
   @objc func teams() {
+    guard window?.attachedSheet == nil, session.panel == nil else { return }
     reveal()
     session.show("teams")
   }
-  @objc func refresh() {
-    // Avoid disrupting an in-flight automatic handshake; reconnect when offline.
-    if waitingForView { return }
-    if paired && online {
-      if !service.send(["op": "refresh"]) { reconnect() }
-    } else {
-      reconnect()
-    }
+  enum ConnectionAction { case wait, refresh, launch, confirmRestart }
+  static func connectionAction(
+    waiting: Bool, running: Bool, busy: Bool, force: Bool = false
+  ) -> ConnectionAction {
+    if waiting { return .wait }
+    if running && !force { return .refresh }
+    return (running || busy) ? .confirmRestart : .launch
   }
-  @objc func restart() {
-    if service.ownsServer && busy > 0 {
-      tell("任务仍在进行", "请先查看和处理原会话，避免中断正在执行的任务。")
-      return
+
+  @objc func refresh() { requestReconnect() }
+  @objc func restart() { requestReconnect(force: true) }
+
+  private func requestReconnect(force: Bool = false) {
+    let active = busy > 0 || !apiTasks.isEmpty
+    switch Self.connectionAction(
+      waiting: waitingForView, running: service.isRunning, busy: active, force: force)
+    {
+    case .wait: return
+    case .refresh:
+      if !service.send(["op": "refresh"]) {
+        session.note("刷新未发送，请从工作台菜单重启本机连接。")
+      } else if !online {
+        session.note("正在恢复原连接，不会重发任务或代为审批。", temporary: true)
+      }
+    case .launch: reconnect()
+    case .confirmRestart:
+      let title = active ? "仍有任务进行或等待审批" : "重启本机连接？"
+      let detail =
+        active
+        ? "重启可能中断任务。不会重发任务或代为审批，请先核对当前进度。"
+        : "请先核对未提交的内容。现有任务不会自动重发。"
+      if confirm(title, detail, choice: "重启连接") { reconnect() }
     }
-    if confirm("重新连接工作台？", "会重新连接本机服务。请先保存未提交的内容。现有计划不会重发。", choice: "重新连接") { reconnect() }
   }
 
   func tell(_ title: String, _ text: String) {

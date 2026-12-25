@@ -1,7 +1,7 @@
 import rules from "./rules.json" with { type: "json" };
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { digest, need, uuid } from "./store.mjs";
-import { titleOf } from "./timeline.mjs";
+import { isReadOnlyRoom, titleOf } from "./timeline.mjs";
 
 export const retention = 7 * 24 * 60 * 60 * 1000;
 export const sensitiveReasons = Object.freeze({ ...rules.archiveReasons });
@@ -34,21 +34,28 @@ function archiveFailureKey(failure) {
 export function archiveFailureMessage(failure) {
   return archiveFailureMessages[archiveFailureKey(failure)];
 }
+export const normalizeLines = (text) => text.replace(/\r\n?|\u2028|\u2029/gu, "\n");
+const hiddenFillerPattern = /[\u115F\u1160\u3164\uFFA0]/u;
+const invisibleDisguisePattern =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]/gu;
+const invisibleDisguiseSplitPattern =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]+/gu;
 const cleanText = (s) =>
-  String(s ?? "")
+  normalizeLines(String(s ?? ""))
     .normalize("NFKC")
-    .replace(/\r\n?|\u2028|\u2029/gu, "\n")
-    .replace(/[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "");
+    .replace(invisibleDisguisePattern, "");
 
 // Keep glyphs (superscripts, full/halfwidth, decomposed marks, ZWJ/ZWNJ, variation
-// selectors) in archived output while replacing unpaired UTF-16 surrogates, normalizing
-// line breaks to LF, and removing dangerous controls, bidi overrides/isolates, and
-// zero-width disguises.
+// selectors, normal Korean) in archived output while replacing unpaired UTF-16 surrogates,
+// normalizing line breaks to LF, and removing dangerous controls, Hangul fillers, bidi
+// overrides/isolates, and zero-width disguises.
 const displayText = (s) =>
-  String(s ?? "")
+  normalizeLines(String(s ?? ""))
     .toWellFormed()
-    .replace(/\r\n?|\u2028|\u2029/gu, "\n")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "")
+    .replace(
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]/gu,
+      "",
+    )
     .replace(/(?![\u200C\u200D])\p{Cf}/gu, "");
 
 const citationPattern = /笔记引用\s|安全表单/u;
@@ -63,7 +70,15 @@ const contactKeyword =
   /(?:手机|电话)(?:号码?|[\s:=是为]*尾号|[\s:=是为#]+\d)|银行卡|身份证|(?<![A-Za-z0-9_])phone[\s:=是为#]+\d/iu;
 const otpKeyword =
   /验证码|动态码|安全码|(?:短信|登录|校验)\s*码|一次性(?:口令|密码)|(?<![A-Za-z])(?:OTP|TOTP|2FA)(?![A-Za-z])|(?<![A-Za-z0-9_])pin(?:[\s:=是为#]+\d|\s*(?:码|code(?![A-Za-z0-9_])))/iu;
+const separatedCodePatterns = ["2fa", "cvc", "cvv"]
+  .filter((word) => rules.privateLabelWords.includes(word))
+  .map((word) => {
+    const body = [...word].join("[^\\p{L}\\p{N}]*");
+    return new RegExp(`(?<![A-Za-z])${body}(?![A-Za-z])`, "iu");
+  });
 const standalonePin = /(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])/u;
+const separatedPinOrOtp =
+  /(?<![A-Za-z])(?:p[ \t]*[·/|][ \t]*i[ \t]*[·/|][ \t]*n|o[ \t]*[·/|][ \t]*t[ \t]*[·/|][ \t]*p)(?![A-Za-z])/iu;
 const querySecretSuffix = /(?:token|auth|key)$/iu;
 const longTokenPattern = /[A-Za-z0-9_-]{32,}/gu;
 const plainSnakeCase = /^[a-z]{2,}(?:_[a-z]{2,})+$/u;
@@ -192,16 +207,172 @@ const privacyRules = [
   { reason: sensitiveReasons.localFile, test: (s) => localFilePattern.test(s) },
   { reason: sensitiveReasons.contact, test: (s) => contactKeyword.test(s) },
   { reason: sensitiveReasons.contact, test: hasEmail },
-  { reason: sensitiveReasons.code, test: (s) => otpKeyword.test(s) || standalonePin.test(s) },
+  {
+    reason: sensitiveReasons.code,
+    test: (s) =>
+      otpKeyword.test(s) ||
+      standalonePin.test(s) ||
+      separatedPinOrOtp.test(s) ||
+      separatedCodePatterns.some((pattern) => pattern.test(s)),
+  },
 ];
 
-export function sensitiveReason(text) {
-  const plain = cleanText(text);
-  if (!plain) return "";
-  for (const rule of privacyRules) {
-    if (rule.test(plain)) return rule.reason;
+const labelReasons = {
+  credentials: sensitiveReasons.credential,
+  contact: sensitiveReasons.contact,
+  codes: sensitiveReasons.code,
+};
+const wordReasons = {
+  token: sensitiveReasons.credential,
+  phone: sensitiveReasons.contact,
+  pin: sensitiveReasons.code,
+  otp: sensitiveReasons.code,
+  "2fa": sensitiveReasons.code,
+  cvc: sensitiveReasons.code,
+  cvv: sensitiveReasons.code,
+};
+const pluralLabelWords = new Set(["token", "phone", "pin", "otp", "cvc", "cvv"]);
+const compoundLabelTerms = new Set(rules.privateLabelCompounds ?? []);
+const compoundSep = "[\\s._·-]*";
+const compoundSlashSep = "[\\s._·/|-]+";
+const compoundPluralSep = "[\\s._·/|-]*";
+const escapeRegExp = (ch) => ch.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const buildCompoundMatcher = (term) => {
+  const chars = [...term].map(escapeRegExp);
+  return new RegExp(
+    `(?:${chars.join(compoundSep)}|${chars.join(compoundSlashSep)})(${compoundPluralSep}s)?`,
+    "giu",
+  );
+};
+const asciiAlnumPattern = /^[a-z0-9]+$/u;
+const asciiLower = (code) => code >= 97 && code <= 122;
+const asciiUpper = (code) => code >= 65 && code <= 90;
+const isAsciiLetter = (code) => asciiLower(code) || asciiUpper(code);
+const asciiLowerCode = (code) => (asciiUpper(code) ? code + 32 : code);
+const isCompoundBoundary = (left, right) =>
+  !isAsciiLetter(left) || !isAsciiLetter(right) || (asciiLower(left) && asciiUpper(right));
+function checkCompoundEnd(text, pos) {
+  if (pos >= text.length) return true;
+  return isCompoundBoundary(text.charCodeAt(pos - 1), text.charCodeAt(pos));
+}
+function hasCharsInOrder(text, term) {
+  let pos = 0;
+  for (const ch of term) {
+    const hit = text.indexOf(ch, pos);
+    if (hit === -1) return false;
+    pos = hit + ch.length;
   }
-  const masked = maskSafeDevNumbers(plain);
+  return true;
+}
+function mayContainLabel(entry, text, compact) {
+  if (entry.ascii) return compact.includes(entry.term);
+  return hasCharsInOrder(text, entry.term);
+}
+function makeLabelMatcher(term) {
+  return {
+    term,
+    ascii: asciiAlnumPattern.test(term),
+    pattern: buildCompoundMatcher(term),
+  };
+}
+function hasCompoundTerm(text, pattern) {
+  pattern.lastIndex = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const leftOk =
+      start === 0 || isCompoundBoundary(text.charCodeAt(start - 1), text.charCodeAt(start));
+    if (leftOk) {
+      let rightOk = checkCompoundEnd(text, end);
+      if (!rightOk && match[1] !== undefined) {
+        rightOk = checkCompoundEnd(text, end - match[1].length);
+      }
+      if (rightOk) return true;
+    }
+    pattern.lastIndex = start + 1;
+  }
+  return false;
+}
+function isIPhoneBrand(text, start) {
+  if (!text.startsWith("Phone", start) || start < 1 || text.charCodeAt(start - 1) !== 105) {
+    return false;
+  }
+  return start === 1 || !isAsciiLetter(text.charCodeAt(start - 2));
+}
+function hasCamelWord(text, word, allowsPlural) {
+  const len = word.length;
+  for (let start = 1; start + len <= text.length; start++) {
+    const prev = text.charCodeAt(start - 1);
+    if (!asciiLower(prev) || !isCompoundBoundary(prev, text.charCodeAt(start))) continue;
+    let matched = true;
+    let firstLetterUpper = null;
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(start + i);
+      if (asciiLowerCode(code) !== word.charCodeAt(i)) {
+        matched = false;
+        break;
+      }
+      if (firstLetterUpper === null && isAsciiLetter(code)) {
+        firstLetterUpper = asciiUpper(code);
+      }
+    }
+    if (!matched || !firstLetterUpper) continue;
+    if (word === "phone" && isIPhoneBrand(text, start)) continue;
+    let end = start + len;
+    if (allowsPlural && end < text.length && text.charCodeAt(end) === 115) end++;
+    if (end === text.length || !asciiLower(text.charCodeAt(end))) return true;
+  }
+  return false;
+}
+const camelLabelWords = (rules.privateLabelWords ?? [])
+  .filter((word) => Object.hasOwn(wordReasons, word))
+  .map((word) => ({ word, reason: wordReasons[word], plural: pluralLabelWords.has(word) }));
+const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => {
+  const terms = rules.privateLabels[key] ?? [];
+  const simple = terms.filter((term) => !compoundLabelTerms.has(term));
+  const compounds = terms.filter((term) => compoundLabelTerms.has(term));
+  return {
+    reason,
+    simple,
+    matchers: [...simple, ...compounds].map(makeLabelMatcher),
+  };
+});
+
+const foldPrivacyText = (plain) => plain.normalize("NFKD").replace(/\p{M}/gu, "");
+
+export function sensitiveReason(text) {
+  const raw = normalizeLines(String(text ?? "")).normalize("NFKC");
+  const plain = raw.replace(invisibleDisguisePattern, "");
+  if (!plain) return "";
+  const checkText = foldPrivacyText(plain);
+  for (const rule of privacyRules) {
+    if (rule.test(plain) || (checkText !== plain && rule.test(checkText))) return rule.reason;
+  }
+  const separatedText = foldPrivacyText(raw.replace(invisibleDisguiseSplitPattern, " "));
+  const folded = checkText.toLowerCase().replace(/[\s._-]+/gu, "");
+  const compact = checkText
+    .toLowerCase()
+    .replaceAll("\u017f", "s")
+    .replace(/[^a-z0-9]+/gu, "");
+  for (const rule of sharedLabels) {
+    if (rule.simple.some((term) => folded.includes(term))) return rule.reason;
+    if (
+      rule.matchers.some(
+        (entry) =>
+          mayContainLabel(entry, separatedText, compact) &&
+          hasCompoundTerm(separatedText, entry.pattern),
+      )
+    ) {
+      return rule.reason;
+    }
+  }
+  for (const entry of camelLabelWords) {
+    if (compact.includes(entry.word) && hasCamelWord(checkText, entry.word, entry.plural)) {
+      return entry.reason;
+    }
+  }
+  const masked = maskSafeDevNumbers(checkText);
   if (phoneOrLongNumber.test(masked)) return sensitiveReasons.contact;
   if (verificationCode.test(masked)) return sensitiveReasons.code;
   return "";
@@ -222,14 +393,30 @@ const firstLine = (s) => {
   return line ? graphemePrefix(line, 240) : "";
 };
 const period = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 7);
-export function eligible(room, v, now, draft) {
+function isPreparingOrBatching(c, id) {
+  if (!c || !id) return false;
+  const p = c.preparing;
+  if (p && !(typeof p === "object" && p.abandoned)) {
+    const target = typeof p === "object" ? (p.id ?? c.selected) : c.selected;
+    if (target === id) return true;
+  }
+  const b = c.batch;
+  if (b) {
+    if (b.origin === id || b.room?.id === id) return true;
+    if (typeof b !== "object" || (b.origin === undefined && b.room === undefined)) {
+      if (c.selected === id) return true;
+    }
+  }
+  return false;
+}
+export function eligible(room, v, now, draft, ctx) {
   if (
     room.archived ||
     room.pinned ||
     room.private ||
     room.excluded ||
-    room.historyOnly ||
-    room.imported ||
+    isReadOnlyRoom(room, ctx?.store?.environment) ||
+    isPreparingOrBatching(ctx, room.id) ||
     v.uncertain ||
     v.unresolved ||
     v.openGoals ||
@@ -268,20 +455,30 @@ export function archiveBlockReason(room, v) {
     return hit;
   };
   let reason = "";
+  let generic = false;
+  const checkField = (value) => {
+    const text = typeof value === "string" ? value : String(value ?? "");
+    if (!text) return "";
+    if (hiddenFillerPattern.test(text)) generic = true;
+    return check(text);
+  };
   if (room.containsAttachment) reason = mergeSensitiveReason(reason, sensitiveReasons.attachment);
   // Older split rounds show only the shared goal in the timeline. A later
   // reply can echo an excerpt without its original citation marker.
   for (const entry of room.entries ?? []) {
     for (const p of entry.packets ?? []) {
-      reason = mergeSensitiveReason(reason, check(p.body));
+      reason = mergeSensitiveReason(reason, checkField(p.body));
     }
   }
-  reason = mergeSensitiveReason(reason, check(titleOf(room)));
-  let generic = false;
+  const title = titleOf(room);
+  if (title && !cleanText(title).trim()) generic = true;
+  reason = mergeSensitiveReason(reason, checkField(title));
   for (const r of content) {
     if (r.sensitive) generic = true;
-    reason = mergeSensitiveReason(reason, check(r.name));
-    reason = mergeSensitiveReason(reason, check(r.body));
+    if (r.body && !cleanText(r.body).trim()) generic = true;
+    if (r.name && !cleanText(r.name).trim()) generic = true;
+    reason = mergeSensitiveReason(reason, checkField(r.name));
+    reason = mergeSensitiveReason(reason, checkField(r.body));
   }
   if (room.restricted) {
     const stored = mergeSensitiveReason("", room.restrictedReason);
@@ -394,14 +591,18 @@ export class ArchiveQueue {
     return !this.pause && !c.closed && c.loaded && prefs?.enabled && prefs === c.archive;
   }
   editing(id) {
-    return this.ctx.editing === id || this.ctx.unsavedDrafts?.has(id);
+    return (
+      this.ctx.editing === id ||
+      Boolean(this.ctx.unsavedDrafts?.has(id)) ||
+      isPreparingOrBatching(this.ctx, id)
+    );
   }
   candidates(now = this.now(), rooms = this.ctx.rooms(), views) {
     const c = this.ctx;
     return rooms.flatMap((room) => {
       if (room.environmentId !== c.store.environment) return [];
       const view = views?.get(room.id) ?? c.view(room);
-      if (this.editing(room.id) || !eligible(room, view, now, c.draft(room))) return [];
+      if (this.editing(room.id) || !eligible(room, view, now, c.draft(room), c)) return [];
       const reason = archiveBlockReason(room, view);
       const note = reason ? undefined : buildNote(room, view, c.archive?.summary, "");
       return [
@@ -436,7 +637,11 @@ export class ArchiveQueue {
           continue;
         const room = c.store.room(item.id);
         if (room?.revision !== item.revision) continue;
-        await c.refreshRoom(room);
+        try {
+          await c.refreshRoom(room);
+        } catch {
+          continue;
+        }
         if (!this.active(prefs)) break;
         const next = this.recheck(item);
         if (!next) continue;
@@ -481,13 +686,20 @@ export class ArchiveQueue {
     const r = c.store.room(item.id);
     if (!r || r.revision !== item.revision || !this.active(c.archive) || this.editing(r.id)) return;
     const view = c.view(r);
-    if (!eligible(r, view, this.now(), c.draft(r))) return;
+    if (!eligible(r, view, this.now(), c.draft(r), c)) return;
     return noteFor(r, view, c.archive.summary);
   }
   mark(item, entry) {
     const c = this.ctx;
     const r = c.store.room(item.id);
-    if (!r || r.revision !== item.revision || this.editing(r.id) || c.draft(r)) return;
+    if (
+      !r ||
+      r.revision !== item.revision ||
+      isReadOnlyRoom(r, c.store.environment) ||
+      this.editing(r.id) ||
+      c.draft(r)
+    )
+      return;
     const save = () =>
       c.store.save({
         ...r,
@@ -535,10 +747,17 @@ export class ArchiveQueue {
       c.publish();
       return;
     }
-    await c.refreshRoom(room);
+    let refreshed = true;
+    try {
+      await c.refreshRoom(room);
+    } catch {
+      refreshed = false;
+    }
     if (!this.active(item.consent) || item.root !== c.archive.root) return;
-    const current = this.recheck(item);
-    if (current?.contentId === item.contentId) this.mark(item, entry);
+    if (refreshed) {
+      const current = this.recheck(item);
+      if (current?.contentId === item.contentId) this.mark(item, entry);
+    }
     c.publish();
   }
 }

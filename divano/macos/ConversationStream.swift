@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
+import SineCards
 
 struct ConversationStream: View {
-  @ObservedObject var model: SineSession
+  let model: SineSession
+  @ObservedObject private var stream: StreamSlice
   @SineState private var following = true
-  private var tailKey: String {
-    let r = model.rows.last ?? SineItem()
-    return [r.id, r["state"], String(r["body"].utf16.count), String(r.items("requests").count)]
-      .joined(separator: "/")
+  init(model: SineSession) {
+    self.model = model
+    _stream = ObservedObject(wrappedValue: model.streamSlice)
   }
   var body: some View {
     ScrollViewReader { proxy in
@@ -15,11 +16,23 @@ struct ConversationStream: View {
         VStack(spacing: 0) {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 27) {
-              if model.state.count("earlier") > 0 {
+              if stream.earlier > 0 {
                 Button("加载较早的消息") { model.send("earlier") }.buttonStyle(QuietButton(hot: true))
               }
-              ForEach(model.rows) { row in
-                ChatRow(model: model, row: row).id(row.id)
+              ForEach(stream.rows) { row in
+                ChatRow(
+                  model: model,
+                  stream: stream,
+                  cardGeneration: stream.cardGeneration,
+                  row: row,
+                  roomID: stream.roomID,
+                  readonly: stream.readonly,
+                  archived: stream.archived,
+                  isGroup: stream.isGroup,
+                  scale: stream.scale,
+                  computerBeat: stream.computerBeat,
+                  canRemember: stream.memoryOwners.contains(row["owner"])
+                ).id(row.id)
               }
               Color.clear.frame(height: 1).id("bottom")
                 .background(
@@ -39,20 +52,43 @@ struct ConversationStream: View {
             }
             .onChange(of: following) { _, tracking in model.showTail = !tracking }
         }
-      }.onAppear { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
-        .onChange(of: tailKey) { _, _ in
-          if following { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
-        }.onChange(of: model.focusReply) { _, id in
-          guard !id.isEmpty else { return }
-          following = false
-          DispatchQueue.main.async {
-            proxy.scrollTo(id, anchor: .top)
-            model.focusReply = ""
+      }.onAppear {
+        let target = stream.focusReply
+        let roomID = stream.roomID
+        let token = stream.focusReplyToken
+        DispatchQueue.main.async {
+          if target.isEmpty {
+            if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+          } else if model.consumeFocusReply(target, roomID: roomID, token: token) {
+            following = false
+            proxy.scrollTo(target, anchor: .top)
           }
-        }.onChange(of: model.scrollRequest) { _, _ in
-          following = true
-          DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
         }
+      }
+      .onChange(of: stream.tailKey) { _, _ in
+        let roomID = stream.roomID
+        if following {
+          DispatchQueue.main.async {
+            if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+          }
+        }
+      }.onChange(of: stream.focusReplyToken) { _, token in
+        let id = stream.focusReply
+        let roomID = stream.roomID
+        guard !id.isEmpty else { return }
+        following = false
+        DispatchQueue.main.async {
+          guard model.consumeFocusReply(id, roomID: roomID, token: token) else { return }
+          following = false
+          proxy.scrollTo(id, anchor: .top)
+        }
+      }.onChange(of: stream.scrollRequest) { _, _ in
+        let roomID = stream.roomID
+        following = true
+        DispatchQueue.main.async {
+          if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+      }
     }
   }
 }
@@ -62,20 +98,27 @@ private struct BottomMark: PreferenceKey {
 }
 
 private struct ChatRow: View {
-  @ObservedObject var model: SineSession
+  let model: SineSession
+  let stream: StreamSlice
+  let cardGeneration: UInt64
   let row: SineItem
+  let roomID: String
+  let readonly: Bool
+  let archived: Bool
+  let isGroup: Bool
+  let scale: CGFloat
+  let computerBeat: String
+  let canRemember: Bool
   @SineState private var trace = false
   @SineState private var showTask = false
   @SineState private var copied = false
-  private var size: CGFloat { 17 * model.scale }
+  private var size: CGFloat { 17 * scale }
   private var busy: Bool {
-    row.flag("canStop")
-      || ["running", "starting", "preparing", "sending", "queued"].contains(row["state"])
+    !readonly
+      && (row.flag("canStop")
+        || ["running", "starting", "preparing", "sending", "queued"].contains(row["state"]))
   }
   private var owner: String { row["owner"] }
-  private var canRemember: Bool {
-    model.people.contains { $0.id == owner } || ["codex", "antigravity"].contains(owner)
-  }
   var body: some View {
     if row["role"] == "user" {
       HStack {
@@ -85,9 +128,7 @@ private struct ChatRow: View {
           .background(Ink.chip, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
           .contextMenu {
             Button("复制") { copy(row["body"]) }
-            if !model.state.flag("readonly") && !model.state.flag("archived")
-              && !model.state.flag("group")
-            {
+            if !readonly && !archived && !isGroup {
               Button("固定到本任务…") { model.openContext(seed: row["body"]) }
             }
           }
@@ -97,22 +138,22 @@ private struct ChatRow: View {
         PersonFace(
           person: row, size: 35,
           active: (busy && row["state"] != "waiting")
-            || (model.computerBeat == row["thread"] && !model.computerBeat.isEmpty))
+            || (!readonly && computerBeat == row["thread"] && !computerBeat.isEmpty))
         VStack(alignment: .leading, spacing: 10) {
           HStack(spacing: 10) {
-            Text(row["name"]).font(.system(size: 16 * min(model.scale, 1.2), weight: .semibold))
+            Text(row["name"]).font(.system(size: 16 * min(scale, 1.2), weight: .semibold))
               .lineLimit(2)
             if !Ink.status(row["state"]).isEmpty {
               Text(Ink.status(row["state"])).font(.system(size: 14)).foregroundStyle(
                 row["state"] == "waiting" ? Ink.warning : Ink.sub)
             }
             Spacer(minLength: 0)
-            if row.flag("canStop") {
+            if !readonly && row.flag("canStop") {
               Button {
                 model.send(
                   "stop",
                   [
-                    "id": model.state.id, "message": row.id, "runId": row["runId"],
+                    "id": roomID, "message": row.id, "runId": row["runId"],
                     "stopToken": row["stopToken"],
                   ])
               } label: {
@@ -120,7 +161,7 @@ private struct ChatRow: View {
               }.buttonStyle(QuietButton())
             }
           }.frame(minHeight: 29)
-          if !row["task"].isEmpty && (model.state.flag("group") || row["kind"] != "follow") {
+          if !row["task"].isEmpty && (isGroup || row["kind"] != "follow") {
             DisclosureGroup("本轮任务", isExpanded: $showTask) {
               Text(verbatim: row["task"]).textSelection(.enabled).frame(
                 maxWidth: .infinity, alignment: .leading
@@ -130,7 +171,27 @@ private struct ChatRow: View {
           if row.flag("partial") {
             Label("仅收到部分内容", systemImage: "text.badge.minus").foregroundStyle(Ink.warning)
           }
-          if !row["body"].isEmpty {
+          if row.flag("replyCard") || row.flag("cardSummary") {
+            let parsedInfo = stream.cardInfo(for: row, session: model)
+            let parsed = parsedInfo.entry
+            if parsed.blocked {
+              Label("卡片可能索取隐私资料，已停用。请使用安全表单。", systemImage: "lock.shield")
+                .foregroundStyle(Ink.warning)
+            } else if let card = parsed.card {
+              if !card.intro.isEmpty {
+                MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
+              }
+              if let source = parsedInfo.source, let identity = parsedInfo.identity {
+                ReplyCardView(model: model, source: source, card: card, identity: identity)
+                  .id(identity)
+              } else {
+                Label("只读卡片", systemImage: "lock").foregroundStyle(Ink.sub)
+                Text(verbatim: card.labels.joined(separator: " · ")).textSelection(.enabled)
+              }
+            } else {
+              MessageText(value: row["body"], font: size, expand: row.flag("expanded"))
+            }
+          } else if !row["body"].isEmpty {
             MessageText(
               value: row["body"], font: size,
               expand: row.flag("expanded") || busy || !row["error"].isEmpty || row.flag("localOnly")
@@ -142,14 +203,21 @@ private struct ChatRow: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           if !row.child("evidence").empty { DeliveryEvidence(model: model, row: row) }
-          if !model.state.flag("readonly") && !model.state.flag("archived") {
+          if !readonly && !archived {
             RowRecovery(model: model, row: row)
           }
-          if !row.child("localCheck").empty { InstallCard(model: model, row: row) }
-          ForEach(row.items("requests")) { req in
-            ApprovalCard(model: model, row: row, request: req).id(req["token"])
+          if !readonly && !row.child("localCheck").empty {
+            InstallCard(model: model, row: row)
+          } else if readonly && !row.child("localCheck").empty {
+            Label("仅供查看的历史检查记录", systemImage: "lock")
+              .font(.system(size: 14)).foregroundStyle(Ink.sub)
           }
-          if row["state"] == "waiting" && row.items("requests").isEmpty
+          if !readonly {
+            ForEach(row.items("requests")) { req in
+              ApprovalCard(model: model, row: row, request: req).id(req["token"])
+            }
+          }
+          if !readonly && row["state"] == "waiting" && row.items("requests").isEmpty
             && row.child("localCheck").empty
           {
             HStack {
@@ -188,9 +256,9 @@ private struct ChatRow: View {
               }
               Menu {
                 if row["state"] == "completed" && !row.flag("localOnly")
-                  && !model.state.flag("archived") && !model.state.flag("readonly")
+                  && !archived && !readonly
                 {
-                  if !model.state.flag("group") && !["outline", "digest"].contains(row["kind"]) {
+                  if !isGroup && !["outline", "digest"].contains(row["kind"]) {
                     Button("带入本轮交接…") { model.openContext(anchor: row.id) }
                   }
                   Button("请人评审…") { model.round("review", source: row) }

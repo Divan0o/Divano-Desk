@@ -76,8 +76,20 @@ struct QuotaReading {
     guard FileManager.default.fileExists(atPath: path) else { return nil }
     return NSWorkspace.shared.icon(forFile: path)
   }()
-  static let brand: NSImage? = NSImage(
-    contentsOf: DeskPaths.resources.appendingPathComponent("apps/web/dist/desk.svg"))
+  static let brand: NSImage? = {
+    let asset = "apps/web/dist/desk.svg"
+    if let image = NSImage(contentsOf: DeskPaths.resources.appendingPathComponent(asset)) {
+      return image
+    }
+    #if SINE_CHECKS
+      // Standalone QA binaries resolve the exact SVG copied by stage.mjs.
+      let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+      return NSImage(contentsOf: root.appendingPathComponent("apps/web/public/desk.svg"))
+    #else
+      return nil
+    #endif
+  }()
 }
 
 struct QuotaDial: View {

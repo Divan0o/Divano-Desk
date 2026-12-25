@@ -14,7 +14,9 @@ struct ContextSession {
   var anchor = ""
   var loading = false
   var saving = false
+  var locating = false
   var group: Bool { slot != "direct" }
+  var hasSelections: Bool { choices.values.contains { !$0.empty } }
   var selection: SineItem { choices[slot] ?? SineItem() }
 
   mutating func resetEditor() {
@@ -33,7 +35,7 @@ struct ContextSession {
     guard ["both", "split"].contains(action["mode"]) else { return [:] }
     var result: DeskObject = [:]
     for id in action.strings("selected") {
-      if let choice = choices[id] { result[id] = choice.raw }
+      if let choice = choices[id], !choice.empty { result[id] = choice.raw }
     }
     return result
   }
@@ -44,15 +46,48 @@ extension SineSession {
     owner: String = "direct", fields: DeskObject = [:], seed: String = "", anchor: String = "",
     skill: BuiltInSkill? = nil
   ) {
-    guard online, nonce.isEmpty, !state.flag("archived"), !state.flag("readonly") else { return }
+    guard online, !isSwitching, !app.pendingTerminate, !context.saving, !context.locating,
+      !isAuthorizingOrConfirming, !isArchiveEditingOrPreparing,
+      !state.flag("archived"), !state.flag("readonly")
+    else { return }
+    if hasCurrentOfflineConflict {
+      note("当前对话有两个版本的草稿，请先核对。")
+      return
+    }
+    guard canEditDraft else { return }
+    if isDraftOverLimit {
+      note(draftOverLimitMessage)
+      return
+    }
+    if let text = staged?.text, isStagedOverLimit {
+      note(draftOverLimitMessage(for: text))
+      return
+    }
+    if !replyToCard.isEmpty {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     if owner == "direct" && staged != nil {
       note("请先核对或移除当前技能草稿。", temporary: true)
+      return
+    }
+    if owner != "direct" && !context.direct.empty {
+      note("请先核对或移除这轮的上下文，避免把材料带给其他助手。", temporary: true)
       return
     }
     if owner == "direct" && state.flag("group") {
       round("both")
       return
     }
+    let priorContext = context
+    let priorMessage = message
+    show("context")
+    guard panel?.id == "context" else {
+      context = priorContext
+      message = priorMessage
+      return
+    }
+    message = ""
     context.resetEditor()
     context.slot = owner
     context.skill = skill
@@ -62,13 +97,11 @@ extension SineSession {
       "id": state.id, "assistant": assistant, "project": project, "route": route, "mode": "direct",
       "text": draft,
     ].merging(fields) { _, next in next }
-    message = ""
-    show("context")
     readContext(anchor: anchor)
   }
 
   func readContext(offset: Int = 0, anchor: String = "") {
-    guard panel?.id == "context", !context.saving else { return }
+    guard panel?.id == "context", !context.saving, !context.locating else { return }
     context.request = UUID().uuidString
     context.loading = true
     var query = context.query
@@ -80,7 +113,7 @@ extension SineSession {
 
   func applyContext(_ choice: DeskObject) {
     guard panel?.id == "context", nonce.isEmpty, !context.loading, !context.saving,
-      !context.report.empty
+      !context.locating, !context.report.empty
     else { return }
     context.request = UUID().uuidString
     context.saving = true
@@ -96,6 +129,7 @@ extension SineSession {
     else { return }
     if event == "context" && context.loading {
       context.loading = false
+      context.request = ""
       let previous = context.selection
       if (!previous.empty && previous["token"] != s["token"])
         || (!context.report.empty && context.report["token"] != s["token"])
@@ -107,6 +141,7 @@ extension SineSession {
     } else if event == "contextApplied" && context.saving {
       let choice = s.child("choice")
       context.saving = false
+      context.request = ""
       let once =
         choice["mode"] != "continue" || !choice.items("items").isEmpty
         || choice.count("limit") > 0 || (state.id.isEmpty && choice.count("count") > 0)
@@ -141,21 +176,29 @@ extension SineSession {
   }
 
   func goToSource(_ id: String) {
+    guard !id.isEmpty, !context.saving, !context.loading, !context.locating else { return }
     if rows.contains(where: { $0.id == id }) {
       focusReply = id
     } else {
-      context.request = UUID().uuidString
-      send("locateContext", ["id": state.id, "anchor": id, "nonce": context.request])
+      guard !state.id.isEmpty else { return }
+      let request = UUID().uuidString
+      context.request = request
+      context.locating = true
+      send("locateContext", ["id": state.id, "anchor": id, "nonce": request])
     }
   }
 
   func locateSource(_ id: String) {
-    guard !id.isEmpty && !context.group else { return }
+    guard !id.isEmpty, !context.group, !context.saving, !context.loading, !context.locating
+    else { return }
     if rows.contains(where: { $0.id == id }) {
       locate(SineItem(["id": id]))
     } else {
-      context.request = UUID().uuidString
-      send("locateContext", ["id": state.id, "anchor": id, "nonce": context.request])
+      guard !state.id.isEmpty else { return }
+      let request = UUID().uuidString
+      context.request = request
+      context.locating = true
+      send("locateContext", ["id": state.id, "anchor": id, "nonce": request])
     }
   }
 }

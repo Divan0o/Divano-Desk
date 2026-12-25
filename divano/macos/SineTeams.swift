@@ -6,8 +6,33 @@ struct TeamList: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 17) {
       HStack {
-        Button("新建团队") { edit(SineItem()) }.buttonStyle(QuietButton(prominent: true, pad: 16))
+        if model.teamCreationDraft == nil {
+          Button("新建团队") { edit(SineItem()) }.buttonStyle(QuietButton(prominent: true, pad: 16))
+        }
         Button("导入模板…") { model.importFile(team: true) }.buttonStyle(QuietButton(hot: true))
+      }
+      if let draft = model.teamCreationDraft {
+        HStack {
+          let saved = model.createdTeam
+          Text((saved == nil ? "待核对 · " : "已保存 · ") + draft.book["name"].or("未命名团队"))
+            .lineLimit(1)
+          Spacer()
+          if let saved {
+            Button("查看团队") {
+              model.teamCreationDraft = nil
+              edit(saved)
+            }.buttonStyle(QuietButton(hot: true))
+            Button("另建同名团队") {
+              model.teamCreationDraft = nil
+              edit(SineItem(["book": draft.book.raw]))
+            }.buttonStyle(QuietButton())
+          } else {
+            Button("继续核对") { edit(SineItem(["book": draft.book.raw])) }
+              .buttonStyle(QuietButton(hot: true))
+          }
+          Button(saved == nil ? "放弃草稿" : "知道了") { model.teamCreationDraft = nil }
+            .buttonStyle(QuietButton())
+        }.card()
       }
       ForEach(model.state.items("teams")) { item in
         let book = item.child("book")
@@ -22,7 +47,9 @@ struct TeamList: View {
             } label: {
               Image(systemName: "ellipsis")
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            Button("用于新对话") { model.useTeam(item.id) }.buttonStyle(QuietButton(hot: true))
+            Button("用模板建群") {
+              model.createLocalTopic(["name": book["name"], "team": item.id])
+            }.buttonStyle(QuietButton(hot: true))
           }
           Text(book.strings("steps").joined(separator: " → ")).foregroundStyle(Ink.sub)
             .font(.system(size: 15)).fixedSize(horizontal: false, vertical: true)
@@ -45,7 +72,8 @@ struct TeamList: View {
           Text(book["name"])
           Spacer()
           Button("编辑并保存…") { edit(SineItem(["book": book.raw])) }.buttonStyle(
-            QuietButton(hot: true))
+            QuietButton(hot: true)
+          ).disabled(model.teamCreationDraft != nil)
         }
       }
     }
@@ -100,17 +128,23 @@ struct TeamEditor: View {
         Text("Antigravity 评审").tag("antigravity")
         Text("直接汇总").tag("none")
       }.frame(maxWidth: 350)
-      Button("保存团队") {
+      let alreadySaved = model.teamSeed.id.isEmpty && model.createdTeam != nil
+      if alreadySaved {
+        Text("团队已保存。可返回列表查看或另建同名团队。").foregroundStyle(Ink.green)
+      }
+      Button(model.isCreating ? "保存中…" : "保存团队") {
+        guard model.online, !model.isCreating else { return }
         let fields: DeskObject = [
           "name": name, "codex": codex, "antigravity": agy,
           "steps": steps.split(separator: "\n").map(String.init),
           "acceptance": acceptance, "review": review,
           "agents": available.filter { selected.contains($0.id) }.map(\.raw),
         ]
-        model.send("team", ["id": model.teamSeed.id, "book": fields])
+        model.saveTeam(fields)
       }.buttonStyle(QuietButton(prominent: true, pad: 15)).disabled(
-        name.trimmed.isEmpty || steps.trimmed.isEmpty || acceptance.trimmed.isEmpty)
-    }.onAppear {
+        !model.online || alreadySaved || name.trimmed.isEmpty || steps.trimmed.isEmpty
+          || acceptance.trimmed.isEmpty)
+    }.disabled(model.isCreating).onAppear {
       name = book["name"]
       codex = book["codex"]
       agy = book["antigravity"]
@@ -128,6 +162,30 @@ struct SineRoundDraft {
   let template, chair, thinking: String
   let selected: Set<String>
   let tasks, sources, routes, efforts: [String: String]
+}
+
+extension SineSession {
+  func memberRoute(_ id: String) -> SineItem? {
+    let route = state.child("memberRoutes").child(id)
+    return route.empty ? nil : route
+  }
+
+  func recommendedModel(for member: String) -> SineItem? {
+    let choices = models.filter { $0["member"] == member }
+    return choices.first { $0.flag("recommended") } ?? choices.first
+  }
+
+  func roundCaption(_ person: SineItem) -> String {
+    let assigned = modelCaption(person)
+    guard !state.flag("group"), person.id == assistant, !model.empty,
+      modelID != person.routeID
+    else { return assigned }
+    // A team duty uses the saved member, while direct messages may use a different model.
+    var direct = person.raw
+    direct["member"] = model["member"]
+    direct["model"] = model["model"]
+    return "本轮 " + assigned + " · 直聊 " + modelCaption(SineItem(direct))
+  }
 }
 
 struct CollaborationPanel: View {
@@ -160,15 +218,12 @@ struct CollaborationPanel: View {
     return model.state.items("teams").first { $0.id == template }?.child("book") ?? SineItem()
   }
   var roster: [SineItem] {
-    var result = [
-      SineItem([
-        "id": "codex", "member": "codex", "name": "Codex", "wave": "triangle", "face": "tide",
-      ]),
-      SineItem([
-        "id": "antigravity", "member": "antigravity", "name": "Antigravity", "wave": "pulse",
-        "face": "ember",
-      ]),
-    ]
+    var result = model.builtInMembers
+    let ids = model.state.strings("groupMembers")
+    if !ids.isEmpty {
+      let available = result + model.state.items("roster")
+      return ids.compactMap { id in available.first { $0.id == id } }
+    }
     let extras =
       model.state.items("roster") + selectedTeam.items("agents") + model.state.items("people")
     for p in extras where !result.contains(where: { $0.id == p.id }) { result.append(p) }
@@ -204,16 +259,12 @@ struct CollaborationPanel: View {
   func options(_ person: SineItem) -> [SineItem] {
     model.models.filter { $0["member"] == person["member"] }
   }
-  func current(_ id: String) -> SineItem? {
-    model.rows.last {
-      $0["owner"] == id && !$0.flag("localOnly") && !["outline", "digest"].contains($0["kind"])
-    }
+  func effectiveEffort(_ id: String) -> String {
+    efforts[id] ?? model.memberRoute(id)?["effort"] ?? ""
   }
   func pick(_ person: SineItem) -> String {
-    let list = options(person)
-    return routes[person.id] ?? current(person.id)?.routeID ?? list.first {
-      $0.flag("recommended")
-    }?.id ?? list.first?.id ?? ""
+    model.memberRoute(person.id)?.routeID ?? routes[person.id]
+      ?? model.recommendedModel(for: person["member"])?.id ?? ""
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 17) {
@@ -345,20 +396,25 @@ struct CollaborationPanel: View {
             selected: Binding(
               get: { pick(p) },
               set: { value in
-                if value != pick(p) { model.dropContext(id, explain: true) }
-                routes[id] = value
+                if value != pick(p) {
+                  model.dropContext(id, explain: true)
+                  routes[id] = value
+                  efforts.removeValue(forKey: id)
+                }
               }),
             effort: Binding(
-              get: { efforts[id] ?? "" },
+              get: { effectiveEffort(id) },
               set: { value in
-                if value != efforts[id] { model.dropContext(id, explain: true) }
-                efforts[id] = value
-              }), compact: true
+                if value != effectiveEffort(id) {
+                  model.dropContext(id, explain: true)
+                  efforts[id] = value
+                }
+              }), compact: true, modelLocked: model.memberRoute(id) != nil
           )
-          .disabled(current(id) != nil)
         } else if id != p["member"] {
-          Text(model.models.first { $0.id == p.routeID }?["name"] ?? "检查模型").font(.system(size: 14))
-            .foregroundStyle(Ink.sub).lineLimit(1)
+          let caption = model.roundCaption(p)
+          Text(verbatim: caption).font(.system(size: 14))
+            .foregroundStyle(Ink.sub).lineLimit(1).truncationMode(.middle).help(caption)
         }
       }
       if selected.contains(id) {
@@ -430,14 +486,24 @@ struct CollaborationPanel: View {
     let id = person.id
     guard id == person["member"], let m = options(person).first(where: { $0.id == pick(person) })
     else { return [:] }
-    return [id: ["member": m["member"], "model": m["model"], "effort": efforts[id] ?? ""]]
+    var entry: DeskObject = ["member": m["member"], "model": m["model"]]
+    if let explicit = efforts[id] {
+      // Only send effort when explicitly changed; "" explicitly resets to model default.
+      entry["effort"] = explicit
+    }
+    return [id: entry]
   }
   func submit() {
     guard valid, model.nonce.isEmpty else { return }
     let ids = roster.map(\.id).filter { selected.contains($0) }
     var per = [String: DeskObject]()
-    for p in roster where p.id == p["member"] && selected.contains(p.id) {
-      per.merge(fieldsFor(p)) { _, new in new }
+    for p in roster where !hosting && p.id == p["member"] && selected.contains(p.id) {
+      let fields = fieldsFor(p)
+      guard !fields.isEmpty else {
+        model.note("所选模型暂不可用，请核对后再发送。")
+        return
+      }
+      per.merge(fields) { _, new in new }
     }
     var fields: DeskObject = [
       "mode": mode, "text": goal, "selected": ids, "assignments": tasks, "sources": sources,
@@ -470,7 +536,11 @@ struct RoundReview: View {
       }
       ForEach(model.preview.items("cards")) { card in
         VStack(alignment: .leading, spacing: 8) {
-          Text(card["name"] + " · " + card["service"] + " · " + card["model"]).fontWeight(.medium)
+          let effortText = card["effortLabel"].or(card["effort"].or("默认"))
+          Text(
+            [card["name"], card["service"], card["model"], "思考 " + effortText]
+              .joined(separator: " · ")
+          ).fontWeight(.medium)
           let usage = card.child("usage")
           if card["mode"] == "empty" || card["mode"] == "fresh" {
             Label(contextMode(card["mode"]) + " · 不带旧历史和可选记忆", systemImage: "arrow.triangle.branch")

@@ -1,7 +1,16 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
-import { resolveIssue } from "./timeline.mjs";
+import {
+  canChangeProject,
+  createTopic,
+  projectFields,
+  updateContact,
+  validateLabelText,
+} from "./contacts.mjs";
+export { validateLabelText };
+import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
+import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { need, localError, uuid, digest } from "./store.mjs";
 import { begin, confirm, dispatch, recordAPI, actOnRequest } from "./rounds.mjs";
@@ -12,7 +21,11 @@ import { peers, titles, apiSlug, catalog, selection, resolvedModel } from "./cat
 import {
   primaryBotId,
   lockedProfiles,
+  faces,
+  waves,
+  look,
 } from "../../../packages/client-runtime/src/divano/profiles.ts";
+import { profileText, labelKey } from "../../../packages/client-runtime/src/divano/profileText.ts";
 import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
 import {
   templateCopy,
@@ -147,19 +160,46 @@ function optionalRequestId(a, message = "操作标识无效。") {
 function person(c, a) {
   const requestId = optionalRequestId(a, "助手操作标识无效。");
   const saved = c.assistants();
+  const offline = c.store.get("unbound", []);
   const id = a.person.id || uuid();
-  const exists = saved.some((x) => x.id === id);
-  if (a.person.id) need(exists);
+  const existing = saved.find((x) => x.id === id);
+  const unbound = offline.find((x) => x.id === id);
+  if (a.person.id) need(existing || unbound);
   const others = saved.filter((p) => p.id !== id);
+  const waiting = offline.filter((p) => p.id !== id);
   if (a.op === "savePerson") {
-    need(a.person.name.trim() !== "小弦", "这个名称已被基础助手使用。");
     const p = { ...a.person, id };
-    if (!p.effort) delete p.effort;
-    selection(c.cfg, c.profiles, p);
-    others.push(p);
-  } else need(exists);
+    const fields = profileText(p.name, p.duty);
+    const key = labelKey(fields.name);
+    need(
+      !["我", "小弦", ...peers].includes(key) &&
+        ![...others, ...waiting].some((item) => labelKey(item.name) === key),
+      "助手名称重复或已被占用，请换一个名称。",
+    );
+    if (p.unbound === true) {
+      need(
+        !a.person.id &&
+          !p.member &&
+          !p.model &&
+          !p.effort &&
+          faces.includes(p.face) &&
+          waves.includes(p.wave),
+        "请重新核对未连接的助手。",
+      );
+      waiting.push({ id, ...fields, unbound: true, ...look(p) });
+    } else {
+      if (unbound)
+        need(unbound.wave === p.wave && unbound.face === p.face, "已保存的头像不能修改。");
+      if (!p.effort) delete p.effort;
+      selection(c.cfg, c.profiles, p);
+      others.push(p);
+    }
+  } else need(existing || unbound);
   c.store.transact(() => {
     c.store.set("assistants", lockedProfiles(saved, others));
+    c.store.set("unbound", waiting);
+    if (!a.person.id)
+      c.store.set("contact:person:" + id, { id: "person:" + id, visited: Date.now() });
     if (a.op === "deletePerson") {
       c.store.removeItem(memoryKey(c.store.environment, id));
       c.store.removeItem(memoryBindings(memoryKey(c.store.environment, id)));
@@ -175,34 +215,66 @@ function person(c, a) {
       }
     }
   });
-  c.emit("saved", { op: a.op, id, ...(requestId ? { requestId } : {}) });
+  c.emit("saved", {
+    op: a.op,
+    id,
+    ...(a.person.unbound === true ? { unbound: true } : {}),
+    ...(requestId ? { requestId } : {}),
+  });
 }
 function flags(c, a) {
   const r = c.store.room(a.id);
   need(r);
+  need(!isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
   if (a.op === "restore") {
     need(r.archived);
     r.archived = false;
     r.restored = Date.now();
   } else if (a.op === "rename") {
-    need(
-      typeof a.title === "string" &&
-        a.title.trim() &&
-        a.title.length <= 100 &&
-        !/[\r\n\0]/u.test(a.title),
-      "请输入 1 至 100 字的对话名称。",
-    );
+    const requestId = optionalRequestId(a, "重命名操作标识无效。");
+    need(!r.archived, "已归档的对话不能重命名。");
+    const reason = validateLabelText(a.title, { max: 100, allowEmpty: false, name: "对话名称" });
+    need(!reason, reason);
     r.title = a.title.trim();
+    c.store.save(r);
+    if (requestId) c.emit("saved", { op: "rename", id: r.id, requestId });
+    return;
   } else if (a.op === "steps") {
-    need(validChecks(r.playbook, a.checked));
-    r.checked = a.checked;
+    need(
+      r.id === c.selected && !r.archived && !isReadOnlyRoom(r, c.store.environment) && r.playbook,
+      "请先切换到可编辑的对话。",
+    );
+    const checked = r.checked ?? [];
+    need(
+      typeof a.on === "boolean" &&
+        validChecks(r.playbook, [a.index]) &&
+        validChecks(r.playbook, checked) &&
+        a.bookVersion === digest(JSON.stringify(r.playbook)),
+      "流程已变化，请重新核对。",
+    );
+    // Merge the requested state for this one row into the latest stored set.
+    // Ordered IPC makes repeated requests idempotent, even before a redraw.
+    if (checked.includes(a.index) === a.on) return;
+    r.checked = a.on
+      ? [...checked, a.index].sort((x, y) => x - y)
+      : checked.filter((i) => i !== a.index);
   } else {
     need(["pinned", "private", "excluded", "archived"].includes(a.key));
-    if (a.key === "archived") {
+    if (a.key !== "archived") {
+      need(!r.archived, "已归档的对话不能修改标记，请先恢复对话。");
+    } else {
+      need(!isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
       const v = c.view(r);
       need(
         a.value && !v.activeCount && !v.pending && !v.unresolved && !v.uncertain && !v.openGoals,
         "请先处理等待中的操作。",
+      );
+      need(
+        c.editing !== r.id &&
+          !c.unsavedDrafts?.has(r.id) &&
+          !(c.preparing && !c.preparing.abandoned && c.preparing.id === r.id) &&
+          !(c.batch && (c.batch.origin === r.id || c.batch.room?.id === r.id)),
+        "当前对话正在编辑或待确认发送，请先完成或取消后再归档。",
       );
     }
     r[a.key] = a.value === true;
@@ -278,7 +350,7 @@ function prepareRoomExport(c, room) {
     for (const p of entry.packets) {
       need(p.state !== "pending", "还有消息未确认送达，请先在原对话核实，避免重复派单。");
       const row = rowsById.get(p.messageId);
-      const uncertain = p.state === "unknown" || (p.to === "api" && row?.state === "unverified");
+      const uncertain = p.state === "unknown" || row?.state === "unverified";
       if (uncertain) {
         need(row?.handled === true, "还有结果未知的消息未处理，请先核实并标记已处理后再导出。");
         omit = true;
@@ -288,29 +360,37 @@ function prepareRoomExport(c, room) {
   }
   if (omittedEntries.size === 0) return { room, omitted: 0 };
   const roster = new Map((room.agents ?? []).map((agent) => [agent.id, agent.member]));
-  const omittedMessageIds = new Set();
-  const keptSpeakers = new Set();
-  for (const entry of room.entries) {
-    if (omittedEntries.has(entry)) {
-      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
-      continue;
-    }
-    const orphan = entry.packets.some(
-      (p) =>
-        (p.retryOf !== undefined && omittedMessageIds.has(p.retryOf)) ||
-        (Array.isArray(p.references) &&
-          p.references.some((r) => omittedMessageIds.has(r?.anchor))) ||
-        (p.fromAgentId !== undefined &&
-          roster.get(p.fromAgentId) !== p.from &&
-          !keptSpeakers.has(JSON.stringify([p.fromAgentId, p.from]))),
-    );
-    if (orphan) {
-      omittedEntries.add(entry);
-      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
-      continue;
-    }
+  const omittedIds = new Set();
+  const markOmitted = (entry) => {
+    omittedEntries.add(entry);
+    if (entry.id !== undefined) omittedIds.add(entry.id);
     for (const p of entry.packets) {
-      if (p.agentId) keptSpeakers.add(JSON.stringify([p.agentId, p.to]));
+      if (p.messageId !== undefined) omittedIds.add(p.messageId);
+    }
+  };
+  for (const entry of omittedEntries) markOmitted(entry);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const keptSpeakers = new Set();
+    for (const entry of room.entries) {
+      if (omittedEntries.has(entry)) continue;
+      const orphan = entry.packets.some(
+        (p) =>
+          (p.retryOf !== undefined && omittedIds.has(p.retryOf)) ||
+          (Array.isArray(p.references) && p.references.some((r) => omittedIds.has(r?.anchor))) ||
+          (p.fromAgentId !== undefined &&
+            roster.get(p.fromAgentId) !== p.from &&
+            !keptSpeakers.has(JSON.stringify([p.fromAgentId, p.from]))),
+      );
+      if (orphan) {
+        markOmitted(entry);
+        changed = true;
+        continue;
+      }
+      for (const p of entry.packets) {
+        if (p.agentId) keptSpeakers.add(JSON.stringify([p.agentId, p.to]));
+      }
     }
   }
   const kept = room.entries.filter((entry) => !omittedEntries.has(entry));
@@ -363,6 +443,18 @@ export async function handle(c, a) {
       c.profiles = a.profiles;
       c.batch = null;
       break;
+    case "newTopic":
+      return createTopic(c, a);
+    case "contact": {
+      const requestId = optionalRequestId(a);
+      if (a.key === "section") {
+        const reason = validateLabelText(a.value, { max: 24, allowEmpty: true, name: "分区名" });
+        need(!reason, reason);
+      }
+      updateContact(c, a);
+      if (requestId) c.emit("saved", { op: a.op, id: a.contact, requestId });
+      break;
+    }
     case "select":
       c.select(a.id);
       return;
@@ -408,12 +500,33 @@ export async function handle(c, a) {
       if (id !== c.selected) return;
       const draftRevision = hasRevision ? a.draftRevision : undefined;
       const flushToken = hasFlushToken ? a.flushToken : undefined;
-      c.unsavedDrafts.add(id);
       const room = id ? c.store.room(id) : undefined;
-      const validProject =
-        typeof a.project === "string" && a.project && c.projects.has(a.project)
-          ? a.project
-          : undefined;
+      if (room) {
+        need(
+          !room.archived && !isReadOnlyRoom(room, c.store.environment),
+          "这段对话仅供查阅，不能保存草稿。",
+        );
+      }
+      const editableProject = canChangeProject(c, room);
+      need(a.project == null || typeof a.project === "string", "请选择已连接的工作目录。");
+      const validProject = c.projects.has(a.project) ? a.project : undefined;
+      const changingProject = room?.provisional && a.project && a.project !== room.projectId;
+      // Reject invalid input before taking the write barrier. A previous
+      // failed transaction must still block switching until a real save.
+      if (changingProject) {
+        need(
+          validProject && editableProject && !c.batch && !c.preparing,
+          "项目已变化，请重新选择。",
+        );
+      }
+      if (a.replyToCard !== undefined) {
+        const replying =
+          isUUID(a.replyToCard) && room
+            ? packets(room).find((packet) => packet.messageId === a.replyToCard)
+            : undefined;
+        need(replying?.replyCard === 1 && !replying.historical, "卡片来源已变化，请重新核对。");
+      }
+      c.unsavedDrafts.add(id);
       const validAssistant =
         typeof a.assistant === "string" &&
         a.assistant &&
@@ -462,7 +575,23 @@ export async function handle(c, a) {
         }
       }
       c.store.transact(() => {
+        if (changingProject) {
+          c.store.save({ ...room, ...projectFields(c.projects.get(validProject)) });
+        }
         const prev = c.store.get(draftKey);
+        const choice = "projectChoice:" + id;
+        // When no text is left there is no draft row. Keep an unresolved
+        // choice, or a blank conversation's selected folder, separately.
+        const project = editableProject
+          ? a.project == null
+            ? (prev?.project ?? c.store.get(choice))
+            : (validProject ?? "")
+          : undefined;
+        if (editableProject) {
+          if (!a.text.trim() && (project === "" || (!room && project != null)))
+            c.store.set(choice, project);
+          else c.store.removeItem(choice);
+        }
         if (clearRoute) c.store.removeItem(routeKey);
         else if (nextRoute) c.store.set(routeKey, nextRoute);
         else if (a.route === undefined && !c.store.get(routeKey)) {
@@ -473,11 +602,16 @@ export async function handle(c, a) {
           const sameIncarnation =
             prev &&
             prev.text === a.text &&
+            prev.replyToCard === a.replyToCard &&
+            (prev.project ?? null) === (project ?? null) &&
+            (prev.assistant ?? undefined) === (validAssistant ?? undefined) &&
+            ((!prev.pendingRoute && !pendingRoute) || sameRoute(prev.pendingRoute, pendingRoute)) &&
             (prev.draftRevision ?? undefined) === (draftRevision ?? undefined) &&
             typeof prev.draftVersion === "string";
           c.store.set(draftKey, {
             text: a.text,
-            ...(validProject ? { project: validProject } : {}),
+            ...(a.replyToCard ? { replyToCard: a.replyToCard } : {}),
+            ...(project != null ? { project } : {}),
             ...(validAssistant ? { assistant: validAssistant } : {}),
             ...(pendingRoute ? { pendingRoute } : {}),
             ...(draftRevision ? { draftRevision } : {}),
@@ -521,6 +655,10 @@ export async function handle(c, a) {
       return dispatch(c, a);
     case "abandon":
       if (a.nonce === c.batch?.nonce) c.batch = null;
+      if (a.nonce && c.preparing?.nonce === a.nonce) {
+        c.preparing.abandoned = true;
+        c.preparing = false;
+      }
       return;
     case "apiResult":
       return recordAPI(c, a);
@@ -557,11 +695,40 @@ export async function handle(c, a) {
       return registerFolder(c, a);
     case "team": {
       const requestId = optionalRequestId(a, "团队操作标识无效。");
-      const id = a.id || uuid();
-      if (a.id) need(c.store.get("team:" + id));
+      const creationId = a.creationId;
+      if (creationId !== undefined) {
+        need(!a.id && recordId(creationId), "团队创建标识无效。");
+      }
       const book = templateCopy(a.book);
-      c.store.set("team:" + id, { id, book });
-      c.emit("saved", { op: "team", id, ...(requestId ? { requestId } : {}) });
+      need(labelKey(book.name), "团队名称不能包含不可见或控制字符。");
+      const id = a.id || creationId || uuid();
+      const key = "team:" + id;
+      if (creationId) {
+        // The initial digest survives later edits and deletion. A stale retry
+        // must neither roll a team back nor recreate a removed team.
+        const receipt = "teamCreate:" + creationId;
+        const fingerprint = digest(JSON.stringify(book));
+        c.store.transact(() => {
+          const original = c.store.get(receipt);
+          if (original) {
+            need(original === fingerprint, "这次创建已有其他内容，请核对团队或另建。");
+            need(c.store.get(key), "原团队已移除。如需保留，请另建团队。");
+            return;
+          }
+          need(!c.store.get(key), "团队标识已使用，请重新核对。");
+          c.store.set(key, { id, book });
+          c.store.set(receipt, fingerprint);
+        });
+      } else {
+        if (a.id) need(c.store.get(key));
+        c.store.set(key, { id, book });
+      }
+      c.emit("saved", {
+        op: "team",
+        id,
+        ...(creationId ? { creationId } : {}),
+        ...(requestId ? { requestId } : {}),
+      });
       break;
     }
     case "deleteTeam":
@@ -617,6 +784,37 @@ export async function handle(c, a) {
     case "snapshot":
       // A bad pipe frame must never trigger a dispatch or a provider/network retry.
       c.lastSent = "";
+      if (typeof a.nonce === "string" && isUUID(a.nonce) && typeof a.origin === "string") {
+        const receipt = c._lastDispatchReceipt;
+        const batchMatches = c.batch?.nonce === a.nonce;
+        const expiredIdleBatch =
+          batchMatches && !c.batch.delivery && !c.batch.confirming && c.batch.expires <= Date.now();
+        if (receipt && receipt.nonce === a.nonce) {
+          if (receipt.origin === a.origin) {
+            c.emit("sent", {
+              id: receipt.id,
+              origin: receipt.origin,
+              nonce: receipt.nonce,
+              ...(receipt.draftCleared ? {} : { text: "" }),
+            });
+          }
+        } else if (expiredIdleBatch) {
+          if (c.batch.origin === a.origin && c.preparing?.nonce !== a.nonce) {
+            c.batch = null;
+            c.emit("issue", {
+              op: "dispatch",
+              nonce: a.nonce,
+              text: "本次待确认的派单已过期或未提交，请核对对话，未自动重发。",
+            });
+          }
+        } else if (!batchMatches && c.preparing?.nonce !== a.nonce) {
+          c.emit("issue", {
+            op: "dispatch",
+            nonce: a.nonce,
+            text: "未找到本次待确认的派单记录，可能未提交或已结束，请核对对话，未自动重发。",
+          });
+        }
+      }
       break;
     case "refresh": {
       const r = c.store.room(c.selected);

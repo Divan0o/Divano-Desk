@@ -8,7 +8,9 @@ struct SinePanels: View {
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
     "teams": "团队与流程", "team": "编辑团队", "grants": "项目授权", "archive": "七天归档", "memory": "助手记忆",
-    "round": "协作", "confirm": "核对本轮", "recent": "最近对话", "archived": "已归档", "running": "进行中",
+    "round": "协作", "confirm": "核对本轮", "recent": "全部话题", "archived": "已归档", "running": "进行中",
+    "primaryTopic": "为小弦选择模型", "quickPerson": "新助手", "newGroup": "新群聊", "topics": "切换话题",
+    "search": "搜索", "section": "调整分区",
     "oldDrafts": "旧版未发送的草稿", "steps": "本轮流程", "rename": "重命名",
   ]
   var id: String { model.panel?.id ?? "" }
@@ -38,13 +40,23 @@ struct SinePanels: View {
       }
       if id == "context" {
         ContextPanel(model: model)
+      } else if ["topics", "search", "running", "recent", "archived"].contains(id) {
+        content.id(id).padding(24)
       } else {
         ScrollView {
           content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }.font(.system(size: 16)).foregroundStyle(Ink.text).background(Ink.page).tint(Ink.green)
-      .frame(width: min(670, usable.width - 100), height: min(650, usable.height - 120))
+      .frame(
+        width: min(
+          ["quickPerson", "newGroup", "section", "primaryTopic"].contains(id) ? 510 : 670,
+          usable.width - 100),
+        height: min(
+          ["section", "primaryTopic"].contains(id)
+            ? 276 : id == "quickPerson" ? 422 : id == "newGroup" ? 570 : 650,
+          usable.height - 120)
+      )
       .interactiveDismissDisabled(
         id == "confirm" || id == "context" || !model.nonce.isEmpty
           || (id == "archive" && (model.archiveDirty || model.archivePreparing)))
@@ -62,6 +74,11 @@ struct SinePanels: View {
     case "confirm": RoundReview(model: model)
     case "people": PersonList(model: model)
     case "assistant": PersonEditor(model: model)
+    case "primaryTopic": PrimaryTopicPanel(model: model)
+    case "quickPerson": QuickPersonPanel(model: model)
+    case "newGroup": NewGroupPanel(model: model)
+    case "section": ContactSectionEditor(model: model)
+    case "topics", "search": TopicBrowser(model: model, scoped: id == "topics")
     case "teams": TeamList(model: model)
     case "team": TeamEditor(model: model)
     case "grants": grants
@@ -80,7 +97,7 @@ struct SinePanels: View {
       if model.state.items("oldDrafts").isEmpty { Text("草稿均已处理。") }
       ForEach(model.state.items("oldDrafts")) { draft in
         VStack(alignment: .leading, spacing: 8) {
-          Text(draft["title"]).fontWeight(.medium)
+          Text(draft.topicLabel.or("旧版草稿")).fontWeight(.medium)
           if draft.flag("attachment") { Text("附件引用保留在旧版记录里。").foregroundStyle(Ink.warning) }
           if model.oldDraft.id == draft.id {
             Text(verbatim: model.oldDraft["text"]).textSelection(.enabled).fixedSize(
@@ -168,19 +185,25 @@ struct SinePanels: View {
   }
   private var steps: some View {
     let book = model.state.child("book")
-    let checked = model.state.raw["checked"] as? [Int] ?? []
+    let snapshot = model.state
+    let checked = Set(snapshot.raw["checked"] as? [Int] ?? [])
+    let editable = model.canToggleSteps
     return VStack(alignment: .leading, spacing: 16) {
       Text(book["name"]).font(.system(size: 19, weight: .semibold))
+      if model.isAwaitingReconnectState {
+        Text("正在等待重连后的首个有效快照，暂不可勾选。")
+          .font(.system(size: 14))
+          .foregroundStyle(Ink.warning)
+      }
       ForEach(Array(book.strings("steps").enumerated()), id: \.offset) { i, name in
         Toggle(
           name,
           isOn: Binding(
             get: { checked.contains(i) },
             set: { on in
-              model.send(
-                "steps",
-                ["id": model.state.id, "checked": on ? checked + [i] : checked.filter { $0 != i }])
-            }))
+              _ = model.toggleStep(
+                roomID: snapshot.id, index: i, on: on, bookVersion: snapshot["bookVersion"])
+            })).disabled(!editable)
       }
       Text("验收标准").fontWeight(.semibold)
       Text(book["acceptance"]).textSelection(.enabled)
@@ -188,21 +211,75 @@ struct SinePanels: View {
   }
 }
 
+final class ListFilterCache: ObservableObject {
+  private var contentVersion: UInt64 = 0
+  private var contentIdentity: DirectoryIdentity?
+  private var mode = ""
+  private var query = ""
+  private var entries: [SineItem] = []
+
+  @MainActor func resolve(directory: TopicDirectory, mode: String, query: String) -> [SineItem] {
+    if query.isEmpty { return directory.rooms(forMode: mode) }
+    if contentIdentity === directory.contentIdentity
+      && contentVersion == directory.contentVersion && self.mode == mode && self.query == query
+    {
+      return entries
+    }
+    #if SINE_CHECKS
+      ConversationList.filterCount += 1
+    #endif
+    let filtered = directory.rooms(forMode: mode).filter { directory.matches($0, query: query) }
+    contentVersion = directory.contentVersion
+    contentIdentity = directory.contentIdentity
+    self.mode = mode
+    self.query = query
+    entries = filtered
+    return filtered
+  }
+}
+
 struct ConversationList: View {
-  @ObservedObject var model: SineSession
+  #if SINE_CHECKS
+    @MainActor static var filterCount = 0
+  #endif
+  let model: SineSession
+  @ObservedObject private var dir: DirectorySlice
   let mode: String
   @SineState private var text = ""
+  @StateObject private var filterCache = ListFilterCache()
+  init(model: SineSession, mode: String) {
+    self.model = model
+    self.mode = mode
+    _dir = ObservedObject(wrappedValue: model.directorySlice)
+  }
   var body: some View {
+    let directory = dir.directory
+    let entries = filterCache.resolve(directory: directory, mode: mode, query: text.trimmed)
     VStack(alignment: .leading, spacing: 10) {
       TextField("搜索标题", text: $text).sineField()
-      let entries = model.rooms.filter { room in
-        (mode == "running"
-          ? room.needsAttention
-          : room.flag("archived") == (mode == "archived"))
-          && (text.isEmpty || room["title"].localizedCaseInsensitiveContains(text))
+      TopicScroller { native in
+        if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
+        if !entries.isEmpty {
+          TopicRows(
+            model: model, rooms: entries, current: dir.selectedID, scale: dir.scale, native: native,
+            directory: directory)
+        }
+        if mode == "recent" {
+          let hidden = directory.hidden
+          if !hidden.isEmpty {
+            Divider()
+            Text("已隐藏").foregroundStyle(Ink.sub)
+            ForEach(hidden) { contact in
+              HStack {
+                ContactFace(contact: contact, size: 30)
+                Text(verbatim: contact.name)
+                Spacer()
+                Button("恢复显示") { model.hideContact(contact) }.buttonStyle(QuietButton(hot: true))
+              }
+            }
+          }
+        }
       }
-      if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
-      ForEach(entries) { r in ConversationLink(model: model, room: r) }
     }
   }
 }
@@ -210,28 +287,44 @@ struct RenamePanel: View {
   @ObservedObject var model: SineSession
   @SineState private var text = ""
   private static let maxTitleUTF16Length = 100
-  private var isTooLong: Bool { text.utf16.count > Self.maxTitleUTF16Length }
+  static func validationError(_ text: String) -> String? {
+    SineRules.validateLabel(text, maxUTF16: maxTitleUTF16Length, allowEmpty: false, name: "对话名称")
+  }
   static func acceptsTitle(_ text: String) -> Bool {
-    !text.trimmed.isEmpty && text.utf16.count <= maxTitleUTF16Length
-      && !text.unicodeScalars.contains { $0.value == 0 || $0 == "\r" || $0 == "\n" }
+    validationError(text) == nil
   }
   var body: some View {
+    let targetID = model.selectedRoom.id
+    let locked = model.isRoomLockedForRename(targetID)
+    let error = locked ? "已归档或只读的对话不能重命名。" : Self.validationError(text)
+    let busy = model.isCreating
     VStack(alignment: .leading, spacing: 16) {
-      TextField("对话名称", text: $text).sineField()
-      if isTooLong {
-        Text("对话名称过长（最多 \(Self.maxTitleUTF16Length) 个字符单元，当前 \(text.utf16.count)）。")
+      TextField("对话名称", text: $text)
+        .sineField()
+        .disabled(locked || busy)
+        .onChange(of: text) { _, value in
+          model.saveRenameDraft(value, for: targetID)
+        }
+      if let error {
+        Text(verbatim: error)
           .font(.system(size: 13))
           .foregroundStyle(Ink.warning)
+          .fixedSize(horizontal: false, vertical: true)
       }
       Button("保存") {
-        guard Self.acceptsTitle(text),
-          model.send("rename", ["id": model.selectedRoom.id, "title": text])
-        else { return }
-        model.panel = nil
+        guard !locked, error == nil, model.online, !busy else { return }
+        model.message = ""
+        model.saveRenameDraft(text, for: targetID)
+        _ = model.send("rename", ["id": targetID, "title": text])
       }
-      .buttonStyle(QuietButton(prominent: true)).disabled(!Self.acceptsTitle(text))
+      .buttonStyle(QuietButton(prominent: true))
+      .disabled(locked || busy || !model.online || error != nil)
       .keyboardShortcut(.defaultAction)
-    }.onAppear { text = model.selectedRoom["title"] }
+    }
+    .onAppear { text = model.initialRenameDraft(for: model.selectedRoom) }
+    .onChange(of: model.selectedRoom.id) { _, _ in
+      text = model.initialRenameDraft(for: model.selectedRoom)
+    }
   }
 }
 
@@ -268,7 +361,7 @@ struct ArchivePanel: View {
     let alreadyExcluded = r.flag("excluded")
     return HStack {
       VStack(alignment: .leading, spacing: 6) {
-        Text(r["title"].or("原对话")).lineLimit(2)
+        Text(r.topicLabel.or("原对话")).lineLimit(2)
         if r.flag("blocked") {
           Text(Self.displayReason(r["reason"])).foregroundStyle(Ink.warning).font(
             .system(size: 14))

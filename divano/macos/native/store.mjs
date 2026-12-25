@@ -10,6 +10,10 @@ import {
   primaryBotId,
 } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { templateCopy } from "../../../packages/client-runtime/src/divano/playbooks.ts";
+import {
+  businessNotice,
+  legacyMemoryNotices,
+} from "../../../packages/client-runtime/src/divano/businessIssue.ts";
 import { readMemory } from "../../../packages/client-runtime/src/divano/memory.ts";
 import { digest } from "../runtime.mjs";
 
@@ -47,31 +51,12 @@ export function localError(reason, options) {
 export function need(condition, reason = "这项内容已变化，请重新核对。") {
   if (!condition) throw localError(reason);
 }
-// Compatibility allowlist ONLY for untagged bare Error instances thrown by
-// shared runtime modules (memory.ts) and exact legacy test assertions.
-// Do NOT add new native error copy here — use need() or localError() instead.
-const knownIssues = new Set([
-  "Codex 尚未连接或模型不可用，请检查设置。",
-  "Antigravity 尚未连接或模型不可用，请检查设置。",
-  "API 尚未连接或模型不可用，请检查设置。",
-  "API 连接已变化，请重新核对。",
-  "请先选择本机助手。",
-  "请先选择模型。",
-  "每位助手最多保存 32 条记忆。",
-  "这份记忆不完整。",
-  "每条记忆请填写 1 至 2,000 字。",
-  "无法读取本机记忆，未带入任何内容。",
-  "记忆已更新，请重新查看。",
-  "无法保存记忆，请检查本机空间。",
-  "模型或记忆已变化，请重新预览。",
-  "请重新选择带入的记忆。",
-  "接收助手或模型已变化，请重新预览。",
-  "每条消息含记忆最多 24,000 字，请减少选择。",
-  "这项内容已变化，请重新核对。",
-]);
+// Only exact legacy messages may be accepted without a trusted error code.
+// New notices must use businessError, need or localError.
+const knownIssues = new Set(legacyMemoryNotices);
 export function safeIssue(error) {
   if (!(error instanceof Error)) return defaultIssue;
-  const trusted = trustedIssues.get(error);
+  const trusted = trustedIssues.get(error) ?? businessNotice(error);
   if (trusted !== undefined) return trusted;
   try {
     const text = error.message;
@@ -219,20 +204,56 @@ export function migrationReport(items) {
   };
 }
 
+function assertSafeStoreFile(filePath, reason = "对话目录已更改。") {
+  const stat = NodeFS.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return null;
+  need(
+    !stat.isSymbolicLink() &&
+      stat.isFile() &&
+      stat.nlink === 1 &&
+      NodeFS.realpathSync(filePath) === filePath,
+    reason,
+  );
+  return stat;
+}
+
 export class DesktopStore {
   constructor(home, environment, read = legacyValues) {
+    need(typeof home === "string" && NodePath.isAbsolute(home), "对话目录已更改。");
     const folder = NodePath.join(home, "sine-native");
-    NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const path = NodePath.join(folder, "conversations.sqlite");
+    const parent = NodePath.dirname(folder);
+    const parentStat = NodeFS.lstatSync(parent, { throwIfNoEntry: false });
+    if (parentStat) {
+      need(
+        !parentStat.isSymbolicLink() &&
+          parentStat.isDirectory() &&
+          NodeFS.realpathSync(parent) === parent,
+        "对话目录已更改。",
+      );
+    }
+    let folderStat = NodeFS.lstatSync(folder, { throwIfNoEntry: false });
+    if (!folderStat) {
+      NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      folderStat = NodeFS.lstatSync(folder, { throwIfNoEntry: false });
+    }
     need(
-      NodeFS.realpathSync(folder) === folder &&
-        (!NodeFS.existsSync(path) ||
-          (NodeFS.realpathSync(path) === path && NodeFS.lstatSync(path).nlink === 1)),
+      folderStat &&
+        !folderStat.isSymbolicLink() &&
+        folderStat.isDirectory() &&
+        NodeFS.realpathSync(folder) === folder,
       "对话目录已更改。",
     );
+    if ((folderStat.mode & 0o7777 & ~0o700) !== 0) {
+      NodeFS.chmodSync(folder, folderStat.mode & 0o700);
+    }
+    const path = NodePath.join(folder, "conversations.sqlite");
+    for (const file of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+      assertSafeStoreFile(file);
+    }
     const db = (this.db = new NodeSqlite.DatabaseSync(path));
     try {
-      NodeFS.chmodSync(path, 0o600);
+      const dbStat = assertSafeStoreFile(path);
+      if (dbStat && (dbStat.mode & 0o7777) !== 0o600) NodeFS.chmodSync(path, 0o600);
       db.exec(
         "PRAGMA busy_timeout=4000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS native(key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS originals(key TEXT PRIMARY KEY,data TEXT NOT NULL,checksum TEXT NOT NULL)",
       );
@@ -242,6 +263,25 @@ export class DesktopStore {
       this.listRaw = db.prepare(
         "SELECT data FROM native WHERE substr(key,1,length(?))=? ORDER BY rowid",
       );
+      this.listRange = db.prepare("SELECT data FROM native WHERE key>=? AND key<? ORDER BY rowid");
+      this.listRangeEntries = db.prepare(
+        "SELECT key, data FROM native WHERE key>=? AND key<? ORDER BY rowid",
+      );
+      this.listRoomKeysStmt = db.prepare(
+        "SELECT key FROM native WHERE key>='room:' AND key<'room;' ORDER BY rowid",
+      );
+      this.listDraftFlagsStmt = db.prepare(
+        "SELECT key, CASE WHEN length(data) <= 16 THEN data ELSE '1' END AS sample FROM native WHERE key>='draft:' AND key<'draft;'",
+      );
+      this.dataVersionStmt = db.prepare("PRAGMA data_version");
+      this.totalChangesStmt = db.prepare("SELECT total_changes() AS n");
+      this._seq = 0;
+      this._fullSeq = 0;
+      this._log = [];
+      this._txDepth = 0;
+      this._txDirty = [];
+      this._lastDataVersion = this._readDataVersion();
+      this._lastTotalChanges = this._readTotalChanges();
       this.environment = environment;
       this.transact(() => {
         if (this.get("migration")) {
@@ -274,15 +314,153 @@ export class DesktopStore {
       throw error;
     }
   }
+  _readDataVersion() {
+    const value = this.dataVersionStmt.get()?.data_version;
+    return typeof value === "number" ? value : -1;
+  }
+  _readTotalChanges() {
+    const value = this.totalChangesStmt.get()?.n;
+    return typeof value === "number" ? value : -1;
+  }
+  _markFull() {
+    this._seq++;
+    this._fullSeq = this._seq;
+    this._log.length = 0;
+  }
+  _markKey(key) {
+    this._seq++;
+    this._log.push([this._seq, key]);
+    if (this._log.length > 1024) {
+      this._fullSeq = this._seq;
+      this._log.length = 0;
+    }
+  }
+  _runWrite(key, fn) {
+    const outside = this._txDepth === 0;
+    const beforeData = outside ? this._readDataVersion() : this._lastDataVersion;
+    const beforeChanges = this._readTotalChanges();
+    const untracked =
+      beforeData < 0 ||
+      beforeChanges < 0 ||
+      beforeData !== this._lastDataVersion ||
+      beforeChanges !== this._lastTotalChanges;
+    try {
+      fn();
+    } catch (error) {
+      this._markFull();
+      if (outside) {
+        this._lastDataVersion = this._readDataVersion();
+        this._lastTotalChanges = this._readTotalChanges();
+      }
+      throw error;
+    }
+    const afterData = outside ? this._readDataVersion() : beforeData;
+    const afterChanges = this._readTotalChanges();
+    if (untracked || afterData < 0 || afterChanges < 0 || afterData !== beforeData) {
+      this._markFull();
+    } else if (this._txDepth > 0) {
+      this._txDirty.push(key);
+    } else {
+      this._markKey(key);
+    }
+    this._lastDataVersion = afterData;
+    this._lastTotalChanges = afterChanges;
+  }
+  syncChanges(cursor) {
+    if (this._txDepth > 0) {
+      return { full: true, keys: null, cursor: null };
+    }
+    const dv = this._readDataVersion();
+    const tc = this._readTotalChanges();
+    if (dv < 0 || tc < 0 || dv !== this._lastDataVersion || tc !== this._lastTotalChanges) {
+      this._markFull();
+      this._lastDataVersion = dv;
+      this._lastTotalChanges = tc;
+    }
+    if (!cursor || cursor.fullSeq !== this._fullSeq) {
+      return {
+        full: true,
+        keys: null,
+        cursor: { seq: this._seq, fullSeq: this._fullSeq },
+      };
+    }
+    if (cursor.seq === this._seq) {
+      return { full: false, keys: null, cursor };
+    }
+    const keys = [];
+    for (let i = this._log.length - 1; i >= 0; i--) {
+      const [seq, key] = this._log[i];
+      if (seq <= cursor.seq) break;
+      keys.push(key);
+    }
+    return {
+      full: false,
+      keys,
+      cursor: { seq: this._seq, fullSeq: this._fullSeq },
+    };
+  }
+  listRoomKeys() {
+    return this.listRoomKeysStmt.all().map((r) => r.key.slice(5));
+  }
+  listDraftFlags() {
+    const flags = new Set();
+    for (const row of this.listDraftFlagsStmt.all()) {
+      const id = row.key.slice(6);
+      if (id === "") continue;
+      if (row.sample === "1" || Boolean(JSON.parse(row.sample))) flags.add(id);
+    }
+    return flags;
+  }
+  listEntries(prefix) {
+    const upper = prefix.slice(0, -1) + ";";
+    return this.listRangeEntries
+      .all(prefix, upper)
+      .map((r) => [r.key.slice(prefix.length), JSON.parse(r.data)]);
+  }
   transact(change) {
+    const beforeData = this._readDataVersion();
+    const beforeChanges = this._readTotalChanges();
+    if (
+      beforeData < 0 ||
+      beforeChanges < 0 ||
+      beforeData !== this._lastDataVersion ||
+      beforeChanges !== this._lastTotalChanges
+    ) {
+      this._markFull();
+    }
     this.db.exec("BEGIN IMMEDIATE");
+    this._txDepth++;
+    this._txDirty = [];
     try {
       const result = change();
       this.db.exec("COMMIT");
+      const afterData = this._readDataVersion();
+      const afterChanges = this._readTotalChanges();
+      if (
+        afterData < 0 ||
+        afterChanges < 0 ||
+        afterData !== beforeData ||
+        afterChanges !== this._lastTotalChanges
+      ) {
+        this._markFull();
+      } else {
+        for (const key of this._txDirty) this._markKey(key);
+      }
+      this._lastDataVersion = afterData;
+      this._lastTotalChanges = afterChanges;
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } finally {
+        this._markFull();
+        this._lastDataVersion = this._readDataVersion();
+        this._lastTotalChanges = this._readTotalChanges();
+      }
       throw error;
+    } finally {
+      this._txDepth--;
+      this._txDirty = [];
     }
   }
   close() {
@@ -292,10 +470,10 @@ export class DesktopStore {
     return this.getRaw.get(key)?.data ?? null;
   }
   setItem(key, value) {
-    this.putRaw.run(key, value);
+    this._runWrite(key, () => this.putRaw.run(key, value));
   }
   removeItem(key) {
-    this.dropRaw.run(key);
+    this._runWrite(key, () => this.dropRaw.run(key));
   }
   get(key, fallback = null) {
     const raw = this.getItem(key);
@@ -305,6 +483,11 @@ export class DesktopStore {
     this.setItem(key, JSON.stringify(value));
   }
   list(prefix) {
+    if (typeof prefix === "string" && prefix.endsWith(":")) {
+      // Under SQLite's default binary collation, ';' is the next byte after ':'.
+      const upper = prefix.slice(0, -1) + ";";
+      return this.listRange.all(prefix, upper).map((r) => JSON.parse(r.data));
+    }
     return this.listRaw.all(prefix, prefix).map((r) => JSON.parse(r.data));
   }
   room(id) {

@@ -1,7 +1,9 @@
 import { connectionStamp, providerOf } from "./catalog.mjs";
+import { resolveRequestProject } from "./contacts.mjs";
 import { identity, verifyPacketIdentity } from "./context.mjs";
 import { uuid, need, localError } from "./store.mjs";
 import {
+  cardReplyId,
   proposeRound,
   prepareDelivery,
   recheckBatch,
@@ -12,6 +14,7 @@ import {
   apiFailureMessage,
   controlStatus,
   finished,
+  isReadOnlyRoom,
   normalizeAPIFailure,
   packets,
   responseCommand,
@@ -29,32 +32,63 @@ export async function begin(c, a) {
       !a.text.includes("\0"),
     "请核对当前对话，消息最多 24,000 字。",
   );
+  if (c.batch && !c.batch.delivery && !c.batch.confirming && c.batch.expires <= Date.now()) {
+    c.batch = null;
+  }
   need(!c.preparing && !c.batch, "上一条消息仍在核对。");
   need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
-  c.preparing = true;
+  const token = { nonce: a.nonce, id: a.id, abandoned: false };
+  c.preparing = token;
   try {
     const r = a.id ? c.store.room(a.id) : undefined;
-    const project = c.projects.get(r?.projectId ?? (a.project || c.scratch));
-    need(project, "请选择已连接的工作目录。");
-    if (r) need(!r.archived && !r.imported && !r.historyOnly);
-    const intent = a.mode === "direct" && !a.preview ? installationIntent(a.text) : null;
+    if (a.id) need(r);
+    const project = resolveRequestProject(c, r, a.project);
+    if (r) need(!r.archived && !isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
+    const savedDraft = c.store.get("draft:" + (a.id || ""));
+    const replyID = cardReplyId(a, savedDraft);
+    const intent =
+      a.mode === "direct" && !a.preview && !replyID ? installationIntent(a.text) : null;
     if (a.mode === "check" || intent) {
       need(!a.contexts, "本地检查不会附带上下文。请先取消本轮交接或点预览消息与记忆。");
       startCheck(c, { ...a, target: intent ?? a.target }, project);
       return;
     }
     if (["goal", "resume", "repair"].includes(a.mode)) await c.refreshConfig();
+    if (token.abandoned || c.preparing !== token) return;
     if (r) await c.refreshRoom(r, false);
+    if (token.abandoned || c.preparing !== token) return;
     need(a.id === c.selected && !c.closed);
-    const { batch, preview } = proposeRound(c, a, project);
+    need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
+    const currentDraft = c.store.get("draft:" + (a.id || ""));
+    const currentReplyID = cardReplyId(a, currentDraft);
+    if (!["resume", "repair"].includes(a.mode) && !(a.mode === "goal" && a.goalAction !== "set")) {
+      if (savedDraft?.replyToCard) {
+        need(
+          currentDraft &&
+            currentDraft.replyToCard === savedDraft.replyToCard &&
+            currentDraft.draftRevision === savedDraft.draftRevision &&
+            currentDraft.draftVersion === savedDraft.draftVersion &&
+            currentDraft.text === savedDraft.text &&
+            currentReplyID === replyID,
+          "卡片草稿已变化，请重新核对。",
+        );
+      } else if (currentDraft?.replyToCard) {
+        need(false, "卡片草稿已变化，请重新核对。");
+      }
+    }
+    const { batch, preview } = proposeRound(c, a, project, {
+      savedDraft: currentDraft,
+      replyID: currentReplyID,
+    });
     c.batch = batch;
     if (preview.manual) c.emit("preview", preview);
     else c.emit("prepared", prepareDelivery(c, batch));
   } catch (e) {
-    c.batch = null;
+    if (c.preparing === token) c.batch = null;
+    if (token.abandoned) return;
     throw e;
   } finally {
-    c.preparing = false;
+    if (c.preparing === token) c.preparing = false;
   }
 }
 export async function confirm(c, a) {
@@ -70,9 +104,17 @@ export async function confirm(c, a) {
   );
   b.confirming = true;
   try {
+    if (b.origin) {
+      const current = c.store.room(b.room.id);
+      need(
+        current && !current.archived && !isReadOnlyRoom(current, c.store.environment),
+        "这段对话仅供查阅。",
+      );
+    }
     // Completed source threads are not normally subscribed. Refresh just the
-    // quoted receipts before accepting a handoff, never replay a provider turn.
+    // quoted receipts and card sources before accepting, never replay a provider turn.
     const refs = new Set(b.jobs.flatMap((j) => (j.packet.references ?? []).map((r) => r.anchor)));
+    if (b.cardDraft) refs.add(b.cardDraft.replyToCard);
     if (refs.size) {
       const sources = new Set(
         packets(b.room)
@@ -128,6 +170,15 @@ export function dispatch(c, a) {
   c.batch = null;
   recheckBatch(c, b);
   recordBatch(c, b);
+  const draftCleared =
+    typeof b.consumedText === "string" ||
+    (b.userText !== null && !!b.pendingDraft && !c.store.get("draft:" + b.room.id));
+  c._lastDispatchReceipt = {
+    id: b.room.id,
+    origin: b.origin,
+    nonce: a.nonce,
+    draftCleared,
+  };
   c.showSelected(b.room.id);
   c.emit("sent", {
     id: b.room.id,
@@ -186,7 +237,10 @@ export function recordAPI(c, a) {
 }
 export async function actOnRequest(c, a) {
   const room = c.store.room(a.id);
-  need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
+  need(
+    room && a.id === c.selected && !room.archived && !isReadOnlyRoom(room, c.store.environment),
+    "这段对话仅供查阅。",
+  );
   c.checkProject(room);
   let p = packets(room).find((p) => p.messageId === a.message);
   need(p);
@@ -232,7 +286,10 @@ export async function actOnRequest(c, a) {
     const pr = await c.fetchThread(p.threadId, true);
     need(!c.closed && (stop || a.id === c.selected));
     const current = c.store.room(a.id);
-    need(current && !current.archived && !current.imported && !current.historyOnly);
+    need(
+      current && !current.archived && !isReadOnlyRoom(current, c.store.environment),
+      "这段对话仅供查阅。",
+    );
     c.checkProject(current);
     p = packets(current).find((x) => x.messageId === a.message);
     need(

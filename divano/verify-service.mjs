@@ -10,6 +10,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
 import { providerFixtures } from "./verify-providers.mjs";
 import { computerProbe } from "./verify-computer.mjs";
+import { collectThirdPartyLicenses } from "./macos/Packaging/licenses.mjs";
 
 const { strict: assert } = NodeAssert;
 const { join } = NodePath;
@@ -139,7 +140,11 @@ const work = NodeFS.realpathSync(NodeFS.mkdtempSync(join(NodeOS.tmpdir(), "sine-
 process.env.HOME = work;
 process.env.CFFIXED_USER_HOME = work;
 const { start, stopChild, session, live } = await load("start.mjs");
-const { digest, probeRuntime } = await load("macos/runtime.mjs");
+const { digest, probeRuntime, isReleaseVersion } = await load("macos/runtime.mjs");
+assert.ok(isReleaseVersion("0.14.0"));
+for (const v of ["../0.14.0", "1.0", "1.2.3-beta", "1.2.3/other", ["1.2.3"], null]) {
+  assert.equal(isReleaseVersion(v), false);
+}
 const { connect, quotaSummary } = await load("macos/native/rpc.mjs");
 const { Workspace } = await load("macos/native/workspace.mjs");
 const { handle } = await load("macos/native/actions.mjs");
@@ -420,6 +425,9 @@ async function verifyStartup(hasCodex, hasAgy) {
   NodeFS.mkdirSync(join(home, ".codex"));
   NodeFS.writeFileSync(join(home, ".codex/auth.json"), "{}");
   const identityLog = join(home, "client-identity.log");
+  const legacyStaging = join(home, "userdata/settings.json.new");
+  NodeFS.mkdirSync(join(home, "userdata"), { recursive: true });
+  NodeFS.writeFileSync(legacyStaging, "pre-existing");
   const { fake, testAgy } = providerFixtures(home, both, { identityLog });
   if (!hasCodex) NodeFS.chmodSync(fake, 0o600);
   if (!hasAgy) NodeFS.unlinkSync(testAgy);
@@ -441,7 +449,15 @@ async function verifyStartup(hasCodex, hasAgy) {
       { codex: fake, agy: testAgy },
       both ? probe.fakeDesktop : undefined,
     );
-    const cfg = JSON.parse(read(join(home, "userdata/settings.json")));
+    const settingsFile = join(home, "userdata/settings.json");
+    const cfg = JSON.parse(read(settingsFile));
+    assert.equal(NodeFS.statSync(settingsFile).mode & 0o777, 0o600);
+    assert.equal(read(legacyStaging), "pre-existing");
+    assert.ok(
+      !NodeFS.readdirSync(join(home, "userdata")).some((name) =>
+        name.startsWith(".sine-settings-"),
+      ),
+    );
     for (const [id, binary, enabled] of [
       ["codex", fake, hasCodex],
       ["antigravity", testAgy, hasAgy],
@@ -570,7 +586,35 @@ async function verifyStartup(hasCodex, hasAgy) {
     await free();
   }
 }
+function verifyLicenseCollector() {
+  const dir = join(work, "node_modules/fixture");
+  NodeFS.mkdirSync(dir, { recursive: true });
+  const files = {
+    "node_modules/fixture/a.js": {},
+    "node_modules/fixture/b.js": {},
+    "src/main.js": {},
+  };
+  NodeFS.writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "fixture", version: "1.0.0", license: "MIT" }),
+  );
+  const strict = () => collectThirdPartyLicenses(work, files, { requireText: true });
+  assert.throws(strict, /Missing license/u);
+  assert.equal(collectThirdPartyLicenses(work, files)[0].text, "MIT");
+  NodeFS.writeFileSync(join(dir, "COPYING"), "Example terms");
+  NodeFS.writeFileSync(join(dir, "NOTICE.txt"), "Example attribution");
+  const entries = strict();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].text, "Example terms");
+  assert.equal(entries[0].notice, "Example attribution");
+  assert.deepEqual(collectThirdPartyLicenses(work, files), entries);
+  assert.ok(read(join(root, "Agent-LICENSES.txt")).includes("@modelcontextprotocol/sdk "));
+  console.log(
+    "PASS shared dependency licenses preserve COPYING, NOTICE, deduplication and strict agent checks",
+  );
+}
 try {
+  verifyLicenseCollector();
   await free();
   const args = ["--base-dir", work, "--host", "127.0.0.1", "--port", String(port), "--no-browser"];
   for (const [a, env] of [

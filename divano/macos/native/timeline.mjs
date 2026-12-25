@@ -10,8 +10,22 @@ import { look, primaryBotId } from "../../../packages/client-runtime/src/divano/
 import { graphemePrefix, graphemeSuffix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { digest, need } from "./store.mjs";
 
+export const isReadOnlyRoom = (room, environment) =>
+  !!room &&
+  Boolean(
+    room.readonly ||
+    room.historyOnly ||
+    room.imported ||
+    (environment !== undefined && room.environmentId !== environment),
+  );
 export const finished = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
-export const titleOf = (room) => graphemePrefix((room.title || room.goal).split("\n")[0], 64);
+export const titleOf = (room, maxTitleLength = 64) => {
+  const hasTitle = Boolean(room.title);
+  return graphemePrefix(
+    (hasTitle ? room.title : room.goal).split("\n")[0],
+    hasTitle ? Math.min(maxTitleLength, 100) : 64,
+  );
+};
 export const packets = (room) => room.entries.flatMap((e) => e.packets);
 export const threads = (room) => [
   ...new Set(
@@ -345,17 +359,29 @@ function resolution(p, state, run) {
   const token = digest(
     JSON.stringify([p.messageId, p.threadId, p.to, run?.id, state, p.commandId]),
   );
-  const handled = p.resolution === token;
+  // A receipt or a stop in flight still needs reconciliation, even if an
+  // old snapshot also recorded a dismissal of the earlier missing delivery.
+  const needsVerification = state === "unverified" && (p.receipt || (p.stop && p.to !== "api"));
+  const handled = !needsVerification && p.resolution === token;
   return {
     handled,
     problem: problemNames[state],
-    issueToken:
-      handled || (state === "unverified" && (p.receipt || (p.stop && p.to !== "api"))) ? "" : token,
+    issueToken: handled || needsVerification ? "" : token,
   };
 }
+// A migrated interruption may have a resolution but no persisted receipt.
+// Only an acknowledgement of this exact missing delivery can be skipped.
+// New service evidence always supersedes a local acknowledgement.
+export function acknowledgedUnverified(p) {
+  return !!p.resolution && resolution(p, "unverified").handled;
+}
+
 export function resolveIssue(c, a) {
   const room = c.store.room(a.id);
-  need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
+  need(
+    room && a.id === c.selected && !room.archived && !isReadOnlyRoom(room, c.store.environment),
+    "这段对话仅供查阅。",
+  );
   c.checkProject(room);
   const p = packets(room).find((p) => p.messageId === a.message);
   const row = c.view(room).rows.find((r) => r.id === a.message);
@@ -471,8 +497,13 @@ export function viewOf(
     stale = new Set(),
     verifiedAt = new Map(),
     hydrating = new Set(),
+    environment,
   } = {},
 ) {
+  const readOnly = isReadOnlyRoom(
+    room,
+    typeof environment === "string" && environment.length > 0 ? environment : undefined,
+  );
   const rows = [];
   const indexes = new Map();
   function indexOf(pr) {
@@ -520,7 +551,7 @@ export function viewOf(
       const resp = responseFor(p, slice);
       const stopped = !!p.stop && (api ? active.has(p.messageId) : !finished.has(run?.status));
       const cards =
-        stopped || stale.has(p.threadId)
+        readOnly || stopped || stale.has(p.threadId)
           ? []
           : requests(pr, p, run).map((card) => {
               const answer = p.answers?.[card.id];
@@ -557,9 +588,9 @@ export function viewOf(
         uncertain = true;
       }
       const isBusy = !finished.has(state) && state !== "loading" && state !== "unverified";
-      if (isBusy) activeCount++;
-      if (cards.length || state === "waiting") pending++;
-      if (isBusy)
+      if (!readOnly && isBusy) activeCount++;
+      if (!readOnly && (cards.length || state === "waiting")) pending++;
+      if (!readOnly && isBusy)
         owners.push({
           thread: p.threadId,
           product: p.to,
@@ -643,14 +674,29 @@ export function viewOf(
         ...(p.references ? { references: p.references } : {}),
         evidence: evidenceFor(slice, run),
         effort: p.effort,
-        resumable: !!p.connection && !staleRow && canContinue(p, pr, run),
+        resumable: !readOnly && !!p.connection && !staleRow && canContinue(p, pr, run),
         canRepair:
+          !readOnly &&
           !!issue.issueToken &&
           !staleRow &&
           finished.has(state) &&
           !p.control &&
           !p.chairModel &&
           !p.historical,
+        ...(p.replyCard === 1 &&
+        !p.control &&
+        !p.stop &&
+        !p.chairModel &&
+        !staleRow &&
+        !partial &&
+        state === "completed" &&
+        !cards.length &&
+        !failure &&
+        reply?.includes("```a2ui")
+          ? p.historical || room.archived || readOnly
+            ? { cardSummary: true }
+            : { replyCard: true, previousCard: entry !== room.entries.at(-1) }
+          : {}),
         partial: partial && !!reply,
         followUp,
         stopNote: p.stop && state === "completed" ? "停止前已完成，已保留结果。" : "",
@@ -665,7 +711,7 @@ export function viewOf(
         task: p.chatModel ? "" : p.body,
         requests: cards,
         thread: p.threadId,
-        canStop: !stopped && isBusy && !!(api || run),
+        canStop: !readOnly && !stopped && isBusy && !!(api || run),
         stopToken: p.retryStop?.retryToken,
         runId: run?.id,
       });
@@ -673,9 +719,14 @@ export function viewOf(
     }
   }
   for (const row of room.local ?? []) {
-    rows.push(row);
-    if (row.localCheck) pending++;
-    if (row.localToken) activeCount++;
+    if (readOnly) {
+      const { localCheck: _, localToken: __, ...displayRow } = row;
+      rows.push(displayRow);
+    } else {
+      rows.push(row);
+      if (row.localCheck) pending++;
+      if (row.localToken) activeCount++;
+    }
     time = Math.max(time, row.time);
   }
   if (room.local?.length) rows.sort((a, b) => a.time - b.time);
@@ -691,12 +742,14 @@ export function viewOf(
         : unresolved > 0
           ? "failed"
           : "idle";
-  const activeEarlier = rows.filter(
-    (r) =>
-      r.role === "assistant" &&
-      !latest.includes(r) &&
-      (r.canStop || r.state === "waiting" || r.state === "stopping"),
-  );
+  const activeEarlier = readOnly
+    ? []
+    : rows.filter(
+        (r) =>
+          r.role === "assistant" &&
+          !latest.includes(r) &&
+          (r.canStop || r.state === "waiting" || r.state === "stopping"),
+      );
   const summary = [
     activeEarlier.length > 0 ||
     pending > 0 ||

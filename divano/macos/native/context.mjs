@@ -1,7 +1,13 @@
 import { apiHistory } from "../../../packages/client-runtime/src/divano/apiHistory.ts";
-import { conversationFor, targetId } from "../../../packages/client-runtime/src/divano/team.ts";
-import { sameThread, runFor, finished } from "./timeline.mjs";
-import { accountStamp, connectionStamp, providerOf } from "./catalog.mjs";
+import { conversationPackets, targetId } from "../../../packages/client-runtime/src/divano/team.ts";
+import {
+  sameThread,
+  runFor,
+  finished,
+  acknowledgedUnverified,
+  isReadOnlyRoom,
+} from "./timeline.mjs";
+import { accountStamp, apiSlug, connectionStamp, providerOf, peers } from "./catalog.mjs";
 import { materials, selectMaterials, quotes } from "./materials.mjs";
 import { sensitive } from "./archive.mjs";
 import { need, digest, uuid } from "./store.mjs";
@@ -77,33 +83,46 @@ function differentAccount(prior, owner, stamp) {
   return !owner;
 }
 
-export function previousPacket(c, room, m) {
-  const prior = m.chairModel ? undefined : conversationFor(room, m);
-  // A failed first request still establishes a user's privacy boundary.
-  // The legacy selector skips failures and would otherwise revive an old API thread.
-  if (prior?.to === "api") {
-    for (let i = room.entries.length - 1; i >= 0; i--) {
-      const packets = room.entries[i].packets;
-      if (packets.includes(prior)) break;
-      if (
-        packets.some(
-          (p) =>
-            p.branch &&
-            p.to === m.to &&
-            targetId(p) === targetId(m) &&
-            (!room.direct || p.chatModel === m.chatModel),
-        )
-      )
-        return;
-    }
-  }
-  if (prior?.resolution && !prior.receipt && !runFor(prior, c.projected.get(prior.threadId)))
-    return;
-  return prior;
+// A missing delivery can fall back only within the same thread. An explicit
+// branch remains a history boundary even when its first request failed.
+function historyStep(c, p, thread) {
+  if (thread && p.threadId !== thread) return "new";
+  if (p.state === "failed") return p.branch ? "new" : "skip";
+  if (acknowledgedUnverified(p) && !runFor(p, c.projected.get(p.threadId)))
+    return p.branch || p.to === "api" ? "new" : "earlier";
+  return "use";
 }
 
+export function previousPacket(c, room, m) {
+  if (m.chairModel) return;
+  let thread;
+  for (const p of conversationPackets(room, m)) {
+    const step = historyStep(c, p, thread);
+    if (step === "use") return p;
+    if (step === "new") return;
+    if (step === "earlier") thread = p.threadId;
+  }
+}
+
+// A member may last have spoken before the visible page or in a direct chat's group round.
+export function memberRouteSnapshots(c, room) {
+  const routes = {};
+  if (!room) return routes;
+  for (const member of peers) {
+    if (room.groupMembers && !room.groupMembers.includes(member)) continue;
+    const prior = previousPacket(c, room, { to: member });
+    if (!prior) continue;
+    const model = prior.model ?? c.projected.get(prior.threadId)?.thread.modelSelection.model;
+    if (model) routes[member] = { member, model, effort: prior.effort ?? "" };
+  }
+  return routes;
+}
+
+// Older direct sends only persisted chatModel.
+const packetModel = (p) => p.chatModel ?? p.model;
+
 function badgeKey(p) {
-  const model = p.chatModel ?? p.model;
+  const model = packetModel(p);
   return model ? targetId(p) + ":" + p.to + ":" + model + (p.chatModel ? "" : ":team") : "";
 }
 
@@ -122,13 +141,14 @@ export function contextUsage(c, room, prior, limit = 12, time) {
     return { kind: "api", included: history.length, omitted, units, last };
   }
   const unknown = { kind: "unknown", last };
+  const model = packetModel(prior);
   if (
     !sameThread(room, prior, pr) ||
     c.stale.has(prior.threadId) ||
     c.hydrating.has(prior.threadId) ||
     pr.thread.deletedAt ||
     pr.thread.archivedAt ||
-    (prior.model && pr.thread.modelSelection.model !== prior.model)
+    (model && pr.thread.modelSelection.model !== model)
   )
     return unknown;
   const run = runFor(prior, pr);
@@ -173,26 +193,32 @@ export function contextUsage(c, room, prior, limit = 12, time) {
 
 // Compact status only. Material selection and log extraction run on demand.
 export function contextBadges(c, room) {
-  if (!room || room.archived || room.imported || room.historyOnly) return [];
+  if (!room || room.archived || isReadOnlyRoom(room, c.store.environment)) return [];
   const prefix = "context:v1:" + room.id + ":";
   const badges = new Map(
     c.store.list(prefix).map(({ id, pins }) => [id, { id, count: pins.length }]),
   );
+  // Resolve all badge keys in one reverse pass, including long conversations.
   const seen = new Set();
+  const earlier = new Map();
   for (let i = room.entries.length - 1; i >= 0; i--) {
-    for (const p of room.entries[i].packets) {
-      if (p.chairModel || p.historical || (p.state === "failed" && !p.branch) || p.control)
-        continue;
+    const entry = room.entries[i];
+    for (let j = entry.packets.length - 1; j >= 0; j--) {
+      const p = entry.packets[j];
+      if (p.chairModel || p.historical) continue;
       const key = badgeKey(p);
-      if (!key) continue;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (p.state === "failed") {
+      if (!key || seen.has(key)) continue;
+      const step = historyStep(c, p, earlier.get(key));
+      if (step === "skip") continue;
+      if (step === "earlier") earlier.set(key, p.threadId);
+      else seen.add(key);
+      if (step !== "use") {
+        // If there is no valid predecessor, the next turn starts fresh.
         badges.set(key, { ...badges.get(key), id: key, usage: { kind: "new" } });
         continue;
       }
       const profile =
-        p.to === "api" ? c.profiles.find((x) => x.id + "/" + x.model === p.model) : undefined;
+        p.to === "api" ? c.profiles.find((x) => apiSlug(x) === packetModel(p)) : undefined;
       const member = p.to;
       const sameAccount =
         member === "api" && !profile
@@ -205,9 +231,7 @@ export function contextBadges(c, room) {
       badges.set(key, {
         ...badges.get(key),
         id: key,
-        usage: sameAccount
-          ? contextUsage(c, room, p, 12, room.entries[i].time)
-          : { kind: "unknown" },
+        usage: sameAccount ? contextUsage(c, room, p, 12, entry.time) : { kind: "unknown" },
       });
     }
   }

@@ -1,4 +1,5 @@
 import { digest, need } from "./store.mjs";
+import { previousPacket } from "./context.mjs";
 import { accountStamp, connectionStamp, providerOf } from "./catalog.mjs";
 import { finished, packets, personOf, runFor, sameThread } from "./timeline.mjs";
 
@@ -129,22 +130,13 @@ export function validateGoal(c, room, j) {
   );
 }
 
-// Only people already in this conversation appear here. Built-ins keep their last model.
-export function goalActors(room) {
+// Use the same accepted member routes as the composer, not the last failed attempt.
+export function goalActors(room, routes) {
   if (!room || room.direct) return [];
   const actors = [...(room.agents ?? [])];
-  for (const member of ["codex", "antigravity"]) {
-    const prior = packets(room).findLast(
-      (p) => p.to === member && !p.agentId && !p.chairModel && p.model,
-    );
-    if (prior)
-      actors.push({
-        id: member,
-        member,
-        name: personOf(room, prior).name,
-        model: prior.model,
-        effort: prior.effort,
-      });
+  for (const route of Object.values(routes)) {
+    const id = route.member;
+    actors.push({ id, name: personOf(room, { to: id }).name, ...route });
   }
   return actors;
 }
@@ -239,6 +231,10 @@ export function goalsFor(c, room) {
     const sameOwner = !!p.control.account && p.control.account === accountStamp(provider);
     const verified = ready && stamp === p.control.identity && (!p.control.account || sameOwner);
     const goalKey = currentKey(g, pr, p);
+    // The goal owns its thread and objective, not a stale thinking preference.
+    // A user can change the same thread's effort while this goal is paused.
+    const latest = previousPacket(c, room, p);
+    const sameTarget = latest?.threadId === p.threadId && latest.to === p.to;
     const canRebind =
       ready &&
       !verified &&
@@ -253,7 +249,7 @@ export function goalsFor(c, room) {
         : undefined,
       member: p.to,
       model: p.model,
-      effort: p.effort,
+      effort: sameTarget ? latest.effort : p.effort,
       owner: person.id,
       name: person.name,
       text: p.body,
@@ -264,7 +260,7 @@ export function goalsFor(c, room) {
       limit: g.tokenBudget,
       seconds: g.timeUsedSeconds,
       checks: g.checks,
-      canControl: verified && p.to === "codex",
+      canControl: verified && sameTarget && p.to === "codex",
       working: busy(pr),
       verified,
     });

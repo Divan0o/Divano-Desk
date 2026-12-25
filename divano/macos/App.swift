@@ -74,7 +74,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let spinner = NSProgressIndicator()
   let loading = label("正在连接本机工作台…", size: 15, weight: .medium)
   lazy var retry = iconButton(
-    "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(reconnect))
+    "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(refresh))
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
     let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

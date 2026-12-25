@@ -158,9 +158,9 @@ export function catalog(cfg, profiles) {
   }
   return list;
 }
-export function selection(cfg, profiles, choice) {
+export function selection(cfg, profiles, choice, available = catalog(cfg, profiles)) {
   const { member, model, effort } = choice;
-  const picked = catalog(cfg, profiles).find((m) => m.member === member && m.model === model);
+  const picked = available.find((m) => m.member === member && m.model === model);
   const serviceTitle = Object.hasOwn(titles, member) ? titles[member] : "助手";
   need(picked, serviceTitle + " 尚未连接或模型不可用，请检查设置。");
   need(
@@ -171,9 +171,13 @@ export function selection(cfg, profiles, choice) {
   const p = providerOf(cfg, member);
   const m = p.models.find((m) => m.slug === model && !m.isCustom);
   const control = effortControl(m, effort);
+  // ACP keeps a live session's last option when omitted. Send the same model-specific
+  // default shown by the picker. Leave Codex and third-party default handling unchanged.
+  const options =
+    control.options ?? (member === "antigravity" ? control.defaultOptions : undefined);
   return {
     picked,
-    wire: { instanceId: member, model, ...(control.options ? { options: control.options } : {}) },
+    wire: { instanceId: member, model, ...(options ? { options } : {}) },
   };
 }
 export function preferred(all, member, saved) {

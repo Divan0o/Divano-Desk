@@ -1,3 +1,10 @@
+import {
+  contactKey,
+  directory,
+  rememberVisit,
+  resolveDraftProject,
+  roomContactMeta,
+} from "./contacts.mjs";
 import { DesktopStore, safeIssue, need, digest, uuid } from "./store.mjs";
 import { catalog, peers, quotas, preferred, authLink } from "./catalog.mjs";
 import {
@@ -10,13 +17,15 @@ import {
   controlStatus,
   runFor,
   indexProjection,
+  acknowledgedUnverified,
   finished,
+  isReadOnlyRoom,
 } from "./timeline.mjs";
 import { primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
 import { presets } from "../../../packages/client-runtime/src/divano/presets.ts";
 import { examples } from "../../../packages/client-runtime/src/divano/playbooks.ts";
-import { contextBadges } from "./context.mjs";
+import { contextBadges, memberRouteSnapshots } from "./context.mjs";
 import { ArchiveQueue } from "./archive.mjs";
 import { finishCheck } from "./checks.mjs";
 import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
@@ -27,8 +36,7 @@ function controlChecks(c, threadId) {
   // Normal reads should never rescan the whole history looking for a receipt.
   const id = c.controlRooms.get(threadId);
   const room = id && c.store.room(id);
-  if (!room || room.environmentId !== c.store.environment || room.imported || room.historyOnly)
-    return [];
+  if (!room || isReadOnlyRoom(room, c.store.environment)) return [];
   const checks = [];
   function include(control, type) {
     if (!control?.commandId || control.confirmed || control.checking || checks.length >= 16) return;
@@ -100,6 +108,169 @@ function reconcileControls(c, p, run, checks, projection) {
   return changed;
 }
 
+function projectionMetaSig(pr) {
+  if (!pr) return "";
+  const t = pr.thread;
+  const parts = [
+    t?.id,
+    t?.projectId,
+    t?.providerInstanceId,
+    t?.worktreePath,
+    t?.runtimeMode,
+    t?.modelSelection?.instanceId,
+    t?.modelSelection?.model,
+    t?.activeProviderThreadId,
+    t?.deletedAt,
+    t?.archivedAt,
+    t?.updatedAt?.toJSON?.() ?? t?.updatedAt,
+  ];
+  const runs = pr.runs ?? [];
+  parts.push("R", runs.length);
+  for (const r of runs) {
+    parts.push(
+      r.id,
+      r.status,
+      r.userMessageId,
+      r.providerInstanceId,
+      r.providerThreadId,
+      r.threadId,
+      r.modelSelection?.model,
+      r.completedAt?.toJSON?.() ?? r.completedAt,
+      r.error?.message,
+    );
+  }
+  const reqs = pr.runtimeRequests ?? [];
+  parts.push("Q", reqs.length);
+  for (const q of reqs) {
+    parts.push(q.id, q.status, q.nodeId, q.providerTurnId, q.responseCapability?.type);
+  }
+  const items = pr.turnItems ?? [];
+  parts.push("I", items.length);
+  for (const it of items) {
+    if (it.type === "approval_request" || it.type === "user_input_request") {
+      parts.push(
+        it.id,
+        it.type,
+        it.runId,
+        it.threadId,
+        it.requestId,
+        it.nodeId,
+        it.providerTurnId,
+        it.status,
+      );
+    }
+  }
+  const pts = pr.providerThreads ?? [];
+  parts.push("P", pts.length);
+  for (const pt of pts) {
+    parts.push(pt.id, pt.goal ? 1 : 0, pt.goal?.status);
+  }
+  return JSON.stringify(parts);
+}
+
+function hasDynamicGoal(room, projected) {
+  for (const p of packets(room)) {
+    if (p.control) return true;
+    if (p.to === "api") continue;
+    const pr = projected.get(p.threadId);
+    if (pr?.providerThreads?.some((t) => t.goal)) return true;
+  }
+  return false;
+}
+
+function makeRoomSummary(c, room, view, hasDraft) {
+  const person = room.direct ? room.agents[0] : null;
+  return {
+    id: room.id,
+    title: titleOf(room, 100),
+    time: view.time,
+    archived: room.archived,
+    readonly: isReadOnlyRoom(room, c.store.environment),
+    pinned: !!room.pinned,
+    private: !!room.private,
+    excluded: !!room.excluded,
+    state: view.state,
+    pending: view.pending,
+    active: view.activeCount,
+    openGoals: view.openGoals,
+    unresolved: view.unresolved,
+    uncertain: view.uncertain,
+    summary: view.summary,
+    draft: hasDraft || room.legacyDraft === true,
+    project: room.projectName,
+    group: !room.direct,
+    contact: contactKey(c, room),
+    provisional: !!room.provisional,
+    assistant: person?.id ?? "",
+    ...(person ? portrait(person) : {}),
+  };
+}
+
+function buildPublishRoomEntry(c, room, view, summary, summaryJson, contactMeta, contactMetaJson) {
+  const roomThreads = threads(room).map((tid) => {
+    const ref = c.projected.get(tid);
+    return {
+      tid,
+      ref,
+      sig: projectionMetaSig(ref),
+      stale: c.stale.has(tid),
+      hydrating: c.hydrating.has(tid),
+      verifiedAt: c.verifiedAt.get(tid),
+    };
+  });
+  const allPackets = packets(room);
+  const messageIds = allPackets.length <= 500 ? new Set(allPackets.map((p) => p.messageId)) : null;
+  return {
+    id: room.id,
+    summary,
+    summaryJson,
+    legacyDraft: room.legacyDraft === true,
+    contactMeta,
+    contactMetaJson,
+    owners: view.owners.map((o) => ({ ...o })),
+    threads: roomThreads,
+    messageIds,
+  };
+}
+
+function isPublishEntryFresh(c, entry, dirtyRoomIds, changedActive) {
+  if (entry.dynamicGoal) return false;
+  if (dirtyRoomIds.has(entry.id)) return false;
+  if (changedActive) {
+    if (!entry.messageIds) return false;
+    for (const mid of changedActive) {
+      if (entry.messageIds.has(mid)) return false;
+    }
+  }
+  for (const snap of entry.threads) {
+    const ref = c.projected.get(snap.tid);
+    if (ref !== snap.ref) return false;
+    if (ref && projectionMetaSig(ref) !== snap.sig) return false;
+    if (c.stale.has(snap.tid) !== snap.stale) return false;
+    if (c.hydrating.has(snap.tid) !== snap.hydrating) return false;
+    if (c.verifiedAt.get(snap.tid) !== snap.verifiedAt) return false;
+  }
+  return true;
+}
+
+function readPublishSnapshot(c, roomOrder) {
+  return {
+    roomOrder,
+    draftFlags: c.store.listDraftFlags(),
+    blankDraft: c.store.get("draft:"),
+    contactPrefs: new Map(c.store.listEntries("contact:")),
+    assistants: c.assistants(),
+    unbound: c.store.get("unbound", []),
+    primaryChoice: c.store.get("primaryChoice"),
+    settingCodex: c.store.get("divano:setting:codex"),
+    settingAg: c.store.get("divano:setting:antigravity"),
+    teams: c.store.list("team:"),
+    grants: c.store.list("grant:"),
+    oldDrafts: c.store.list("oldDraft:"),
+    migration: c.store.get("migration"),
+  };
+}
+
 export class Workspace {
   selected = "";
   editing = null;
@@ -129,6 +300,7 @@ export class Workspace {
   checking = new Map();
   droppedSubscriptions = new Set();
   extra = new Set();
+  _lastDispatchReceipt = null;
   constructor({ home, rpc, emit, summary, lost, read }) {
     this.home = home;
     this.rpc = rpc;
@@ -212,7 +384,7 @@ export class Workspace {
           .flatMap(threads)
           .reverse(),
         ...rooms
-          .filter((r) => !r.archived && !r.historyOnly && !r.imported)
+          .filter((r) => !r.archived && !isReadOnlyRoom(r))
           .flatMap((r) =>
             packets(r)
               .filter(
@@ -262,16 +434,12 @@ export class Workspace {
   restoreInterrupted() {
     this.controlRooms.clear();
     for (const r of this.rooms()) {
+      if (isReadOnlyRoom(r, this.store.environment)) continue;
       let changed = false;
       for (const p of packets(r)) {
-        if (
-          !r.imported &&
-          !r.historyOnly &&
-          (p.stop || p.retryStop || p.answers) &&
-          !finished.has(p.receipt?.status)
-        )
+        if ((p.stop || p.retryStop || p.answers) && !finished.has(p.receipt?.status))
           this.controlRooms.set(p.threadId, r.id);
-        if (p.state === "pending" && !r.imported && !r.historyOnly) {
+        if (p.state === "pending") {
           p.state = "unknown";
           changed = true;
         }
@@ -398,7 +566,14 @@ export class Workspace {
     return this.store.get("route:" + (r?.id ?? ""));
   }
   view(room) {
-    const v = viewOf(room, this.projected, this);
+    const v = viewOf(room, this.projected, {
+      active: this.active,
+      loaded: this.loaded,
+      stale: this.stale,
+      verifiedAt: this.verifiedAt,
+      hydrating: this.hydrating,
+      environment: this.store.environment,
+    });
     const goals = goalsFor(this, room);
     return { ...v, goals, openGoals: goals.filter((g) => g.status !== "complete").length };
   }
@@ -407,7 +582,9 @@ export class Workspace {
     need(!this.unsavedDrafts.has(this.selected), "当前草稿尚未保存，请先重试保存后再切换对话。");
     const result = this.store.transact(() => {
       const value = change?.();
-      need(!id || this.store.room(id), "找不到这段对话。");
+      const room = id && this.store.room(id);
+      need(!id || room, "找不到这段对话。");
+      if (room) rememberVisit(this, room);
       this.store.set("selected", id);
       return value;
     });
@@ -434,7 +611,7 @@ export class Workspace {
   }
   async reconcile(id) {
     const room = this.store.room(id);
-    need(id && id === this.selected && room && !room.historyOnly && !room.imported);
+    need(id && id === this.selected && room && !isReadOnlyRoom(room, this.store.environment));
     if (this.reading.has(id)) return;
     this.reading.add(id);
     for (const thread of threads(room)) this.droppedSubscriptions.delete(thread);
@@ -493,7 +670,7 @@ export class Workspace {
       let changed = false;
       for (const p of packets(r)) {
         if (p.threadId !== threadId || p.to === "api") continue;
-        if (r.environmentId !== this.store.environment || r.imported || r.historyOnly) continue;
+        if (isReadOnlyRoom(r, this.store.environment)) continue;
         need(sameThread(r, p, projection), "原任务的连接或项目已变化，已保留上次结果。");
         const run = runFor(p, projection, index);
         if (!run) {
@@ -523,10 +700,13 @@ export class Workspace {
             "回执状态发生冲突，请核实原任务。",
           );
         }
+        // Migrated sends lack command IDs. If a real run appears after a
+        // dismissal, keep its receipt even across a subsequent offline start.
         if (
-          (p.commandId || p.state !== "sent" || p.receipt) &&
+          (p.commandId || p.state !== "sent" || p.receipt || p.resolution) &&
           (!p.receipt || p.receipt.status !== status)
         ) {
+          if (acknowledgedUnverified(p)) delete p.resolution;
           p.receipt = { id: run.id, status };
           changed = true;
         }
@@ -556,13 +736,7 @@ export class Workspace {
     return [
       ...new Set(
         this.rooms()
-          .filter(
-            (r) =>
-              !r.archived &&
-              !r.imported &&
-              !r.historyOnly &&
-              r.environmentId === this.store.environment,
-          )
+          .filter((r) => !r.archived && !isReadOnlyRoom(r, this.store.environment))
           .flatMap((r) => {
             const v = this.view(r);
             const open = v.goals.filter(
@@ -665,142 +839,406 @@ export class Workspace {
   }
   publish() {
     if (!this.loaded || this.waitingForHello || this.closed) return;
-    const rooms = this.rooms();
-    const owners = [],
-      watch = new Set();
-    let current;
-    const views = new Map();
-    const summaries = rooms
-      .map((r) => {
-        const v = this.view(r),
-          id = r.id;
-        views.set(id, v);
-        if (id === this.selected) current = { room: r, view: v };
-        if (
-          !r.archived &&
-          !r.historyOnly &&
-          !r.imported &&
-          r.environmentId === this.store.environment
-        )
-          for (const goal of v.goals) if (goal.status !== "complete") watch.add(goal.id);
-        for (const o of v.owners) {
-          owners.push(o);
+    const useCache = !this.archivePreview;
+    if (!useCache) this._publishCache = null;
+    try {
+      let cache = null;
+      let state;
+      let canStoreCache = false;
+      let summariesDirty = true;
+      let contactsDirty = true;
+      const dirtyRoomIds = new Set();
+      const dirtyDraftIds = new Set();
+      let allRooms = null;
+      let roomById = null;
+      let views = null;
+      if (useCache) {
+        const sync = this.store.syncChanges(this._publishCache?.cursor ?? null);
+        cache = this._publishCache;
+        canStoreCache = sync.cursor !== null;
+        const full =
+          !cache ||
+          sync.full ||
+          !canStoreCache ||
+          cache.store !== this.store ||
+          cache.environment !== this.store.environment ||
+          cache.loaded !== this.loaded;
+        if (full) {
+          cache = {
+            ...readPublishSnapshot(this, this.store.listRoomKeys()),
+            store: this.store,
+            environment: this.store.environment,
+            loaded: this.loaded,
+            cursor: sync.cursor,
+            rooms: new Map(),
+            prevActive: new Set(),
+            sortedEntries: [],
+            summariesHash: "",
+            contacts: [],
+            contactsHash: "",
+            summariesDirty: true,
+            contactsDirty: true,
+          };
+        } else {
+          cache.cursor = sync.cursor;
+          summariesDirty = cache.summariesDirty;
+          contactsDirty = cache.contactsDirty;
+          let orderDirty = false;
+          let teamsDirty = false;
+          let grantsDirty = false;
+          let oldDraftsDirty = false;
+          const seenKeys = new Set();
+          for (const key of sync.keys ?? []) {
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            if (key.startsWith("room:")) {
+              dirtyRoomIds.add(key.slice(5));
+              orderDirty = true;
+              summariesDirty = true;
+            } else if (key.startsWith("draft:")) {
+              const draftId = key.slice(6);
+              if (draftId === "") {
+                cache.blankDraft = this.store.get(key);
+              } else {
+                if (this.store.get(key)) cache.draftFlags.add(draftId);
+                else cache.draftFlags.delete(draftId);
+                dirtyDraftIds.add(draftId);
+              }
+            } else if (key.startsWith("contact:")) {
+              const contactId = key.slice(8);
+              const pref = this.store.get(key);
+              if (pref === null) cache.contactPrefs.delete(contactId);
+              else cache.contactPrefs.set(contactId, pref);
+              contactsDirty = true;
+            } else if (key === "assistants") {
+              cache.assistants = this.assistants();
+              contactsDirty = true;
+            } else if (key === "unbound") {
+              cache.unbound = this.store.get("unbound", []);
+              contactsDirty = true;
+            } else if (key === "primaryChoice") {
+              cache.primaryChoice = this.store.get("primaryChoice");
+            } else if (key === "divano:setting:codex") {
+              cache.settingCodex = this.store.get("divano:setting:codex");
+            } else if (key === "divano:setting:antigravity") {
+              cache.settingAg = this.store.get("divano:setting:antigravity");
+            } else if (key.startsWith("team:")) {
+              teamsDirty = true;
+            } else if (key.startsWith("grant:")) {
+              grantsDirty = true;
+            } else if (key.startsWith("oldDraft:")) {
+              oldDraftsDirty = true;
+            } else if (key === "migration") {
+              cache.migration = this.store.get("migration");
+            }
+          }
+          if (orderDirty) {
+            const prevOrder = cache.roomOrder;
+            cache.roomOrder = this.store.listRoomKeys();
+            const alive = new Set(cache.roomOrder);
+            for (const cachedId of cache.rooms.keys()) {
+              if (!alive.has(cachedId)) cache.rooms.delete(cachedId);
+            }
+            if (
+              prevOrder.length !== cache.roomOrder.length ||
+              prevOrder.some((prevId, i) => prevId !== cache.roomOrder[i])
+            ) {
+              contactsDirty = true;
+            }
+            summariesDirty = true;
+          }
+          if (teamsDirty) cache.teams = this.store.list("team:");
+          if (grantsDirty) cache.grants = this.store.list("grant:");
+          if (oldDraftsDirty) cache.oldDrafts = this.store.list("oldDraft:");
+        }
+        state = cache;
+      } else {
+        allRooms = this.rooms();
+        roomById = new Map(allRooms.map((r) => [r.id, r]));
+        views = new Map();
+        state = readPublishSnapshot(
+          this,
+          allRooms.map((r) => r.id),
+        );
+      }
+      let changedActive = null;
+      if (useCache) {
+        if (this.active.size !== cache.prevActive.size) {
+          changedActive = new Set();
+        } else if (this.active.size > 0) {
+          for (const id of this.active) {
+            if (!cache.prevActive.has(id)) {
+              changedActive = new Set();
+              break;
+            }
+          }
+        }
+        if (changedActive) {
+          for (const id of this.active) if (!cache.prevActive.has(id)) changedActive.add(id);
+          for (const id of cache.prevActive) if (!this.active.has(id)) changedActive.add(id);
+          cache.prevActive = new Set(this.active);
+        }
+      }
+      const owners = [];
+      const watch = new Set();
+      const entries = [];
+      const contactMetas = [];
+      let current;
+      const collectOwners = (list) => {
+        for (const o of list) {
+          owners.push({ ...o });
           if (o.product !== "api" && this.projected.has(o.thread)) watch.add(o.thread);
         }
-        const person = r.direct ? r.agents[0] : null;
+      };
+      const collectGoals = (room, view) => {
+        if (!room.archived && !isReadOnlyRoom(room, this.store.environment)) {
+          for (const goal of view.goals) if (goal.status !== "complete") watch.add(goal.id);
+        }
+      };
+      for (const id of state.roomOrder) {
+        const hasDraft = state.draftFlags.has(id);
+        const selected = id === this.selected;
+        let entry = useCache && !selected ? cache.rooms.get(id) : undefined;
+        if (entry && isPublishEntryFresh(this, entry, dirtyRoomIds, changedActive)) {
+          if (dirtyDraftIds.has(id)) {
+            const nextDraft = hasDraft || entry.legacyDraft;
+            if (entry.summary.draft !== nextDraft) {
+              entry.summary = { ...entry.summary, draft: nextDraft };
+              entry.summaryJson = JSON.stringify(entry.summary);
+              summariesDirty = true;
+            }
+          }
+          collectOwners(entry.owners);
+          entries.push(entry);
+          contactMetas.push(entry.contactMeta);
+          continue;
+        }
+        const room = useCache ? this.store.room(id) : roomById.get(id);
+        if (!room) {
+          if (useCache) {
+            cache.rooms.delete(id);
+            summariesDirty = true;
+            contactsDirty = true;
+          }
+          continue;
+        }
+        const view = this.view(room);
+        if (!useCache) views.set(id, view);
+        if (selected) current = { room, view };
+        const summary = makeRoomSummary(this, room, view, hasDraft);
+        const summaryJson = JSON.stringify(summary);
+        const meta = roomContactMeta(this, room);
+        if (useCache) {
+          const metaJson = JSON.stringify(meta);
+          const prev = cache.rooms.get(id);
+          if (!prev || prev.summaryJson !== summaryJson) summariesDirty = true;
+          if (!prev || prev.contactMetaJson !== metaJson) contactsDirty = true;
+          if (hasDynamicGoal(room, this.projected)) {
+            cache.rooms.set(id, { id, summaryJson, contactMetaJson: metaJson, dynamicGoal: true });
+          } else {
+            cache.rooms.set(
+              id,
+              buildPublishRoomEntry(this, room, view, summary, summaryJson, meta, metaJson),
+            );
+          }
+        }
+        collectGoals(room, view);
+        collectOwners(view.owners);
+        entries.push({ id, summary, summaryJson });
+        contactMetas.push(meta);
+      }
+      let sortedEntries = useCache ? cache.sortedEntries : [];
+      let summariesHash = useCache ? cache.summariesHash : "";
+      if (summariesDirty) {
+        sortedEntries = entries.sort(
+          (a, b) =>
+            Number(b.summary.pinned) - Number(a.summary.pinned) || b.summary.time - a.summary.time,
+        );
+        summariesHash = digest(sortedEntries.map((e) => e.summaryJson).join("\n"));
+        if (useCache) {
+          cache.sortedEntries = sortedEntries;
+          cache.summariesHash = summariesHash;
+          cache.summariesDirty = false;
+        }
+      }
+      let contacts = useCache ? cache.contacts : [];
+      let contactsHash = useCache ? cache.contactsHash : "";
+      if (contactsDirty) {
+        contacts = directory(this, contactMetas, {
+          meta: true,
+          readPrefs: (cid) => state.contactPrefs.get(cid) ?? null,
+          assistants: state.assistants,
+          unbound: state.unbound,
+        });
+        contactsHash = digest(JSON.stringify(contacts));
+        if (useCache) {
+          cache.contacts = contacts;
+          cache.contactsHash = contactsHash;
+          cache.contactsDirty = false;
+        }
+      }
+      this.watch(watch);
+      const all = catalog(this.cfg, this.profiles);
+      const room = current?.room;
+      const view = current?.view;
+      const rows = view?.rows ?? [];
+      const limit = this.lastCount ?? 80;
+      let start = Math.max(0, rows.length - limit);
+      const busyIndex = rows.findIndex(
+        (r) =>
+          r.localCheck ||
+          r.requests?.length ||
+          r.canStop ||
+          (r.problem && !r.handled) ||
+          r.state === "stopping",
+      );
+      if (busyIndex !== -1) start = Math.min(start, busyIndex);
+      const currentPerson = room?.direct ? room.agents[0] : undefined;
+      const draft = room ? this.draft(room) : state.blankDraft;
+      const primaryKey = "person:" + primaryBotId;
+      const lastID = state.contactPrefs.get(primaryKey)?.last;
+      const lastRoom = lastID
+        ? current?.room?.id === lastID
+          ? current.room
+          : useCache
+            ? this.store.room(lastID)
+            : (roomById.get(lastID) ?? null)
+        : null;
+      const lastPrimary = lastRoom && contactKey(this, lastRoom) === primaryKey ? lastRoom : null;
+      const primaryRoute = [
+        lastPrimary &&
+          (normalizeRoute(this.route(lastPrimary)) ??
+            chatChoice(lastPrimary.agents[0], lastPrimary)),
+        normalizeRoute(state.primaryChoice),
+        preferred(all, "codex", state.settingCodex),
+        preferred(all, "antigravity", state.settingAg),
+        preferred(all, "codex"),
+        preferred(all, "antigravity"),
+      ].find(
+        (p) =>
+          p &&
+          all.some(
+            (m) =>
+              m.member === p.member &&
+              m.model === p.model &&
+              (!p.effort || m.levels.some((l) => l.id === p.effort)),
+          ),
+      );
+      const savedRoute = normalizeRoute(this.route(room));
+      const draftRoute = normalizeRoute(draft?.route);
+      const route =
+        normalizeRoute(draft?.pendingRoute) ??
+        savedRoute ??
+        draftRoute ??
+        (currentPerson ? chatChoice(currentPerson, room) : (room?.chair ?? primaryRoute));
+      const validDraftAssistant =
+        draft?.assistant &&
+        (draft.assistant === primaryBotId || state.assistants.some((p) => p.id === draft.assistant))
+          ? draft.assistant
+          : undefined;
+      const memberRoutes = memberRouteSnapshots(this, room);
+      const pendingOldDrafts = state.oldDrafts.filter((d) => !d.reviewed);
+      const summaryById = pendingOldDrafts.length
+        ? new Map(sortedEntries.map((e) => [e.id, e.summary]))
+        : null;
+      const oldDrafts = pendingOldDrafts.map((d) => {
+        const linked = summaryById.get(d.room);
         return {
-          id,
-          title: titleOf(r),
-          time: v.time,
-          archived: r.archived,
-          pinned: !!r.pinned,
-          private: !!r.private,
-          excluded: !!r.excluded,
-          state: v.state,
-          pending: v.pending,
-          active: v.activeCount,
-          openGoals: v.openGoals,
-          unresolved: v.unresolved,
-          uncertain: v.uncertain,
-          summary: v.summary,
-          draft: !!this.draft(r) || r.legacyDraft === true,
-          project: r.projectName,
-          group: !r.direct,
-          assistant: person?.id ?? "",
-          ...(person ? portrait(person) : {}),
-        };
-      })
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.time - a.time);
-    this.watch(watch);
-    const all = catalog(this.cfg, this.profiles);
-    const room = current?.room;
-    const view = current?.view;
-    const rows = view?.rows ?? [];
-    const limit = this.lastCount ?? 80;
-    let start = Math.max(0, rows.length - limit);
-    const busyIndex = rows.findIndex(
-      (r) =>
-        r.localCheck ||
-        r.requests?.length ||
-        r.canStop ||
-        (r.problem && !r.handled) ||
-        r.state === "stopping",
-    );
-    if (busyIndex !== -1) start = Math.min(start, busyIndex);
-    const currentPerson = room?.direct ? room.agents[0] : undefined;
-    const draft = this.draft(room);
-    const savedRoute = normalizeRoute(this.route(room));
-    const draftRoute = normalizeRoute(draft?.route);
-    const route =
-      normalizeRoute(draft?.pendingRoute) ??
-      savedRoute ??
-      draftRoute ??
-      (currentPerson
-        ? chatChoice(currentPerson, room)
-        : (room?.chair ?? this.store.get("lastChoice")));
-    const validDraftProject =
-      draft?.project && this.projects.has(draft.project) ? draft.project : undefined;
-    const validDraftAssistant =
-      draft?.assistant &&
-      (draft.assistant === primaryBotId || this.assistants().some((p) => p.id === draft.assistant))
-        ? draft.assistant
-        : undefined;
-    const data = {
-      id: this.selected,
-      primary: primaryBotId,
-      ready: true,
-      rooms: summaries,
-      models: all,
-      presets: presets
-        .filter(([, base]) => base)
-        .map(([name, base, protocol, thinking]) => ({ id: name, name, base, protocol, thinking })),
-      owners,
-      projects: [...this.projects.values()],
-      scratch: this.scratch,
-      people: this.assistants().map((p) => ({ ...p, ...portrait(p) })),
-      teams: this.store.list("team:"),
-      examples,
-      quotas: quotas(this.cfg, this.summary),
-      grants: this.store.list("grant:"),
-      draft: draft?.text ?? "",
-      draftRevision: draft?.draftRevision ?? "",
-      route: route ?? preferred(all, "codex", this.store.get("divano:setting:codex")) ?? all[0],
-      project: room?.projectId ?? validDraftProject ?? this.scratch,
-      title: room ? titleOf(room) : "",
-      group: !!room && !room.direct,
-      person: currentPerson,
-      roster: room?.agents ?? [],
-      reading: this.reading.has(this.selected),
-      goalActors: goalActors(room),
-      assistant: currentPerson?.id ?? validDraftAssistant ?? primaryBotId,
-      archived: !!room?.archived,
-      readonly:
-        !!room &&
-        (room.historyOnly || room.imported || room.environmentId !== this.store.environment),
-      book: room?.playbook,
-      checked: room?.checked,
-      archiveFile: room?.archiveFile,
-      earlier: start,
-      rows: rows.slice(start),
-      contexts: contextBadges(this, room),
-      activity: view?.state ?? "idle",
-      goals: view?.goals ?? [],
-      summary: view?.summary ?? "",
-      candidates: this.archivePreview ? this.queue.candidates(undefined, rooms, views) : [],
-      oldDrafts: this.store
-        .list("oldDraft:")
-        .filter((d) => !d.reviewed)
-        .map((d) => ({
           id: d.id,
-          title: summaries.find((r) => r.id === d.room)?.title ?? "旧版草稿",
+          title: linked ? (linked.private ? "私密话题" : linked.title) : "旧版草稿",
           attachment: d.attachment,
-        })),
-      migration: this.store.get("migration"),
-    };
-    const hash = digest(JSON.stringify(data));
-    if (this.lastSent === hash) return;
-    this.lastSent = hash;
-    this.emit("state", data);
+        };
+      });
+      const selectedData = {
+        id: this.selected,
+        provisional: !!room?.provisional,
+        groupMembers: room?.groupMembers ?? [],
+        owners,
+        draft: draft?.text ?? "",
+        draftRevision: draft?.draftRevision ?? "",
+        route: route ?? preferred(all, "codex", state.settingCodex) ?? all[0],
+        project: resolveDraftProject(this, room, draft),
+        title: room ? titleOf(room, 100) : "",
+        group: !!room && !room.direct,
+        person: currentPerson,
+        roster: room?.agents ?? [],
+        reading: this.reading.has(this.selected),
+        goalActors: goalActors(room, memberRoutes),
+        assistant: currentPerson?.id ?? validDraftAssistant ?? primaryBotId,
+        archived: !!room?.archived,
+        readonly: isReadOnlyRoom(room, this.store.environment),
+        book: room?.playbook,
+        bookVersion: room?.playbook ? digest(JSON.stringify(room.playbook)) : undefined,
+        replyToCard: draft?.replyToCard,
+        checked: room?.checked,
+        archiveFile: room?.archiveFile,
+        earlier: start,
+        rows: rows.slice(start),
+        memberRoutes,
+        contexts: contextBadges(this, room),
+        activity: view?.state ?? "idle",
+        goals: view?.goals ?? [],
+        summary: view?.summary ?? "",
+        candidates: useCache ? [] : this.queue.candidates(undefined, allRooms, views),
+      };
+      const configData = {
+        primary: primaryBotId,
+        primaryRoute,
+        ready: true,
+        blankDraft: !!state.blankDraft,
+        blankAssistant: state.blankDraft?.assistant ?? primaryBotId,
+        unbound: state.unbound,
+        models: all,
+        presets: presets
+          .filter(([, base]) => base)
+          .map(([name, base, protocol, thinking]) => ({
+            id: name,
+            name,
+            base,
+            protocol,
+            thinking,
+          })),
+        projects: [...this.projects.values()],
+        scratch: this.scratch,
+        people: state.assistants.map((p) => ({ ...p, ...portrait(p) })),
+        teams: state.teams,
+        examples,
+        quotas: quotas(this.cfg, this.summary),
+        grants: state.grants,
+        oldDrafts,
+        migration: state.migration,
+      };
+      const hash = digest(
+        [
+          summariesHash,
+          contactsHash,
+          JSON.stringify(selectedData),
+          JSON.stringify(configData),
+        ].join("|"),
+      );
+      if (this.lastSent !== hash) {
+        this.emit("state", {
+          ...configData,
+          primaryRoute: configData.primaryRoute ? { ...configData.primaryRoute } : undefined,
+          unbound: structuredClone(configData.unbound),
+          teams: structuredClone(configData.teams),
+          grants: structuredClone(configData.grants),
+          migration: structuredClone(configData.migration),
+          ...selectedData,
+          summariesHash,
+          contactsHash,
+          rooms: sortedEntries.map((e) => ({ ...e.summary })),
+          contacts: contacts.map((item) =>
+            item.members ? { ...item, members: item.members.map((m) => ({ ...m })) } : { ...item },
+          ),
+        });
+        this.lastSent = hash;
+      }
+      this._publishCache = useCache && canStoreCache ? cache : null;
+    } catch (error) {
+      this._publishCache = null;
+      throw error;
+    }
   }
   async receive(a) {
     if (this.closed) return;
@@ -810,8 +1248,12 @@ export class Workspace {
       const issue = {
         nonce: typeof a?.nonce === "string" ? a.nonce : "",
         op: a?.op,
+        ...(isUUID(a?.requestId) ? { requestId: a.requestId } : {}),
         text: safeIssue(error),
       };
+      if (["memory", "saveMemory", "dropMemory"].includes(a?.op) && typeof a.owner === "string") {
+        issue.owner = a.owner;
+      }
       if (typeof a?.id === "string") issue.id = a.id;
       else if (a?.op === "draft" && (a?.id === undefined || a?.id === null)) issue.id = "";
       if (a?.op === "draft" && isUUID(a?.draftRevision)) issue.draftRevision = a.draftRevision;
@@ -823,6 +1265,8 @@ export class Workspace {
     if (this.closed) return;
     this.closed = true;
     this.editing = null;
+    this._publishCache = null;
+    this._lastDispatchReceipt = null;
     clearInterval(this.tick);
     for (const t of this.timeouts.values()) clearTimeout(t);
     for (const off of [...this.extra, ...this.watched.values(), ...this.auth.values()]) off();
