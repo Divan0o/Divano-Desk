@@ -1,7 +1,7 @@
 import rules from "./rules.json" with { type: "json" };
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { digest, need, uuid } from "./store.mjs";
-import { titleOf } from "./timeline.mjs";
+import { isReadOnlyRoom, titleOf } from "./timeline.mjs";
 
 export const retention = 7 * 24 * 60 * 60 * 1000;
 export const sensitiveReasons = Object.freeze({ ...rules.archiveReasons });
@@ -62,9 +62,13 @@ const contactKeyword =
   /(?:手机|电话)(?:号码?|[\s:=是为]*尾号|[\s:=是为#]+\d)|银行卡|身份证|(?<![A-Za-z0-9_])phone[\s:=是为#]+\d/iu;
 const otpKeyword =
   /验证码|动态码|安全码|(?:短信|登录|校验)\s*码|一次性(?:口令|密码)|(?<![A-Za-z])(?:OTP|TOTP|2FA)(?![A-Za-z])|(?<![A-Za-z0-9_])pin(?:[\s:=是为#]+\d|\s*(?:码|code(?![A-Za-z0-9_])))/iu;
-const separatedTwoFA = rules.privateLabelWords.includes("2fa")
-  ? /(?<![A-Za-z0-9])2[^\p{L}\p{N}]*f[^\p{L}\p{N}]*a(?![A-Za-z])/iu
-  : null;
+const separatedCodePatterns = ["2fa", "cvc", "cvv"]
+  .filter((word) => rules.privateLabelWords.includes(word))
+  .map((word) => {
+    const body = [...word].join("[^\\p{L}\\p{N}]*");
+    const boundary = word === "2fa" ? "(?<![A-Za-z0-9])" : "(?<![A-Za-z])";
+    return new RegExp(`${boundary}${body}(?![A-Za-z])`, "iu");
+  });
 const standalonePin = /(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])/u;
 const querySecretSuffix = /(?:token|auth|key)$/iu;
 const longTokenPattern = /[A-Za-z0-9_-]{32,}/gu;
@@ -196,13 +200,21 @@ const privacyRules = [
   { reason: sensitiveReasons.contact, test: hasEmail },
   {
     reason: sensitiveReasons.code,
-    test: (s) => otpKeyword.test(s) || standalonePin.test(s) || Boolean(separatedTwoFA?.test(s)),
+    test: (s) =>
+      otpKeyword.test(s) ||
+      standalonePin.test(s) ||
+      separatedCodePatterns.some((pattern) => pattern.test(s)),
   },
 ];
 
-const sharedLabels = ["credentials", "contact", "codes"].map((key) => ({
-  reason: sensitiveReasons[{ credentials: "credential", contact: "contact", codes: "code" }[key]],
-  terms: rules.privateLabels[key],
+const labelReasons = {
+  credentials: sensitiveReasons.credential,
+  contact: sensitiveReasons.contact,
+  codes: sensitiveReasons.code,
+};
+const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => ({
+  reason,
+  terms: rules.privateLabels[key] ?? [],
 }));
 
 export function sensitiveReason(text) {
@@ -236,14 +248,30 @@ const firstLine = (s) => {
   return line ? graphemePrefix(line, 240) : "";
 };
 const period = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 7);
-export function eligible(room, v, now, draft) {
+function isPreparingOrBatching(c, id) {
+  if (!c || !id) return false;
+  const p = c.preparing;
+  if (p && !(typeof p === "object" && p.abandoned)) {
+    const target = typeof p === "object" ? (p.id ?? c.selected) : c.selected;
+    if (target === id) return true;
+  }
+  const b = c.batch;
+  if (b) {
+    if (b.origin === id || b.room?.id === id) return true;
+    if (typeof b !== "object" || (b.origin === undefined && b.room === undefined)) {
+      if (c.selected === id) return true;
+    }
+  }
+  return false;
+}
+export function eligible(room, v, now, draft, ctx) {
   if (
     room.archived ||
     room.pinned ||
     room.private ||
     room.excluded ||
-    room.historyOnly ||
-    room.imported ||
+    isReadOnlyRoom(room, ctx?.store?.environment) ||
+    isPreparingOrBatching(ctx, room.id) ||
     v.uncertain ||
     v.unresolved ||
     v.openGoals ||
@@ -408,14 +436,18 @@ export class ArchiveQueue {
     return !this.pause && !c.closed && c.loaded && prefs?.enabled && prefs === c.archive;
   }
   editing(id) {
-    return this.ctx.editing === id || this.ctx.unsavedDrafts?.has(id);
+    return (
+      this.ctx.editing === id ||
+      Boolean(this.ctx.unsavedDrafts?.has(id)) ||
+      isPreparingOrBatching(this.ctx, id)
+    );
   }
   candidates(now = this.now(), rooms = this.ctx.rooms(), views) {
     const c = this.ctx;
     return rooms.flatMap((room) => {
       if (room.environmentId !== c.store.environment) return [];
       const view = views?.get(room.id) ?? c.view(room);
-      if (this.editing(room.id) || !eligible(room, view, now, c.draft(room))) return [];
+      if (this.editing(room.id) || !eligible(room, view, now, c.draft(room), c)) return [];
       const reason = archiveBlockReason(room, view);
       const note = reason ? undefined : buildNote(room, view, c.archive?.summary, "");
       return [
@@ -495,13 +527,20 @@ export class ArchiveQueue {
     const r = c.store.room(item.id);
     if (!r || r.revision !== item.revision || !this.active(c.archive) || this.editing(r.id)) return;
     const view = c.view(r);
-    if (!eligible(r, view, this.now(), c.draft(r))) return;
+    if (!eligible(r, view, this.now(), c.draft(r), c)) return;
     return noteFor(r, view, c.archive.summary);
   }
   mark(item, entry) {
     const c = this.ctx;
     const r = c.store.room(item.id);
-    if (!r || r.revision !== item.revision || this.editing(r.id) || c.draft(r)) return;
+    if (
+      !r ||
+      r.revision !== item.revision ||
+      isReadOnlyRoom(r, c.store.environment) ||
+      this.editing(r.id) ||
+      c.draft(r)
+    )
+      return;
     const save = () =>
       c.store.save({
         ...r,

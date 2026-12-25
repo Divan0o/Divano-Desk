@@ -19,6 +19,7 @@ import {
   indexProjection,
   acknowledgedUnverified,
   finished,
+  isReadOnlyRoom,
 } from "./timeline.mjs";
 import { primaryBotId } from "../../../packages/client-runtime/src/divano/profiles.ts";
 import { chatChoice } from "../../../packages/client-runtime/src/divano/direct.ts";
@@ -35,8 +36,7 @@ function controlChecks(c, threadId) {
   // Normal reads should never rescan the whole history looking for a receipt.
   const id = c.controlRooms.get(threadId);
   const room = id && c.store.room(id);
-  if (!room || room.environmentId !== c.store.environment || room.imported || room.historyOnly)
-    return [];
+  if (!room || isReadOnlyRoom(room, c.store.environment)) return [];
   const checks = [];
   function include(control, type) {
     if (!control?.commandId || control.confirmed || control.checking || checks.length >= 16) return;
@@ -233,6 +233,7 @@ function buildPublishRoomEntry(c, room, view, summary, summaryJson, contactMeta,
 }
 
 function isPublishEntryFresh(c, entry, dirtyRoomIds, changedActive) {
+  if (entry.dynamicGoal) return false;
   if (dirtyRoomIds.has(entry.id)) return false;
   if (changedActive) {
     if (!entry.messageIds) return false;
@@ -381,7 +382,7 @@ export class Workspace {
           .flatMap(threads)
           .reverse(),
         ...rooms
-          .filter((r) => !r.archived && !r.historyOnly && !r.imported)
+          .filter((r) => !r.archived && !isReadOnlyRoom(r))
           .flatMap((r) =>
             packets(r)
               .filter(
@@ -434,13 +435,12 @@ export class Workspace {
       let changed = false;
       for (const p of packets(r)) {
         if (
-          !r.imported &&
-          !r.historyOnly &&
+          !isReadOnlyRoom(r) &&
           (p.stop || p.retryStop || p.answers) &&
           !finished.has(p.receipt?.status)
         )
           this.controlRooms.set(p.threadId, r.id);
-        if (p.state === "pending" && !r.imported && !r.historyOnly) {
+        if (p.state === "pending" && !isReadOnlyRoom(r)) {
           p.state = "unknown";
           changed = true;
         }
@@ -612,7 +612,7 @@ export class Workspace {
   }
   async reconcile(id) {
     const room = this.store.room(id);
-    need(id && id === this.selected && room && !room.historyOnly && !room.imported);
+    need(id && id === this.selected && room && !isReadOnlyRoom(room, this.store.environment));
     if (this.reading.has(id)) return;
     this.reading.add(id);
     for (const thread of threads(room)) this.droppedSubscriptions.delete(thread);
@@ -671,7 +671,7 @@ export class Workspace {
       let changed = false;
       for (const p of packets(r)) {
         if (p.threadId !== threadId || p.to === "api") continue;
-        if (r.environmentId !== this.store.environment || r.imported || r.historyOnly) continue;
+        if (isReadOnlyRoom(r, this.store.environment)) continue;
         need(sameThread(r, p, projection), "原任务的连接或项目已变化，已保留上次结果。");
         const run = runFor(p, projection, index);
         if (!run) {
@@ -737,13 +737,7 @@ export class Workspace {
     return [
       ...new Set(
         this.rooms()
-          .filter(
-            (r) =>
-              !r.archived &&
-              !r.imported &&
-              !r.historyOnly &&
-              r.environmentId === this.store.environment,
-          )
+          .filter((r) => !r.archived && !isReadOnlyRoom(r, this.store.environment))
           .flatMap((r) => {
             const v = this.view(r);
             const open = v.goals.filter(
@@ -998,12 +992,7 @@ export class Workspace {
         }
       };
       const collectGoals = (room, view) => {
-        if (
-          !room.archived &&
-          !room.historyOnly &&
-          !room.imported &&
-          room.environmentId === this.store.environment
-        ) {
+        if (!room.archived && !isReadOnlyRoom(room, this.store.environment)) {
           for (const goal of view.goals) if (goal.status !== "complete") watch.add(goal.id);
         }
       };
@@ -1046,7 +1035,7 @@ export class Workspace {
           if (!prev || prev.summaryJson !== summaryJson) summariesDirty = true;
           if (!prev || prev.contactMetaJson !== metaJson) contactsDirty = true;
           if (hasDynamicGoal(room, this.projected)) {
-            cache.rooms.delete(id);
+            cache.rooms.set(id, { id, summaryJson, contactMetaJson: metaJson, dynamicGoal: true });
           } else {
             cache.rooms.set(
               id,
@@ -1178,14 +1167,7 @@ export class Workspace {
         goalActors: goalActors(room, memberRoutes),
         assistant: currentPerson?.id ?? validDraftAssistant ?? primaryBotId,
         archived: !!room?.archived,
-        readonly:
-          !!room &&
-          !!(
-            room.readonly ||
-            room.historyOnly ||
-            room.imported ||
-            room.environmentId !== this.store.environment
-          ),
+        readonly: isReadOnlyRoom(room, this.store.environment),
         book: room?.playbook,
         bookVersion: room?.playbook ? digest(JSON.stringify(room.playbook)) : undefined,
         replyToCard: draft?.replyToCard,

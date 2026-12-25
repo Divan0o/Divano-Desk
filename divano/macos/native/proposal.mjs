@@ -60,6 +60,7 @@ import {
   packets,
   sameThread,
   checkResumption,
+  isReadOnlyRoom,
   titleOf,
   runFor,
   canContinue,
@@ -155,7 +156,7 @@ export function freshRoom(c, a, project) {
 }
 function propose(c, room, a) {
   const goal = a.text.trim();
-  need(!room.archived && !room.historyOnly && !room.imported, "这段对话仅供查阅。");
+  need(!room.archived && !isReadOnlyRoom(room, c.store.environment), "这段对话仅供查阅。");
   if (a.mode === "goal") {
     const text = objective(a);
     if (!room.direct) {
@@ -424,6 +425,7 @@ function previewCardModel(replying) {
 export function proposeRound(c, a, project, draftContext) {
   const room = a.id ? c.store.room(a.id) : freshRoom(c, a, project);
   need(room && room.environmentId === c.store.environment && room.projectId === project.id);
+  need(!room.archived && !isReadOnlyRoom(room, c.store.environment), "这段对话仅供查阅。");
   c.checkProject(room);
   const rework = ["resume", "repair"].includes(a.mode);
   let input = a;
@@ -719,6 +721,14 @@ export function recheckBatch(c, batch) {
       (c.store.room(room.id)?.revision ?? "") === room.revision,
     "本次发送已过期或对话有新内容，请重新核对。",
   );
+  need(!room.archived && !isReadOnlyRoom(room, c.store.environment), "这段对话仅供查阅。");
+  if (batch.origin) {
+    const currentRoom = c.store.room(room.id);
+    need(
+      currentRoom && !currentRoom.archived && !isReadOnlyRoom(currentRoom, c.store.environment),
+      "这段对话仅供查阅。",
+    );
+  }
   need(batch.personDigest === digest(JSON.stringify(c.assistants())), "助手已更改，请重新核对。");
   if (!batch.origin || room.provisional) {
     resolveRequestProject(c, batch.origin ? room : undefined, room.projectId);
@@ -751,10 +761,8 @@ export function recheckBatch(c, batch) {
     need(
       currentRoom &&
         currentRoom.id === room.id &&
-        currentRoom.environmentId === c.store.environment &&
         !currentRoom.archived &&
-        !currentRoom.historyOnly &&
-        !currentRoom.imported &&
+        !isReadOnlyRoom(currentRoom, c.store.environment) &&
         currentPacket?.replyCard === 1 &&
         !currentPacket.historical &&
         currentRow?.replyCard === true &&

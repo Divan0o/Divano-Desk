@@ -1,7 +1,7 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
 import { canChangeProject, createTopic, projectFields, updateContact } from "./contacts.mjs";
-import { packets, resolveIssue } from "./timeline.mjs";
+import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -233,12 +233,7 @@ function flags(c, a) {
     r.title = a.title.trim();
   } else if (a.op === "steps") {
     need(
-      r.id === c.selected &&
-        !r.archived &&
-        !r.imported &&
-        !r.historyOnly &&
-        r.environmentId === c.store.environment &&
-        r.playbook,
+      r.id === c.selected && !r.archived && !isReadOnlyRoom(r, c.store.environment) && r.playbook,
       "请先切换到可编辑的对话。",
     );
     const checked = r.checked ?? [];
@@ -258,6 +253,7 @@ function flags(c, a) {
   } else {
     need(["pinned", "private", "excluded", "archived"].includes(a.key));
     if (a.key === "archived") {
+      need(!isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
       const v = c.view(r);
       need(
         a.value && !v.activeCount && !v.pending && !v.unresolved && !v.uncertain && !v.openGoals,
@@ -478,11 +474,7 @@ export async function handle(c, a) {
       const room = id ? c.store.room(id) : undefined;
       if (room) {
         need(
-          !room.archived &&
-            !room.imported &&
-            !room.historyOnly &&
-            !room.readonly &&
-            room.environmentId === c.store.environment,
+          !room.archived && !isReadOnlyRoom(room, c.store.environment),
           "这段对话仅供查阅，不能保存草稿。",
         );
       }

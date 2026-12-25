@@ -14,8 +14,10 @@
       "密钥",
       "私钥",
       "令牌",
+      "助记词",
       "password",
       "passcode",
+      "passphrase",
       "secret",
       "authorization",
       "bearer",
@@ -24,7 +26,9 @@
       "accesstoken",
       "refreshtoken",
       "privatekey",
-      "otpauth"
+      "otpauth",
+      "mnemonic",
+      "seedphrase"
     ],
     "contact": ["手机号", "电话号码", "银行卡", "身份证"],
     "codes": [
@@ -34,9 +38,11 @@
       "短信码",
       "登录码",
       "校验码",
+      "恢复码",
       "一次性密码",
       "一次性口令",
-      "totp"
+      "totp",
+      "recoverycode"
     ],
     "cardOnly": [
       "电话",
@@ -45,20 +51,14 @@
       "身份证件",
       "信用卡",
       "银行卡号",
-      "恢复码",
-      "助记词",
       "通行码",
       "动态口令",
       "安全口令",
       "email",
-      "passphrase",
       "credential",
       "onetimecode",
       "verificationcode",
-      "recoverycode",
       "backupcode",
-      "mnemonic",
-      "seedphrase",
       "securitycode",
       "creditcard",
       "pin码"

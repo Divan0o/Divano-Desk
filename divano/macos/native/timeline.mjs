@@ -10,6 +10,14 @@ import { look, primaryBotId } from "../../../packages/client-runtime/src/divano/
 import { graphemePrefix, graphemeSuffix } from "../../../packages/shared/src/graphemePrefix.ts";
 import { digest, need } from "./store.mjs";
 
+export const isReadOnlyRoom = (room, environment) =>
+  !!room &&
+  Boolean(
+    room.readonly ||
+    room.historyOnly ||
+    room.imported ||
+    (environment !== undefined && room.environmentId !== environment),
+  );
 export const finished = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
 export const titleOf = (room) => graphemePrefix((room.title || room.goal).split("\n")[0], 64);
 export const packets = (room) => room.entries.flatMap((e) => e.packets);
@@ -364,7 +372,10 @@ export function acknowledgedUnverified(p) {
 
 export function resolveIssue(c, a) {
   const room = c.store.room(a.id);
-  need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
+  need(
+    room && a.id === c.selected && !room.archived && !isReadOnlyRoom(room, c.store.environment),
+    "这段对话仅供查阅。",
+  );
   c.checkProject(room);
   const p = packets(room).find((p) => p.messageId === a.message);
   const row = c.view(room).rows.find((r) => r.id === a.message);
@@ -672,13 +683,11 @@ export function viewOf(
         !failure &&
         reply?.includes("```a2ui")
           ? p.historical ||
-            room.imported ||
-            room.historyOnly ||
             room.archived ||
-            room.readonly ||
-            (typeof environment === "string" &&
-              environment.length > 0 &&
-              room.environmentId !== environment)
+            isReadOnlyRoom(
+              room,
+              typeof environment === "string" && environment.length > 0 ? environment : undefined,
+            )
             ? { cardSummary: true }
             : { replyCard: true, previousCard: entry !== room.entries.at(-1) }
           : {}),

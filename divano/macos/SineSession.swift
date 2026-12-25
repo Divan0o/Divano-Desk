@@ -984,6 +984,12 @@ struct CachedCard {
         note("未连接本机服务，归档操作未确认，自动归档已暂停。")
       } else if op == "archiveAck" || op == "snapshot" {
         return false
+      } else if ["context", "applyContext", "locateContext"].contains(op) {
+        context.saving = false
+        context.loading = false
+        context.locating = false
+        context.request = ""
+        message = "未连接本机服务，请重新连接。"
       } else {
         if op == "dispatch", let targetNonce = input["nonce"] as? String {
           revokePendingDispatchTickets(for: targetNonce)
@@ -1635,7 +1641,7 @@ struct CachedCard {
           return
         }
         guard !blocksDirectContext(for: .goal) else { return }
-        if draftRevision.isEmpty { draftRevision = UUID().uuidString }
+        if draftRevision.isEmpty { draftRevision = UUID().uuidString.lowercased() }
         goalSeed = value
         goalCommandDraft = draft
         goalCommandRevision = draftRevision
@@ -1956,6 +1962,7 @@ struct CachedCard {
       let contextAffected = context.loading || context.saving
       context.loading = false
       context.saving = false
+      context.locating = false
       context.request = ""
       // Preserve a visible review, and never replay an operation already dispatched.
       let cancelUnsent =
@@ -1978,9 +1985,12 @@ struct CachedCard {
       note(detail, temporary: true)
     case "context", "contextApplied": receiveContext(event, s)
     case "contextLocated":
-      if !context.request.isEmpty, s["nonce"] == context.request, s.id == state.id,
-        panel == nil || panel?.id == "context"
-      {
+      guard context.locating, !context.request.isEmpty, s["nonce"] == context.request,
+        s.id == state.id
+      else { return }
+      context.locating = false
+      context.request = ""
+      if !s["anchor"].isEmpty, panel == nil || panel?.id == "context" {
         locate(SineItem(["id": s["anchor"]]))
       }
     case "issue":
@@ -1989,8 +1999,15 @@ struct CachedCard {
         guard !context.request.isEmpty, s["nonce"] == context.request,
           s.id.isEmpty || s.id == state.id
         else { return }
+        let matches =
+          (op == "context" && context.loading)
+          || (op == "applyContext" && context.saving)
+          || (op == "locateContext" && context.locating)
+        guard matches else { return }
         context.loading = false
         context.saving = false
+        context.locating = false
+        context.request = ""
         note(s["text"])
         return
       }

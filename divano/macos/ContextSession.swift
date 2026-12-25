@@ -14,6 +14,7 @@ struct ContextSession {
   var anchor = ""
   var loading = false
   var saving = false
+  var locating = false
   var group: Bool { slot != "direct" }
   var hasSelections: Bool { choices.values.contains { !$0.empty } }
   var selection: SineItem { choices[slot] ?? SineItem() }
@@ -45,7 +46,7 @@ extension SineSession {
     owner: String = "direct", fields: DeskObject = [:], seed: String = "", anchor: String = "",
     skill: BuiltInSkill? = nil
   ) {
-    guard online, !isSwitching, !app.pendingTerminate, !context.saving,
+    guard online, !isSwitching, !app.pendingTerminate, !context.saving, !context.locating,
       !isAuthorizingOrConfirming, !isArchiveEditingOrPreparing,
       !state.flag("archived"), !state.flag("readonly")
     else { return }
@@ -100,7 +101,7 @@ extension SineSession {
   }
 
   func readContext(offset: Int = 0, anchor: String = "") {
-    guard panel?.id == "context", !context.saving else { return }
+    guard panel?.id == "context", !context.saving, !context.locating else { return }
     context.request = UUID().uuidString
     context.loading = true
     var query = context.query
@@ -112,7 +113,7 @@ extension SineSession {
 
   func applyContext(_ choice: DeskObject) {
     guard panel?.id == "context", nonce.isEmpty, !context.loading, !context.saving,
-      !context.report.empty
+      !context.locating, !context.report.empty
     else { return }
     context.request = UUID().uuidString
     context.saving = true
@@ -128,6 +129,7 @@ extension SineSession {
     else { return }
     if event == "context" && context.loading {
       context.loading = false
+      context.request = ""
       let previous = context.selection
       if (!previous.empty && previous["token"] != s["token"])
         || (!context.report.empty && context.report["token"] != s["token"])
@@ -139,6 +141,7 @@ extension SineSession {
     } else if event == "contextApplied" && context.saving {
       let choice = s.child("choice")
       context.saving = false
+      context.request = ""
       let once =
         choice["mode"] != "continue" || !choice.items("items").isEmpty
         || choice.count("limit") > 0 || (state.id.isEmpty && choice.count("count") > 0)
@@ -173,21 +176,29 @@ extension SineSession {
   }
 
   func goToSource(_ id: String) {
+    guard !id.isEmpty, !context.saving, !context.loading, !context.locating else { return }
     if rows.contains(where: { $0.id == id }) {
       focusReply = id
     } else {
-      context.request = UUID().uuidString
-      send("locateContext", ["id": state.id, "anchor": id, "nonce": context.request])
+      guard !state.id.isEmpty else { return }
+      let request = UUID().uuidString
+      context.request = request
+      context.locating = true
+      send("locateContext", ["id": state.id, "anchor": id, "nonce": request])
     }
   }
 
   func locateSource(_ id: String) {
-    guard !id.isEmpty && !context.group else { return }
+    guard !id.isEmpty, !context.group, !context.saving, !context.loading, !context.locating
+    else { return }
     if rows.contains(where: { $0.id == id }) {
       locate(SineItem(["id": id]))
     } else {
-      context.request = UUID().uuidString
-      send("locateContext", ["id": state.id, "anchor": id, "nonce": context.request])
+      guard !state.id.isEmpty else { return }
+      let request = UUID().uuidString
+      context.request = request
+      context.locating = true
+      send("locateContext", ["id": state.id, "anchor": id, "nonce": request])
     }
   }
 }

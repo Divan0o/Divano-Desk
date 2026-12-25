@@ -1,6 +1,12 @@
 import { apiHistory } from "../../../packages/client-runtime/src/divano/apiHistory.ts";
 import { conversationPackets, targetId } from "../../../packages/client-runtime/src/divano/team.ts";
-import { sameThread, runFor, finished, acknowledgedUnverified } from "./timeline.mjs";
+import {
+  sameThread,
+  runFor,
+  finished,
+  acknowledgedUnverified,
+  isReadOnlyRoom,
+} from "./timeline.mjs";
 import { accountStamp, apiSlug, connectionStamp, providerOf, peers } from "./catalog.mjs";
 import { materials, selectMaterials, quotes } from "./materials.mjs";
 import { sensitive } from "./archive.mjs";
@@ -187,7 +193,7 @@ export function contextUsage(c, room, prior, limit = 12, time) {
 
 // Compact status only. Material selection and log extraction run on demand.
 export function contextBadges(c, room) {
-  if (!room || room.archived || room.imported || room.historyOnly) return [];
+  if (!room || room.archived || isReadOnlyRoom(room, c.store.environment)) return [];
   const prefix = "context:v1:" + room.id + ":";
   const badges = new Map(
     c.store.list(prefix).map(({ id, pins }) => [id, { id, count: pins.length }]),

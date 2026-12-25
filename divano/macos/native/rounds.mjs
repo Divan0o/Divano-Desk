@@ -14,6 +14,7 @@ import {
   apiFailureMessage,
   controlStatus,
   finished,
+  isReadOnlyRoom,
   normalizeAPIFailure,
   packets,
   responseCommand,
@@ -36,13 +37,13 @@ export async function begin(c, a) {
   }
   need(!c.preparing && !c.batch, "上一条消息仍在核对。");
   need(!c.unsavedDrafts?.has(c.selected), "当前草稿尚未保存，请先重试保存后再发送。");
-  const token = { nonce: a.nonce, abandoned: false };
+  const token = { nonce: a.nonce, id: a.id, abandoned: false };
   c.preparing = token;
   try {
     const r = a.id ? c.store.room(a.id) : undefined;
     if (a.id) need(r);
     const project = resolveRequestProject(c, r, a.project);
-    if (r) need(!r.archived && !r.imported && !r.historyOnly);
+    if (r) need(!r.archived && !isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
     const savedDraft = c.store.get("draft:" + (a.id || ""));
     const replyID = cardReplyId(a, savedDraft);
     const intent =
@@ -103,6 +104,13 @@ export async function confirm(c, a) {
   );
   b.confirming = true;
   try {
+    if (b.origin) {
+      const current = c.store.room(b.room.id);
+      need(
+        current && !current.archived && !isReadOnlyRoom(current, c.store.environment),
+        "这段对话仅供查阅。",
+      );
+    }
     // Completed source threads are not normally subscribed. Refresh just the
     // quoted receipts and card sources before accepting, never replay a provider turn.
     const refs = new Set(b.jobs.flatMap((j) => (j.packet.references ?? []).map((r) => r.anchor)));
@@ -220,7 +228,10 @@ export function recordAPI(c, a) {
 }
 export async function actOnRequest(c, a) {
   const room = c.store.room(a.id);
-  need(room && a.id === c.selected && !room.archived && !room.historyOnly && !room.imported);
+  need(
+    room && a.id === c.selected && !room.archived && !isReadOnlyRoom(room, c.store.environment),
+    "这段对话仅供查阅。",
+  );
   c.checkProject(room);
   let p = packets(room).find((p) => p.messageId === a.message);
   need(p);
@@ -266,7 +277,10 @@ export async function actOnRequest(c, a) {
     const pr = await c.fetchThread(p.threadId, true);
     need(!c.closed && (stop || a.id === c.selected));
     const current = c.store.room(a.id);
-    need(current && !current.archived && !current.imported && !current.historyOnly);
+    need(
+      current && !current.archived && !isReadOnlyRoom(current, c.store.environment),
+      "这段对话仅供查阅。",
+    );
     c.checkProject(current);
     p = packets(current).find((x) => x.messageId === a.message);
     need(

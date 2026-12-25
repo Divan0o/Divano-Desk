@@ -4916,3 +4916,354 @@ test("archive preview matches normal publish output, disables reuse, and restore
   c.select(eligibleId);
   assert.deepEqual(viewIds, [eligibleId]);
 });
+
+test("archive sensitiveReason blocks recovery/wallet/card codes from export without over-blocking normal text", async (t) => {
+  const { ArchiveQueue, noteFor, retention, sensitiveReason, sensitiveReasons } =
+    await import("./macos/native/archive.mjs");
+  const blockedCases = [
+    ["助记词", sensitiveReasons.credential],
+    ["seed phrase", sensitiveReasons.credential],
+    ["SEED-PHRASE", sensitiveReasons.credential],
+    ["mnemonic", sensitiveReasons.credential],
+    ["ｍｎｅｍｏｎｉｃ", sensitiveReasons.credential],
+    ["passphrase", sensitiveReasons.credential],
+    ["Pass-Phrase", sensitiveReasons.credential],
+    ["恢复码 ABCD-EFGH", sensitiveReasons.code],
+    ["字母型恢复码", sensitiveReasons.code],
+    ["recovery code: WXYZ-ABCD", sensitiveReasons.code],
+    ["RECOVERY_CODE", sensitiveReasons.code],
+    ["CVV", sensitiveReasons.code],
+    ["CVC", sensitiveReasons.code],
+    ["ＣＶＶ", sensitiveReasons.code],
+    ["Ｃ－Ｖ－Ｃ", sensitiveReasons.code],
+    ["Ｃ·Ｖ·Ｖ", sensitiveReasons.code],
+    ["C\u200DV\u200DC", sensitiveReasons.code],
+    ["CVV2", sensitiveReasons.code],
+    ["3CVC", sensitiveReasons.code],
+  ];
+  const f = fixture(t, { signedIn: false });
+  const { c } = f;
+  const room = f.room();
+  const queue = new ArchiveQueue(c, () => 2 + retention + 1);
+  for (const [sample, expected] of blockedCases) {
+    assert.equal(sensitiveReason(sample), expected, sample);
+    const view = {
+      time: 2,
+      rows: [
+        { id: "u1", role: "user", body: "核对内容", time: 1 },
+        { id: "a1", role: "assistant", name: "小弦", state: "completed", body: sample, time: 2 },
+      ],
+    };
+    assert.equal(noteFor(room, view), undefined, sample);
+    const [candidate] = queue.candidates(
+      view.time + retention + 1,
+      [room],
+      new Map([[room.id, view]]),
+    );
+    assert.equal(candidate?.blocked, true, sample);
+    assert.equal(candidate?.reason, expected, sample);
+  }
+  for (const allowed of [
+    "Step 2: Fast",
+    "OpenCV C++",
+    "OpenCV Version",
+    "手机端适配方案",
+    "邮箱格式校验逻辑",
+    "src/recovery/code.ts",
+    "credential provider 设计",
+  ]) {
+    assert.equal(sensitiveReason(allowed), "", allowed);
+  }
+  const cleanView = {
+    time: 2,
+    rows: [
+      { id: "u1", role: "user", body: "正常记录", time: 1 },
+      {
+        id: "a1",
+        role: "assistant",
+        name: "小弦",
+        state: "completed",
+        body: "OpenCV Version 与 src/recovery/code.ts",
+        time: 2,
+      },
+    ],
+  };
+  assert.ok(noteFor(room, cleanView));
+});
+
+test("ArchiveQueue protects selected draftless rooms during c.preparing and c.batch across 168h scan and receipt", async (t) => {
+  const { ArchiveQueue, eligible, retention } = await import("./macos/native/archive.mjs");
+  const f = fixture(t, { signedIn: false });
+  const { c, events } = f;
+  const prefs = { enabled: true, root: uuid(), generation: uuid(), summary: false };
+  f.add(route, "已完成的普通回复", "普通问题");
+  const roomId = c.selected;
+  const clock = c.view(f.room()).time + retention + 1;
+  c.refreshRoom = async () => {};
+  c.queue = new ArchiveQueue(c, () => clock);
+  c.queue.reset(prefs);
+  assert.equal(c.draft(f.room()), null);
+  assert.equal(eligible(f.room(), c.view(f.room()), clock, null, c), true);
+
+  await c.queue.scan(true);
+  const firstWrite = events.findLast(([name]) => name === "archiveWrite")?.[1];
+  assert.ok(firstWrite);
+  const ack = {
+    token: firstWrite.token,
+    root: prefs.root,
+    generation: prefs.generation,
+    ok: true,
+    file: firstWrite.month + "/" + roomId + "-" + firstWrite.contentId + ".md",
+    checksum: firstWrite.checksum,
+  };
+  const pendingItem = c.queue.pending.get(firstWrite.token);
+
+  const prepNonce = uuid();
+  c.preparing = { nonce: prepNonce, id: roomId, abandoned: false };
+  assert.equal(c.queue.editing(roomId), true);
+  assert.equal(eligible(f.room(), c.view(f.room()), clock, null, c), false);
+  assert.deepEqual(c.queue.candidates(clock), []);
+  c.queue.mark(pendingItem, { file: ack.file, checksum: ack.checksum });
+  assert.equal(f.room().archived, false);
+  assert.equal(c.selected, roomId);
+  await c.queue.receipt(ack);
+  assert.equal(f.room().archived, false);
+  assert.equal(c.selected, roomId);
+  assert.equal(c.preparing.nonce, prepNonce);
+  await c.queue.scan(true);
+  assert.equal(events.filter(([name]) => name === "archiveWrite").length, 1);
+
+  await handle(c, { op: "abandon", nonce: prepNonce });
+  assert.equal(c.preparing, false);
+  assert.equal(c.queue.editing(roomId), false);
+  const batchNonce = uuid();
+  const batch = {
+    origin: roomId,
+    room: f.room(),
+    nonce: batchNonce,
+    token: uuid(),
+    expires: clock + 1000,
+  };
+  c.batch = batch;
+  assert.equal(c.queue.editing(roomId), true);
+  assert.equal(eligible(f.room(), c.view(f.room()), clock, null, c), false);
+  assert.deepEqual(c.queue.candidates(clock), []);
+  c.queue.mark(pendingItem, { file: ack.file, checksum: ack.checksum });
+  assert.equal(f.room().archived, false);
+  assert.equal(c.selected, roomId);
+  c.queue.pending.set(firstWrite.token, pendingItem);
+  await c.queue.receipt(ack);
+  assert.equal(f.room().archived, false);
+  assert.equal(c.selected, roomId);
+  assert.equal(c.batch, batch);
+  await c.queue.scan(true);
+  assert.equal(events.filter(([name]) => name === "archiveWrite").length, 1);
+
+  c.batch = null;
+  c.queue.pending.set(firstWrite.token, pendingItem);
+  c.refreshRoom = async () => {
+    c.batch = batch;
+  };
+  await c.queue.receipt(ack);
+  assert.equal(f.room().archived, false);
+  assert.equal(c.selected, roomId);
+  assert.equal(c.batch, batch);
+
+  c.refreshRoom = async () => {};
+  await handle(c, { op: "abandon", nonce: batchNonce });
+  assert.equal(c.batch, null);
+  assert.equal(eligible(f.room(), c.view(f.room()), clock, null, c), true);
+  await c.queue.scan(true);
+  const secondWrite = events.findLast(([name]) => name === "archiveWrite")?.[1];
+  assert.equal(events.filter(([name]) => name === "archiveWrite").length, 2);
+  await c.queue.receipt({
+    token: secondWrite.token,
+    root: prefs.root,
+    generation: prefs.generation,
+    ok: true,
+    file: secondWrite.month + "/" + roomId + "-" + secondWrite.contentId + ".md",
+    checksum: secondWrite.checksum,
+  });
+  assert.equal(c.store.room(roomId).archived, true);
+  assert.equal(c.selected, "");
+});
+
+test("room.readonly matches historyOnly protection across turns, controls, steps, archive and preserves new chats", async (t) => {
+  const { ArchiveQueue, eligible, retention } = await import("./macos/native/archive.mjs");
+  const { isReadOnlyRoom } = await import("./macos/native/timeline.mjs");
+  const { recheckBatch } = await import("./macos/native/proposal.mjs");
+  const f = fixture(t);
+  const { c } = f;
+  const msg = f.add(route, "等待处理", "只读检查");
+  const run = c.projected.get(msg.threadId).runs[0];
+  const r = f.room();
+  r.playbook = { name: "flow", steps: ["A"], acceptance: "ok" };
+  r.checked = [];
+  c.store.save(r);
+
+  const batch = await plan(f, { text: "待确认消息", preview: true });
+  assert.ok(batch);
+  assert.equal(f.events.at(-1)?.[0], "preview");
+  recheckBatch(c, batch);
+
+  const roRoom = { ...f.room(), readonly: true };
+  c.store.set("room:" + roRoom.id, roRoom);
+  assert.equal(isReadOnlyRoom(roRoom, c.store.environment), true);
+  assert.equal(
+    isReadOnlyRoom({ ...roRoom, readonly: false, historyOnly: true }, c.store.environment),
+    true,
+  );
+  assert.equal(
+    isReadOnlyRoom({ ...roRoom, readonly: false, imported: true }, c.store.environment),
+    true,
+  );
+  assert.equal(
+    isReadOnlyRoom({ ...roRoom, readonly: false, environmentId: "other" }, c.store.environment),
+    true,
+  );
+  assert.equal(published(f).readonly, true);
+
+  assert.throws(() => recheckBatch(c, batch), /仅供查阅/u);
+  const deliveryToken = uuid();
+  batch.delivery = deliveryToken;
+  await assert.rejects(
+    handle(c, { op: "dispatch", nonce: batch.nonce, token: deliveryToken }),
+    /仅供查阅/u,
+  );
+  delete batch.delivery;
+  c.batch = batch;
+  await assert.rejects(
+    handle(c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} }),
+    /仅供查阅/u,
+  );
+  assert.equal(c.batch, null);
+  await assert.rejects(plan(f, { text: "不应发送" }), /仅供查阅/u);
+  await assert.rejects(
+    handle(c, { op: "stop", id: roRoom.id, message: msg.messageId, runId: run.id }),
+    /仅供查阅/u,
+  );
+  await assert.rejects(
+    handle(c, {
+      op: "response",
+      id: roRoom.id,
+      message: msg.messageId,
+      request: "req-1",
+      token: uuid(),
+      decision: "accept",
+    }),
+    /仅供查阅/u,
+  );
+  await assert.rejects(
+    handle(c, {
+      op: "steps",
+      id: roRoom.id,
+      bookVersion: digest(JSON.stringify(roRoom.playbook)),
+      index: 0,
+      on: true,
+    }),
+  );
+  await assert.rejects(
+    handle(c, { op: "flag", id: roRoom.id, key: "archived", value: true }),
+    /仅供查阅/u,
+  );
+  assert.equal(f.room().archived, false);
+  assert.deepEqual(f.room().checked, []);
+
+  const clock = c.view(f.room()).time + retention + 1;
+  c.queue = new ArchiveQueue(c, () => clock);
+  assert.equal(eligible(f.room(), c.view(f.room()), clock, null, c), false);
+  c.queue.mark({ id: roRoom.id, revision: f.room().revision }, { file: "x.md", checksum: "c" });
+  assert.equal(f.room().archived, false);
+
+  const issueF = fixture(t);
+  const issueMsg = issueF.add(route, "等待处理", "只读检查");
+  issueF.c.projected.get(issueMsg.threadId).runs[0].status = "interrupted";
+  const issueRow = issueF.c.view(issueF.room()).rows.find((row) => row.id === issueMsg.messageId);
+  assert.ok(issueRow?.issueToken);
+  const roIssueRoom = { ...issueF.room(), readonly: true };
+  issueF.c.store.set("room:" + roIssueRoom.id, roIssueRoom);
+  await assert.rejects(
+    handle(issueF.c, {
+      op: "resolve",
+      id: roIssueRoom.id,
+      message: issueMsg.messageId,
+      token: issueRow.issueToken,
+    }),
+    /仅供查阅/u,
+  );
+  assert.equal(
+    issueF.c.view(issueF.room()).rows.find((row) => row.id === issueMsg.messageId).handled,
+    false,
+  );
+
+  c.selected = "";
+  c.recover = () => {};
+  assert.equal(isReadOnlyRoom(undefined, c.store.environment), false);
+  const freshBatch = await plan(f, { id: "", text: "合法新对话", preview: true });
+  assert.ok(freshBatch);
+  await handle(c, { op: "confirm", nonce: freshBatch.nonce, token: freshBatch.token, picks: {} });
+  assert.ok(freshBatch.delivery);
+  await handle(c, { op: "dispatch", nonce: freshBatch.nonce, token: freshBatch.delivery });
+  assert.equal(c.store.room(freshBatch.room.id)?.entries.length, 1);
+});
+
+test("Workspace.publish keeps dynamic goal view and watch fresh while reusing unchanged sort and contacts", async (t) => {
+  const f = fixture(t);
+  const { c, events } = f;
+  published(f, { publish: false });
+  const seeded = seedPublishRooms(c, 5, { historyEntries: 1, includeGoal: true });
+  const goalItem = seeded[0];
+  const roomA = seeded[1];
+  const watched = [];
+  c.watch = (ids) => watched.push(new Set(ids));
+  const viewIds = [];
+  const origView = c.view.bind(c);
+  c.view = (room) => {
+    viewIds.push(room.id);
+    return origView(room);
+  };
+  const lastState = () => events.findLast(([name]) => name === "state")?.[1];
+
+  c.select(roomA.id);
+  const stableSorted = c._publishCache.sortedEntries;
+  const stableContacts = c._publishCache.contacts;
+  const cachedGoal = c._publishCache.rooms.get(goalItem.id);
+  assert.equal(cachedGoal?.dynamicGoal, true);
+  assert.deepEqual(Object.keys(cachedGoal).sort(), [
+    "contactMetaJson",
+    "dynamicGoal",
+    "id",
+    "summaryJson",
+  ]);
+  assert.ok(watched.at(-1).has(goalItem.threadId));
+
+  // Repeated publishes recompute the dynamic goal view and watch set without re-sorting or rebuilding contacts.
+  viewIds.length = 0;
+  c.publish();
+  assert.ok(viewIds.includes(goalItem.id));
+  assert.ok(watched.at(-1).has(goalItem.threadId));
+  assert.equal(c._publishCache.sortedEntries, stableSorted);
+  assert.equal(c._publishCache.contacts, stableContacts);
+
+  // Real summary change (goal completion) and contact metadata change reflect immediately.
+  goalItem.pr.providerThreads[0].goal.status = "complete";
+  c.publish();
+  assert.notEqual(c._publishCache.sortedEntries, stableSorted);
+  assert.equal(lastState().rooms.find((r) => r.id === goalItem.id).openGoals, 0);
+  assert.equal(watched.at(-1).has(goalItem.threadId), false);
+
+  const beforeContactChange = c._publishCache.contacts;
+  const gRoom = c.store.room(goalItem.id);
+  c.store.set("room:" + goalItem.id, {
+    ...gRoom,
+    direct: false,
+    groupId: uuid(),
+    groupName: "更新后的目标群",
+  });
+  c.publish();
+  assert.notEqual(c._publishCache.contacts, beforeContactChange);
+  assert.equal(
+    lastState().contacts.some((item) => item.name === "更新后的目标群"),
+    true,
+  );
+});

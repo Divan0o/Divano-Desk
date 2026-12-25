@@ -9,7 +9,7 @@ import { primaryBot } from "../../../packages/client-runtime/src/divano/direct.t
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { peers, titles, selection } from "./catalog.mjs";
 import { need, uuid } from "./store.mjs";
-import { portrait } from "./timeline.mjs";
+import { isReadOnlyRoom, portrait } from "./timeline.mjs";
 
 export function projectFields(project) {
   return {
@@ -24,9 +24,7 @@ export function canChangeProject(c, room) {
     !room ||
     (!!room.provisional &&
       !room.archived &&
-      !room.historyOnly &&
-      !room.imported &&
-      room.environmentId === c.store.environment &&
+      !isReadOnlyRoom(room, c.store.environment) &&
       !room.entries?.length &&
       !room.local?.length)
   );
@@ -64,7 +62,7 @@ export function roomBase(c, project, goal) {
 }
 
 export function contactKey(c, r) {
-  if (!r || r.historyOnly || r.imported || r.environmentId !== c.store.environment) return "";
+  if (!r || isReadOnlyRoom(r, c.store.environment)) return "";
   if (r.direct) return r.agents?.[0]?.id ? "person:" + r.agents[0].id : "";
   // Older groups have no shared identity. Never infer one from a name or roster.
   return "group:" + (r.groupId || r.id);

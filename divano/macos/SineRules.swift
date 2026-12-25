@@ -88,13 +88,15 @@ struct SineRules: Decodable, Sendable {
     regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
   }
 
+  private static let headDelimiters = Set("，,。！？!?；;\r\n".unicodeScalars)
+
   static func isBlockedCardText(_ text: String) -> Bool {
     guard let guards = compiledCardGuards else { return true }
     let body = String(text.drop(while: { $0.isWhitespace || $0.isNewline }))
     guard !body.isEmpty, !body.hasPrefix("/"), !body.hasPrefix(">"), !body.hasPrefix("```")
     else { return true }
     if matches(guards.previousAnswer, in: body) { return true }
-    let head = String(body.prefix { !"，,。！？!?；;\r\n".contains($0) })
+    let head = String(body.unicodeScalars.prefix(while: { !headDelimiters.contains($0) }))
     guard !head.isEmpty else { return true }
     return matches(guards.negatedLead, in: head)
       || matches(guards.negatedCard, in: body)
@@ -106,6 +108,34 @@ struct SineRules: Decodable, Sendable {
     let body = String(text.drop(while: { $0.isWhitespace || $0.isNewline }))
     guard body.hasPrefix(shared.uiPrompt) else { return false }
     return !isBlockedCardText(body)
+  }
+
+  private static func isCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.properties.generalCategory {
+    case .nonspacingMark, .spacingMark, .enclosingMark:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func foldingKey(_ value: String) -> String {
+    let scalars = value.decomposedStringWithCompatibilityMapping.unicodeScalars.filter {
+      !isCombiningMark($0)
+    }
+    return String(String.UnicodeScalarView(scalars)).lowercased()
+  }
+
+  private static func countMatches(of pattern: String, in text: String) -> Int {
+    var count = 0
+    var start = text.startIndex
+    while let range = text.range(
+      of: pattern, options: .regularExpression, range: start..<text.endIndex)
+    {
+      count += 1
+      start = range.upperBound
+    }
+    return count
   }
 
   private static func isSafeMobileOccurrence(in words: String, range: Range<String.Index>) -> Bool {
@@ -128,7 +158,16 @@ struct SineRules: Decodable, Sendable {
         before = prev
         continue
       }
-      if (ch.isASCII && (ch.isLetter || ch.isNumber)) || "_-/.".contains(ch) { return false }
+      if ch.unicodeScalars.contains(where: isCombiningMark) { return false }
+      let folded = foldingKey(String(ch))
+      if folded.unicodeScalars.allSatisfy(\.isASCII),
+        folded.unicodeScalars.contains(where: {
+          CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" || $0 == "/"
+            || $0 == "."
+        })
+      {
+        return false
+      }
       break
     }
     var after = range.upperBound
@@ -150,48 +189,46 @@ struct SineRules: Decodable, Sendable {
     let skill =
       #"(?<![A-Za-z0-9_/.-])/pin(?![A-Za-z0-9_/.:=：\p{M}-]|[ \t]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号))"#
     let dep = #"(?<![A-Za-z0-9_/.-])pin(?![\p{M}])[ \t]*(?:依赖|版本)"#
-    let pattern = skill + "|" + dep
-    var count = 0
-    var start = value.startIndex
-    while let range = value.range(
-      of: pattern, options: .regularExpression, range: start..<value.endIndex)
-    {
-      count += 1
-      start = range.upperBound
-    }
-    return count == expectedCount
+    return countMatches(of: skill + "|" + dep, in: value) == expectedCount
   }
 
   static func isPrivateLabel(_ value: String) -> Bool {
     let words = value.precomposedStringWithCompatibilityMapping.lowercased()
-    let folded = words.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+    let key = foldingKey(value)
+    let folded = key.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
     let terms = shared.privateLabels.values.joined()
     if terms.contains(where: { folded.contains($0) }) { return true }
     for word in shared.privateLabelWords where !word.isEmpty {
       let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
         .joined(separator: #"[\W_]*"#)
       let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + "(?![a-z])" : body
-      var searchStart = words.startIndex
+      let count = countMatches(of: pattern, in: key)
+      if count == 0 { continue }
       if word == "pin" {
-        var count = 0
-        while let range = words.range(
-          of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
-        {
-          count += 1
-          searchStart = range.upperBound
-        }
-        if count > 0 && !hasOnlySafePinOccurrences(in: value, expectedCount: count) { return true }
+        if !hasOnlySafePinOccurrences(in: value, expectedCount: count) { return true }
         continue
       }
-      while let range = words.range(
-        of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
-      {
-        let safe =
-          (word == "token" && isSafeTokenOccurrence(in: words, range: range))
-          || (word == "手机" && isSafeMobileOccurrence(in: words, range: range))
-        if !safe { return true }
-        searchStart = range.upperBound
+      if word == "token" || word == "手机" {
+        let safePattern =
+          word == "token"
+          ? #"(?<![a-z\p{M}])token(?![a-z\p{M}])"#
+          : #"手机(?![\p{M}])"#
+        var safeCount = 0
+        var searchStart = words.startIndex
+        while let range = words.range(
+          of: safePattern, options: .regularExpression, range: searchStart..<words.endIndex)
+        {
+          let safe =
+            word == "token"
+            ? isSafeTokenOccurrence(in: words, range: range)
+            : isSafeMobileOccurrence(in: words, range: range)
+          if safe { safeCount += 1 }
+          searchStart = range.upperBound
+        }
+        if safeCount != count { return true }
+        continue
       }
+      return true
     }
     return false
   }

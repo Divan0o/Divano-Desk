@@ -2825,6 +2825,27 @@ import SwiftUI
       let parsed = cache.entry(SineItem(["id": "block-r3-" + blocked, "body": form]))
       precondition(parsed.blocked && parsed.card == nil, blocked)
     }
+    // Diacritic and combining-mark folding in isPrivateLabel; keep strict safe exceptions.
+    for blocked in [
+      "Pásswörd", "Pa\u{0301}sswo\u{0308}rd", "Tókén", "To\u{0301}ken", "tòken 用量",
+      "to\u{0301}ken 用量", "token\u{0301} 用量", "Token 预算与 tòken", "à token 预算",
+      "a\u{0300} token 预算", "PÍN", "P\u{0301}IN", "P\u{0130}N", "pìn", "pi\u{0300}n",
+      "/pìn", "/pi\u{0301}n", "pìn 依赖版本", "p\u{0301}in 依赖版本", "ÓTP", "o\u{0301}tp",
+      "émáil", "e\u{0301}mail", "phóné", "pho\u{0301}ne", "pássphrásé", "passphra\u{0301}se",
+      "crédéntíál", "crede\u{0301}ntial", "2fá", "2f\u{0301}a", "ĆVC", "c\u{0301}vc",
+      "CVV\u{0301}", "手\u{0301}机端适配", "手机\u{0301}端适配",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-diac-" + blocked, "body": form]))
+      precondition(parsed.blocked && parsed.card == nil, blocked)
+    }
+    for allowed in [
+      "Step 2: Fast", "OpenCV Version", "手机端适配", "/pin", "pin 依赖版本", "token 用量",
+      "每轮 Token 预算",
+    ] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+    }
     // Requirement 4 regression: openContext and useCard are mutually exclusive across direct and group chats without polluting state.
     let directCtx = session(snapshot)
     let directCtxSource = CardSource(directCtx, SineItem(row))!
@@ -2909,6 +2930,22 @@ import SwiftUI
     precondition(SineRules.requestsCardPrompt("请用交互卡片呈现 三种方案"))
     precondition(SineRules.requestsCardPrompt("请用交互卡片呈现"))
     precondition(SineRules.requestsCardPrompt("请用交互卡片呈现三种选项，不要包含密码字段"))
+    // Scalar newline splitting in isBlockedCardText aligns LF, CRLF and CR with JS.
+    for sep in ["\n", "\r\n", "\r"] {
+      let okNote = "请用交互卡片呈现三种选项" + sep + "不要说明原理"
+      let okField = "请用交互卡片呈现" + sep + "不要包含密码字段"
+      precondition(!SineRules.isBlockedCardText(okNote), okNote)
+      precondition(SineRules.requestsCardPrompt(okNote), okNote)
+      precondition(!SineRules.isBlockedCardText(okField), okField)
+      precondition(SineRules.requestsCardPrompt(okField), okField)
+      let badNeg = "请用交互卡片呈现三种选项" + sep + "不要用卡片"
+      let badMeta = "请用交互卡片呈现的原理" + sep + "三种选项"
+      precondition(SineRules.isBlockedCardText(badNeg), badNeg)
+      precondition(!SineRules.requestsCardPrompt(badNeg), badNeg)
+      precondition(SineRules.isBlockedCardText(badMeta), badMeta)
+      precondition(!SineRules.requestsCardPrompt(badMeta), badMeta)
+    }
+    precondition(SineRules.isBlockedCardText("，\n请用交互卡片呈现"))
     let intentCheck = session(snapshot)
     for (prompt, expected) in [
       ("请用交互卡片呈现的原理是什么", false),
@@ -3270,6 +3307,29 @@ import SwiftUI
       client.closePanel()
       client.message = ""
     }
+    let legacyClient = SineSession(host, skillStore: nil)
+    var legacySent = [DeskObject]()
+    legacyClient.post = {
+      legacySent.append($0)
+      return true
+    }
+    var noRevState = state
+    noRevState["draft"] = "/goal 整理清单"
+    noRevState["draftRevision"] = ""
+    legacyClient.online = true
+    legacyClient.setState(SineItem(noRevState))
+    precondition(legacyClient.draft == "/goal 整理清单" && legacyClient.draftRevision.isEmpty)
+    legacyClient.sendMessage()
+    precondition(
+      legacyClient.panel?.id == "goal"
+        && UUID(uuidString: legacyClient.draftRevision) != nil
+        && legacyClient.draftRevision == legacyClient.draftRevision.lowercased()
+        && legacyClient.goalCommandRevision == legacyClient.draftRevision
+        && legacyClient.goalCommandDraft == "/goal 整理清单"
+        && !legacySent.contains { $0["op"] as? String == "begin" })
+    client.closePanel()
+    client.refreshDraft("")
+    client.message = ""
     client.refreshDraft("保留草稿")
     let count = sent.count
     precondition(!client.appendCitation("不应加入", room: "other"))
@@ -3347,6 +3407,71 @@ import SwiftUI
     print(
       "PASS pending context, stale report, explicit handoff, no dispatch on apply, discard on model switch"
     )
+    // Locate/save/pagination concurrency guards keep original token and preserve draft.
+    client.refreshDraft("保留定位草稿")
+    client.openContext()
+    let pageToken = client.context.request
+    precondition(!pageToken.isEmpty && client.context.loading && !client.context.locating)
+    let beforeLocatePage = sent.count
+    client.locateSource("distant-row")
+    client.goToSource("distant-row")
+    precondition(
+      client.context.request == pageToken && client.context.loading && !client.context.locating
+        && sent.count == beforeLocatePage)
+    report["nonce"] = pageToken
+    report["token"] = "page-checked"
+    client.receive("context", report)
+    precondition(!client.context.loading && client.context.request.isEmpty)
+    precondition(client.context.report["token"] == "page-checked")
+    client.readContext(offset: 6)
+    let page2Token = client.context.request
+    client.locateSource("distant-row")
+    precondition(client.context.request == page2Token && client.context.loading)
+    report["nonce"] = page2Token
+    client.receive("context", report)
+    precondition(!client.context.loading && client.context.request.isEmpty)
+    let saveChoice: DeskObject = [
+      "token": "page-checked", "mode": "fresh", "items": [item], "count": 1,
+    ]
+    client.applyContext(saveChoice)
+    let saveToken = client.context.request
+    precondition(!saveToken.isEmpty && client.context.saving && !client.context.locating)
+    let beforeLocateSave = sent.count
+    client.locateSource("distant-row")
+    client.goToSource("distant-row")
+    client.receive("contextLocated", ["id": id, "anchor": "distant-row", "nonce": saveToken])
+    precondition(
+      client.context.request == saveToken && client.context.saving && !client.context.locating
+        && client.panel?.id == "context" && sent.count == beforeLocateSave)
+    client.receive("contextApplied", ["nonce": saveToken, "id": id, "choice": saveChoice])
+    precondition(
+      !client.context.saving && client.context.request.isEmpty && client.panel == nil
+        && client.context.direct["mode"] == "fresh" && client.draft == "保留定位草稿")
+    client.locateSource("distant-row")
+    let locateToken = client.context.request
+    precondition(!locateToken.isEmpty && client.context.locating)
+    client.readContext(offset: 6)
+    client.applyContext(saveChoice)
+    client.receive("issue", ["op": "locateContext", "id": id, "nonce": "stale", "text": "忽略"])
+    precondition(client.context.request == locateToken && client.context.locating)
+    client.receive("issue", ["op": "context", "id": id, "nonce": locateToken, "text": "错配"])
+    precondition(client.context.request == locateToken && client.context.locating)
+    client.receive(
+      "issue", ["op": "locateContext", "id": id, "nonce": locateToken, "text": "定位失败"])
+    precondition(
+      !client.context.locating && client.context.request.isEmpty
+        && client.context.direct["mode"] == "fresh" && client.draft == "保留定位草稿")
+    let oldPost = client.post
+    client.post = { _ in false }
+    client.locateSource("distant-row")
+    precondition(
+      !client.context.locating && client.context.request.isEmpty
+        && client.context.direct["mode"] == "fresh" && client.draft == "保留定位草稿")
+    client.post = oldPost
+    client.refreshDraft("")
+    client.dropContext()
+    client.message = ""
+    print("PASS locateSource guards saving/pagination, cleans failures without dropping drafts")
     client.saveMemory(client.primary, text: "样例", route: "codex:old-model")
     precondition(client.memoryRoute == "codex:old-model" && client.memoryRoute != client.modelID)
     client.closePanel()
