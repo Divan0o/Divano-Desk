@@ -4,6 +4,10 @@ import SwiftUI
   @Published private(set) var tickets = [SineItem]()
   @Published private(set) var jobs = [SineItem]()
   @Published private(set) var bots = [SineItem]()
+  @Published private(set) var routines = [SineItem]()
+  @Published private(set) var skills = [SineItem]()
+  @Published private(set) var resident = false
+  @Published var draft: SkillDraft.BotSteps?
   @Published private(set) var pending = ""
   @Published private(set) var issue = ""
   @Published var target = ""
@@ -22,6 +26,10 @@ import SwiftUI
     tickets = []
     jobs = []
     bots = []
+    routines = []
+    skills = []
+    resident = false
+    draft = nil
     issue = ""
   }
   func receive(_ event: String, _ data: SineItem, model: SineSession) {
@@ -33,6 +41,13 @@ import SwiftUI
       if method == "bots.create" || method == "bots.update" {
         selectedBot = data.id
         editor = nil
+      } else if method == "skills.extractFromJob" {
+        draft = SkillDraft.BotSteps(data.child("draft"))
+      } else if method == "skills.save" {
+        draft = nil
+      } else if ["memory.propose", "routines.triggerNow"].contains(method) {
+        target = data.id
+        model.show("botInbox")
       } else if method == "jobs.dispatch" {
         prompt = ""
         dispatchKey = UUID().uuidString.lowercased()
@@ -49,6 +64,9 @@ import SwiftUI
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     jobs = data.items("jobs")
     bots = data.items("bots")
+    skills = data.items("skills")
+    routines = data.items("routines")
+    resident = data.flag("resident")
     tickets = data.items("tickets")
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
@@ -155,6 +173,9 @@ struct BotPanel: View {
         }
       } else {
         if bots.jobs.isEmpty { Text("尚无任务。请在 Bots 中选择助手并手动派发。") }
+        if let draft = bots.draft {
+          BotSkillEditor(model: model, bots: bots, initial: draft).id(draft.jobId)
+        }
         ForEach(bots.jobs) { job in
           VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: job["name"] + " · " + job["model"]).fontWeight(.medium)
@@ -164,6 +185,14 @@ struct BotPanel: View {
               Text(job["receipt"] == "manual" ? "已记录人工核对" : "已保存模型回执")
             }
             if !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
+            if job["status"] == "completed" && !job["reply"].isEmpty {
+              Button("提取技能草案") { bots.send(model, "skills.extractFromJob", ["jobId": job.id]) }
+              if bots.bots.contains(where: { $0.id == job["botId"] && $0["tier"] == "L1A_FILE_IO" }) {
+                Button("将回复追加到记忆…") {
+                  bots.send(model, "memory.propose", ["jobId": job.id, "addition": job["reply"]])
+                }.disabled(job["reply"].utf16.count > 4096)
+              }
+            }
             if ["needs_approval","needs_verification"].contains(job["status"]) {
               Button("前往核对") { bots.target = job.id; model.show("botInbox") }
             }

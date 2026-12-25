@@ -298,3 +298,24 @@ extension SineSession {
     focus += 1
   }
 }
+
+extension SkillDraft {
+  struct BotSteps {
+    let jobId: String
+    var title, steps: String
+    let requiredTools: [String]
+    init(_ item: SineItem) {
+      jobId = item["jobId"]
+      title = item["title"]
+      steps = item["steps"]
+      requiredTools = item.strings("required_tools")
+    }
+    var canSave: Bool {
+      !title.trimmed.isEmpty && title.utf16.count <= 64 && !steps.trimmed.isEmpty &&
+        steps.utf16.count <= 3600 && !steps.contains("〔已隐藏") && requiredTools == ["provider.send"]
+    }
+    var fields: DeskObject {
+      ["jobId": jobId, "title": title, "steps": steps, "required_tools": requiredTools]
+    }
+  }
+}
