@@ -29,6 +29,8 @@ struct SinePanel: Identifiable { let id: String }
   @Published var state = SineItem()
   @Published var online = false
   @Published var draft = ""
+  @Published var replyToCard = ""
+  let replyCache = ReplyCache()
   @Published var skillMenu: SkillMenu? {
     didSet {
       if !updating && (oldValue == nil) != (skillMenu == nil) { syncEditingState() }
@@ -136,6 +138,7 @@ struct SinePanel: Identifiable { let id: String }
     let projectChanged: Bool
     let assistantChanged: Bool
     let routeChanged: Bool
+    var replyToCard: String = ""
   }
   struct OfflineDraftSnapshot: Equatable {
     let roomId: String
@@ -412,7 +415,7 @@ struct SinePanel: Identifiable { let id: String }
       effort: effort,
       projectChanged: draftProjectChanged,
       assistantChanged: draftAssistantChanged,
-      routeChanged: draftRouteChanged
+      routeChanged: draftRouteChanged, replyToCard: replyToCard
     )
   }
   private func classifyOfflineDraft(_ offline: OfflineDraft, serverState s: SineItem)
@@ -428,17 +431,20 @@ struct SinePanel: Identifiable { let id: String }
     let routeMatches =
       !offline.routeChanged
       || (serverModelID == offline.modelID && pref["effort"] == offline.effort)
+    let cardMatches = s["replyToCard"] == offline.replyToCard
     if !offline.draftRevision.isEmpty && serverRev == offline.draftRevision
       && serverDraft == offline.text
     {
-      // Identical bytes are not a receipt for a different destination or route.
-      return (projectMatches && assistantMatches && routeMatches) ? .alreadySaved : .restore
+      // Identical bytes are not a receipt for a different destination, route or card source.
+      return (projectMatches && assistantMatches && routeMatches && cardMatches)
+        ? .alreadySaved : .restore
     }
     if offline.text.trimmed.isEmpty && serverDraft.trimmed.isEmpty && serverRev.isEmpty {
       if !offline.projectChanged && !offline.assistantChanged && !offline.routeChanged {
-        return .alreadySaved
+        return cardMatches ? .alreadySaved : .restore
       }
-      return (projectMatches && assistantMatches && routeMatches) ? .alreadySaved : .restore
+      return (projectMatches && assistantMatches && routeMatches && cardMatches)
+        ? .alreadySaved : .restore
     }
     if serverRev == offline.baseDraftRevision && serverDraft == offline.baseDraftText {
       return .restore
@@ -452,6 +458,7 @@ struct SinePanel: Identifiable { let id: String }
   }
   private func applyOfflineDraft(_ offline: OfflineDraft, serverState s: SineItem) {
     draft = offline.text
+    replyToCard = offline.replyToCard
     draftRevision =
       (offline.draftRevision.isEmpty || offline.draftRevision == s["draftRevision"])
       ? UUID().uuidString.lowercased()
@@ -796,6 +803,7 @@ struct SinePanel: Identifiable { let id: String }
     ]
     let currentRoute = route
     if !currentRoute.isEmpty { payload["route"] = currentRoute }
+    if !replyToCard.isEmpty { payload["replyToCard"] = replyToCard }
     if let flushToken { payload["flushToken"] = flushToken }
     if !send("draft", payload) { return false }
     draftSaveFailed = false
@@ -826,6 +834,7 @@ struct SinePanel: Identifiable { let id: String }
     skillMenu = nil
     let changed = !value.utf8.elementsEqual(draft.utf8)
     draft = value
+    if value.trimmed.isEmpty { replyToCard = "" }
     if changed {
       goalCommandDraft = ""
       goalCommandRevision = ""
@@ -973,6 +982,12 @@ struct SinePanel: Identifiable { let id: String }
     }
   }
   func select(_ id: String) {
+    if !id.isEmpty && id == state.id && state.flag("ready") {
+      guard !isSwitching && canNavigatePanel() else { return }
+      if panel != nil { closePanel() }
+      focus += 1
+      return
+    }
     navigate("select", ["id": id], to: id)
   }
   func navigateToAttention(_ id: String) {
@@ -1156,7 +1171,9 @@ struct SinePanel: Identifiable { let id: String }
         showTail = false
         focusReply = ""
       }
+      if changed { replyCache.reset() }
       draft = s["draft"]
+      replyToCard = draft.trimmed.isEmpty ? "" : s["replyToCard"]
       draftRevision = s["draftRevision"]
       lastConfirmedDraftRevision = s["draftRevision"]
       loadedDraftRevision = s["draftRevision"]
@@ -1410,6 +1427,17 @@ struct SinePanel: Identifiable { let id: String }
     let currentRoute = route
     if !currentRoute.isEmpty { a["route"] = currentRoute }
     for (k, v) in fields { a[k] = v }
+    if ["direct", "both", "split"].contains(mode) {
+      if !replyToCard.isEmpty {
+        a.removeValue(forKey: "requestCard")
+        a["replyToCard"] = replyToCard
+        a["preview"] = true
+      } else if SineRules.isLoaded,
+        let text = fields["text"] as? String, text.trimmed.hasPrefix(SineRules.shared.uiPrompt)
+      {
+        a["requestCard"] = true
+      }
+    }
     if includeGoalCommand { a["goalCommandDraft"] = goalCommandDraft }
     a["historyLimit"] = skillPreferences.history
     let choices = context.forTurn(fields, owner: assistant)
@@ -1735,6 +1763,7 @@ struct SinePanel: Identifiable { let id: String }
         draftAssistantChanged = false
         draftRouteChanged = false
         draft = ""
+        replyToCard = ""
         draftRevision = UUID().uuidString.lowercased()
         draftDirty = true
         cancelDraftFlush(failReason: "消息已发送并更新草稿，请重新确认退出。")

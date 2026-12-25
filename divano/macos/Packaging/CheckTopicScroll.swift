@@ -9,6 +9,14 @@ import SwiftUI
     return nil
   }
 
+  struct Panel: View {
+    @ObservedObject var model: SineSession
+    let search: Bool
+    var body: some View {
+      if search { TopicBrowser(model: model, scoped: false).padding(24) }
+      else { ConversationList(model: model, mode: "recent").padding(24) }
+    }
+  }
   static func main() throws {
     NSApplication.shared.setActivationPolicy(.prohibited)
     let host = Workbench()
@@ -21,9 +29,25 @@ import SwiftUI
     }
     m.post = { _ in true }
     m.online = true
-    m.setState(SineItem(["id": "test-1", "rooms": rooms]))
+    let search = CommandLine.arguments.contains("--search")
+    let accessible = CommandLine.arguments.contains("--accessible")
+    TopicScrollMode.forceAccessible = accessible
+    let mode = (search ? "search" : "recent") + (accessible ? "-accessible" : "")
+    let contacts: [DeskObject] = [["id": "one", "name": "验收助手", "assistant": "a", "canCreate": true]]
+    let sample = "```a2ui\n" + #"{"version":"1.0","createSurface":{"surfaceId":"reply","catalogId":"sine.cards.v1","components":[{"id":"root","component":"Choice","title":"测试卡片","items":["一","二"]}]}}"# + "\n```"
+    func snapshot(_ i: Int) -> SineItem {
+      let row: DeskObject = [
+        "id":"answer-\(i)", "role":"assistant", "state":"completed", "replyCard":true,
+        "owner":"a", "member":"codex", "model":"demo", "body":sample, "name":"验收助手",
+      ]
+      return SineItem(["id":"test-\(i)", "ready":true, "rooms":rooms, "contacts":contacts,
+        "rows":[row], "assistant":"a", "route":["member":"codex", "model":"demo"]])
+    }
+    m.setState(snapshot(1))
+    let stream = NSHostingView(rootView: ConversationStream(model: m))
+    stream.frame = NSRect(x: 0, y: 0, width: 750, height: 600)
     let v = NSHostingView(
-      rootView: ScrollView { ConversationList(model: m, mode: "recent").padding(24) })
+      rootView: Panel(model: m, search: search))
     let w = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 760, height: 670), styleMask: [.titled],
       backing: .buffered, defer: false)
@@ -31,6 +55,7 @@ import SwiftUI
     func layout() {
       v.layoutSubtreeIfNeeded()
       w.layoutIfNeeded()
+      stream.layoutSubtreeIfNeeded()
     }
     func ms(_ action: () -> Void) -> Double {
       let t = CACurrentMediaTime()
@@ -41,22 +66,57 @@ import SwiftUI
     let first = ms({})
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     layout()
+    if accessible {
+      RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60.0))
+      layout()
+    }
     guard let sv = scroll(v), let d = sv.documentView else { fatalError("missing document") }
     let height = d.bounds.height - sv.contentSize.height
-    precondition(height > 18000)
+    guard height > 18000 else {
+      print("incomplete", height, type(of: d), (d as? NSTableView)?.numberOfRows ?? -1)
+      exit(1)
+    }
+    guard m.directory.rooms.count == 500 else {
+      print("incomplete-rooms", m.directory.rooms.count)
+      exit(1)
+    }
     func p95(_ x: [Double]) -> Double { x.sorted()[Int(ceil(Double(x.count) * 0.95)) - 1] }
     let switching = (0..<21).map { i in
-      ms { m.state = SineItem(["id": "test-\(i)", "rooms": rooms]) }
-    }
-    let jumps = (0..<36).map { i in
-      ms {
-        sv.contentView.scroll(to: NSPoint(x: 0, y: height * CGFloat((i * 11 + 1) % 36) / 35))
-        sv.reflectScrolledClipView(sv.contentView)
-        d.layoutSubtreeIfNeeded()
+      let next = snapshot(i)
+      return ms {
+        m.select(next.id)
+        precondition(m.isSwitching)
+        m.setState(next)
+        precondition(!m.isSwitching && m.state.id == next.id && m.directory.activeID == "one")
       }
     }
-    print("bench", first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY)
-    if let dir = CommandLine.arguments.dropFirst().first {
+    let initial = m.replyCache.parseCount
+    for _ in 0..<12 {
+      m.refreshDraft("临时输入")
+      layout()
+      m.refreshDraft("")
+      layout()
+    }
+    precondition(initial > 0 && m.replyCache.parseCount == initial)
+    let jumps = (0..<36).map { i in
+      ms {
+        let span = accessible ? max(0, d.bounds.height - sv.contentSize.height) : height
+        sv.contentView.scroll(to: NSPoint(x: 0, y: span * CGFloat((i * 11 + 1) % 36) / 35))
+        sv.reflectScrolledClipView(sv.contentView)
+        d.layoutSubtreeIfNeeded()
+        if accessible {
+          RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60.0))
+          layout()
+        }
+      }
+    }
+    let dir = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("/") })
+    var reachedBottom = false
+    var bottomMinY: CGFloat = -1
+    if !accessible {
+      print("bench", mode, first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY, "cached", initial)
+    }
+    if accessible || dir != nil {
       for percent in [100, 50, 0] {
         sv.contentView.scroll(
           to: NSPoint(x: 0, y: (d.bounds.height - sv.contentSize.height) * CGFloat(percent) / 100))
@@ -64,11 +124,41 @@ import SwiftUI
         layout()
         RunLoop.main.run(until: Date().addingTimeInterval(0.12))
         layout()
-        let bitmap = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
-        v.cacheDisplay(in: v.bounds, to: bitmap)
-        try bitmap.representation(using: .png, properties: [:])!.write(
-          to: URL(fileURLWithPath: dir).appendingPathComponent("page-\(percent).png"))
+        if accessible && percent == 100 {
+          for _ in 0..<4 {
+            let maxY = max(0, d.bounds.height - sv.contentSize.height)
+            if abs(sv.contentView.bounds.minY - maxY) <= 2 { break }
+            sv.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            sv.reflectScrolledClipView(sv.contentView)
+            layout()
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60.0))
+            layout()
+          }
+          let maxY = max(0, d.bounds.height - sv.contentSize.height)
+          guard maxY > 18000, sv.contentView.bounds.minY >= maxY - 2 else {
+            print("scroll-failed", "bottom", maxY, sv.contentView.bounds.minY)
+            exit(1)
+          }
+          bottomMinY = sv.contentView.bounds.minY
+          reachedBottom = true
+        }
+        if let dir {
+          let bitmap = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+          v.cacheDisplay(in: v.bounds, to: bitmap)
+          try bitmap.representation(using: .png, properties: [:])!.write(
+            to: URL(fileURLWithPath: dir).appendingPathComponent("page-\(percent).png"))
+        }
       }
+    }
+    if accessible {
+      guard reachedBottom else { fatalError("did not reach bottom") }
+      print(
+        "verify", mode, "functional-only", "not-for-perf-comparison",
+        "rooms", m.directory.rooms.count, "firstMs", first,
+        "switchP95Ms", p95(switching), "jumpP95Ms", p95(jumps),
+        "height", d.bounds.height - sv.contentSize.height,
+        "bottomMinY", bottomMinY, "minY", sv.contentView.bounds.minY,
+        "reachedBottom", reachedBottom, "cached", initial)
     }
     withExtendedLifetime(host) {}
   }

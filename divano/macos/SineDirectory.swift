@@ -206,12 +206,7 @@ extension SineSession {
   func openContact(_ contact: SineContact) {
     guard let current = directory.byId[contact.id] else { return }
     if let room = current.last {
-      if room.id == state.id {
-        closePanel()
-        focus += 1
-      } else {
-        select(room.id)
-      }
+      select(room.id)
     } else if current.canCreate && current.topics.isEmpty {
       newTopic(for: current)
     } else {
@@ -360,7 +355,7 @@ struct TopicBrowser: View {
     }
   }
   var body: some View {
-    LazyVStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 8) {
       if scoped, let current = model.topicContact {
         HStack {
           ContactFace(contact: current, size: 36)
@@ -381,6 +376,8 @@ struct TopicBrowser: View {
           }
         }
       let contacts = people
+      let topics = results
+      TopicScroller { native in
       if !contacts.isEmpty {
         Text("助手与群聊").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
           .top, 12)
@@ -396,13 +393,13 @@ struct TopicBrowser: View {
           }
         }
       }
-      let topics = results
       if !topics.isEmpty {
         Text("话题").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
           .top, 12)
-        TopicRows(model: model, rooms: topics, spacing: 8, showContact: !scoped)
+        TopicRows(model: model, rooms: topics, current: model.state.id, scale: model.scale, native: native, showContact: !scoped)
       } else if contacts.isEmpty {
         Text("没有匹配的话题").foregroundStyle(Ink.sub).padding(.top, 16)
+      }
       }
     }.onAppear { focused = true }
   }

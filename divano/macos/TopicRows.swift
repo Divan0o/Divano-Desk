@@ -1,44 +1,74 @@
 import SwiftUI
 
-/// The two search sheets share the same 41pt single-line button. Keep the native
-/// scroll extent exact while reusing a viewport of buttons across large jumps.
-struct TopicRows: View {
-  @ObservedObject var model: SineSession
+/// Keep a real, lazy scrollable list of all rows when focus can leave the viewport.
+/// Keyboard mode can change in System Settings while the panel remains open.
+#if SINE_CHECKS
+  @MainActor enum TopicScrollMode { static var forceAccessible = false }
+#endif
+
+struct TopicScroller<Content: View>: View {
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-  let rooms: [SineItem]
-  var spacing: CGFloat = 10
-  var showContact = false
+  @SineState private var keyboard = NSApplication.shared.isFullKeyboardAccessEnabled
+  @ViewBuilder let content: (Bool) -> Content
 
   var body: some View {
-    let pitch = 41 + spacing
-    let current = model.state.id
-    let scale = model.scale
-    if voiceOver || NSApplication.shared.isFullKeyboardAccessEnabled || rooms.count <= 22 {
-      LazyVStack(spacing: spacing) {
-        ForEach(rooms) { room in link(room, current, scale) }
+    let useAccessible: Bool = {
+      #if SINE_CHECKS
+        if TopicScrollMode.forceAccessible { return true }
+      #endif
+      return voiceOver || keyboard
+    }()
+    Group {
+      if useAccessible {
+        ScrollView { LazyVStack(alignment: .leading, spacing: 8) { content(true) } }
+      } else {
+        ScrollView { VStack(alignment: .leading, spacing: 8) { content(false) } }
       }
-    } else {
-      GeometryReader { proxy in
-        let viewport =
-          proxy.bounds(of: .scrollView) ?? CGRect(x: 0, y: 0, width: proxy.size.width, height: 680)
-        let count = min(rooms.count, max(1, Int(ceil(viewport.height / pitch))) + 4)
-        let first = min(max(Int(viewport.minY / pitch) - 2, 0), rooms.count - count)
-        VStack(spacing: spacing) {
-          ForEach(0..<count, id: \.self) { slot in
-            let room = rooms[first + slot]
-            link(room, current, scale)
-          }
-        }.offset(y: CGFloat(first) * pitch)
-      }.frame(height: max(0, CGFloat(rooms.count) * pitch - spacing))
+    }.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      keyboard = NSApplication.shared.isFullKeyboardAccessEnabled
     }
   }
-  private func link(_ room: SineItem, _ current: String, _ scale: CGFloat) -> some View {
-    HStack {
-      ConversationLink(model: model, room: room, selected: room.id == current, scale: scale)
-      if showContact, let contact = model.directory.byId[room["contact"]] {
-        Text(verbatim: contact.name).font(.system(size: 14)).foregroundStyle(Ink.sub)
-          .lineLimit(1)
+}
+
+struct TopicRows: View {
+  let model: SineSession
+  let rooms: [SineItem]
+  let current: String
+  let scale: CGFloat
+  let native: Bool
+  var showContact = false
+  private let pitch: CGFloat = 49
+
+  var body: some View {
+    if native || rooms.count <= 22 {
+      ForEach(rooms) { room in link(room) }
+    } else {
+      GeometryReader { proxy in
+        let viewport = proxy.bounds(of: .scrollView) ?? CGRect(x: 0, y: 0, width: 1, height: 680)
+        let visibleHeight = viewport.height.isFinite && viewport.height > 0 ? viewport.height : 680
+        let offsetY = viewport.minY.isFinite ? viewport.minY : 0
+        let count = min(rooms.count, max(1, Int(ceil(visibleHeight / pitch))) + 6)
+        let first = min(max(0, Int(offsetY / pitch) - 3), rooms.count - count)
+        // Rebind only the visible slots synchronously inside the scroll viewport.
+        // The link associates transient hover state with the topic, never the slot.
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(0..<count, id: \.self) { slot in link(rooms[first + slot]) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .offset(y: CGFloat(first) * pitch)
       }
+      .frame(height: CGFloat(rooms.count) * pitch - 8, alignment: .top)
     }
+  }
+
+  private func link(_ room: SineItem) -> some View {
+      HStack {
+        ConversationLink(model: model, room: room, selected: room.id == current, scale: scale)
+        if showContact, let contact = model.directory.byId[room["contact"]] {
+          Text(verbatim: contact.name).font(.system(size: 14)).foregroundStyle(Ink.sub)
+            .lineLimit(1)
+        }
+      }.frame(height: 41)
+
   }
 }

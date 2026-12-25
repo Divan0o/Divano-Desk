@@ -815,6 +815,8 @@ export class Workspace {
         !!room &&
         (room.historyOnly || room.imported || room.environmentId !== this.store.environment),
       book: room?.playbook,
+      bookVersion: room?.playbook ? digest(JSON.stringify(room.playbook)) : undefined,
+      replyToCard: draft?.replyToCard,
       checked: room?.checked,
       archiveFile: room?.archiveFile,
       earlier: start,

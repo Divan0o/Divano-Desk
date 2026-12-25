@@ -232,8 +232,29 @@ function flags(c, a) {
     );
     r.title = a.title.trim();
   } else if (a.op === "steps") {
-    need(validChecks(r.playbook, a.checked));
-    r.checked = a.checked;
+    need(
+      r.id === c.selected &&
+        !r.archived &&
+        !r.imported &&
+        !r.historyOnly &&
+        r.environmentId === c.store.environment &&
+        r.playbook,
+      "请先切换到可编辑的对话。",
+    );
+    const checked = r.checked ?? [];
+    need(
+      typeof a.on === "boolean" &&
+        validChecks(r.playbook, [a.index]) &&
+        validChecks(r.playbook, checked) &&
+        a.bookVersion === digest(JSON.stringify(r.playbook)),
+      "流程已变化，请重新核对。",
+    );
+    // Merge the requested state for this one row into the latest stored set.
+    // Ordered IPC makes repeated requests idempotent, even before a redraw.
+    if (checked.includes(a.index) === a.on) return;
+    r.checked = a.on
+      ? [...checked, a.index].sort((x, y) => x - y)
+      : checked.filter((i) => i !== a.index);
   } else {
     need(["pinned", "private", "excluded", "archived"].includes(a.key));
     if (a.key === "archived") {
@@ -476,6 +497,8 @@ export async function handle(c, a) {
           : undefined;
       const draftKey = "draft:" + id;
       const routeKey = "route:" + id;
+      if (a.replyToCard !== undefined)
+        need(isUUID(a.replyToCard) && room, "卡片来源已变化，请重新核对。");
       const existingRoute = normalizeRoute(c.store.get(routeKey) ?? c.store.get(draftKey)?.route);
       const roomRoute = room?.direct
         ? room.agents?.[0]
@@ -543,11 +566,15 @@ export async function handle(c, a) {
           const sameIncarnation =
             prev &&
             prev.text === a.text &&
+            prev.replyToCard === a.replyToCard &&
             (prev.project ?? null) === (project ?? null) &&
+            (prev.assistant ?? undefined) === (validAssistant ?? undefined) &&
+            ((!prev.pendingRoute && !pendingRoute) || sameRoute(prev.pendingRoute, pendingRoute)) &&
             (prev.draftRevision ?? undefined) === (draftRevision ?? undefined) &&
             typeof prev.draftVersion === "string";
           c.store.set(draftKey, {
             text: a.text,
+            ...(a.replyToCard ? { replyToCard: a.replyToCard } : {}),
             ...(project != null ? { project } : {}),
             ...(validAssistant ? { assistant: validAssistant } : {}),
             ...(pendingRoute ? { pendingRoute } : {}),

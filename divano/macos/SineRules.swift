@@ -16,6 +16,9 @@ struct SineRules: Decodable, Sendable {
     }
   }
 
+  let uiPrompt: String
+  let privateLabels: [String: [String]]
+  let slashExamples: [String: Bool]
   let skills: Set<String>
   let pathRoots: Set<String>
   let api: [String: APIRule]
@@ -26,7 +29,7 @@ struct SineRules: Decodable, Sendable {
   static let genericArchiveError = "写入或核对失败，原对话已保留。"
 
   private static let fallback = SineRules(
-    skills: [],
+    uiPrompt: "", privateLabels: [:], slashExamples: [:], skills: [],
     pathRoots: [],
     api: [:],
     archiveErrors: [:],
@@ -49,6 +52,15 @@ struct SineRules: Decodable, Sendable {
     }
     return (decoded, true)
   }()
+
+  static func isPrivateLabel(_ value: String) -> Bool {
+    let words = value.precomposedStringWithCompatibilityMapping.lowercased()
+    let folded = words.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+    let terms = shared.privateLabels.values.joined()
+    return terms.contains { folded.contains($0) }
+      || words.range(of: #"(?<![a-z])(?:p[\W_]*i[\W_]*n|o[\W_]*t[\W_]*p)(?![a-z])"#,
+        options: .regularExpression) != nil
+  }
 
   static var shared: SineRules { loaded.rules }
   static var isLoaded: Bool { loaded.ok }

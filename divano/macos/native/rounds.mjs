@@ -3,6 +3,7 @@ import { resolveRequestProject } from "./contacts.mjs";
 import { identity, verifyPacketIdentity } from "./context.mjs";
 import { uuid, need, localError } from "./store.mjs";
 import {
+  cardReplyId,
   proposeRound,
   prepareDelivery,
   recheckBatch,
@@ -38,7 +39,10 @@ export async function begin(c, a) {
     if (a.id) need(r);
     const project = resolveRequestProject(c, r, a.project);
     if (r) need(!r.archived && !r.imported && !r.historyOnly);
-    const intent = a.mode === "direct" && !a.preview ? installationIntent(a.text) : null;
+    const savedDraft = c.store.get("draft:" + (a.id || ""));
+    const replyID = cardReplyId(a, savedDraft);
+    const intent =
+      a.mode === "direct" && !a.preview && !replyID ? installationIntent(a.text) : null;
     if (a.mode === "check" || intent) {
       need(!a.contexts, "本地检查不会附带上下文。请先取消本轮交接或点预览消息与记忆。");
       startCheck(c, { ...a, target: intent ?? a.target }, project);
@@ -47,7 +51,7 @@ export async function begin(c, a) {
     if (["goal", "resume", "repair"].includes(a.mode)) await c.refreshConfig();
     if (r) await c.refreshRoom(r, false);
     need(a.id === c.selected && !c.closed);
-    const { batch, preview } = proposeRound(c, a, project);
+    const { batch, preview } = proposeRound(c, a, project, { savedDraft, replyID });
     c.batch = batch;
     if (preview.manual) c.emit("preview", preview);
     else c.emit("prepared", prepareDelivery(c, batch));
@@ -72,8 +76,9 @@ export async function confirm(c, a) {
   b.confirming = true;
   try {
     // Completed source threads are not normally subscribed. Refresh just the
-    // quoted receipts before accepting a handoff, never replay a provider turn.
+    // quoted receipts and card sources before accepting, never replay a provider turn.
     const refs = new Set(b.jobs.flatMap((j) => (j.packet.references ?? []).map((r) => r.anchor)));
+    if (b.cardDraft) refs.add(b.cardDraft.replyToCard);
     if (refs.size) {
       const sources = new Set(
         packets(b.room)

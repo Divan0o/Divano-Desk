@@ -194,11 +194,20 @@ const privacyRules = [
   { reason: sensitiveReasons.code, test: (s) => otpKeyword.test(s) || standalonePin.test(s) },
 ];
 
+const sharedLabels = ["credentials", "contact", "codes"].map((key) => ({
+  reason: sensitiveReasons[{ credentials: "credential", contact: "contact", codes: "code" }[key]],
+  terms: rules.privateLabels[key],
+}));
+
 export function sensitiveReason(text) {
   const plain = cleanText(text);
   if (!plain) return "";
   for (const rule of privacyRules) {
     if (rule.test(plain)) return rule.reason;
+  }
+  const folded = plain.toLowerCase().replace(/[\s._-]+/gu, "");
+  for (const rule of sharedLabels) {
+    if (rule.terms.some((term) => folded.includes(term))) return rule.reason;
   }
   const masked = maskSafeDevNumbers(plain);
   if (phoneOrLongNumber.test(masked)) return sensitiveReasons.contact;

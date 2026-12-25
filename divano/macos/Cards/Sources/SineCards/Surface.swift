@@ -1,15 +1,55 @@
 import A2UICore
 import Foundation
+import CoreFoundation
 
 /// A reply owns one immutable A2UI 1.0 snapshot. No remote catalogs, RPC, bindings or events.
 public struct ReplyCard: Sendable, Equatable {
   public enum Kind: String, Sendable { case Choice, Form, Tasks }
-  public struct Field: Sendable, Equatable, Decodable {
-    public enum Kind: String, Sendable, Decodable { case text, number, select }
+  public struct Field: Sendable, Equatable {
+    public enum Kind: String, Sendable { case text, number, select }
     public let label: String
     public let type: Kind
     public let options: [String]?
     public let required: Bool?
+
+    fileprivate init?(_ row: [String: Any]) {
+      guard Set(row.keys).isSubset(of: ["label", "type", "options", "required"]),
+        let name = row["label"] as? String, ReplyCard.clean(name, limit: 48),
+        let raw = row["type"] as? String, let kind = Kind(rawValue: raw)
+      else { return nil }
+      label = name
+      type = kind
+      if let flag = row["required"] {
+        guard let bool = flag as? NSNumber, CFGetTypeID(bool) == CFBooleanGetTypeID() else { return nil }
+        required = bool.boolValue
+      } else { required = nil }
+      if kind == .select {
+        guard let values = row["options"] as? [String], ReplyCard.choices(values, range: 2...8)
+        else { return nil }
+        options = values
+      } else {
+        guard row["options"] == nil else { return nil }
+        options = nil
+      }
+    }
+
+    public func error(for input: String) -> String? {
+      guard input.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+        return "请移除换行、制表符或隐藏控制字符"
+      }
+      let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+      if value.isEmpty { return required == false ? nil : "请填写这一项" }
+      if value.count > 240 { return "请缩短到 240 字以内" }
+      if value.utf8.count > 1200 { return "内容超过 1200 字节，请缩短" }
+      guard ReplyCard.clean(value, limit: 240) else { return "请移除隐藏字符" }
+      if type == .number {
+        guard value.range(of: #"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$"#,
+          options: .regularExpression) != nil, Double(value)?.isFinite == true
+        else { return "请填写有限的十进制数字" }
+      }
+      if type == .select && options?.contains(value) != true { return "请从列表中选择" }
+      return nil
+    }
   }
   public let intro: String
   public let title: String
@@ -29,14 +69,8 @@ public struct ReplyCard: Sendable, Equatable {
       && items.allSatisfy { clean($0, limit: 120) }
   }
 
-  private static func valid(_ field: Field) -> Bool {
-    guard clean(field.label, limit: 48),
-      field.label.range(
-        of: #"密码|口令|密钥|验证码|手机号|银行卡|私钥|身份证|password|passcode|token|secret|api[ _-]?key|otp"#,
-        options: [.regularExpression, .caseInsensitive]) == nil
-    else { return false }
-    if field.type == .select { return choices(field.options ?? [], range: 2...8) }
-    return field.options == nil
+  public var labels: [String] {
+    [title] + items + fields.flatMap { [$0.label] + ($0.options ?? []) }
   }
 
   public init?(_ source: String) {
@@ -67,12 +101,9 @@ public struct ReplyCard: Sendable, Equatable {
       items = values
       fields = []
     case .Form:
-      guard let rows = root["fields"] as? [Object], (1...8).contains(rows.count),
-        rows.allSatisfy({ Set($0.keys).isSubset(of: ["label", "type", "options", "required"]) }),
-        let form = try? JSONDecoder().decode(
-          [Field].self, from: JSONSerialization.data(withJSONObject: rows)),
-        Set(form.map(\.label)).count == rows.count, form.allSatisfy(Self.valid)
-      else { return nil }
+      guard let rows = root["fields"] as? [Object], (1...8).contains(rows.count) else { return nil }
+      let form = rows.compactMap(Field.init)
+      guard form.count == rows.count, Set(form.map(\.label)).count == rows.count else { return nil }
       fields = form
       items = []
     }
@@ -97,11 +128,10 @@ public struct ReplyCard: Sendable, Equatable {
     case .Form:
       var result = [String]()
       for (index, field) in fields.enumerated() {
-        let value = (values[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.isEmpty && field.required == false { continue }
-        guard Self.clean(value, limit: 240) else { return nil }
-        if field.type == .number, Double(value)?.isFinite != true { return nil }
-        if field.type == .select, field.options?.contains(value) != true { return nil }
+        let input = values[index] ?? ""
+        guard field.error(for: input) == nil else { return nil }
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { continue }
         result.append("• " + field.label + "  " + value)
       }
       return result.isEmpty ? nil : "我填写的参数如下\n" + result.joined(separator: "\n")

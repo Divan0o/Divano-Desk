@@ -2418,13 +2418,32 @@ import SwiftUI
 
   static func checkCards(_ host: Workbench, state: DeskObject) {
     let a = reply(samples[0]), b = reply(samples[1]), c = reply(samples[2])
+    for (head, accepted) in SineRules.shared.slashExamples {
+      precondition(BuiltInSkill.isAllowedPath(head) == accepted, head)
+    }
+    let cache = ReplyCache()
+    for label in ["密码", "ＰＡＳＳＷＯＲＤ", "验 证 码", "动态码", "安全码", "PIN", "私钥", "api_key", "手机"] {
+      for token in ["配置本轮验收", "主题", "浅色"] {
+        let sample = b.replacingOccurrences(of: token, with: label)
+        let parsed = cache.entry(SineItem(["id": "same", "body": sample]))
+        precondition(parsed.blocked && parsed.card == nil)
+      }
+    }
     let cards = [a, b, c].compactMap(ReplyCard.init)
     precondition(cards.count == 3)
     precondition(cards[0].answer(selected: [0, 1], values: [:]) == nil)
     precondition(cards[0].answer(selected: [1], values: [:])?.contains("流畅度") == true)
     precondition(cards[2].answer(selected: [1, 0], values: [:])?.hasSuffix("跨页滚动") == true)
     precondition(cards[2].answer(selected: [-1], values: [:]) == nil)
-    for number in ["", "NaN", "inf", "三", "3\nok", "1e9999"] {
+    let field = cards[1].fields[0]
+    for entry in ["a\tb", "a\nb", "\u{200f}", String(repeating: "👩🏽‍💻", count: 100)] {
+      precondition(field.error(for: entry) != nil)
+      precondition(cards[1].answer(selected: [], values: [0: entry, 1: "3"]) == nil)
+    }
+    for value in ["-3.2", "0", ".25", "10.00"] {
+      precondition(cards[1].fields[1].error(for: value) == nil)
+    }
+    for number in ["", "NaN", "inf", "三", "3\nok", "1e9999", "0x1p3", "1e2"] {
       precondition(cards[1].answer(selected: [], values: [0: "验收", 1: number]) == nil)
     }
     precondition(cards[1].answer(selected: [], values: [0: "验收", 1: "3", 2: "其他"]) == nil)
@@ -2432,7 +2451,7 @@ import SwiftUI
     for invalid in [
       String(a.dropLast()), a + a, a + "说明",
       "引用" + a.replacingOccurrences(of: "可以先核对以下内容。\n", with: ""),
-      b.replacingOccurrences(of: "主题", with: "密码"), b.replacingOccurrences(of: "主题", with: "项目名称"),
+      b.replacingOccurrences(of: "主题", with: "项目名称"),
       a.replacingOccurrences(of: "1.0", with: "v0.9"),
       a.replacingOccurrences(of: "Choice", with: "Button"),
       a.replacingOccurrences(of: "sine.cards.v1", with: "other"),
@@ -2450,6 +2469,7 @@ import SwiftUI
     var snapshot = state
     var row: DeskObject = [
       "id": "ui-1", "role": "assistant", "state": "completed", "replyCard": true, "body": c,
+      "owner": state["assistant"]!, "member": "antigravity", "model": "gemini-test",
     ]
     snapshot["rows"] = [row]
     model.setState(SineItem(snapshot))
@@ -2472,6 +2492,58 @@ import SwiftUI
     snapshot["rows"] = [row]
     model.setState(SineItem(snapshot))
     precondition(!model.useCard(source, selected: [0], values: [:]) && model.draft.isEmpty)
+    precondition(model.replyToCard.isEmpty)
+    let count = model.replyCache.parseCount
+    for _ in 0..<30 { precondition(model.replyCache.entry(SineItem(row)).card != nil) }
+    precondition(model.replyCache.parseCount == count + 1)
+    var recorded = [SineItem]()
+    func session(_ data: DeskObject) -> SineSession {
+      let test = SineSession(host, skillStore: nil)
+      test.post = { recorded.append(SineItem($0)); return true }
+      test.online = true
+      test.setState(SineItem(data))
+      return test
+    }
+    let switcher = session(snapshot)
+    let original = CardSource(switcher, SineItem(row))!
+    switcher.chooseModel("codex:demo")
+    precondition(!switcher.useCard(original, selected: [0], values: [:]))
+    let rebound = CardSource(switcher, SineItem(row))!
+    precondition(rebound.redirect && !switcher.useCard(rebound, selected: [0], values: [:]))
+    precondition(switcher.useCard(rebound, selected: [0], values: [:], confirmed: true))
+    precondition(!switcher.useCard(rebound, selected: [1], values: [:], confirmed: true))
+    precondition(recorded.last?["replyToCard"] == rebound.message)
+    switcher.sendMessage()
+    precondition(recorded.last?["op"] == "begin" && recorded.last?.flag("preview") == true)
+    precondition(recorded.last?["replyToCard"] == rebound.message)
+    let editor = session(snapshot)
+    precondition(editor.useCard(original, selected: [1], values: [:]))
+    editor.chooseModel("codex:demo")
+    editor.refreshDraft(editor.draft + "，补充说明")
+    editor.sendMessage()
+    precondition(recorded.last?["replyToCard"] == original.message && recorded.last?.flag("preview") == true)
+    var prior = snapshot
+    var previous = row
+    previous["previousCard"] = true
+    prior["rows"] = [previous]
+    let history = session(prior)
+    let past = CardSource(history, SineItem(previous))!
+    precondition(!history.useCard(past, selected: [1], values: [:]))
+    precondition(history.useCard(past, selected: [1], values: [:], confirmed: true))
+    prior["archived"] = true
+    precondition(CardSource(session(prior), SineItem(previous)) == nil)
+    let same = session(snapshot)
+    same.context.choices["direct"] = SineItem(["id":"keep"])
+    same.show("recent")
+    let posted = recorded.count
+    same.select(same.state.id)
+    precondition(!same.context.direct.empty && same.panel == nil && recorded.count == posted)
+    let staged = session(snapshot)
+    staged.show("goal")
+    staged.stageGoal("保留我", actor:staged.assistant, checks:"验证", budget:"2")
+    staged.select(staged.state.id)
+    precondition(staged.staged?.text == "保留我" && !staged.isSwitching)
+    print("PASS source routing, privacy, cache, history, staged goal and same-topic handoff")
     print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
   }
 
@@ -2760,6 +2832,7 @@ import SwiftUI
       var cardRow: DeskObject = [
         "role": "assistant", "state": "completed", "body": reply(sample),
         "replyCard": true, "id": "card-\(index)", "name": "小弦", "owner": assistant,
+        "member": "antigravity", "model": "gemini-test",
       ]
       cardRow["wave"] = "sine"
       state["rows"] = [cardRow]

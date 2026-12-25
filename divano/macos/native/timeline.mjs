@@ -661,19 +661,18 @@ export function viewOf(
           !p.chairModel &&
           !p.historical,
         ...(p.replyCard === 1 &&
-        !p.historical &&
         !p.control &&
         !p.stop &&
         !p.chairModel &&
-        !room.imported &&
-        !room.historyOnly &&
         !staleRow &&
         !partial &&
         state === "completed" &&
         !cards.length &&
         !failure &&
         reply?.includes("```a2ui")
-          ? { replyCard: true }
+          ? p.historical || room.imported || room.historyOnly || room.archived
+            ? { cardSummary: true }
+            : { replyCard: true, previousCard: entry !== room.entries.at(-1) }
           : {}),
         partial: partial && !!reply,
         followUp,

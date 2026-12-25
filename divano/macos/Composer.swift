@@ -30,10 +30,15 @@ struct Composer: View {
       return "打开技能"
     }
     if model.staged != nil { return "重新核对技能草稿" }
+    if !model.replyToCard.isEmpty { return "核对卡片答复的接收人" }
     return model.state.flag("group") ? "核对本轮分工" : "发送"
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if !model.replyToCard.isEmpty && model.staged == nil {
+        Label("卡片答复 · 发送前核对接收人和模型", systemImage: "person.crop.circle.badge.checkmark")
+          .font(.system(size: 14)).foregroundStyle(Ink.sub)
+      }
       if model.isSwitching {
         Label("正在切换对话…", systemImage: "arrow.triangle.2.circlepath")
           .font(.system(size: 14)).foregroundStyle(Ink.sub).accessibilityLabel("正在切换对话")

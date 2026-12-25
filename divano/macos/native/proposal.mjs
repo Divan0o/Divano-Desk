@@ -334,7 +334,7 @@ function job(c, room, a, m, reading = false) {
     notes.confirmed = true;
   const packet = {
     ...m,
-    ...(requestsCard(a, id) ? { replyCard: 1 } : {}),
+    ...(requestsCard(a, id) || (reworking && a.inheritCard === true) ? { replyCard: 1 } : {}),
     messageId: uuid(),
     commandId: uuid(),
     threadId: prior?.threadId ?? uuid(),
@@ -399,7 +399,16 @@ export function inspectContext(c, a) {
   } else c.emit("context", contextDetails(c, room, j, a));
 }
 
-export function proposeRound(c, a, project) {
+export function cardReplyId(a, saved) {
+  if (!["direct", "both", "split"].includes(a.mode)) return undefined;
+  if (a.replyToCard) return a.replyToCard;
+  return saved?.replyToCard &&
+    (saved.text === a.text || (isUUID(a.draftRevision) && saved.draftRevision === a.draftRevision))
+    ? saved.replyToCard
+    : undefined;
+}
+
+export function proposeRound(c, a, project, draftContext) {
   const room = a.id ? c.store.room(a.id) : freshRoom(c, a, project);
   need(room && room.environmentId === c.store.environment && room.projectId === project.id);
   c.checkProject(room);
@@ -436,12 +445,41 @@ export function proposeRound(c, a, project) {
       ...a,
       // A direct window can also contain team and review messages.
       mode: source.chatModel ? "direct" : "both",
+      inheritCard: source.replyCard === 1 && !source.historical,
       text: a.mode === "resume" ? "从本轮中断处继续" : a.text,
       route: addr,
       assistant: id,
       selected: [id],
       routes: { [id]: addr },
     };
+  }
+  // Persist provenance across reconnects, edits and app restarts. A card reply
+  // never requests another card and always goes through the existing preview.
+  const saved =
+    draftContext && Object.hasOwn(draftContext, "savedDraft")
+      ? draftContext.savedDraft
+      : c.store.get("draft:" + (a.id || ""));
+  const replyID =
+    draftContext && Object.hasOwn(draftContext, "replyID")
+      ? draftContext.replyID
+      : cardReplyId(a, saved);
+  let replying;
+  let replyingRow;
+  if (replyID) {
+    replying = packets(room).find((packet) => packet.messageId === replyID);
+    replyingRow = c.view(room).rows.find((row) => row.id === replyID);
+    need(
+      isUUID(replyID) &&
+        replying?.replyCard === 1 &&
+        !replying.historical &&
+        replyingRow?.replyCard === true &&
+        saved?.replyToCard === replyID &&
+        isUUID(saved.draftRevision) &&
+        saved.draftRevision === a.draftRevision &&
+        isUUID(saved.draftVersion),
+      "卡片来源已变化，请重新核对草稿。",
+    );
+    input = { ...input, replyToCard: replyID };
   }
   const proposal = propose(c, room, input);
   need(proposal.messages.length > 0);
@@ -484,7 +522,7 @@ export function proposeRound(c, a, project) {
   if (isChairAction(entry.kind)) room.chair = resolvedModel(a.route);
   const origin = a.id || "";
   const draftKey = "draft:" + origin;
-  const currentDraft = c.store.get(draftKey);
+  const currentDraft = saved;
   let pendingDraft = null;
   if (a.mode === "goal" && a.goalAction === "set") {
     if (
@@ -530,6 +568,21 @@ export function proposeRound(c, a, project) {
     expires: Date.now() + 180_000,
     userText: a.mode === "goal" || rework ? null : a.text,
     pendingDraft,
+    cardDraft: replying
+      ? {
+          key: draftKey,
+          replyToCard: replyID,
+          draftRevision: saved.draftRevision,
+          draftVersion: saved.draftVersion,
+          text: saved.text,
+          roomId: room.id,
+          owner: replyingRow.owner,
+          member: replyingRow.member,
+          model: replyingRow.model,
+          bodyDigest: digest(replyingRow.body),
+          previousCard: replyingRow.previousCard === true,
+        }
+      : null,
     changing: jobs.some((j) => j.notes && !j.notes.confirmed),
     direct: a.mode === "direct" || (room.direct && a.mode === "goal"),
     personDigest: digest(JSON.stringify(c.assistants())),
@@ -572,6 +625,16 @@ export function proposeRound(c, a, project) {
               ? brief + " 仅此目标生效，不附加助手记忆。授权后可能持续消耗额度。"
               : "只操作已核对的目标，不会作为聊天发送。继续目标可能消耗额度。"
             : brief +
+              (replying
+                ? (replyingRow.previousCard ? " 这是旧回合的卡片。" : "") +
+                  " 卡片来自「" +
+                  personOf(room, replying).name +
+                  "」 · " +
+                  replying.to +
+                  " / " +
+                  (replying.chatModel || replying.model || "原模型") +
+                  "。请核对下方实际接收人和模型。"
+                : "") +
               (jobs.some((j) => j.packet.replyCard) ? " 已请求交互卡片，只能填入草稿。" : ""),
       manual:
         jobs.some(
@@ -582,6 +645,7 @@ export function proposeRound(c, a, project) {
         rework ||
         a.mode === "goal" ||
         !batch.direct ||
+        !!replying ||
         batch.changing ||
         !!a.preview,
     },
@@ -600,6 +664,41 @@ export function recheckBatch(c, batch) {
     resolveRequestProject(c, batch.origin ? room : undefined, room.projectId);
   }
   c.checkProject(room);
+  if (batch.cardDraft) {
+    const cd = batch.cardDraft;
+    const currentDraft = c.store.get(cd.key);
+    need(
+      currentDraft &&
+        currentDraft.replyToCard === cd.replyToCard &&
+        isUUID(currentDraft.draftRevision) &&
+        currentDraft.draftRevision === cd.draftRevision &&
+        isUUID(currentDraft.draftVersion) &&
+        currentDraft.draftVersion === cd.draftVersion &&
+        currentDraft.text === cd.text,
+      "卡片草稿已变化，请重新核对。",
+    );
+    const currentRoom = c.store.room(cd.roomId);
+    const currentPacket =
+      currentRoom && packets(currentRoom).find((p) => p.messageId === cd.replyToCard);
+    const currentRow = currentRoom && c.view(currentRoom).rows.find((r) => r.id === cd.replyToCard);
+    need(
+      currentRoom &&
+        currentRoom.id === room.id &&
+        currentRoom.environmentId === c.store.environment &&
+        !currentRoom.archived &&
+        !currentRoom.historyOnly &&
+        !currentRoom.imported &&
+        currentPacket?.replyCard === 1 &&
+        !currentPacket.historical &&
+        currentRow?.replyCard === true &&
+        currentRow.owner === cd.owner &&
+        currentRow.member === cd.member &&
+        currentRow.model === cd.model &&
+        digest(currentRow.body) === cd.bodyDigest &&
+        (currentRow.previousCard === true) === cd.previousCard,
+      "卡片来源已变化，请重新核对。",
+    );
+  }
   for (const j of batch.jobs) {
     const current = selection(c.cfg, c.profiles, j.route);
     need(

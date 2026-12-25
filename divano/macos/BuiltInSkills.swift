@@ -276,7 +276,7 @@ extension SineSession {
     if blocksDirectContext(for: skill) { return false }
     switch skill {
     case .ui:
-      let request = "请用交互卡片呈现"
+      let request = SineRules.shared.uiPrompt
       let text = clearDraft ? "" : draft
       guard !text.trimmed.hasPrefix("/"), !text.hasPrefix(request),
         (request + " " + text).utf16.count <= Self.maxDraftUTF16Length

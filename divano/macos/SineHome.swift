@@ -429,7 +429,7 @@ struct ConversationLink: View {
   let room: SineItem
   let selected: Bool
   let scale: CGFloat
-  @SineState private var hover = false
+  @SineState private var hoverID: String?
   var body: some View {
     Button {
       model.select(room.id)
@@ -456,14 +456,16 @@ struct ConversationLink: View {
       }.foregroundStyle(selected ? Ink.green : Ink.text)
         .padding(.horizontal, 12).frame(height: 41).frame(maxWidth: .infinity, alignment: .leading)
         .background(
-          selected ? Ink.selected : hover ? Ink.border.opacity(0.34) : .clear,
+          selected ? Ink.selected : hoverID == room.id ? Ink.border.opacity(0.34) : .clear,
           in: RoundedRectangle(cornerRadius: 10)
         )
         .contentShape(Rectangle())
     }.buttonStyle(.plain).help(
       room.flag("private") ? "私密话题" : room["title"] + "  ·  " + room["project"]
     )
-    .onHover { hover = $0 }.contextMenu {
+    .onHover { hoverID = $0 ? room.id : nil }
+    .onChange(of: room.id) { _, _ in hoverID = nil }
+    .contextMenu {
       if !room.id.isEmpty { ConversationCommands(model: model, room: room) }
     }
   }

@@ -142,11 +142,24 @@ private struct ChatRow: View {
           if row.flag("partial") {
             Label("仅收到部分内容", systemImage: "text.badge.minus").foregroundStyle(Ink.warning)
           }
-          if let source = CardSource(model, row), let card = ReplyCard(source.body) {
-            if !card.intro.isEmpty {
-              MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
+          if row.flag("replyCard") || row.flag("cardSummary") {
+            let parsed = model.replyCache.entry(row)
+            if parsed.blocked {
+              Label("卡片可能索取隐私资料，已停用。请使用安全表单。", systemImage: "lock.shield")
+                .foregroundStyle(Ink.warning)
+            } else if let card = parsed.card {
+              if !card.intro.isEmpty {
+                MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
+              }
+              if let source = CardSource(model, row) {
+                ReplyCardView(model: model, source: source, card: card).id(source)
+              } else {
+                Label("只读卡片", systemImage: "lock").foregroundStyle(Ink.sub)
+                Text(verbatim: card.labels.joined(separator: " · ")).textSelection(.enabled)
+              }
+            } else {
+              MessageText(value: row["body"], font: size, expand: row.flag("expanded"))
             }
-            ReplyCardView(model: model, source: source, card: card).id(source)
           } else if !row["body"].isEmpty {
             MessageText(
               value: row["body"], font: size,

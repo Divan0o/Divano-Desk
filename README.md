@@ -18,7 +18,9 @@ Sine 是一款原生 macOS 工作台。你可以在输入框里切换 Codex、An
 
 ## 在回复里做选择
 
-输入 `/ui`，按回车选中「交互卡片」，补上「给我三种发布方案」并发送。也可以直接要求参数表单或可勾选的任务清单。拿到卡片后，选择方案、填参数或勾选任务，点 **放入草稿**。核对文字和接收人后再发送。[试用三种卡片](./使用说明.md#交互卡片)
+输入 `/ui`，按回车选中「交互卡片」，补上「给我三种发布方案」并发送。也可以直接要求参数表单或可勾选的任务清单。拿到卡片后，选择方案、填参数或勾选任务，点 **放入草稿**。卡片内容不会自动发送或再诱发另一张卡；如涉及旧回合或改派助手/模型，先确认来源与接收人，再在草稿和预览中核对后手动发送。
+
+格式异常、回复中断或连接待核实的回复会安全降级为纯文本；归档、导入或历史记录中仅对有确凿请求标记且已完成的卡片显示只读摘要。常见敏感字段提示拦截仍有局限，无法识别全部隐私表达，密码、手机号、验证码请改用安全表单。[试用三种卡片](./使用说明.md#交互卡片)
 
 ## 试一次分工和互评
 
@@ -72,4 +74,5 @@ Sine 由 Divan0o 独立维护，与原项目及模型服务商无隶属或背书
 
 - Divan0o 有权授权的 Sine 原创部分采用 [MITNC-1.0](./LICENSES/MITNC-1.0.txt)。这是一份源码可见许可，排除部分指定主体。适用范围及既有授权见 [LICENSE](./LICENSE)。
 - 沿用的代码保留原始 MIT 许可和版权声明，见[许可原文](./LICENSES)和[商标条款](./TRADEMARK.md)。
-- 交互卡片使用 [A2UI Swift Core](https://github.com/a2ui-project/a2ui) 解析消息。应用内保留 A2UI、Swift Collections 和 Swift JSON Schema 的许可。\n- OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方代码、素材和标识沿用各自条款。
+- 交互卡片使用 [A2UI Swift Core](https://github.com/a2ui-project/a2ui) 解析消息。应用内保留 A2UI、Swift Collections 和 Swift JSON Schema 的许可。
+- OpenMausBot 的点名解析保留 [Apache-2.0 许可](./apps/web/public/divano-credits/LICENSE.txt)与[声明](./apps/web/public/divano-credits/NOTICE.txt)。其他第三方代码、素材和标识沿用各自条款。

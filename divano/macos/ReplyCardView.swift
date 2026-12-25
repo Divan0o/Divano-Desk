@@ -1,14 +1,48 @@
 import SineCards
 import SwiftUI
 
-/// Scope form edits to one displayed answer, even across reconnects and route changes.
+/// Cache immutable presentation only. Re-evaluate route and permissions on every action.
+@MainActor final class ReplyCache {
+  final class Entry {
+    let body: String
+    let card: ReplyCard?
+    let blocked: Bool
+    init(_ text: String) {
+      body = text
+      let candidate = ReplyCard(text)
+      let sensitive = candidate.map { card in
+        !SineRules.isLoaded || (card.labels + [card.intro]).contains(where: SineRules.isPrivateLabel)
+      } ?? false
+      blocked = sensitive
+      card = sensitive ? nil : candidate
+    }
+  }
+  private let entries = NSCache<NSString, Entry>()
+  private(set) var parseCount = 0
+  init() { entries.countLimit = 96 }
+  func entry(_ row: SineItem) -> Entry {
+    let key = row.id as NSString
+    if let hit = entries.object(forKey: key), hit.body.utf8.elementsEqual(row["body"].utf8) {
+      return hit
+    }
+    let parsed = Entry(row["body"])
+    parseCount += 1
+    entries.setObject(parsed, forKey: key)
+    return parsed
+  }
+  func reset() { entries.removeAllObjects() }
+}
+
 struct CardSource: Hashable {
-  let room, message, owner, member, model, body, route: String
+  let room, message, owner, member, model, body, route, assistant: String
+  let previous, group: Bool
+  var redirect: Bool { !group && (owner != assistant || member + ":" + model != route) }
   @MainActor init?(_ session: SineSession, _ row: SineItem) {
     guard row.flag("replyCard"), row["role"] == "assistant", row["state"] == "completed",
       !row.flag("partial"), !row.flag("stale"), !row.flag("localOnly"),
       row["error"].isEmpty, row.items("requests").isEmpty, !row.id.isEmpty,
       !session.state.id.isEmpty, !session.state.flag("readonly"), !session.state.flag("archived"),
+      !row["owner"].isEmpty, !row["member"].isEmpty, !row["model"].isEmpty,
       row["body"].utf8.count <= 16384
     else { return nil }
     room = session.state.id
@@ -18,24 +52,37 @@ struct CardSource: Hashable {
     model = row["model"]
     body = row["body"]
     route = session.modelID
+    assistant = session.assistant
+    group = session.state.flag("group")
+    previous = row.flag("previousCard")
   }
 }
 
 extension SineSession {
-  var acceptsCardDraft: Bool {
-    canBrowseSkills && staged == nil && skillMenu == nil && draft.isEmpty && !app.pendingTerminate
+  var cardBlockReason: String? {
+    if !online { return "等待重新连接" }
+    if hasCurrentOfflineConflict { return "请先核对离线草稿" }
+    if staged != nil { return "请先处理暂存的技能草稿" }
+    if !draft.isEmpty { return "请先处理输入框里的草稿" }
+    if skillMenu != nil { return "请先收起技能菜单" }
+    if !canBrowseSkills || app.pendingTerminate { return "请先完成当前操作" }
+    return nil
   }
 
   @discardableResult
-  func useCard(_ source: CardSource, selected: Set<Int>, values: [Int: String]) -> Bool {
-    guard acceptsCardDraft, let row = rows.first(where: { $0.id == source.message }),
-      CardSource(self, row) == source, let card = ReplyCard(source.body),
+  func useCard(_ source: CardSource, selected: Set<Int>, values: [Int: String], confirmed: Bool = false) -> Bool {
+    guard cardBlockReason == nil, let row = rows.first(where: { $0.id == source.message }),
+      CardSource(self, row) == source, row["body"].utf8.elementsEqual(source.body.utf8),
+      confirmed || !(source.redirect || source.previous), let card = replyCache.entry(row).card,
       let answer = card.answer(selected: selected, values: values)
     else {
       note("卡片或草稿已变化，请核对当前对话。", temporary: true)
       return false
     }
-    refreshDraft(answer)
+    replyToCard = source.message
+    let name = row["name"].or(source.member)
+    let caption = "回复「\(name)」的「\(card.title)」".replacingOccurrences(of: "@", with: "＠")
+    refreshDraft(caption + "\n" + answer)
     focus += 1
     return true
   }
@@ -47,6 +94,7 @@ struct ReplyCardView: View {
   let card: ReplyCard
   @SineState private var selected = Set<Int>()
   @SineState private var values = [Int: String]()
+  @SineState private var confirming = false
   private var heading: String {
     switch card.kind {
     case .Choice: return "选择方案"
@@ -55,7 +103,18 @@ struct ReplyCardView: View {
     }
   }
 
+  private func apply(_ confirmed: Bool) {
+    if model.useCard(source, selected: selected, values: values, confirmed: confirmed) {
+      selected.removeAll()
+      values.removeAll()
+    }
+  }
   var body: some View {
+    let issue = model.cardBlockReason
+    let valid = card.answer(selected: selected, values: values) != nil
+    let caption = source.previous ? "历史卡片 · 再次使用" :
+      source.redirect ? "当前接收人或模型不同" : "仅填草稿，发送前核对"
+    let needsCheck = source.previous || source.redirect
     VStack(alignment: .leading, spacing: 12) {
       HStack {
         Label(heading, systemImage: card.kind == .Tasks ? "checklist" : "rectangle.on.rectangle")
@@ -81,17 +140,21 @@ struct ReplyCardView: View {
       }
       Divider()
       HStack {
-        Text(model.draft.isEmpty ? "核对后手动发送" : "请先处理输入框里的草稿")
+        Text(issue ?? (valid ? caption : card.kind == .Form ? "请核对表单，至少填写一项" : "请先选择"))
           .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
         Spacer()
-        Button("放入草稿") {
-          if model.useCard(source, selected: selected, values: values) {
-            selected.removeAll()
-            values.removeAll()
-          }
+        Button(needsCheck ? "核对后使用" : "放入草稿") {
+          if needsCheck { confirming = true } else { apply(false) }
         }.buttonStyle(QuietButton(prominent: true, pad: 14))
-          .disabled(
-            !model.acceptsCardDraft || card.answer(selected: selected, values: values) == nil)
+          .disabled(issue != nil || !valid)
+          .confirmationDialog("核对卡片来源", isPresented: $confirming, titleVisibility: .visible) {
+            Button("仍放入草稿") { apply(true) }
+            Button("取消", role: .cancel) {}
+          } message: {
+            Text(verbatim: (source.previous ? "这是旧回合的卡片。\n" : "") +
+              "来源为 \(source.owner) · \(source.member) / \(source.model)\n" +
+              (source.group ? "请在分工面板中指定接收人。" : "当前接收人为 \(source.assistant) · \(source.route)"))
+          }
       }
     }.font(.system(size: 16 * model.scale)).padding(16)
       .background(Ink.page, in: RoundedRectangle(cornerRadius: 16))
@@ -125,7 +188,7 @@ struct ReplyCardView: View {
   }
 
   private func input(_ index: Int, _ field: ReplyCard.Field) -> some View {
-    let value = Binding(get: { values[index] ?? "" }, set: { values[index] = $0 })
+    let value = Binding(get: { values[index] ?? "" }, set: { values[index] = $0.isEmpty ? nil : $0 })
     return VStack(alignment: .leading, spacing: 5) {
       Text(verbatim: field.label + (field.required == false ? "（选填）" : ""))
         .fixedSize(horizontal: false, vertical: true)
@@ -141,11 +204,10 @@ struct ReplyCardView: View {
       } else {
         TextField(field.type == .number ? "输入数字" : "最多 240 字", text: value)
           .sineField().accessibilityLabel(field.label)
-        let entry = value.wrappedValue.trimmed
-        if entry.count > 240 {
-          Text("请缩短到 240 字以内").foregroundStyle(Ink.warning)
-        } else if field.type == .number && !entry.isEmpty && Double(entry)?.isFinite != true {
-          Text("请输入有效数字").foregroundStyle(Ink.warning)
+        if !value.wrappedValue.isEmpty, let message = field.error(for: value.wrappedValue) {
+          Text(verbatim: message).foregroundStyle(Ink.warning)
+        } else if value.wrappedValue.isEmpty && field.required != false {
+          Text("必填").font(.system(size: 13)).foregroundStyle(Ink.sub)
         }
       }
     }

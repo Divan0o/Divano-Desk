@@ -40,6 +40,8 @@ struct SinePanels: View {
       }
       if id == "context" {
         ContextPanel(model: model)
+      } else if ["topics", "search", "running", "recent", "archived"].contains(id) {
+        content.id(id).padding(24)
       } else {
         ScrollView {
           content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
@@ -183,7 +185,10 @@ struct SinePanels: View {
   }
   private var steps: some View {
     let book = model.state.child("book")
-    let checked = model.state.raw["checked"] as? [Int] ?? []
+    let snapshot = model.state
+    let checked = Set(snapshot.raw["checked"] as? [Int] ?? [])
+    let editable = model.online && !model.isSwitching && !snapshot.flag("readonly")
+      && !snapshot.flag("archived") && !snapshot["bookVersion"].isEmpty
     return VStack(alignment: .leading, spacing: 16) {
       Text(book["name"]).font(.system(size: 19, weight: .semibold))
       ForEach(Array(book.strings("steps").enumerated()), id: \.offset) { i, name in
@@ -192,10 +197,13 @@ struct SinePanels: View {
           isOn: Binding(
             get: { checked.contains(i) },
             set: { on in
-              model.send(
-                "steps",
-                ["id": model.state.id, "checked": on ? checked + [i] : checked.filter { $0 != i }])
-            }))
+              guard editable, model.online, !model.isSwitching, model.state.id == snapshot.id,
+                !model.state.flag("readonly"), !model.state.flag("archived")
+              else { return }
+              model.send("steps", [
+                "id": snapshot.id, "index": i, "on": on, "bookVersion": snapshot["bookVersion"],
+              ])
+            })).disabled(!editable)
       }
       Text("验收标准").fontWeight(.semibold)
       Text(book["acceptance"]).textSelection(.enabled)
@@ -216,8 +224,9 @@ struct ConversationList: View {
           : room.flag("archived") == (mode == "archived"))
           && model.directory.matches(room, query: text.trimmed)
       }
+      TopicScroller { native in
       if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
-      if !entries.isEmpty { TopicRows(model: model, rooms: entries) }
+      if !entries.isEmpty { TopicRows(model: model, rooms: entries, current: model.state.id, scale: model.scale, native: native) }
       if mode == "recent" {
         let hidden = model.directory.all.filter { $0.hidden }
         if !hidden.isEmpty {
@@ -232,6 +241,7 @@ struct ConversationList: View {
             }
           }
         }
+      }
       }
     }
   }

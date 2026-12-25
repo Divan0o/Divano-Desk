@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
-import { DesktopStore, localError, safeIssue, uuid } from "./macos/native/store.mjs";
+import { DesktopStore, localError, safeIssue, uuid, digest } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { viewOf } from "./macos/native/timeline.mjs";
 import { handle } from "./macos/native/actions.mjs";
@@ -277,9 +277,341 @@ test("only completed requested replies surface a card on Codex, Antigravity and 
     if (dest !== api) assert.equal(row({ stale: new Set([p.threadId]) }).replyCard, undefined);
     packet.historical = true;
     assert.equal(row().replyCard, undefined);
+    assert.equal(row().cardSummary, true);
     room.imported = true;
     delete packet.historical;
     assert.equal(row().replyCard, undefined);
+    assert.equal(row().cardSummary, true);
+    delete room.imported;
+    // Incomplete, interrupted, unverified or unrequested historical replies fall back to plain text.
+    packet.historical = true;
+    if (dest !== api) {
+      const pr = f.c.projected.get(p.threadId);
+      pr.runs.at(-1).status = "interrupted";
+      assert.equal(row().replyCard, undefined);
+      assert.equal(row().cardSummary, undefined);
+      pr.runs.at(-1).status = "completed";
+      assert.equal(row().cardSummary, true);
+      assert.equal(row({ stale: new Set([p.threadId]) }).cardSummary, undefined);
+    } else {
+      const savedReply = packet.apiReply;
+      delete packet.apiReply;
+      assert.equal(row().cardSummary, undefined);
+      packet.apiReply = savedReply;
+    }
+    delete packet.replyCard;
+    assert.equal(row().replyCard, undefined);
+    assert.equal(row().cardSummary, undefined);
+  }
+});
+
+test("natural card requests, negations, discussions, previous answers and /ui behave precisely", async (t) => {
+  const { requestsCard } = await import("./macos/native/cards.mjs");
+  const { default: rules } = await import("./macos/native/rules.json", { with: { type: "json" } });
+  const required = [
+    "给我发布参数表单，包含项目名、数量、主题",
+    "用交互卡片给我三种首页方案",
+    "给我一份可勾选的任务清单，列出上线前的四项检查",
+  ];
+  for (const text of required) {
+    const f = fixture(t);
+    assert.equal(requestsCard({ mode: "direct", text }, "a"), true, text);
+    const batch = await plan(f, { text });
+    assert.equal(batch.jobs[0].packet.replyCard, 1, text);
+    assert.ok(batch.jobs[0].text.includes("sine.cards.v1"), text);
+  }
+  for (const text of [
+    "不要使用交互卡片",
+    "请不要给我参数表单",
+    "别给我生成任务清单卡",
+    "我不需要可勾选的任务清单",
+    "给我发布参数表单，不要用交互卡片",
+    "给我三种方案，不用卡片",
+    "讨论参数表单校验",
+    "交互卡片的实现",
+    "参数表单校验",
+    "给我解释交互卡片的实现",
+    "帮我检查参数表单的校验逻辑",
+    "交互卡片",
+    "参数表单",
+    "交互卡片怎么设计",
+    "可勾选的任务清单怎么实现",
+    "可勾选的任务清单，为什么不显示？",
+    "给我一份报告，顺便提一下交互卡片",
+    "我选择的方案是「启用交互卡片」。",
+    "我选中的任务如下\n• 给我参数表单",
+    "我填写的参数如下\n• 备注 给我交互卡片",
+    "回复「小弦」的「给我参数表单」\n我选择的方案是「甲」。",
+    "don't show an interactive card",
+    "explain interactive card validation",
+  ]) {
+    const f = fixture(t);
+    assert.equal(requestsCard({ mode: "direct", text }, "a"), false, text);
+    const batch = await plan(f, { text });
+    assert.equal(batch.jobs[0].packet.replyCard, undefined, text);
+    assert.ok(!batch.jobs[0].text.includes("sine.cards.v1"), text);
+  }
+  for (const text of [
+    "给我发布参数表单，不要包含密码字段",
+    "分别给我一份参数表单",
+    "帮我生成一份上线前可勾选的任务清单",
+    "请用一张交互卡片展示三种首页方案",
+    "Please give me an interactive card",
+  ]) {
+    assert.equal(requestsCard({ mode: "direct", text }, "a"), true, text);
+  }
+  assert.equal(
+    requestsCard({ mode: "direct", requestCard: true, text: rules.uiPrompt + " 三种方案" }, "a"),
+    true,
+  );
+  assert.equal(requestsCard({ mode: "direct", requestCard: false, text: "普通文本" }, "a"), false);
+  assert.equal(
+    requestsCard(
+      { mode: "direct", requestCard: true, text: rules.uiPrompt, replyToCard: uuid() },
+      "a",
+    ),
+    false,
+  );
+  const split = {
+    mode: "split",
+    text: "检查",
+    assignments: { a: "请生成一张方案选择卡", b: "讨论参数表单校验" },
+  };
+  assert.equal(requestsCard(split, "a"), true);
+  assert.equal(requestsCard(split, "b"), false);
+  assert.equal(
+    requestsCard({ mode: "direct", text: "给我交互卡片", replyToCard: uuid() }, "a"),
+    false,
+  );
+});
+
+test("one shared path corpus for native and service slash routing", async () => {
+  const { isAllowedSlashPath } = await import("./macos/native/proposal.mjs");
+  const { default: rules } = await import("./macos/native/rules.json", { with: { type: "json" } });
+  for (const [name, expected] of Object.entries(rules.slashExamples))
+    assert.equal(isAllowedSlashPath(name), expected, name);
+});
+
+test("card reply provenance survives draft edits, requires preview and cannot request another card", async (t) => {
+  const f = fixture(t);
+  const p = f.add(route, "example\n```a2ui\n{}\n```");
+  const room = f.room();
+  room.entries.at(-1).packets[0].replyCard = 1;
+  f.c.store.save(room);
+  f.add(route, "another answer");
+  const row = (r) =>
+    viewOf(r, f.c.projected, { loaded: true }).rows.find((v) => v.id === p.messageId);
+  assert.equal(row(f.room()).previousCard, true);
+  assert.equal(row({ ...f.room(), archived: true }).cardSummary, true);
+  assert.equal(row({ ...f.room(), historyOnly: true }).replyCard, undefined);
+  assert.equal(row({ ...f.room(), historyOnly: true }).cardSummary, true);
+  const data = {
+    text: "给我参数表单",
+    replyToCard: p.messageId,
+    draftRevision: uuid(),
+    route: alternate,
+  };
+  await handle(f.c, f.input({ op: "draft", ...data }));
+  assert.equal(f.c.store.get("draft:" + f.c.selected).replyToCard, p.messageId);
+  await assert.rejects(plan(f, { ...data, replyToCard: uuid() }));
+  await assert.rejects(plan(f, { ...data, draftRevision: uuid() }));
+  const batch = await plan(f, { ...data, preview: false });
+  assert.equal(f.events.at(-1)[0], "preview");
+  assert.match(f.events.at(-1)[1].explain, /卡片来自/);
+  assert.equal(batch.jobs[0].packet.replyCard, undefined);
+  assert.equal(batch.jobs[0].packet.to, "antigravity");
+  assert.equal(f.events.at(-1)[1].cards[0].replyCard, undefined);
+  assert.ok(!f.events.some(([op]) => op === "prepared"));
+});
+
+test("card preview binds source and draftVersion across clear, swap, edit, projection change and normal Swift flow", async (t) => {
+  const { recheckBatch } = await import("./macos/native/proposal.mjs");
+  function cardFixture() {
+    const f = fixture(t);
+    const body = '说明\n```a2ui\n{"version":"1.0"}\n```';
+    const cardA = f.add(route, body);
+    const cardB = f.add(alternate, body);
+    const room = f.room();
+    for (const e of room.entries) for (const p of e.packets) p.replyCard = 1;
+    f.c.store.save(room);
+    return { f, cardA, cardB, body };
+  }
+  const mutations = [
+    ["clear", async (f) => handle(f.c, f.input({ op: "draft", text: "", draftRevision: uuid() }))],
+    [
+      "clear-and-resave-same-revision",
+      async (f, d) => {
+        await handle(f.c, f.input({ op: "draft", text: "", draftRevision: uuid() }));
+        await handle(f.c, f.input({ op: "draft", ...d }));
+      },
+    ],
+    [
+      "swap-card",
+      async (f, d, cardB) =>
+        handle(
+          f.c,
+          f.input({ op: "draft", ...d, replyToCard: cardB.messageId, draftRevision: uuid() }),
+        ),
+    ],
+    [
+      "swap-card-same-revision",
+      async (f, d, cardB) =>
+        handle(f.c, f.input({ op: "draft", ...d, replyToCard: cardB.messageId })),
+    ],
+    [
+      "edit-text",
+      async (f, d) =>
+        handle(
+          f.c,
+          f.input({ op: "draft", ...d, text: d.text + "（修改）", draftRevision: uuid() }),
+        ),
+    ],
+    [
+      "edit-text-same-revision",
+      async (f, d) => handle(f.c, f.input({ op: "draft", ...d, text: d.text + "（修改）" })),
+    ],
+    [
+      "drop-card-link",
+      async (f, d) => {
+        const { replyToCard: _, ...plain } = d;
+        await handle(f.c, f.input({ op: "draft", ...plain }));
+      },
+    ],
+  ];
+  for (const [label, mutate] of mutations) {
+    const { f, cardA, cardB } = cardFixture();
+    const d = {
+      text: "回复「小弦」\n我选择的方案是「甲」。",
+      replyToCard: cardA.messageId,
+      draftRevision: uuid(),
+    };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const batch = await plan(f, { ...d, preview: false });
+    assert.equal(f.events.at(-1)[0], "preview", label);
+    assert.ok(batch.cardDraft, label);
+    recheckBatch(f.c, batch);
+    await mutate(f, d, cardB);
+    assert.throws(() => recheckBatch(f.c, batch), /卡片草稿已变化/u, label);
+    await assert.rejects(
+      handle(f.c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} }),
+      /卡片草稿已变化/u,
+      label,
+    );
+    assert.equal(f.c.batch, null, label);
+    assert.equal(f.room().entries.length, 2, label);
+  }
+  // Projection change after preview must be caught on confirm via fetchThread + recheckBatch.
+  {
+    const { f, cardA } = cardFixture();
+    const d = { text: "回复卡片内容", replyToCard: cardA.messageId, draftRevision: uuid() };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const batch = await plan(f, { ...d, preview: false });
+    const pr = f.c.projected.get(cardA.threadId);
+    pr.turnItems[0].text = "tampered\n```a2ui\n{}\n```";
+    await assert.rejects(
+      handle(f.c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} }),
+      /卡片来源已变化/u,
+    );
+    assert.equal(f.c.batch, null);
+  }
+  // Omitted replyToCard still binds saved card draft, prevents install-check bypass, and never requests another card.
+  {
+    const { f, cardA } = cardFixture();
+    const d = {
+      text: "检查 Codex 的安装状态",
+      replyToCard: cardA.messageId,
+      draftRevision: uuid(),
+    };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const batch = await plan(f, { text: d.text, draftRevision: d.draftRevision, preview: false });
+    assert.equal(f.events.at(-1)[0], "preview");
+    assert.ok(batch.cardDraft);
+    assert.equal(batch.jobs[0].packet.replyCard, undefined);
+    assert.equal(f.room().local, undefined);
+  }
+  // Normal Swift manual card flow (refreshDraft save + begin saveDraft -> preview -> confirm -> dispatch)
+  // replies to cardB using the mock Codex route (avoiding the unbound legacy Antigravity thread;
+  // reassigning a Codex card to alternate is covered independently in the provenance test above).
+  {
+    const { f, cardB } = cardFixture();
+    const d = {
+      text: "回复「小弦」\n我选择的方案是「乙」。",
+      replyToCard: cardB.messageId,
+      draftRevision: uuid(),
+      route,
+    };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const v1 = f.c.store.get("draft:" + f.c.selected).draftVersion;
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    assert.equal(f.c.store.get("draft:" + f.c.selected).draftVersion, v1);
+    const batch = await plan(f, { ...d, preview: true });
+    assert.equal(f.events.at(-1)[0], "preview");
+    await handle(f.c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} });
+    assert.equal(f.events.at(-1)[0], "prepared");
+    await handle(f.c, { op: "dispatch", nonce: batch.nonce, token: batch.delivery });
+    assert.equal(f.room().entries.length, 3);
+    assert.equal(f.c.store.get("draft:" + f.c.selected), null);
+    assert.equal(f.room().entries.at(-1).packets[0].to, route.member);
+    assert.equal(f.room().entries.at(-1).packets[0].replyCard, undefined);
+  }
+  // Concurrent edits to an ordinary non-card draft must not block an ordinary preview.
+  {
+    const f = fixture(t);
+    const d = { text: "普通草稿", draftRevision: uuid() };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const batch = await plan(f, { ...d, preview: true });
+    assert.equal(batch.cardDraft, null);
+    await handle(f.c, f.input({ op: "draft", text: "并发改稿", draftRevision: uuid() }));
+    await handle(f.c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} });
+    assert.equal(f.events.at(-1)[0], "prepared");
+    await handle(f.c, { op: "dispatch", nonce: batch.nonce, token: batch.delivery });
+    assert.equal(f.c.store.get("draft:" + f.c.selected).text, "并发改稿");
+  }
+});
+
+test("steps use independent edits and reject stale, archived and read-only rooms", async (t) => {
+  for (const flags of [
+    { archived: true },
+    { historyOnly: true },
+    { imported: true },
+    { environmentId: "other" },
+    {},
+  ]) {
+    const f = fixture(t),
+      r = f.room();
+    r.playbook = { name: "one", steps: ["A", "B"], acceptance: "ok" };
+    r.checked = [];
+    const base = f.c.store.save({ ...r, ...flags });
+    const action = {
+      op: "steps",
+      id: r.id,
+      bookVersion: digest(JSON.stringify(r.playbook)),
+      index: 0,
+      on: true,
+    };
+    if (Object.keys(flags).length) {
+      await assert.rejects(handle(f.c, action));
+      assert.equal(f.room().revision, base.revision);
+      continue;
+    }
+    for (const invalid of [
+      { index: 3 },
+      { index: -1 },
+      { on: "yes" },
+      { bookVersion: "old" },
+      { index: undefined, checked: [0] },
+    ])
+      await assert.rejects(handle(f.c, { ...action, ...invalid }));
+    f.c.selected = uuid();
+    await assert.rejects(handle(f.c, action));
+    f.c.selected = r.id;
+    await Promise.all([handle(f.c, action), handle(f.c, { ...action, index: 1 })]);
+    assert.deepEqual(f.room().checked, [0, 1]);
+    const both = f.room().revision;
+    await handle(f.c, action);
+    assert.equal(f.room().revision, both);
+    await handle(f.c, { ...action, on: false });
+    assert.deepEqual(f.room().checked, [1]);
   }
 });
 
@@ -2990,6 +3322,29 @@ function interruptedConversation(t, dest, target) {
   assert.ok(row?.canRepair && row.resumable, target);
   return { f, packet, row, run };
 }
+
+test("only explicitly requested original packets inherit the card on resume and repair", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  for (const enabled of [true, false]) {
+    const { f, packet, row } = interruptedConversation(t, route, "direct");
+    const room = f.room();
+    if (enabled)
+      room.entries
+        .flatMap((e) => e.packets)
+        .find((p) => p.messageId === packet.messageId).replyCard = 1;
+    f.c.store.save(room);
+    for (const mode of ["resume", "repair"]) {
+      const a = f.input({
+        mode,
+        message: packet.messageId,
+        issueToken: row.issueToken,
+        text: "请用交互卡片呈现",
+      });
+      const result = proposeRound(f.c, a, project);
+      assert.equal(result.batch.jobs[0].packet.replyCard, enabled ? 1 : undefined);
+    }
+  }
+});
 
 test("direct window repairs and continuations preserve each collaboration thread", async (t) => {
   const { proposeRound, recheckBatch } = await import("./macos/native/proposal.mjs");
