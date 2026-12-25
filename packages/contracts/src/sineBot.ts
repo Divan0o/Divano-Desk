@@ -15,7 +15,52 @@ const result = Schema.Struct({
   id: Schema.optional(Schema.String),
 });
 const optionalText = Schema.NullOr(Schema.String);
+const cursor = Schema.Struct({ daemon_epoch: Schema.String, after_seq: Schema.Int });
+const head = { daemon_epoch: Schema.String, cursor_seq: Schema.Int };
+const delta = Schema.Struct({
+  ...head,
+  resync_required: Schema.Boolean,
+  events: Schema.Array(
+    Schema.Struct({
+      seq: Schema.Int,
+      entity_type: Schema.String,
+      entity_id: Schema.String,
+      event_kind: Schema.String,
+    }),
+  ),
+});
+const owner = { botId: Schema.String, generation: Schema.Int };
+const plan = {
+  ...owner,
+  name: Schema.String,
+  enabled: Schema.Boolean,
+  trigger_type: Schema.Literals(["cron", "fsevents"]),
+  expression: Schema.String,
+  timezone: Schema.String,
+  missed_run_policy: Schema.Literals(["skip", "coalesce", "run_once"]),
+  prompt: Schema.String,
+};
+const routines = Schema.Array(
+  Schema.Struct({
+    ...plan,
+    id: Schema.String,
+    skillId: Schema.String,
+    next: Schema.NullOr(Schema.Int),
+  }),
+);
+const skills = Schema.Array(
+  Schema.Struct({ id: Schema.String, botId: Schema.String, title: Schema.String }),
+);
+const draft = Schema.Struct({
+  jobId: Schema.String,
+  title: Schema.String,
+  steps: Schema.String,
+  required_tools: Schema.Array(Schema.String),
+});
 export const BotSnapshot = Schema.Struct({
+  loggedThreads: Schema.Array(Schema.String),
+  routines,
+  skills,
   bots: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -25,11 +70,16 @@ export const BotSnapshot = Schema.Struct({
       provider: Schema.String,
       generation: Schema.Number,
       tier: Schema.String,
+      armed: Schema.Int,
     }),
   ),
   jobs: Schema.Array(
     Schema.Struct({
       prompt: Schema.String,
+      botId: Schema.String,
+      threadId: Schema.String,
+      skip_seven_day_archive: Schema.Int,
+      source: Schema.String,
       id: Schema.String,
       name: Schema.String,
       model: Schema.String,
@@ -49,6 +99,7 @@ export const BotSnapshot = Schema.Struct({
       token: Schema.String,
       title: Schema.String,
       rationale: Schema.String,
+      kind: Schema.String,
       card: optionalText,
       expires: Schema.Number,
       prompt: Schema.String,
@@ -92,7 +143,43 @@ export const SineBotRpcGroup = RpcGroup.make(
   }),
   Rpc.make("jobs.getTrackSnapshot", {
     payload: Schema.Struct({}),
-    success: Schema.NullOr(BotSnapshot),
+    success: Schema.NullOr(Schema.Struct({ ...head, data: BotSnapshot })),
   }),
-  Rpc.make("jobs.watch", { payload: Schema.Struct({}), success: Schema.Boolean, stream: true }),
+  Rpc.make("jobs.listEventsSince", { payload: cursor, success: Schema.NullOr(delta) }),
+  Rpc.make("jobs.subscribeDelta", { payload: cursor, success: delta, stream: true }),
+  Rpc.make("bots.setAutoTrigger", {
+    payload: Schema.Struct({
+      ...owner,
+      enabled: Schema.Boolean,
+      queued_job_policy: Schema.Literals(["cancel_queued", "drain"]),
+    }),
+    success: result,
+  }),
+  Rpc.make("routines.list", { payload: Schema.Struct({}), success: Schema.NullOr(routines) }),
+  Rpc.make("routines.upsert", {
+    payload: Schema.Struct({
+      ...plan,
+      id: Schema.optional(Schema.String),
+      skillId: Schema.optional(Schema.String),
+    }),
+    success: result,
+  }),
+  Rpc.make("routines.setEnabled", {
+    payload: Schema.Struct({ id: Schema.String, enabled: Schema.Boolean }),
+    success: result,
+  }),
+  Rpc.make("routines.triggerNow", {
+    payload: Schema.Struct({ id: Schema.String, key: Schema.String }),
+    success: result,
+  }),
+  Rpc.make("memory.propose", {
+    payload: Schema.Struct({ jobId: Schema.String, addition: Schema.String }),
+    success: result,
+  }),
+  Rpc.make("skills.list", { payload: Schema.Struct({}), success: Schema.NullOr(skills) }),
+  Rpc.make("skills.extractFromJob", {
+    payload: Schema.Struct({ jobId: Schema.String }),
+    success: Schema.NullOr(draft),
+  }),
+  Rpc.make("skills.save", { payload: draft, success: result }),
 );

@@ -331,6 +331,17 @@ export async function activate({ source, target, repo, data, port, restore = fal
   }
   const client = join(repo, "apps/web/dist");
   const repoEntry = join(repo, to.entryRelative);
+  // The recovery copy is self-contained. Only use the signed, currently
+  // installed bundle for teardown, never a module from the staging directory.
+  const residentModule = join(from.res, "divano/macos/native/resident.mjs");
+  if (
+    data === join(NodeOS.homedir(), "Library/Application Support/Divano Desk T3") &&
+    exists(residentModule)
+  ) {
+    real(residentModule);
+    const { stopResident } = await import(NodeURL.pathToFileURL(residentModule).href);
+    await stopResident(data, port);
+  }
   const active = await sameVersion(port, from.index);
   if (active)
     need(

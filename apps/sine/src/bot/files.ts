@@ -241,6 +241,7 @@ function atomicWrite(
   leaf: string,
   bytes: Buffer,
   expectedPrior?: Pin | null,
+  expectedDigest?: string,
 ): string {
   const digest = sha256(bytes);
   const dir = parents.length === 0 ? root : NodePath.join(root, ...parents);
@@ -281,6 +282,11 @@ function atomicWrite(
         (prior !== null && current !== null && samePin(current, prior)),
       "目标文件已变化",
     );
+    if (expectedDigest !== undefined)
+      need(
+        sha256(current ? readVerified(root, target, current) : Buffer.alloc(0)) === expectedDigest,
+        "目标文件已变化",
+      );
     fsRun(() => NodeFS.renameSync(tmpPath, target), "原子替换文件失败");
     renamed = true;
     verifyPins(root, rootPin, pins);
@@ -357,6 +363,38 @@ export function appendRunlog(root: string, jobId: string, entry: string): string
     RUNLOG_NAME,
     Buffer.from(`${prefix}${marker}${entry}\n`, "utf8"),
     prior,
+    sha256(Buffer.from(existing)),
   );
   return entryHash;
+}
+
+// Both protected files in a vault share one queue. A failed write does not
+// poison the next writer. The operation itself also owns BEGIN IMMEDIATE.
+export class VaultWriters {
+  private tails = new Map<string, Promise<void>>();
+  async write(root: string, operation: () => void) {
+    pinRoot(root);
+    const key = NodeFS.realpathSync.native(root).normalize("NFC");
+    const prior = this.tails.get(key) ?? Promise.resolve();
+    const next = prior.then(operation, operation);
+    this.tails.set(key, next);
+    try {
+      await next;
+    } finally {
+      if (this.tails.get(key) === next) this.tails.delete(key);
+    }
+  }
+}
+export function memory(root: string) {
+  const pin = pinRoot(root);
+  const path = NodePath.join(root, "MEMORY.md");
+  const prior = checkTarget(root, path);
+  const bytes = prior ? readVerified(root, path, prior) : Buffer.alloc(0);
+  verifyPins(root, pin, []);
+  return { pin, prior, digest: sha256(bytes), body: decodeUtf8(bytes) };
+}
+export function commitMemory(root: string, base: ReturnType<typeof memory>, body: string) {
+  checkedText(body, 16384, true);
+  need(Buffer.byteLength(body) <= 16384, "记忆已达容量上限。");
+  return atomicWrite(root, base.pin, [], "MEMORY.md", Buffer.from(body), base.prior, base.digest);
 }

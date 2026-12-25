@@ -129,6 +129,7 @@ struct SkillSettings: View {
         }
       }
       Divider()
+      BotSkillList(model: model, bots: model.botSlice)
       Text("上下文管理").font(.system(size: 18, weight: .semibold)).padding(.top, 2)
       Toggle("在输入框显示用量环", isOn: $model.skillPreferences.showMeter).toggleStyle(.switch)
       HStack {
@@ -178,5 +179,46 @@ struct SkillSettings: View {
         }
       }.frame(width: 66)
     }.frame(height: 36)
+  }
+}
+
+struct BotSkillEditor: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let initial: SkillDraft.BotSteps
+
+  var body: some View {
+    if let draft = Binding($bots.draft), draft.wrappedValue.jobId == initial.jobId {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("技能草案").fontWeight(.medium)
+        TextField("技能名称", text: draft.title).sineField()
+        TextField("确认可复用的步骤", text: draft.steps, axis: .vertical).lineLimit(3...12).sineField()
+        Text("仅允许审批后发送文字。请移除单次任务的私密细节。").foregroundStyle(Ink.sub)
+        HStack {
+          Button("放弃") { bots.draft = nil }
+          Button("核对权限并保存") { bots.send(model, "skills.save", draft.wrappedValue.fields) }
+            .disabled(!draft.wrappedValue.canSave)
+        }
+      }.card(Ink.chip)
+    }
+  }
+}
+
+private struct BotSkillList: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  var body: some View {
+    if !bots.skills.isEmpty {
+      Text("Bot 技能").font(.headline)
+      ForEach(bots.skills) { skill in
+        Button {
+          bots.selectedBot = skill["botId"]
+          model.show("bots")
+        } label: {
+          Label(skill["title"], systemImage: "clock.arrow.circlepath")
+        }.buttonStyle(QuietButton())
+      }
+      Divider()
+    }
   }
 }

@@ -110,15 +110,16 @@ const layerNoDirectEndpoints = Layer.succeed(
   }),
 );
 
-const layerNoScheduledTaskWebhookOrigin = Layer.succeed(
-  ScheduledTaskWebhookOrigin,
-  Effect.succeed({ relayHookBaseUrl: null }),
+// Local timers and directory watches share the authenticated BotService. No webhook port.
+const RoutineSchedulerLayer = Layer.merge(
+  Bots.layer,
+  Layer.succeed(ScheduledTaskWebhookOrigin, Effect.succeed({ relayHookBaseUrl: null })),
 );
 
 const layerLocalOrchestrationV2Runtime = RuntimeLayer.layerLocalSession.pipe(
   Layer.provide(UsageLimitSources.layerResetFallback),
   Layer.provide(Shared.layerTaskFolders),
-  Layer.provide(layerNoScheduledTaskWebhookOrigin),
+
   Layer.provide(ProviderUsageAnalytics.layer),
   Layer.provide(Shared.layerCheckpointStore),
   Layer.provide(Shared.layerGitWorkflow),
@@ -138,7 +139,9 @@ const layerLocalCoreDependenciesBase = Layer.mergeAll(
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
   McpProviderStartupFailureClearer.layer,
 ).pipe(
-  Layer.provideMerge(layerLocalOrchestrationApplication),
+  Layer.provideMerge(
+    layerLocalOrchestrationApplication.pipe(Layer.provideMerge(RoutineSchedulerLayer)),
+  ),
   // Shared hub for milestone events.
   Layer.provideMerge(MilestoneHub.layer),
   Layer.provideMerge(Shared.layerTaskFolders),
@@ -307,7 +310,6 @@ const layerMakeLocalServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      Layer.provide(Bots.layer),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(Shared.layerMcpServices),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerLocalServerEnvironment))),

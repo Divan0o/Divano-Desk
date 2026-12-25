@@ -8,7 +8,7 @@ export class BotStore {
   readonly db: NodeSqlite.DatabaseSync;
   readonly root: string;
   readonly epoch: string;
-  constructor(home: string, clock = Date.now) {
+  constructor(home: string, clock = Date.now, build = "") {
     this.root = directory(home, "sine-daemon");
     const file = NodePath.join(this.root, "sine-daemon.sqlite");
     const checkFiles = () => {
@@ -25,7 +25,7 @@ export class BotStore {
     const db = (this.db = new NodeSqlite.DatabaseSync(file));
     try {
       db.exec(
-        "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=4000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=4000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
       );
       this.epoch = this.tx(() => {
         const version = db.prepare("PRAGMA user_version").get()?.user_version;
@@ -35,14 +35,27 @@ export class BotStore {
           db.prepare(
             "INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at) VALUES (?,'database',?,'created','{}',?)",
           ).run(epoch, epoch, clock());
-          return epoch;
         }
-        need(version === 1, "任务库版本不兼容，已停止写入。");
+        need(version === 0 || version === 1, "任务库版本不兼容，已停止写入。");
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;
         need(typeof epoch === "string", invalid);
-        return epoch;
+        if (!build) return epoch;
+        need(/^[a-f0-9]{64}$/u.test(build), invalid);
+        const previous = this.get<{ entity_id: string }>(
+          "SELECT entity_id FROM daemon_events WHERE entity_type='runtime' ORDER BY seq DESC LIMIT 1",
+        );
+        if (previous?.entity_id === build) return epoch;
+        const rotated = NodeCrypto.randomUUID();
+        this.run("DELETE FROM daemon_events");
+        this.run(
+          "INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at) VALUES(?,'runtime',?,'opened','{}',?)",
+          rotated,
+          build,
+          clock(),
+        );
+        return rotated;
       });
       checkFiles();
     } catch (error) {
@@ -83,6 +96,7 @@ export class BotStore {
     return this.db.prepare(sql).run(...args).changes;
   }
   event(entity: string, id: string, kind: string, now: number) {
+    need(this.db.isTransaction, invalid);
     this.dirty = true;
     this.run(
       "INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at) VALUES(?,?,?,?,'{}',?)",
@@ -92,5 +106,36 @@ export class BotStore {
       kind,
       now,
     );
+    this.run(
+      "DELETE FROM daemon_events WHERE entity_type!='runtime' AND seq <= last_insert_rowid()-1024",
+    );
+  }
+  cursor() {
+    const row = this.get<{ seq: number }>("SELECT max(seq) seq FROM daemon_events");
+    need(row && Number.isSafeInteger(row.seq), invalid);
+    return { daemon_epoch: this.epoch, cursor_seq: row.seq };
+  }
+  events({ daemon_epoch, after_seq }: { daemon_epoch: string; after_seq: number }) {
+    const head = this.cursor();
+    const events = this.all<{
+      seq: number;
+      entity_type: string;
+      entity_id: string;
+      event_kind: string;
+    }>(
+      "SELECT seq,entity_type,entity_id,event_kind FROM daemon_events WHERE daemon_epoch=? AND seq>? ORDER BY seq",
+      this.epoch,
+      after_seq,
+    );
+    const reset =
+      daemon_epoch !== this.epoch ||
+      !Number.isSafeInteger(after_seq) ||
+      after_seq < 0 ||
+      head.cursor_seq - after_seq !== events.length;
+    return { ...head, resync_required: reset, events: reset ? [] : events };
+  }
+  checkpoint() {
+    const row = this.get<{ busy: number; log: number }>("PRAGMA wal_checkpoint(TRUNCATE)");
+    need(row?.busy === 0 && row.log === 0, "任务库同步未完成。");
   }
 }

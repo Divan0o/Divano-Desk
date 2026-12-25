@@ -412,6 +412,13 @@ function isPreparingOrBatching(c, id) {
 export function eligible(room, v, now, draft, ctx) {
   if (
     room.archived ||
+    room.skip_seven_day_archive ||
+    ctx?.loggedThreads?.has(room.id) ||
+    ctx?.loggedThreads?.has(room.threadId) ||
+    (ctx?.loggedThreads?.size &&
+      room.entries?.some((entry) =>
+        entry.packets?.some((p) => ctx.loggedThreads.has(p.threadId)),
+      )) ||
     room.pinned ||
     room.private ||
     room.excluded ||

@@ -9,6 +9,7 @@ export type Binding = {
 };
 export type Bot = Binding & {
   bot_id: string;
+  auto_trigger_enabled: number;
   slug: string;
   display_name: string;
   status: string;
@@ -20,6 +21,7 @@ export type Job = Binding & {
   job_id: string;
   bot_id: string;
   thread_id: string;
+  trigger_source: string;
   auth_generation: number;
   input_prompt: string;
   objective_digest: string;

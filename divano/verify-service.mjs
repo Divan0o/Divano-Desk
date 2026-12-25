@@ -555,6 +555,47 @@ async function verifyStartup(hasCodex, hasAgy) {
       await until(() => inbox()?.jobs?.[0]?.status === "completed", "bot receipt");
       assert.equal(inbox().jobs[0].reply, "离线任务已完成");
       console.log("PASS local bot approval, pinned offline provider and receipt via packaged RPC");
+      const head = await rpc.request("jobs.getTrackSnapshot");
+      const draft = await rpc.request("skills.extractFromJob", { jobId });
+      const skillId = await bot("skills.save", draft);
+      assert.equal((await rpc.request("skills.list"))[0].id, skillId);
+      const owner = { botId, generation: 1 };
+      const rule = await bot("routines.upsert", {
+        ...owner,
+        skillId,
+        name: "离线计划",
+        enabled: true,
+        trigger_type: "cron",
+        expression: "0 9 * * *",
+        timezone: "Asia/Shanghai",
+        missed_run_policy: "skip",
+        prompt: "",
+      });
+      assert.equal((await rpc.request("routines.list"))[0].id, rule);
+      await bot("bots.setAutoTrigger", { ...owner, enabled: true, queued_job_policy: "drain" });
+      const staged = await bot("routines.triggerNow", { id: rule, key: crypto.randomUUID() });
+      assert.equal(inbox().tickets[0].jobId, staged);
+      await bot("jobs.cancel", { jobId: staged });
+      await bot("bots.setAutoTrigger", {
+        ...owner,
+        enabled: false,
+        queued_job_policy: "cancel_queued",
+      });
+      const proposal = await bot("memory.propose", { jobId, addition: "偏好简体中文" });
+      const change = inbox().tickets[0];
+      assert.equal(change.kind, "memory.append");
+      await bot("approvals.decide", { ticketId: change.id, ref: change.ref, decision: "approve" });
+      await until(
+        () => inbox().jobs.some((j) => j.id === proposal && j.status === "completed"),
+        "memory receipt",
+      );
+      const delta = await rpc.request("jobs.listEventsSince", {
+        daemon_epoch: head.daemon_epoch,
+        after_seq: head.cursor_seq,
+      });
+      assert(!delta.resync_required && delta.events.length > 0);
+      assert.equal(inbox().tickets.length, 0);
+      console.log("PASS routine ARM, draft, skill, approval, memory and cursor via packaged RPC");
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));
@@ -617,6 +658,13 @@ async function verifyStartup(hasCodex, hasAgy) {
     await stopChild(child);
     assert(!(await live(port)));
     await free();
+  }
+  if (both) {
+    const db = join(home, "sine-daemon", "sine-daemon.sqlite");
+    assert(NodeFS.statSync(db).size > 0);
+    assert.notEqual(child.signalCode, "SIGKILL");
+    assert.equal(NodeFS.lstatSync(db + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
+    console.log("PASS graceful daemon shutdown with empty WAL");
   }
 }
 function verifyLicenseCollector() {

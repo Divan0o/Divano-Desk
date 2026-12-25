@@ -8,6 +8,7 @@ struct BotEditor: View {
     if let editor = bots.editor {
       BotSettings(model: model, bots: bots, current: editor).id(editor.id)
     } else {
+      ResidentControl(model: model, bots: bots)
       Button("新建 Bot") { bots.editor = SineItem() }.buttonStyle(QuietButton(hot: true))
       ForEach(bots.bots) { bot in
         HStack {
@@ -31,6 +32,7 @@ struct BotEditor: View {
         Button("手动派发") { bots.dispatch(model) }
           .buttonStyle(QuietButton(prominent: true, pad: 14))
           .disabled(bots.prompt.trimmed.isEmpty || bots.prompt.utf16.count > 4096)
+      RoutineControls(model: model, bots: bots, bot: selected).id(selected.id)
       } else if !bots.bots.isEmpty {
         Text("选择一个 Bot 即可派发任务。").foregroundStyle(Ink.sub)
       }
@@ -83,6 +85,99 @@ private struct BotSettings: View {
       slug = current["slug"]
       files = current["tier"] == "L1A_FILE_IO"
       selection = current["model"]
+    }
+  }
+}
+
+private struct ResidentControl: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  @SineState private var confirm = false
+  var body: some View {
+    Button(bots.resident ? "停用常驻服务…" : "启用常驻服务…") { confirm = true }
+      .confirmationDialog("服务会重启，请先保存工作并等待任务结束。", isPresented: $confirm, titleVisibility: .visible) {
+        Button(bots.resident ? "卸载登录项，随应用退出" : "添加登录项，退出应用后继续运行") {
+          bots.send(model, "daemon.setResident", ["enabled": !bots.resident])
+        }
+      }
+  }
+}
+
+private struct RoutineControls: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let bot: SineItem
+  @SineState private var name = ""
+  @SineState private var expression = "0 9 * * *"
+  @SineState private var zone = TimeZone.current.identifier
+  @SineState private var policy = "coalesce"
+  @SineState private var skill = ""
+  @SineState private var prompt = ""
+  @SineState private var files = false
+  @SineState private var disarm = false
+  private var armed: Bool { bot.count("armed") == 1 }
+  private func arm(_ enabled: Bool, _ queue: String) {
+    bots.send(model, "bots.setAutoTrigger", ["botId":bot.id,"generation":bot.count("generation"),
+      "enabled":enabled,"queued_job_policy":queue])
+  }
+  var body: some View {
+    Divider()
+    HStack {
+      Text("自动触发").font(.headline)
+      Spacer()
+      Button(armed ? "关闭 ARM…" : "开启 ARM") {
+        if armed { disarm = true } else { arm(true, "drain") }
+      }.confirmationDialog("如何处理已排队任务？", isPresented: $disarm, titleVisibility: .visible) {
+        Button("继续处理") { arm(false, "drain") }
+        Button("取消尚未开始的任务", role: .destructive) { arm(false, "cancel_queued") }
+      }
+    }
+    Text("触发后仍需在 Needs You 批准。上次任务结束前不会重复排队。").foregroundStyle(Ink.sub)
+    ForEach(bots.routines.filter { $0["botId"] == bot.id }) { rule in
+      VStack(alignment: .leading, spacing: 6) {
+        Text(verbatim: rule["name"])
+        Text(verbatim: rule["trigger_type"] == "cron" ? rule["expression"] + " · " + rule["timezone"] : "隔离目录 · inbox")
+        HStack {
+          Button(rule.flag("enabled") ? "暂停" : "启用") {
+            bots.send(model, "routines.setEnabled", ["id":rule.id,"enabled":!rule.flag("enabled")])
+          }
+          Button("立即触发") {
+            bots.send(model, "routines.triggerNow", ["id":rule.id,"key":UUID().uuidString.lowercased()])
+          }.disabled(!armed || !rule.flag("enabled"))
+        }
+      }.card(Ink.chip)
+    }
+    DisclosureGroup("新增 Routine") { form }
+  }
+  private var form: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      TextField("任务名称", text: $name).sineField()
+      if bot["tier"] == "L1A_FILE_IO" {
+        Toggle("监听隔离目录中的 inbox", isOn: $files)
+      }
+      if files {
+        Text("仅处理稳定的 txt 和 md 文件。审批卡会展示将发送的文件正文。")
+      } else {
+        TextField("五段 Cron 表达式", text: $expression).sineField()
+        TextField("IANA 时区", text: $zone).sineField()
+        Picker("漏跑时", selection: $policy) {
+          Text("跳过").tag("skip")
+          Text("合并到最近一次").tag("coalesce")
+          Text("补跑最早一次").tag("run_once")
+        }
+      }
+      Picker("技能", selection: $skill) {
+        Text("不使用").tag("")
+        ForEach(bots.skills.filter { $0["botId"] == bot.id }) { item in
+          Text(verbatim: item["title"]).tag(item.id)
+        }
+      }
+      TextField("任务说明", text: $prompt, axis: .vertical).sineField()
+      Button("保存并启用规则") {
+        bots.send(model, "routines.upsert", ["name":name,"botId":bot.id,"generation":bot.count("generation"),
+          "enabled":true,"trigger_type":files ? "fsevents":"cron","expression":expression,
+          "timezone":zone,"missed_run_policy":policy,"prompt":prompt,"skillId":skill])
+      }.disabled(name.trimmed.isEmpty || (skill.isEmpty && prompt.trimmed.isEmpty))
     }
   }
 }

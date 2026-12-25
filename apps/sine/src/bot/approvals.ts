@@ -5,6 +5,8 @@ import { hash, invalid, need, stale } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
 type Ticket = {
+  action_kind: string;
+  base_file_sha256: string | null;
   job_id: string;
   ticket_id: string;
   decision_token: string;
@@ -13,14 +15,24 @@ type Ticket = {
   auth_generation: number;
 };
 export type Decision = { ticketId: string; token: string; decision: "approve" | "reject" };
-export function requestApproval(s: BotStore, j: Job, now: number) {
+export function requestApproval(
+  s: BotStore,
+  j: Job,
+  now: number,
+  change?: { base: string; target: string; diff: string; conflict: boolean },
+) {
   const id = NodeCrypto.randomUUID();
   const payload = JSON.stringify({
+    ...(change ? { base: change.base, target: change.target } : {}),
     session: j.thread_id,
     model: j.model_id,
     objective: j.objective_digest,
   });
-  const title = "将本次任务发送至指定模型？";
+  const title = change
+    ? change.conflict
+      ? "记忆已变化，重新确认追加内容？"
+      : "追加到本机记忆？"
+    : "将本次任务发送至指定模型？";
   const options = ["批准一次", "拒绝"];
   const card = {
     version: "1.0",
@@ -31,15 +43,19 @@ export function requestApproval(s: BotStore, j: Job, now: number) {
     },
   };
   s.run(
-    `INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,preview_json,a2ui_card_json,options_json,status,decision_token,auth_generation,expires_at,created_at)
-  VALUES(?,?,?,'L3','provider.send',?,'仅发送下方文字，可能消耗模型额度。',?,?,?,?,?,'pending',?,?,?,?)`,
+    `INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,base_file_sha256,preview_json,a2ui_card_json,options_json,status,decision_token,auth_generation,expires_at,created_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)`,
     id,
     j.job_id,
     j.bot_id,
+    change ? "L2" : "L3",
+    change ? "memory.append" : "provider.send",
     title,
+    change ? "只在本机写入。加号表示新增行。" : "仅发送下方文字，可能消耗模型额度。",
     payload,
     hash(payload),
-    JSON.stringify({ model: j.model_id }),
+    change?.base ?? null,
+    JSON.stringify(change ? { diff: change.diff } : { model: j.model_id }),
     JSON.stringify(card),
     JSON.stringify(options),
     NodeCrypto.randomUUID(),
@@ -90,10 +106,15 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       transition(s, j, "blocked", now, "checkpoint");
       return j.job_id;
     }
+    const memory = t.action_kind === "memory.append";
+    need(memory ? t.base_file_sha256 : t.action_kind === "provider.send", invalid);
     need(
       t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
+            ...(memory
+              ? { base: t.base_file_sha256, target: JSON.parse(t.payload_json).target }
+              : {}),
             session: j.thread_id,
             model: j.model_id,
             objective: j.objective_digest,
@@ -104,12 +125,13 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
     s.event("ticket", t.ticket_id, status, now);
     s.run(
       `INSERT INTO action_executions(action_id,job_id,ticket_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,created_at,updated_at)
-      VALUES (?,?,?,?,'provider.send',?,?,?,?,?,'pending_exec',?,?)`,
+      VALUES (?,?,?,?,?,?,?,?,?,?,'pending_exec',?,?)`,
       id,
       j.job_id,
       t.ticket_id,
       j.bot_id,
-      j.model_id,
+      t.action_kind,
+      memory ? "MEMORY.md" : j.model_id,
       t.payload_json,
       t.payload_sha256,
       NodeCrypto.randomUUID(),

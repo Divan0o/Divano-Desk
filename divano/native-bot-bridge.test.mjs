@@ -14,11 +14,13 @@ NodeTest.test(
       token: NodeCrypto.randomUUID(),
       jobId: NodeCrypto.randomUUID(),
     };
+    const daemon_epoch = NodeCrypto.randomUUID();
+    let seq = 1;
     let notify, received;
     const refresh = async () => {
       const next = Promise.withResolvers();
       received = next.resolve;
-      notify();
+      notify({ daemon_epoch, cursor_seq: ++seq, events: [{ seq }] });
       await next.promise;
     };
     const c = {
@@ -30,12 +32,13 @@ NodeTest.test(
       rpc: {
         supportsBots: true,
         subscribe(method, _, cb) {
-          NodeAssert.equal(method, "jobs.watch");
+          NodeAssert.equal(method, "jobs.subscribeDelta");
           notify = cb;
           return () => {};
         },
         async request(method, payload) {
-          if (method === "jobs.getTrackSnapshot") return { tickets: ticket ? [ticket] : [] };
+          if (method === "jobs.getTrackSnapshot")
+            return { daemon_epoch, cursor_seq: seq, data: { tickets: ticket ? [ticket] : [] } };
           calls.push({ method, payload });
           const id = ticket.jobId;
           ticket = null;
@@ -43,8 +46,7 @@ NodeTest.test(
         },
       },
     };
-    openBots(c);
-    await refresh();
+    await openBots(c);
     const stale = events.at(-1).value.tickets[0];
     const approve = (record) =>
       handleBot(c, {
@@ -96,5 +98,86 @@ NodeTest.test(
     await handleBot(c, { method: "refresh", requestId: NodeCrypto.randomUUID() });
     NodeAssert.doesNotMatch(JSON.stringify(events), /Users|https|token|secret/);
     NodeAssert.match(events[0].value.issue, /本机/);
+  },
+);
+
+NodeTest.test(
+  "replay fills gaps before replacing the original projection, drops old frames and invalidates old refs",
+  async () => {
+    const calls = [],
+      frames = [];
+    const jobId = NodeCrypto.randomUUID();
+    const threadId = NodeCrypto.randomUUID();
+    let ticket = { id: NodeCrypto.randomUUID(), token: NodeCrypto.randomUUID(), jobId };
+    let seq = 2,
+      epoch = NodeCrypto.randomUUID(),
+      notify;
+    const c = {
+      extra: new Set(),
+      emit: (event, value) => {
+        if (event === "botInbox") frames.push(value);
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe: (method, input, next) => {
+          NodeAssert.equal(method, "jobs.subscribeDelta");
+          NodeAssert.deepEqual(input, { daemon_epoch: epoch, after_seq: seq });
+          notify = next;
+          return () => {};
+        },
+        request: async (method, input) => {
+          calls.push(method);
+          if (method === "jobs.listEventsSince") {
+            NodeAssert.equal(input.after_seq, 2);
+            return {
+              daemon_epoch: epoch,
+              cursor_seq: 5,
+              events: [{ seq: 3 }, { seq: 4 }, { seq: 5 }],
+            };
+          }
+          NodeAssert.equal(method, "jobs.getTrackSnapshot");
+          return {
+            daemon_epoch: epoch,
+            cursor_seq: seq,
+            data: {
+              tickets: ticket ? [ticket] : [],
+              jobs: [{ id: jobId, threadId, status: ticket ? "needs_approval" : "completed" }],
+            },
+          };
+        },
+      },
+    };
+    await openBots(c);
+    const stale = frames[0].tickets[0];
+    const send = (n, extra = {}) =>
+      notify({ daemon_epoch: epoch, cursor_seq: n, events: [{ seq: n }], ...extra });
+    ticket = null;
+    seq = 5;
+    await send(5);
+    await send(5);
+    await send(3);
+    NodeAssert.deepEqual(calls, [
+      "jobs.getTrackSnapshot",
+      "jobs.listEventsSince",
+      "jobs.getTrackSnapshot",
+    ]);
+    NodeAssert.equal(frames.length, 2);
+    NodeAssert.deepEqual(frames.at(-1).jobs, [{ id: jobId, threadId, status: "completed" }]);
+    NodeAssert.deepEqual(frames.at(-1).tickets, []);
+    epoch = NodeCrypto.randomUUID();
+    seq = 1;
+    await send(seq);
+    seq = 1200;
+    await send(seq, { resync_required: true, events: [] });
+    NodeAssert.equal(frames.length, 4);
+    await handleBot(c, {
+      method: "approvals.decide",
+      ticketId: stale.id,
+      ref: stale.ref,
+      decision: "approve",
+      requestId: NodeCrypto.randomUUID(),
+    });
+    NodeAssert.ok(!calls.includes("approvals.decide"));
+    NodeAssert.ok(frames.slice(1).every((x) => x.tickets.length === 0 && x.jobs.length === 1));
   },
 );

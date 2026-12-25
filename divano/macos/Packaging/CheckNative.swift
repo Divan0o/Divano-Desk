@@ -4609,6 +4609,13 @@ import SwiftUI
     model.receive("botInbox", ["tickets":[],"jobs":[["id":job,"status":"needs_verification"]]])
     bots.decide(model,live,"approve")
     precondition(posted.count == 2 && bots.waiting.first?.id == job)
+    model.receive("botInbox", ["tickets":[], "bots":[["id":"b","armed":1]], "routines":[["id":"r","enabled":true]],"resident":true])
+    precondition(bots.resident && bots.bots.first?.count("armed") == 1 && bots.routines.first?.flag("enabled") == true)
+    let draft = SkillDraft.BotSteps(SineItem(["jobId":job,"steps":"核对步骤","title":"离线技能","required_tools":["provider.send"]]))
+    precondition(draft.canSave)
+    precondition(!SkillDraft.BotSteps(SineItem(["jobId":job,"steps":"核对步骤","title":"离线技能","required_tools":["shell"]])).canSave)
+    bots.disconnected()
+    precondition(bots.tickets.isEmpty && bots.routines.isEmpty && !bots.resident)
     print("PASS bot notification opens inbox only, native approval preview, expiry, stale card and double click")
   }
 

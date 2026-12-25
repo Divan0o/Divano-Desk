@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
 import * as NodeUtil from "node:util";
 import * as NodeTimersPromises from "node:timers/promises";
-import { isBundledRoot, serverEntryFor } from "./macos/runtime.mjs";
+import { isBundledRoot, serverEntryFor, identityFor } from "./macos/runtime.mjs";
 
 const { execFile, spawn } = NodeChildProcess;
 const { fileURLToPath } = NodeURL;
@@ -258,6 +258,13 @@ export function stopChild(child, timeoutMs = 5000) {
   });
   return stopPromise;
 }
+export function serviceEnv(home, botCodex) {
+  return {
+    ...envFor(home),
+    SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "",
+    SINE_BOT_BUILD: isBundledRoot(root) ? identityFor(root).serverEntry : "",
+  };
+}
 export async function start(home, port, binaries = {}, computer, lifecycle = {}) {
   const { onSpawn, signal } = lifecycle ?? {};
   if (signal?.aborted) throw abortError(signal);
@@ -280,7 +287,7 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
     ],
     {
       cwd: join(home, "Workspace"),
-      env: { ...envFor(home), SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "" },
+      env: serviceEnv(home, botCodex),
       stdio: computer ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     },
   );

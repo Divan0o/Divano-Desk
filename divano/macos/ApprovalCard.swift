@@ -206,9 +206,13 @@ struct BotApprovalCard: View {
       Label("需要批准 · " + ticket["name"], systemImage: "shield")
         .foregroundStyle(Ink.green)
       ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
-      Text(verbatim: ReplyCardView.endpointSummary(
+      if ticket["kind"] == "memory.append" {
+        Label("本机记忆 · MEMORY.md", systemImage: "doc.text")
+      } else {
+        Text(verbatim: ReplyCardView.endpointSummary(
         displayName: nil, member: "codex", model: ticket["model"],
         route: "codex:" + ticket["model"], models: model.models))
+      }
       Text(verbatim: ticket["rationale"]).foregroundStyle(Ink.sub)
       Text(verbatim: ticket["prompt"]).textSelection(.enabled).card(Ink.page)
       Text("有效期至 \(ticket.date("expires").formatted(date: .omitted, time: .standard))")

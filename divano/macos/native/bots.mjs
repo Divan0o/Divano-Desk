@@ -13,30 +13,83 @@ const failed = "操作未确认，请刷新核对。没有自动重发。";
 const connections = new WeakMap();
 class Inbox {
   tickets = new Map();
-  sequence = 0;
+  tail = Promise.resolve();
   constructor(c) {
     this.c = c;
   }
-  async read() {
-    const sequence = ++this.sequence;
-    const snapshot = await this.c.rpc.request("jobs.getTrackSnapshot");
-    if (this.c.closed || sequence !== this.sequence) return;
-    need(snapshot, messages.unavailable);
+  queue(operation, refresh = true) {
+    const task = this.tail.then(() => (this.c.closed ? undefined : operation()));
+    this.tail = task.catch((error) => {
+      if (refresh) this.lost(error);
+    });
+    return task;
+  }
+  async snapshot(reset = false) {
+    const result = await this.c.rpc.request("jobs.getTrackSnapshot");
+    if (this.c.closed) return;
+    need(
+      result?.data && isUUID(result.daemon_epoch) && Number.isSafeInteger(result.cursor_seq),
+      messages.unavailable,
+    );
+    const snapshot = result.data;
     const next = new Map();
     const tickets = snapshot.tickets.map(({ token, ...ticket }) => {
       need(isUUID(ticket.id) && isUUID(token));
-      const old = this.tickets.get(ticket.id);
+      const old = reset ? null : this.tickets.get(ticket.id);
       const ref = old?.token === token ? old.ref : uuid();
       next.set(ticket.id, { ref, token });
       return { ...ticket, ref };
     });
+    const cursor = { daemon_epoch: result.daemon_epoch, after_seq: result.cursor_seq };
+    const subscribe = !this.stop || reset || cursor.daemon_epoch !== this.cursor?.daemon_epoch;
+    this.cursor = cursor;
+    this.c.loggedThreads = new Set(snapshot.loggedThreads);
     this.tickets = next;
-    this.c.emit("botInbox", { ...snapshot, tickets });
+    this.c.emit("botInbox", { ...snapshot, tickets, resident: this.c.resident === true });
+    if (subscribe) {
+      this.stop?.();
+      const source = {};
+      this.source = source;
+      this.stop = this.c.rpc.subscribe(
+        "jobs.subscribeDelta",
+        cursor,
+        (batch) => this.queue(() => (source === this.source ? this.delta(batch) : undefined)),
+        () =>
+          this.queue(() => {
+            if (source === this.source) this.lost(localError(messages.unavailable));
+          }),
+      );
+    }
+  }
+  async delta(batch) {
+    const cursor = this.cursor;
+    if (batch.resync_required || batch.daemon_epoch !== cursor.daemon_epoch)
+      return this.snapshot(true);
+    if (batch.cursor_seq <= cursor.after_seq) return;
+    // Events only invalidate a projection. Do not publish a partial job/ticket pair.
+    let seq = cursor.after_seq;
+    for (const frame of batch.events) {
+      if (frame.seq <= seq) continue;
+      if (frame.seq !== seq + 1) {
+        const fill = await this.c.rpc.request("jobs.listEventsSince", cursor);
+        if (!fill || fill.resync_required || fill.daemon_epoch !== cursor.daemon_epoch)
+          return this.snapshot(true);
+        for (const event of fill.events) {
+          if (event.seq <= seq) continue;
+          if (event.seq !== seq + 1) return this.snapshot(true);
+          seq = event.seq;
+        }
+        if (seq < frame.seq) return this.snapshot(true);
+      } else seq = frame.seq;
+    }
+    return this.snapshot(seq < batch.cursor_seq);
   }
   lost(error) {
-    this.sequence++;
+    this.stop?.();
+    this.stop = undefined;
+    this.source = undefined;
     this.tickets.clear();
-    this.c.emit("botInbox", { issue: safeIssue(error) });
+    if (!this.c.closed) this.c.emit("botInbox", { issue: safeIssue(error) });
   }
   async act(a) {
     let payload;
@@ -53,6 +106,55 @@ class Inbox {
         if (a.method === "bots.update")
           Object.assign(payload, { id: a.botId, generation: a.generation });
         break;
+      case "bots.setAutoTrigger":
+        payload = {
+          botId: a.botId,
+          generation: a.generation,
+          enabled: a.enabled,
+          queued_job_policy: a.queued_job_policy,
+        };
+        break;
+      case "routines.upsert":
+        payload = {
+          botId: a.botId,
+          generation: a.generation,
+          name: a.name,
+          enabled: a.enabled,
+          trigger_type: a.trigger_type,
+          expression: a.expression,
+          timezone: a.timezone,
+          missed_run_policy: a.missed_run_policy,
+          prompt: a.prompt,
+          skillId: a.skillId,
+          id: a.id,
+        };
+        break;
+      case "routines.setEnabled":
+        payload = { id: a.id, enabled: a.enabled };
+        break;
+      case "routines.triggerNow":
+        payload = { id: a.id, key: a.key };
+        break;
+      case "memory.propose":
+        payload = { jobId: a.jobId, addition: a.addition };
+        break;
+      case "skills.extractFromJob": {
+        const draft = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        need(draft, messages[0]);
+        return { draft };
+      }
+      case "skills.save":
+        payload = {
+          jobId: a.jobId,
+          title: a.title,
+          steps: a.steps,
+          required_tools: a.required_tools,
+        };
+        break;
+      case "daemon.setResident":
+        need(typeof a.enabled === "boolean" && this.c.setResident, messages.unavailable);
+        await this.c.setResident(a.enabled);
+        return;
       case "jobs.dispatch":
         need(isUUID(a.key) && isUUID(a.botId));
         payload = { botId: a.botId, prompt: a.prompt, key: a.key, depth: 0 };
@@ -86,16 +188,8 @@ export function openBots(c) {
   if (!c.rpc.supportsBots || connections.has(c)) return;
   const inbox = new Inbox(c);
   connections.set(c, inbox);
-  c.extra.add(
-    c.rpc.subscribe(
-      "jobs.watch",
-      {},
-      () => {
-        void inbox.read().catch((error) => inbox.lost(error));
-      },
-      () => inbox.lost(localError(messages.unavailable)),
-    ),
-  );
+  c.extra.add(() => inbox.stop?.());
+  return inbox.queue(() => inbox.snapshot(true));
 }
 export async function handleBot(c, a) {
   const inbox = connections.get(c);
@@ -103,14 +197,14 @@ export async function handleBot(c, a) {
   let id, issue;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);
-    id = await inbox.act(a);
+    id = await inbox.queue(() => inbox.act(a), false);
   } catch (error) {
     issue = safeIssue(error);
   }
   try {
-    await inbox?.read();
+    await inbox?.queue(() => inbox.snapshot());
   } catch (error) {
-    inbox?.lost(error);
+    issue ??= safeIssue(error);
   }
-  c.emit("botResult", { requestId: a.requestId, id, issue });
+  c.emit("botResult", { requestId: a.requestId, ...(id?.draft ? id : { id }), issue });
 }
