@@ -4626,6 +4626,143 @@ import SwiftUI
     print("PASS bot notification opens inbox only, native approval preview, expiry, stale card and double click")
   }
 
+  static func studioFixture() -> DeskObject {
+    let names = ["发布协调", "代码检查", "设计搭档", "知识整理", "研究助手", "周报助手"]
+    let colors = ["#58D6AB","#7CB4FF","#C7A1FA","#FEB863","#FA829E","#75DBE6"]
+    let shapes = ["sine","square","sawtooth","noise","sine","square"]
+    let states = ["running","needs_approval","completed","needs_verification","failed","completed"]
+    let prompts = ["汇总本轮发版任务","合并单元测试修订","核对界面文案","核对上次归档回执","整理调研笔记","汇总本周进展"]
+    let time = 1_798_200_000_000.0
+    var bots = [DeskObject](), jobs = [DeskObject]()
+    for n in 0..<6 {
+      let key = String(n)
+      let visual: DeskObject = ["waveform":shapes[n],"track_order":n,"color":colors[n]]
+      let bot: DeskObject = ["id":"b"+key,"name":names[n],"armed":n.isMultiple(of:2) ? 1 : 0,
+        "status":n == 5 ? "paused" : "active","tier":"L1A_FILE_IO","model":"offline",
+        "provider":"codex","generation":7,"thinking_level":"medium","fanout":4,"ui_synth_json":visual]
+      bots.append(bot)
+      for i in 0..<3 {
+        let past = i > 0
+        let stamp = time - Double(n*60+i*1800)*1000
+        let task: DeskObject = ["id":"j"+key+"-"+String(i),"botId":"b"+key,"name":names[n],
+          "status":past ? (i == 2 && n == 2 ? "cancelled" : "completed") : states[n],
+          "model":"offline","prompt":past ? (i == 1 ? "核对上次记录" : "准备任务清单") : prompts[n],
+          "createdAt":stamp,"updatedAt":stamp,"routineId":n == 0 ? "r" : "",
+          "reply": !past && states[n] == "completed" ? "整理完成，供你核对。" : "",
+          "artifact": !past && states[n] == "completed" ? "result.md" : ""]
+        jobs.append(task)
+      }
+    }
+    let ticket: DeskObject = ["id":"approval","jobId":"j1-0","name":names[1],"title":"将改动合并到原分支？",
+      "ref":"local-reference","expires":Date().addingTimeInterval(180).timeIntervalSince1970*1000]
+    let rule: DeskObject = ["id":"r","botId":"b0","trigger_type":"cron","name":"晨间检查",
+      "expression":"0 9 * * 1-5","timezone":"Asia/Shanghai","enabled":true,"next":time+86400000]
+    let edge: DeskObject = ["id":"h","fromBot":"b0","fromJob":"j0-0","toBot":"b1",
+      "toJob":"j1-0","updatedAt":time,"status":"accepted"]
+    return ["bots":bots,"jobs":jobs,"tickets":[ticket],"handoffs":[edge],"routines":[rule]]
+  }
+  static func checkStudio() {
+    let host = Workbench()
+    let model = host.session
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0));return true }
+    model.online = true
+    var data = studioFixture()
+    let bots = model.botSlice
+    model.receive("botInbox",data)
+    model.switchStudio(true)
+    precondition(model.studioOpen && bots.tracks(solo:"").count == 6)
+    precondition(bots.tracks(solo:"b2").map(\.id) == ["b2"] && posted.isEmpty)
+    precondition(bots.handoffs.first?["toJob"] == "j1-0")
+    precondition(bots.needsAttention("j1-0") && bots.needsAttention("j3-0"))
+    let pending = bots.tickets[0]
+    let bot = bots.bots[0]
+    precondition(bot.synth["waveform"] == "sine")
+    for name in ["sine","noise","square","sawtooth"] {
+      let values = (0..<100).map { ScopeSignal.sample(name,at:Double($0)/100) }
+      precondition(Set(values).count >= 2 && values.allSatisfy { (-1...1).contains($0) })
+    }
+    let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1340,height:900),
+                          styleMask:[.borderless],backing:.buffered,defer:false)
+    host.window = window
+    let view = NSHostingView(rootView:BotStudio(model:model,bots:bots).frame(width:1340,height:900))
+    window.contentView = view
+    func draw() {
+      RunLoop.main.run(until:Date().addingTimeInterval(0.05))
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      let bitmap = view.bitmapImageRepForCachingDisplay(in:view.bounds)!
+      view.cacheDisplay(in:view.bounds,to:bitmap)
+      precondition(bitmap.pixelsWide >= 1340 && bitmap.pixelsHigh >= 900)
+    }
+    let running = bots.jobs.map { item -> DeskObject in
+      var raw = item.raw
+      raw["status"] = "running"
+      return raw
+    }
+    let six = running.filter { ($0["id"] as? String)?.hasSuffix("-0") == true }
+    precondition(six.count == 6)
+    data["tickets"] = [DeskObject]()
+    data["jobs"] = six
+    model.receive("botInbox",data)
+    precondition(BotStudio.animate(visible:true,reduceMotion:false,jobs:bots.jobs))
+    precondition(!BotStudio.animate(visible:false,reduceMotion:false,jobs:bots.jobs))
+    precondition(!BotStudio.animate(visible:true,reduceMotion:true,jobs:bots.jobs))
+    ScopeView.frames = 0
+    draw()
+    precondition(ScopeView.frames == 0 && !bots.isAvailable(pending))
+    data["jobs"] = six.map { task -> DeskObject in
+      var raw = task
+      raw["status"] = "completed"
+      return raw
+    }
+    model.receive("botInbox",data)
+    precondition(!BotStudio.animate(visible:true,reduceMotion:false,jobs:bots.jobs))
+    for row in bots.bots {
+      bots.selectedBot = row.id
+      draw()
+    }
+    precondition(ScopeView.frames == 0)
+    print("PASS six-track studio, rack selection, hidden running and idle waveform frames = 0")
+    precondition(BotGate.allCases.map(\.title) == ["L0 只读","L1a 隔离文件","L1b 沙箱执行","L2 受控写入"])
+    let elevated = RackChange(bot,gate:.sandbox)
+    precondition(elevated.summary.contains("L1a 隔离文件 → L1b 沙箱执行"))
+    precondition(elevated.summary.contains("test.mjs") && elevated.summary.contains("L3 审批"))
+    precondition(elevated.fields["generation"] as? Int == 7 && elevated.fields["sandbox"] as? Bool == true)
+    precondition(posted.isEmpty && !BotGate.allCases.contains { $0.rawValue.contains("L3") })
+    bots.setTrack(model,bot,"paused")
+    precondition(posted.last?["method"] == "bots.setStatus" && posted.last?["status"] == "paused")
+    model.receive("botResult",["requestId":bots.pending])
+    bots.armTrack(model,bot,false,"cancel_queued")
+    precondition(posted.last?["method"] == "bots.setAutoTrigger" && posted.last?["queued_job_policy"] == "cancel_queued")
+    model.receive("botResult",["requestId":bots.pending])
+    bots.paint(model,bot,"waveform","noise")
+    precondition(posted.last?["method"] == "bots.updateUiSynth" && posted.last?.raw["armed"] == nil)
+    model.receive("botResult",["requestId":bots.pending])
+    precondition(!bots.needsAttention("j1-0") && bots.tickets.isEmpty && bots.waiting.isEmpty)
+    model.receive("botInbox",studioFixture())
+    draw()
+    bots.openClip(model,"j1-0")
+    precondition(!model.studioOpen && model.panel?.id == "botInbox" && bots.target == "j1-0")
+    model.closePanel()
+    model.switchStudio(true)
+    bots.openClip(model,"j2-0")
+    precondition(model.panel?.id == "botJobs" && bots.target == "j2-0" && posted.count == 3)
+    let detail = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botJobs").frame(width:540))
+    precondition(detail.fittingSize.height > 0)
+    model.receive("botInbox",["issue":"无法连接任务库，请核对本机服务。"])
+    precondition(bots.jobs.isEmpty && bots.handoffs.isEmpty && !bots.needsAttention("j1-0"))
+    let activeScope = NSHostingView(rootView:ScopeView(waveform:"sine",tint:.green,animate:true).frame(width:150,height:60))
+    window.contentView = activeScope
+    RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+    activeScope.layoutSubtreeIfNeeded()
+    let positive = activeScope.bitmapImageRepForCachingDisplay(in:activeScope.bounds)!
+    activeScope.cacheDisplay(in:activeScope.bounds,to:positive)
+    precondition(ScopeView.frames > 0)
+    print("PASS live Canvas positive control frames", ScopeView.frames)
+    window.contentView = nil
+    print("PASS Solo, mute, ARM policy, gate comparison, locked L3, shared Needs You and artifact routing")
+  }
   static func main() throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -4635,6 +4772,7 @@ import SwiftUI
     precondition(
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
     checkBotInbox()
+    checkStudio()
     checkSwitchAndReconnect(host)
     checkChoiceReceipts(host)
     checkRecoveryAndIdentity(host)

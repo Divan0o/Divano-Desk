@@ -1188,3 +1188,187 @@ NodeTest.test(
     NodeAssert.equal(e.snapshot().tickets.length, 0);
   },
 );
+
+NodeTest.test(
+  "track appearance persists without changing ARM, authority or a live approval",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      botId = f.botId;
+    arm(f);
+    const id = f.run(),
+      ticket = f.ticket(),
+      before = e.trackSnapshot();
+    const expected = { waveform: "noise", color: "#F1916E", track_order: 17 };
+    for (const waveform of ["sine", "square", "sawtooth", "noise"])
+      e.updateUiSynth({ botId, waveform });
+    e.updateUiSynth({ botId, track_order: 17, color: "#F1916E" });
+    for (const key of [
+      "armed",
+      "auto_trigger_enabled",
+      "autonomy_tier",
+      "capability_json",
+      "budget_json",
+      "auth_generation",
+      "status",
+      "thinking_level",
+      "unknown",
+      "__proto__",
+      "x",
+      "y",
+    ])
+      NodeAssert.throws(() => e.updateUiSynth({ botId, waveform: "square", [key]: true }));
+    for (const v of [
+      {},
+      { waveform: "Sine" },
+      { waveform: null },
+      { color: "/private/secret" },
+      { color: "#12345678" },
+      { track_order: -1 },
+      { track_order: 1.5 },
+      { track_order: 10000 },
+    ])
+      NodeAssert.throws(() => e.updateUiSynth({ botId, ...v }));
+    const other = worker(f, "first");
+    await f.restart();
+    const p = f.engine().trackSnapshot();
+    NodeAssert.equal(p.data.bots[0].id, other);
+    NodeAssert.deepEqual(p.data.bots[1].ui_synth_json, expected);
+    NodeAssert.equal(p.data.bots[1].armed, 1);
+    NodeAssert.equal(p.data.bots[1].generation, 1);
+    NodeAssert.ok(p.cursor_seq > before.cursor_seq);
+    NodeAssert.deepEqual(f.ticket(), ticket);
+    await approveLive(f.engine(), id);
+    NodeAssert.equal(f.sent.length, 1);
+    NodeAssert.equal(f.engine().snapshot().jobs[0].artifact, "result.md");
+  },
+);
+NodeTest.test(
+  "mute drops Cron and FSEvents admissions without changing ARM or catching up muted slots",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      r = e.routines,
+      botId = f.botId;
+    const cron = r.upsert(plan(f)),
+      watch = r.upsert(plan(f, { name: "文件", trigger_type: "fsevents" }));
+    arm(f);
+    const status = (value) => e.setStatus({ botId, generation: 1, status: value });
+    NodeAssert.throws(() => status("gone"));
+    NodeAssert.throws(() => e.setStatus({ botId, generation: 2, status: "paused" }));
+    const slot = () => r.list().find((row) => row.id === cron).next;
+    status("paused");
+    f.now = slot() + 180000;
+    NodeAssert.deepEqual(r.collect(), []);
+    NodeAssert.throws(() => r.triggerNow(watch, NodeCrypto.randomUUID()));
+    NodeAssert.equal(e.snapshot().bots[0].armed, 1);
+    NodeAssert.equal(e.snapshot().bots[0].status, "paused");
+    status("active");
+    NodeAssert.ok(slot() > f.now);
+    NodeAssert.deepEqual(r.collect(), []);
+    f.now = slot();
+    const [job] = r.collect();
+    e.begin(job.job_id);
+    NodeAssert.equal(e.snapshot().tickets.length, 1);
+    status("archived");
+    NodeAssert.equal(f.job(job.job_id).status, "cancelled");
+    NodeAssert.equal(e.snapshot().bots[0].status, "archived");
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+    NodeAssert.throws(() => f.run());
+  },
+);
+NodeTest.test(
+  "one cursor projects handoffs, approvals, artifacts and cancellation without a second inbox",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      root = f.run(),
+      target = worker(f, "second");
+    const id = give(e, root, target);
+    const read = () => {
+      const p = e.trackSnapshot();
+      const pending = p.data.jobs
+        .filter((j) => j.status === "needs_approval")
+        .map((j) => j.id)
+        .sort();
+      NodeAssert.deepEqual(pending, p.data.tickets.map((x) => x.jobId).sort());
+      return p;
+    };
+    const a = read();
+    NodeAssert.equal(a.data.handoffs[0].fromBot, f.botId);
+    NodeAssert.equal(a.data.handoffs[0].toJob, id);
+    NodeAssert.equal(a.data.handoffs[0].status, "accepted");
+    await approveLive(e, id);
+    const b = read();
+    NodeAssert.ok(b.cursor_seq > a.cursor_seq);
+    NodeAssert.equal(b.data.handoffs[0].status, "completed");
+    NodeAssert.equal(b.data.jobs.find((j) => j.id === id).artifact, "result.md");
+    give(e, root, target);
+    e.cancel(root);
+    const c = read();
+    NodeAssert.ok(c.cursor_seq > b.cursor_seq);
+    NodeAssert.equal(c.data.tickets.length, 0);
+    NodeAssert.equal(c.data.handoffs[0].status, "cancelled");
+    NodeAssert.doesNotMatch(JSON.stringify(c.data.handoffs), /instructions|token|workspace_path/u);
+  },
+);
+NodeTest.test(
+  "L2 never grants implicit sandbox or delivery and raising the gate invalidates pending decisions",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      id = f.run(),
+      old = f.approval();
+    NodeAssert.throws(() =>
+      e.configure({ ...settings, controlled: true, sandbox: true }, f.botId, 1),
+    );
+    NodeAssert.throws(() => e.configure({ ...settings, thinking_level: "other" }, f.botId, 1));
+    e.configure({ ...settings, controlled: true, thinking_level: "high", fanout: 7 }, f.botId, 1);
+    const bot = e.snapshot().bots[0];
+    NodeAssert.equal(bot.tier, "L2_CONTROLLED");
+    NodeAssert.equal(bot.thinking_level, "high");
+    NodeAssert.equal(bot.generation, 2);
+    NodeAssert.equal(bot.fanout, 7);
+    NodeAssert.equal(f.job(id).status, "cancelled");
+    NodeAssert.throws(() => e.decide(old));
+    const current = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+    NodeAssert.equal(f.ticket().kind, "provider.send");
+    const child = give(e, current, worker(f, "worker", true, true));
+    NodeAssert.equal(e.snapshot().jobs.find((j) => j.id === child).effective, "L1A_FILE_IO");
+    NodeAssert.equal(f.sent.length, 0);
+    e.cancel(child);
+    await approveLive(e, current);
+    const proposal = e.proposeMemory(current, "仅在批准后保存");
+    const file = NodePath.join(e.s.root, settings.slug, "MEMORY.md");
+    NodeAssert.equal(f.ticket().kind, "memory.append");
+    NodeAssert.equal(NodeFS.existsSync(file), false);
+    await approveLive(e, proposal);
+    NodeAssert.match(NodeFS.readFileSync(file, "utf8"), /仅在批准后保存/u);
+    NodeAssert.equal(e.snapshot().jobs.find((row) => row.id === proposal).artifact, "MEMORY.md");
+  },
+);
+
+NodeTest.test(
+  "budget and reasoning changes require current authority while mute preserves a pending ticket",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      botId = f.botId;
+    const live = f.run(),
+      ticket = f.ticket();
+    e.setStatus({ botId, generation: 1, status: "paused" });
+    NodeAssert.throws(() => e.decide(f.approval()));
+    NodeAssert.deepEqual(f.ticket(), ticket);
+    e.setStatus({ botId, generation: 1, status: "active" });
+    await approveLive(e, live);
+    NodeAssert.equal(f.sent.length, 1);
+    e.configure({ ...settings, fanout: 6 }, botId, 1);
+    NodeAssert.equal(e.snapshot().bots[0].generation, 2);
+    NodeAssert.throws(() => e.configure({ ...settings, sandbox: true }, botId, 1));
+    e.configure({ ...settings, thinking_level: "high" }, botId, 2);
+    const data = e.snapshot().bots[0];
+    NodeAssert.equal(data.generation, 3);
+    NodeAssert.equal(data.fanout, 6);
+    NodeAssert.equal(data.thinking_level, "high");
+  },
+);
