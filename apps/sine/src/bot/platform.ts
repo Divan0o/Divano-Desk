@@ -2,6 +2,8 @@
 // The child is staged with a private stdin pipe that stays open until approval.
 export * as NodeChildProcess from "node:child_process";
 export * as NodeCrypto from "node:crypto";
+export * as NodeOS from "node:os";
+export * as NodeNet from "node:net";
 export * as NodeFS from "node:fs";
 export { default as NodePath } from "node:path";
 export * as NodeSqlite from "node:sqlite";
