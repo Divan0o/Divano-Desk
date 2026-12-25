@@ -10,6 +10,12 @@ import { extract, saveSkill } from "../apps/sine/src/bot/skills.ts";
 import { agentPlist, validatePlist, resident } from "./macos/native/resident.mjs";
 import { openBots, handleBot } from "./macos/native/bots.mjs";
 import { eligible } from "./macos/native/archive.mjs";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeNet from "node:net";
+import { delegate } from "../apps/sine/src/bot/handoff.ts";
+import { JobCli, checkUid } from "../apps/sine/src/bot/cli.ts";
+import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
+import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
@@ -18,10 +24,15 @@ import { safeIssue } from "./macos/native/store.mjs";
 
 const settings = { name: "示例", slug: "demo", model: "test", provider: "codex", files: true };
 const receipt = { id: "offline", outcome: "success", reply: "已完成" };
-function fixture(t) {
-  const home = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-bot-"));
+function fixture(t, cliHome = false) {
+  const root = NodeFS.mkdtempSync(
+    NodePath.join(cliHome ? "/private/tmp" : NodeFS.realpathSync(NodeOS.tmpdir()), "sine-bot-"),
+  );
+  const home = cliHome ? NodePath.join(root, "Library/Application Support/Divano Desk T3") : root;
+  if (cliHome) NodeFS.mkdirSync(home, { recursive: true, mode: 0o700 });
   const f = {
     home,
+    root,
     now: 1700000000000,
     sent: [],
     released: 0,
@@ -46,7 +57,7 @@ function fixture(t) {
   let e = open();
   t.after(() => {
     e.close();
-    NodeFS.rmSync(home, { recursive: true, force: true });
+    NodeFS.rmSync(root, { recursive: true, force: true });
   });
   const botId = e.configure(settings);
   const input = { botId, prompt: "离线测试", key: NodeCrypto.randomUUID() };
@@ -813,5 +824,367 @@ NodeTest.test(
     });
     NodeAssert.equal(f.sent.length, 1);
     NodeAssert.deepEqual(projections.at(-1).tickets, []);
+  },
+);
+
+function worker(f, slug, files = true, sandbox = false) {
+  return f.engine().configure({ ...settings, slug, files, sandbox });
+}
+function give(e, parentId, botId, requested) {
+  return delegate(e, {
+    parentId,
+    botId,
+    prompt: "离线委派",
+    key: NodeCrypto.randomUUID(),
+    requested,
+  });
+}
+NodeTest.test(
+  "handoff root budget, acyclic chain, depth two and atomic cascade",
+  { timeout: 2000 },
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      root = f.run();
+    const first = give(e, root, worker(f, "alpha"));
+    const second = give(e, first, worker(f, "beta"));
+    NodeAssert.deepEqual(
+      [root, first, second].map((id) => f.job(id).depth),
+      [0, 1, 2],
+    );
+    NodeAssert.equal(f.job(second).root_job_id, root);
+    NodeAssert.throws(() => give(e, first, f.botId));
+    const other = worker(f, "gamma");
+    NodeAssert.throws(() => give(e, second, other));
+    NodeAssert.throws(() => e.s.run("UPDATE job_runs SET depth=3 WHERE job_id=?", second), /CHECK/);
+    give(e, first, other);
+    give(e, root, other);
+    NodeAssert.throws(() => give(e, root, other));
+    NodeAssert.equal(e.s.get("SELECT count(*) n FROM handoff_edges").n, 4);
+    NodeAssert.throws(() => e.configure({ ...settings, fanout: 9 }, f.botId, 1));
+
+    e.cancel(root);
+    NodeAssert.equal(e.workers.size, 0);
+    NodeAssert.equal(f.released, 5);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+    NodeAssert.ok(e.snapshot().jobs.every((j) => j.status === "cancelled"));
+    NodeAssert.equal(e.s.get("SELECT count(*) n FROM handoff_edges WHERE status='cancelled'").n, 4);
+
+    await f.restart();
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+NodeTest.test(
+  "cancelling a parent preserves a worker's unconfirmed external delivery",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      root = f.run();
+    const child = give(e, root, worker(f, "alpha"));
+    const ticket = e.snapshot().tickets.find((t) => t.jobId === child);
+    decide(
+      e.s,
+      f.provider,
+      { ticketId: ticket.id, token: ticket.token, decision: "approve" },
+      e.clock,
+    );
+    e.claim(child);
+    e.cancel(root);
+    NodeAssert.equal(f.job(child).status, "needs_verification");
+    NodeAssert.equal(f.action(child).status, "outcome_unknown");
+    await f.restart();
+    NodeAssert.equal(f.job(child).status, "needs_verification");
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+NodeTest.test(
+  "handoff authority is inherited transitively, escalation is job-local and L3 stays pending",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, files: false }, f.botId, 1);
+    const root = f.run(),
+      high = worker(f, "high", true, true);
+    const child = give(e, root, high);
+    const next = give(e, child, worker(f, "higher", true, true));
+    const level = (id) => e.snapshot().jobs.find((j) => j.id === id).effective;
+    NodeAssert.equal(level(next), "L0_READONLY");
+    const elevated = give(e, root, high, "L1B_SANDBOX_EXEC");
+    NodeAssert.equal(level(elevated), "L0_READONLY");
+    const kind = () => e.snapshot().tickets.find((t) => t.jobId === elevated).kind;
+    NodeAssert.equal(kind(), "handoff_escalation");
+    await approveLive(e, elevated);
+    NodeAssert.equal(level(elevated), "L1B_SANDBOX_EXEC");
+    NodeAssert.equal(level(child), "L0_READONLY");
+    NodeAssert.equal(kind(), "provider.send");
+    NodeAssert.equal(f.sent.length, 0);
+    await approveLive(e, child);
+    NodeAssert.equal(f.job(child).status, "completed");
+    NodeAssert.throws(() => e.proposeMemory(child, "新增"));
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(e.s.root, "high", "RUNLOG.md")), false);
+  },
+);
+NodeTest.test(
+  "sine UDS checks peer UID, private job grants and CLI cannot borrow a target's rights",
+  async (t) => {
+    const f = fixture(t, true),
+      e = f.engine();
+    e.configure({ ...settings, files: false }, f.botId, 1);
+    const root = f.run(),
+      high = worker(f, "high", true, true);
+    const tool = NodePath.join(f.home, "sine");
+    NodeChildProcess.execFileSync("/usr/bin/clang", [
+      "-Wall",
+      "-Werror",
+      "-O2",
+      "divano/macos/Packaging/sine.c",
+      "-o",
+      tool,
+    ]);
+    const cli = new JobCli(e, tool);
+    await cli.listen();
+    e.cli = cli;
+    NodeAssert.equal(NodeFS.statSync(cli.path).mode & 0o777, 0o600);
+    NodeAssert.throws(() => checkUid(String(process.getuid() + 1) + "\n"));
+    NodeAssert.throws(() => checkUid(""));
+    e.grantCli(root);
+    const file = NodePath.join(e.s.root, root + ".cap");
+    NodeAssert.equal(NodeFS.statSync(file).mode & 0o777, 0o600);
+    const grant = NodeFS.readFileSync(file, "utf8").trim();
+    const invoke = (verb) =>
+      new Promise((resolve, reject) => {
+        const child = NodeChildProcess.execFile(
+          tool,
+          [verb],
+          { env: { HOME: f.root } },
+          (error, output) => (error ? reject(error) : resolve(output.trim())),
+        );
+        child.stdin.end(grant + "\n");
+      });
+    NodeAssert.equal(await invoke("status"), "needs_approval");
+    const call = (line) =>
+      new Promise((resolve, reject) => {
+        const socket = NodeNet.createConnection(cli.path, () => socket.write(line + "\n"));
+        let data = "";
+        socket.on("error", reject);
+        socket.on("data", (b) => (data += String(b)));
+        socket.on("close", () => resolve(data.trim()));
+      });
+    NodeAssert.equal(await call(grant + " status"), "ok needs_approval");
+    NodeAssert.doesNotMatch(await call(grant.replace(root, high) + " status"), /^ok/u);
+    NodeAssert.doesNotMatch(await call(root + " " + "f".repeat(64) + " status"), /^ok/u);
+    NodeAssert.doesNotMatch(await call(grant + " admin"), /^ok/u);
+    const key = (await call(grant + " handoff " + high)).split(" ")[1];
+    NodeAssert.equal(e.snapshot().jobs.find((j) => j.id === key).effective, "L0_READONLY");
+    const extra = (await call(grant + " handoff " + high + " L1B_SANDBOX_EXEC")).split(" ")[1];
+    NodeAssert.equal(
+      e.snapshot().tickets.find((t) => t.jobId === extra).kind,
+      "handoff_escalation",
+    );
+    f.now += 600000;
+    NodeAssert.doesNotMatch(await call(grant + " status"), /^ok/u);
+    e.tick();
+    NodeAssert.equal(NodeFS.existsSync(file), false);
+  },
+);
+
+NodeTest.test(
+  "Darwin Seatbelt enforces command, read/write, environment, network and child boundaries",
+  async (t) => {
+    const f = fixture(t);
+    const root = NodeFS.mkdtempSync(NodePath.join(f.home, "isolated-"));
+    const out = NodePath.join(f.home, "outside.txt");
+    NodeFS.writeFileSync(out, "original");
+    NodeFS.writeFileSync(NodePath.join(root, "SOUL.md"), "protected");
+    NodeFS.symlinkSync(out, NodePath.join(root, "shortcut.txt"));
+    const box = new Seatbelt();
+    const old = process.env.SINE_FIXTURE_KEY;
+    process.env.SINE_FIXTURE_KEY = "secret";
+    t.after(() => {
+      box.close();
+      if (old === undefined) delete process.env.SINE_FIXTURE_KEY;
+      else process.env.SINE_FIXTURE_KEY = old;
+    });
+    const program = `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import cp from "node:child_process";
+const forbidden=op=>assert.throws(op,e=>e.code==="EPERM"||e.code==="EACCES");
+assert.equal(process.env.SINE_FIXTURE_KEY,undefined);
+assert.equal(process.env.HOME,undefined);
+assert.equal(process.env.PATH,"/nonexistent");
+for(const path of ["../outside.txt","shortcut.txt"]){
+  forbidden(()=>fs.readFileSync(path));
+  forbidden(()=>fs.writeFileSync(path,"changed"));
+}
+forbidden(()=>fs.writeFileSync("SOUL.md","changed"));
+forbidden(()=>fs.writeFileSync("../new.txt","changed"));
+forbidden(()=>fs.openSync(process.execPath,"r+"));
+assert.equal(cp.spawnSync("/usr/bin/true").error?.code,"EPERM");
+await new Promise((resolve,reject)=>{
+  const c=net.connect(443,"192.0.2.1");
+  c.on("connect",()=>reject(new Error("connected")));
+  c.on("error",e=>e.code==="EPERM"||e.code==="EACCES"?resolve():reject(e));
+});
+const child=process.argv[2];
+fs.writeFileSync(child?"child.txt":"parent.txt","ok");
+if(!child)assert.equal(cp.spawnSync(process.execPath,["test.mjs","child"],{timeout:5000}).status,0);
+`;
+    NodeFS.writeFileSync(NodePath.join(root, "test.mjs"), program);
+    NodeAssert.equal(await box.available(root, "a"), true);
+    await NodeAssert.rejects(box.run(root, "a", "sh"));
+    NodeAssert.equal(await box.run(root, "a", "test"), true);
+    NodeAssert.equal(NodeFS.readFileSync(out, "utf8"), "original");
+    for (const path of ["parent.txt", "child.txt"])
+      NodeAssert.equal(NodeFS.readFileSync(NodePath.join(root, path), "utf8"), "ok");
+  },
+);
+
+function project(f) {
+  const e = f.engine();
+  const repo = NodeFS.mkdtempSync(NodePath.join(f.home, "repo-"));
+  const git = (cwd, ...args) =>
+    NodeChildProcess.execFileSync(
+      "/usr/bin/git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "user.name=Offline",
+        "-c",
+        "user.email=offline@localhost.invalid",
+        ...args,
+      ],
+      {
+        cwd,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+  git(repo, "init", "-b", "main");
+  NodeFS.writeFileSync(
+    NodePath.join(repo, "build.mjs"),
+    'import fs from "node:fs";fs.writeFileSync("answer.txt","new\\n")',
+  );
+  NodeFS.writeFileSync(NodePath.join(repo, "answer.txt"), "old\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "fixture");
+  const head = git(repo, "rev-parse", "HEAD").trim();
+  e.projects = {
+    resolve: async (root) => ({ root, head, branch: "main" }),
+    baseline: async (cwd) => NodeAssert.equal(git(cwd, "rev-parse", "HEAD").trim(), head),
+    snapshot: async (cwd) => git(cwd, "diff", "HEAD"),
+  };
+  const start = async () => {
+    const id = dispatchCode(e, {
+      botId: f.botId,
+      repo,
+      key: NodeCrypto.randomUUID(),
+      check: "build",
+    });
+    await e.active.get(id);
+    return id;
+  };
+  return {
+    start,
+    repo,
+    read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
+  };
+}
+NodeTest.test(
+  "sandbox unavailable never spawns an unconfined check, including after L2 approval",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, sandbox: true }, f.botId, 1);
+    const p = project(f);
+    t.mock.method(e.sandbox, "available", async () => false);
+    const run = t.mock.method(e.sandbox, "run");
+    const id = await p.start();
+    NodeAssert.equal(f.ticket().kind, "sandbox.run");
+    await approveLive(e, id);
+    NodeAssert.equal(f.job(id).status, "blocked");
+    NodeAssert.equal(run.mock.callCount(), 0);
+    NodeAssert.equal(p.read(), "old\n");
+  },
+);
+NodeTest.test(
+  "real Git Worktree remains separate through L1b until an L2 full diff approval",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, sandbox: true }, f.botId, 1);
+    const p = project(f);
+    const id = await p.start();
+    NodeAssert.equal(f.job(id).workspace_mode, "git_worktree");
+    NodeAssert.equal(f.job(id).status, "needs_approval");
+    NodeAssert.equal(f.ticket().kind, "worktree.merge");
+    NodeAssert.match(f.ticket().prompt, /-old\n\+new/u);
+    NodeAssert.equal(p.read(), "old\n");
+    await approveLive(e, id);
+    NodeAssert.equal(f.job(id).status, "completed");
+    NodeAssert.equal(p.read(), "new\n");
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+NodeTest.test(
+  "non L1b checks require approval and a modified destination cannot be overwritten",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const p = project(f);
+    const id = await p.start();
+    NodeAssert.equal(f.ticket().kind, "sandbox.run");
+    await approveLive(e, id);
+    NodeAssert.equal(f.ticket().kind, "worktree.merge");
+    NodeFS.writeFileSync(NodePath.join(p.repo, "answer.txt"), "human");
+    await approveLive(e, id);
+    NodeAssert.equal(p.read(), "human");
+    NodeAssert.notEqual(f.job(id).status, "completed");
+  },
+);
+
+NodeTest.test(
+  "eight is the hard root-wide ceiling including work admitted through grandchildren",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, fanout: 8 }, f.botId, 1);
+    const root = f.run(),
+      agent = worker(f, "leaf"),
+      child = give(e, root, worker(f, "middle"));
+    for (let i = 1; i < 8; i++) give(e, child, agent);
+    NodeAssert.throws(() => give(e, root, agent));
+    NodeAssert.equal(e.s.get("SELECT count(*) total FROM handoff_edges").total, 8);
+    e.cancel(root);
+    NodeAssert.equal(e.workers.size, 0);
+  },
+);
+NodeTest.test(
+  "cancellation terminates real staged processes at both levels before the two-second deadline",
+  { timeout: 2000 },
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const children = [];
+    f.provider.prepare = () => {
+      const child = NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+        stdio: ["pipe", "ignore", "ignore"],
+        env: {},
+      });
+      const exit = new Promise((resolve) => child.once("exit", resolve));
+      children.push({ child, exit });
+      return { release: () => child.kill("SIGTERM") };
+    };
+    const root = f.run();
+    const next = give(e, root, worker(f, "first"));
+    give(e, next, worker(f, "second"));
+    e.cancel(root);
+    await Promise.all(children.map((c) => c.exit));
+    NodeAssert.equal(children.length, 3);
+    NodeAssert.equal(e.workers.size, 0);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
   },
 );
