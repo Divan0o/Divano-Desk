@@ -703,6 +703,7 @@ struct CachedCard {
   private var sentDraft = ""
   private var dispatched = false
   private var prepared = false
+  private var dispatchedTimeoutChecked = false
   private var confirmationTimeoutTask: Task<Void, Never>?
   private var lastNotice: Task<Void, Never>?
   private(set) var epoch = UUID()
@@ -1677,6 +1678,7 @@ struct CachedCard {
     sentGoalCommand = false
     prepared = false
     dispatched = false
+    dispatchedTimeoutChecked = false
   }
   func recordDispatchTickets(_ staged: [String: String], for dispatchNonce: String) {
     guard !dispatchNonce.isEmpty else { return }
@@ -1694,7 +1696,13 @@ struct CachedCard {
   }
   @discardableResult
   func handleConfirmationTimeout(for id: String) -> Bool {
-    guard !id.isEmpty, nonce == id, !dispatched else { return false }
+    guard !id.isEmpty, nonce == id else { return false }
+    if dispatched {
+      if !dispatchedTimeoutChecked, send("snapshot", ["nonce": id, "origin": sentOriginRoom]) {
+        dispatchedTimeoutChecked = true
+      }
+      return false
+    }
     abandon()
     note("本轮确认已超时。请核对对话，未自动重发。")
     return true
@@ -1970,7 +1978,10 @@ struct CachedCard {
         && (prepared || preview.empty || preview["nonce"] != nonce)
       if cancelUnsent { abandon() }
       // DeskService already coalesces malformed frames until a valid state arrives.
-      let refreshing = send("snapshot")
+      let refreshing =
+        dispatched && !nonce.isEmpty
+        ? send("snapshot", ["nonce": nonce, "origin": sentOriginRoom])
+        : send("snapshot")
       var detail = "有一条本机响应无法读取。"
       if contextAffected { detail += "上下文更改未确认，请复查。" }
       if let pending = memoryRequest {
@@ -2140,15 +2151,23 @@ struct CachedCard {
       show("confirm")
     case "sent":
       guard !nonce.isEmpty, s["nonce"] == nonce else { return }
+      if s.raw["text"] == nil && (!dispatched || (s.raw["origin"] as? String) != sentOriginRoom) {
+        return
+      }
       if !s["origin"].isEmpty && s["origin"] != state.id && s.id != state.id { return }
+      let matchesRecoveredText =
+        s.raw["text"] == nil && dispatched && (s.raw["origin"] as? String) == sentOriginRoom
+        && state.id == sentOriginRoom && !sentDraftRevision.isEmpty
+        && draftRevision == sentDraftRevision
+      let textMatches = s["text"] == sentDraft || matchesRecoveredText
       let shouldClearDraft =
         sentGoalCommand
         ? (state.id == sentOriginRoom
           && (s["origin"].isEmpty || s["origin"] == sentOriginRoom)
           && (s.id.isEmpty || s.id == sentOriginRoom)
-          && !sentDraft.isEmpty && s["text"] == sentDraft && draft == sentDraft
+          && !sentDraft.isEmpty && textMatches && draft == sentDraft
           && !sentDraftRevision.isEmpty && draftRevision == sentDraftRevision)
-        : (!sentDraft.isEmpty && s["text"] == sentDraft && draft == sentDraft
+        : (!sentDraft.isEmpty && textMatches && draft == sentDraft
           && (sentDraftRevision.isEmpty || draftRevision == sentDraftRevision))
       roundDraft = nil
       staged = nil

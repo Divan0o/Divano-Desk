@@ -170,6 +170,15 @@ export function dispatch(c, a) {
   c.batch = null;
   recheckBatch(c, b);
   recordBatch(c, b);
+  const draftCleared =
+    typeof b.consumedText === "string" ||
+    (b.userText !== null && !!b.pendingDraft && !c.store.get("draft:" + b.room.id));
+  c._lastDispatchReceipt = {
+    id: b.room.id,
+    origin: b.origin,
+    nonce: a.nonce,
+    draftCleared,
+  };
   c.showSelected(b.room.id);
   c.emit("sent", {
     id: b.room.id,

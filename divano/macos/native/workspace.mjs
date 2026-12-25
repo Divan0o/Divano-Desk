@@ -185,6 +185,7 @@ function makeRoomSummary(c, room, view, hasDraft) {
     title: titleOf(room),
     time: view.time,
     archived: room.archived,
+    readonly: isReadOnlyRoom(room, c.store.environment),
     pinned: !!room.pinned,
     private: !!room.private,
     excluded: !!room.excluded,
@@ -299,6 +300,7 @@ export class Workspace {
   checking = new Map();
   droppedSubscriptions = new Set();
   extra = new Set();
+  _lastDispatchReceipt = null;
   constructor({ home, rpc, emit, summary, lost, read }) {
     this.home = home;
     this.rpc = rpc;
@@ -432,15 +434,12 @@ export class Workspace {
   restoreInterrupted() {
     this.controlRooms.clear();
     for (const r of this.rooms()) {
+      if (isReadOnlyRoom(r, this.store.environment)) continue;
       let changed = false;
       for (const p of packets(r)) {
-        if (
-          !isReadOnlyRoom(r) &&
-          (p.stop || p.retryStop || p.answers) &&
-          !finished.has(p.receipt?.status)
-        )
+        if ((p.stop || p.retryStop || p.answers) && !finished.has(p.receipt?.status))
           this.controlRooms.set(p.threadId, r.id);
-        if (p.state === "pending" && !isReadOnlyRoom(r)) {
+        if (p.state === "pending") {
           p.state = "unknown";
           changed = true;
         }
@@ -1267,6 +1266,7 @@ export class Workspace {
     this.closed = true;
     this.editing = null;
     this._publishCache = null;
+    this._lastDispatchReceipt = null;
     clearInterval(this.tick);
     for (const t of this.timeouts.values()) clearTimeout(t);
     for (const off of [...this.extra, ...this.watched.values(), ...this.auth.values()]) off();

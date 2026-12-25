@@ -4940,6 +4940,15 @@ test("archive sensitiveReason blocks recovery/wallet/card codes from export with
     ["C\u200DV\u200DC", sensitiveReasons.code],
     ["CVV2", sensitiveReasons.code],
     ["3CVC", sensitiveReasons.code],
+    ["Pásswörd", sensitiveReasons.credential],
+    ["Pa\u{0301}sswo\u{0308}rd", sensitiveReasons.credential],
+    ["密\u{0301}码", sensitiveReasons.credential],
+    ["密\u{0308}\u{20DD}码", sensitiveReasons.credential],
+    ["2fá", sensitiveReasons.code],
+    ["2f\u{0301}a", sensitiveReasons.code],
+    ["ĆVC", sensitiveReasons.code],
+    ["C\u{0301}VC", sensitiveReasons.code],
+    ["P\u{0130}N", sensitiveReasons.code],
   ];
   const f = fixture(t, { signedIn: false });
   const { c } = f;
@@ -4989,6 +4998,22 @@ test("archive sensitiveReason blocks recovery/wallet/card codes from export with
     ],
   };
   assert.ok(noteFor(room, cleanView));
+  const diacriticView = {
+    time: 2,
+    rows: [
+      { id: "u1", role: "user", body: "记录原样保留", time: 1 },
+      {
+        id: "a1",
+        role: "assistant",
+        name: "小弦",
+        state: "completed",
+        body: "café 和 naïve · OpenCV Version",
+        time: 2,
+      },
+    ],
+  };
+  const diacriticNote = noteFor(room, diacriticView);
+  assert.ok(diacriticNote?.text.includes("café 和 naïve · OpenCV Version"));
 });
 
 test("ArchiveQueue protects selected draftless rooms during c.preparing and c.batch across 168h scan and receipt", async (t) => {
@@ -5266,4 +5291,357 @@ test("Workspace.publish keeps dynamic goal view and watch fresh while reusing un
     lastState().contacts.some((item) => item.name === "更新后的目标群"),
     true,
   );
+});
+
+test("bound snapshot recovers committed dispatch receipt in memory without DB writes or replay", async (t) => {
+  const f = fixture(t);
+  const { c, events, calls } = f;
+  c.recover = () => {};
+  const rev = uuid();
+  const d = { text: "只读回执核对", route: api, draftRevision: rev };
+  await handle(c, f.input({ op: "draft", ...d }));
+  const batch = await plan(f, { ...d, preview: true });
+  await handle(c, { op: "confirm", nonce: batch.nonce, token: batch.token, picks: {} });
+
+  // While batch is still pending before dispatch, bound snapshot must neither emit sent nor issue.
+  const sentBeforePending = events.filter(([n]) => n === "sent").length;
+  const issuesBeforePending = events.filter(([n]) => n === "issue").length;
+  await handle(c, { op: "snapshot", nonce: batch.nonce, origin: batch.origin });
+  assert.equal(events.filter(([n]) => n === "sent").length, sentBeforePending);
+  assert.equal(events.filter(([n]) => n === "issue").length, issuesBeforePending);
+
+  await handle(c, { op: "dispatch", nonce: batch.nonce, token: batch.delivery });
+  assert.equal(c._lastDispatchReceipt?.nonce, batch.nonce);
+  assert.equal(c._lastDispatchReceipt?.origin, batch.origin);
+  assert.equal(c._lastDispatchReceipt?.id, batch.room.id);
+  assert.equal(c._lastDispatchReceipt?.draftCleared, true);
+  assert.equal("text" in c._lastDispatchReceipt, false);
+
+  const dbRows = c.store.db.prepare("SELECT key, data FROM native").all();
+  assert.equal(
+    dbRows.some((row) => row.key.includes("Receipt") || row.data.includes(batch.nonce)),
+    false,
+  );
+
+  const changesBefore = c.store.db.prepare("SELECT total_changes() AS n").get().n;
+  const callsBefore = calls.length;
+  const apiBefore = events.filter(([n]) => n === "api").length;
+  const sentBefore = events.filter(([n]) => n === "sent").length;
+  const issuesBefore = events.filter(([n]) => n === "issue").length;
+  const roomBefore = c.store.room(batch.room.id);
+
+  // Unbound snapshot never emits sent or issue.
+  await handle(c, { op: "snapshot" });
+  assert.equal(events.filter(([n]) => n === "sent").length, sentBefore);
+  assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore);
+
+  // Mismatched origin never emits sent or issue.
+  await handle(c, { op: "snapshot", nonce: batch.nonce, origin: "other-origin" });
+  assert.equal(events.filter(([n]) => n === "sent").length, sentBefore);
+  assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore);
+
+  // Matching nonce+origin replays only the minimal sent proof with zero DB writes or API/RPC calls.
+  await handle(c, { op: "snapshot", nonce: batch.nonce, origin: batch.origin });
+  assert.equal(events.filter(([n]) => n === "sent").length, sentBefore + 1);
+  assert.deepEqual(events.findLast(([n]) => n === "sent")[1], {
+    id: batch.room.id,
+    origin: batch.origin,
+    nonce: batch.nonce,
+  });
+  assert.equal(events.filter(([n]) => n === "api").length, apiBefore);
+  assert.equal(calls.length, callsBefore);
+  assert.equal(c.store.db.prepare("SELECT total_changes() AS n").get().n, changesBefore);
+  assert.equal(c.store.room(batch.room.id).revision, roomBefore.revision);
+  assert.equal(c.store.room(batch.room.id).entries.length, roomBefore.entries.length);
+
+  // Unknown nonce with no active batch/preparing or matching receipt returns explicit dispatch issue.
+  const unknownNonce = uuid();
+  await handle(c, { op: "snapshot", nonce: unknownNonce, origin: batch.origin });
+  assert.equal(events.filter(([n]) => n === "sent").length, sentBefore + 1);
+  const lastIssue = events.findLast(([n]) => n === "issue")[1];
+  assert.equal(lastIssue.op, "dispatch");
+  assert.equal(lastIssue.nonce, unknownNonce);
+  assert.equal(c.store.db.prepare("SELECT total_changes() AS n").get().n, changesBefore);
+
+  // Dispatch without a consumed pending draft reports text: "" so Swift preserves the draft.
+  const f2 = fixture(t);
+  f2.c.recover = () => {};
+  const b2 = await plan(f2, { text: "未预存草稿派单", route: api, preview: true });
+  await handle(f2.c, { op: "confirm", nonce: b2.nonce, token: b2.token, picks: {} });
+  await handle(f2.c, { op: "dispatch", nonce: b2.nonce, token: b2.delivery });
+  assert.equal(f2.c._lastDispatchReceipt?.draftCleared, false);
+  await handle(f2.c, { op: "snapshot", nonce: b2.nonce, origin: b2.origin });
+  assert.deepEqual(f2.events.findLast(([n]) => n === "sent")[1], {
+    id: b2.room.id,
+    origin: b2.origin,
+    nonce: b2.nonce,
+    text: "",
+  });
+  await f2.c.close();
+  assert.equal(f2.c._lastDispatchReceipt, null);
+  await c.close();
+  assert.equal(c._lastDispatchReceipt, null);
+});
+
+test("restoreInterrupted, makeRoomSummary and actions.flags protect readonly, imported and cross-env rooms", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  const { c, events } = f;
+  const makeRoom = (id, patch = {}) => {
+    const rev = uuid();
+    const room = {
+      id,
+      revision: rev,
+      environmentId: "local",
+      projectId: project.id,
+      workspace: project.workspaceRoot,
+      projectName: project.name,
+      scratch: false,
+      created: 1710000000000,
+      archived: false,
+      goal: "只读保护测试",
+      title: "只读保护测试",
+      direct: true,
+      agents: [primary],
+      entries: [
+        {
+          id: uuid(),
+          time: 1710000001000,
+          text: "挂起消息",
+          kind: "follow",
+          packets: [
+            {
+              to: route.member,
+              from: "me",
+              threadId: uuid(),
+              messageId: uuid(),
+              agentId: primary.id,
+              model: route.model,
+              chatModel: route.model,
+              state: "pending",
+              body: "挂起消息",
+            },
+          ],
+        },
+      ],
+      local: [
+        {
+          id: uuid(),
+          role: "assistant",
+          localToken: uuid(),
+          state: "running",
+          time: 1710000002000,
+          body: "检查中",
+        },
+      ],
+      ...patch,
+    };
+    c.store.set("room:" + id, room);
+    return room;
+  };
+  const roId = uuid();
+  const roArchivedId = uuid();
+  const crossId = uuid();
+  const importedId = uuid();
+  const normalId = uuid();
+  const roOrig = makeRoom(roId, { readonly: true });
+  const roArchivedOrig = makeRoom(roArchivedId, { readonly: true, archived: true });
+  const crossOrig = makeRoom(crossId, { environmentId: "other-env" });
+  const importedOrig = makeRoom(importedId, { imported: true });
+  const normalOrig = makeRoom(normalId);
+
+  c.restoreInterrupted();
+  for (const [id, orig] of [
+    [roId, roOrig],
+    [roArchivedId, roArchivedOrig],
+    [crossId, crossOrig],
+    [importedId, importedOrig],
+  ]) {
+    const after = c.store.room(id);
+    assert.equal(after.revision, orig.revision, id);
+    assert.equal(after.entries[0].packets[0].state, "pending", id);
+    assert.equal(after.local[0].localToken, orig.local[0].localToken, id);
+    assert.equal(after.local[0].state, "running", id);
+  }
+  const normalAfter = c.store.room(normalId);
+  assert.notEqual(normalAfter.revision, normalOrig.revision);
+  assert.equal(normalAfter.entries[0].packets[0].state, "unknown");
+  assert.equal(normalAfter.local[0].localToken, undefined);
+  assert.equal(normalAfter.local[0].state, "failed");
+
+  published(f, { publish: false });
+  c.publish();
+  const summaries = events.findLast(([n]) => n === "state")[1].rooms;
+  assert.equal(summaries.find((r) => r.id === roId).readonly, true);
+  assert.equal(summaries.find((r) => r.id === crossId).readonly, true);
+  assert.equal(summaries.find((r) => r.id === importedId).readonly, true);
+  assert.equal(summaries.find((r) => r.id === normalId).readonly, false);
+
+  for (const [id, orig] of [
+    [roId, roOrig],
+    [roArchivedId, roArchivedOrig],
+    [crossId, crossOrig],
+    [importedId, importedOrig],
+  ]) {
+    for (const action of [
+      { op: "rename", id, title: "不应改名" },
+      { op: "flag", id, key: "pinned", value: true },
+      { op: "flag", id, key: "private", value: true },
+      { op: "flag", id, key: "excluded", value: true },
+      { op: "flag", id, key: "archived", value: true },
+      { op: "restore", id },
+    ]) {
+      await assert.rejects(handle(c, action), /仅供查阅/u, `${id}:${action.op}`);
+    }
+    assert.equal(c.store.room(id).revision, orig.revision, id);
+    assert.equal(c.store.room(id).title, orig.title, id);
+  }
+
+  // Normal room mutations still work.
+  await handle(c, { op: "rename", id: normalId, title: "正常改名" });
+  await handle(c, { op: "flag", id: normalId, key: "pinned", value: true });
+  assert.equal(c.store.room(normalId).title, "正常改名");
+  assert.equal(c.store.room(normalId).pinned, true);
+});
+
+test("ArchiveQueue scan isolates refreshRoom errors and receipt refresh failure skips mark while publishing", async (t) => {
+  const { ArchiveQueue, retention } = await import("./macos/native/archive.mjs");
+  const f = fixture(t, { signedIn: false });
+  const { c, events } = f;
+  const prefs = { enabled: true, root: uuid(), generation: uuid(), summary: false };
+  const oldTime = 1710000000000;
+  const clock = oldTime + 10000 + retention + 1;
+  const makeEligibleRoom = (label) => {
+    const id = uuid();
+    const threadId = uuid();
+    const messageId = uuid();
+    const runId = uuid();
+    const room = {
+      id,
+      revision: uuid(),
+      environmentId: "local",
+      projectId: project.id,
+      workspace: project.workspaceRoot,
+      projectName: project.name,
+      scratch: false,
+      created: oldTime,
+      archived: false,
+      goal: label,
+      title: label,
+      direct: true,
+      agents: [primary],
+      entries: [
+        {
+          id: uuid(),
+          time: oldTime + 1000,
+          text: label,
+          kind: "follow",
+          packets: [
+            {
+              to: route.member,
+              from: "me",
+              threadId,
+              messageId,
+              agentId: primary.id,
+              model: route.model,
+              chatModel: route.model,
+              state: "sent",
+              completedAt: oldTime + 2000,
+              body: label,
+              receipt: { id: runId, status: "completed" },
+            },
+          ],
+        },
+      ],
+    };
+    c.store.set("room:" + id, room);
+    c.projected.set(threadId, {
+      thread: {
+        id: threadId,
+        projectId: project.id,
+        providerInstanceId: route.member,
+        worktreePath: null,
+        runtimeMode: "approval-required",
+        modelSelection: { instanceId: route.member, model: route.model },
+        activeProviderThreadId: "pt",
+      },
+      runs: [
+        {
+          id: runId,
+          userMessageId: messageId,
+          threadId,
+          providerInstanceId: route.member,
+          providerThreadId: "pt",
+          status: "completed",
+          completedAt: new Date(oldTime + 2000).toISOString(),
+        },
+      ],
+      messages: [],
+      turnItems: [
+        {
+          id: uuid(),
+          runId,
+          type: "assistant_message",
+          phase: "final_answer",
+          providerThreadId: "pt",
+          text: "已完成 " + label,
+          status: "completed",
+        },
+      ],
+      runtimeRequests: [],
+      providerThreads: [
+        {
+          id: "pt",
+          appThreadId: threadId,
+          providerInstanceId: route.member,
+          updatedAt: new Date(oldTime + 2000).toISOString(),
+        },
+      ],
+    });
+    return id;
+  };
+  const roomA = makeEligibleRoom("失败房间");
+  const roomB = makeEligibleRoom("正常房间");
+  let publishCount = 0;
+  c.publish = () => {
+    publishCount++;
+  };
+  const refreshed = [];
+  c.refreshRoom = async (room) => {
+    refreshed.push(room.id);
+    if (room.id === roomA) throw new Error("synthetic refresh failure");
+  };
+  c.queue = new ArchiveQueue(c, () => clock);
+  c.queue.reset(prefs);
+  c.queue.pending.set("expired-token", { id: "gone", until: clock - 1 });
+
+  await c.queue.scan(true);
+  assert.deepEqual(refreshed, [roomA, roomB]);
+  const writes = events.filter(([name]) => name === "archiveWrite").map(([, data]) => data);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].id, roomB);
+  assert.equal(c.queue.pending.has("expired-token"), false);
+  assert.equal(publishCount, 1);
+  assert.equal(c.queue.busy, false);
+
+  // Receipt refresh failure does not mark room archived but still publishes UI update.
+  const writeB = writes[0];
+  publishCount = 0;
+  c.refreshRoom = async () => {
+    throw new Error("receipt refresh failure");
+  };
+  await c.queue.receipt({
+    token: writeB.token,
+    root: prefs.root,
+    generation: prefs.generation,
+    ok: true,
+    file: writeB.month + "/" + roomB + "-" + writeB.contentId + ".md",
+    checksum: writeB.checksum,
+  });
+  assert.equal(c.store.room(roomB).archived, false);
+  assert.equal(c.queue.pending.has(writeB.token), false);
+  assert.deepEqual(c.store.get("note:" + prefs.root + ":" + writeB.contentId), {
+    file: writeB.month + "/" + roomB + "-" + writeB.contentId + ".md",
+    checksum: writeB.checksum,
+  });
+  assert.equal(publishCount, 1);
 });

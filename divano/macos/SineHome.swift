@@ -44,7 +44,7 @@ struct SineHome: View {
               }
             }
           VStack(spacing: 0) {
-            if model.state.flag("archived") {
+            if model.state.flag("archived") && !model.state.flag("readonly") {
               HStack {
                 Image(systemName: "archivebox")
                 Text("这段对话已归档").font(.system(size: 16))
@@ -189,26 +189,32 @@ struct SineHome: View {
 struct ConversationCommands: View {
   @ObservedObject var model: SineSession
   let room: SineItem
+  private var isReadOnly: Bool {
+    room.flag("readonly") || (room.id == model.state.id && model.state.flag("readonly"))
+  }
   var body: some View {
-    if room.flag("archived") {
-      Button("恢复对话") { model.restoreRoom(room.id) }
-    } else {
-      Button(room.flag("pinned") ? "取消置顶" : "置顶") { change("pinned") }
-      Button("重命名…") {
-        model.selectedRoom = room
-        model.show("rename")
+    if !isReadOnly {
+      if room.flag("archived") {
+        Button("恢复对话") { model.restoreRoom(room.id) }
+      } else {
+        Button(room.flag("pinned") ? "取消置顶" : "置顶") { change("pinned") }
+        Button("重命名…") {
+          model.selectedRoom = room
+          model.show("rename")
+        }
+        Button(room.flag("private") ? "取消私密" : "设为私密，不自动归档") { change("private") }
+        Button(room.flag("excluded") ? "恢复自动归档" : "排除自动归档") { change("excluded") }
+        Divider()
+        Button("移到已归档，仅本机") { model.archiveRoom(room.id) }.disabled(
+          room.needsAttention)
       }
-      Button(room.flag("private") ? "取消私密" : "设为私密，不自动归档") { change("private") }
-      Button(room.flag("excluded") ? "恢复自动归档" : "排除自动归档") { change("excluded") }
-      Divider()
-      Button("移到已归档，仅本机") { model.archiveRoom(room.id) }.disabled(
-        room.needsAttention)
     }
     if !room.flag("provisional") {
       Button("导出对话引用…") { model.send("export", ["id": room.id, "kind": "room"]) }
     }
   }
   func change(_ key: String) {
+    guard !isReadOnly else { return }
     model.send("flag", ["id": room.id, "key": key, "value": !room.flag(key)])
   }
 }

@@ -119,6 +119,15 @@ struct SineRules: Decodable, Sendable {
     }
   }
 
+  private static func isFormatOrInvisible(_ scalar: Unicode.Scalar) -> Bool {
+    scalar.properties.generalCategory == .format || scalar == "\u{034F}" || scalar == "\u{180E}"
+  }
+
+  private static func isHorizontalWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+    scalar.properties.isWhitespace && scalar != "\n" && scalar != "\r"
+      && scalar != "\u{2028}" && scalar != "\u{2029}"
+  }
+
   private static func foldingKey(_ value: String) -> String {
     let scalars = value.decomposedStringWithCompatibilityMapping.unicodeScalars.filter {
       !isCombiningMark($0)
@@ -126,16 +135,20 @@ struct SineRules: Decodable, Sendable {
     return String(String.UnicodeScalarView(scalars)).lowercased()
   }
 
-  private static func countMatches(of pattern: String, in text: String) -> Int {
-    var count = 0
-    var start = text.startIndex
-    while let range = text.range(
-      of: pattern, options: .regularExpression, range: start..<text.endIndex)
-    {
-      count += 1
-      start = range.upperBound
+  private static func detectionKey(_ value: String) -> String {
+    // Replace format/invisible scalars before stripping combining marks so U+034F separates words.
+    let scalars = value.decomposedStringWithCompatibilityMapping.unicodeScalars.compactMap {
+      scalar -> Unicode.Scalar? in
+      if isFormatOrInvisible(scalar) { return Unicode.Scalar(0x20) }
+      if isCombiningMark(scalar) { return nil }
+      return scalar
     }
-    return count
+    return String(String.UnicodeScalarView(scalars)).lowercased()
+  }
+
+  private static func countMatches(of pattern: String, in text: String) -> Int {
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0 }
+    return regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
   }
 
   private static func isSafeMobileOccurrence(in words: String, range: Range<String.Index>) -> Bool {
@@ -144,22 +157,33 @@ struct SineRules: Decodable, Sendable {
     return shared.safeMobileSuffixes.contains { suffix in
       guard tail.hasPrefix(suffix) else { return false }
       let after = tail[tail.index(tail.startIndex, offsetBy: suffix.count)...]
-      return !["号", "码", "尾号"].contains { after.hasPrefix($0) }
+      if let first = after.unicodeScalars.first,
+        isFormatOrInvisible(first) || isCombiningMark(first)
+      {
+        return false
+      }
+      let trimmedScalars = after.unicodeScalars.drop(while: {
+        $0.properties.isWhitespace || isFormatOrInvisible($0) || isCombiningMark($0)
+      })
+      let trimmed = String(String.UnicodeScalarView(trimmedScalars))
+      return !["号", "码", "尾号"].contains { trimmed.hasPrefix($0) }
     }
   }
 
   private static func isSafeTokenOccurrence(in words: String, range: Range<String.Index>) -> Bool {
     guard words[range] == "token" else { return false }
-    var before = range.lowerBound
-    while before > words.startIndex {
-      let prev = words.index(before: before)
-      let ch = words[prev]
-      if ch == " " || ch == "\t" {
+    guard var before = range.lowerBound.samePosition(in: words.unicodeScalars) else {
+      return false
+    }
+    while before > words.unicodeScalars.startIndex {
+      let prev = words.unicodeScalars.index(before: before)
+      let scalar = words.unicodeScalars[prev]
+      if isHorizontalWhitespace(scalar) {
         before = prev
         continue
       }
-      if ch.unicodeScalars.contains(where: isCombiningMark) { return false }
-      let folded = foldingKey(String(ch))
+      if isCombiningMark(scalar) || isFormatOrInvisible(scalar) { return false }
+      let folded = foldingKey(String(scalar))
       if folded.unicodeScalars.allSatisfy(\.isASCII),
         folded.unicodeScalars.contains(where: {
           CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" || $0 == "/"
@@ -187,20 +211,21 @@ struct SineRules: Decodable, Sendable {
     // Allow only exact ASCII lowercase "/pin" skill and "pin 依赖/版本" wording;
     // uppercase PIN, fullwidth and separated spellings never qualify.
     let skill =
-      #"(?<![A-Za-z0-9_/.-])/pin(?![A-Za-z0-9_/.:=：\p{M}-]|[ \t]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号))"#
-    let dep = #"(?<![A-Za-z0-9_/.-])pin(?![\p{M}])[ \t]*(?:依赖|版本)"#
+      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\u034F\u180E-])/pin(?![A-Za-z0-9_/.:=：\p{M}\p{Cf}\u034F\u180E-]|[\s\p{Z}\p{Cf}\u034F\u180E\p{M}]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号|码))"#
+    let dep =
+      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\u034F\u180E-])pin(?![\p{M}\p{Cf}\u034F\u180E])[ \t]*(?:依赖|版本)"#
     return countMatches(of: skill + "|" + dep, in: value) == expectedCount
   }
 
   static func isPrivateLabel(_ value: String) -> Bool {
     let words = value.precomposedStringWithCompatibilityMapping.lowercased()
-    let key = foldingKey(value)
+    let key = detectionKey(value)
     let folded = key.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
     let terms = shared.privateLabels.values.joined()
     if terms.contains(where: { folded.contains($0) }) { return true }
     for word in shared.privateLabelWords where !word.isEmpty {
       let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
-        .joined(separator: #"[\W_]*"#)
+        .joined(separator: #"[\W_\p{M}\p{Cf}\u034F\u180E\u200C\u200D]*"#)
       let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + "(?![a-z])" : body
       let count = countMatches(of: pattern, in: key)
       if count == 0 { continue }
@@ -211,8 +236,8 @@ struct SineRules: Decodable, Sendable {
       if word == "token" || word == "手机" {
         let safePattern =
           word == "token"
-          ? #"(?<![a-z\p{M}])token(?![a-z\p{M}])"#
-          : #"手机(?![\p{M}])"#
+          ? #"(?<![a-z\p{M}\p{Cf}\u034F\u180E])token(?![a-z\p{M}\p{Cf}\u034F\u180E])"#
+          : #"手机(?![\p{M}\p{Cf}\u034F\u180E])"#
         var safeCount = 0
         var searchStart = words.startIndex
         while let range = words.range(

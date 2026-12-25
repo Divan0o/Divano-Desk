@@ -55,9 +55,15 @@ swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
   -framework AppKit "${linkCards[@]}" "$native"/*.swift "$native/Packaging/CheckIntegrations.swift" "$native/Packaging/CheckArchive.swift" -o "$working/CheckIntegrations"
 node divano/verify-integrations.mjs "$working/CheckIntegrations"
-swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
-  -framework AppKit "${linkCards[@]}" "$native"/*.swift "$native/Packaging/CheckNative.swift" -o "$working/CheckNative"
+checkFlags=(-swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -D SINE_CHECKS -D DESK_QA \
+  -framework AppKit "${linkCards[@]}")
+swiftc "${checkFlags[@]}" "$native"/*.swift "$native/Packaging/CheckNative.swift" -o "$working/CheckNative"
 "$working/CheckNative"
+swiftc "${checkFlags[@]}" "$native"/*.swift "$native/Packaging/CheckTopicScroll.swift" -o "$working/CheckTopicScroll"
+"$working/CheckTopicScroll"
+"$working/CheckTopicScroll" --search --contacts --fresh
+"$working/CheckTopicScroll" --accessible
+"$working/CheckTopicScroll" --search --contacts --fresh --accessible
 node "$native/Packaging/stage.mjs" "$app/Contents/Resources"
 node "$native/Packaging/signing.mjs" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

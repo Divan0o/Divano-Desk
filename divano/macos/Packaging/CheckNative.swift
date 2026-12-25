@@ -2846,6 +2846,47 @@ import SwiftUI
     ] {
       precondition(!SineRules.isPrivateLabel(allowed), allowed)
     }
+    // ZWJ/ZWNJ and space bypass guards for token, /pin and mobile exceptions; keep legit emojis allowed.
+    for blocked in [
+      "API\u{200D}Token 预算", "Auth\u{200C}Token limit", "API \u{200D} Token 预算",
+      "API\u{3000}Token 预算", "API\u{00A0}Token 预算", "token\u{200D}预算",
+      "/pin\u{200D}1234", "/pin\u{200C}1234", "/pin\u{3000}1234", "/pin\u{00A0}1234",
+      "/pin\u{200D}code", "api\u{200D}/pin", "api\u{200C}/pin", "api\u{200D}pin 依赖版本",
+      "手机端\u{200D}号", "手机端\u{200C}尾号", "手机端 尾号", "手机端\u{3000}尾号",
+      "手机端\u{00A0}号", "手机\u{200D}端适配方案",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-zwj-" + blocked, "body": form]))
+      if blocked == "API \u{200D} Token 预算" {
+        precondition(parsed.card == nil, blocked)
+      } else {
+        precondition(parsed.blocked && parsed.card == nil, blocked)
+      }
+    }
+    for allowed in [
+      "token 预算", "/pin", "手机端适配方案", "Step 2: Fast", "OpenCV Version",
+      "👩🏽‍💻 Token 预算", "👨‍👩‍👧‍👦 /pin", "手机端适配方案 🏳️‍🌈", "می\u{200C}خواهم",
+      "می\u{200C}خواهم Token 预算",
+    ] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+      let form = b.replacingOccurrences(of: "主题", with: allowed)
+      let parsed = cache.entry(SineItem(["id": "ok-zwj-" + allowed, "body": form]))
+      precondition(!parsed.blocked && parsed.card != nil, allowed)
+    }
+    // Connectors inside private words and invisible format/combining separators stay blocked.
+    for blocked in [
+      "手\u{200D}机端适配方案", "手\u{200C}机端适配方案", "手机\u{200C}端适配方案",
+      "t\u{200D}o\u{200C}k\u{200D}e\u{200C}n 预算", "p\u{200D}i\u{200C}n 依赖版本",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-inner-zwj-" + blocked, "body": form]))
+      precondition(parsed.blocked && parsed.card == nil, blocked)
+    }
+    for blocked in ["API\u{034F}Token 预算", "手机\u{034F}端适配方案", "API\u{180E}Token 预算"] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
     // Requirement 4 regression: openContext and useCard are mutually exclusive across direct and group chats without polluting state.
     let directCtx = session(snapshot)
     let directCtxSource = CardSource(directCtx, SineItem(row))!
@@ -3063,6 +3104,15 @@ import SwiftUI
     precondition(!s3.handleConfirmationTimeout(for: n3))
     precondition(s3.nonce == n3 && s3.panel?.id == "confirm" && s3.message.isEmpty)
     precondition(calls3.items.filter { $0["op"] == "abandon" }.count == abandonBefore)
+    precondition(
+      calls3.items.filter {
+        $0["op"] == "snapshot" && $0["nonce"] == n3 && $0["origin"] == s3.state.id
+      }.count == 1)
+    precondition(!s3.handleConfirmationTimeout(for: n3))
+    precondition(
+      calls3.items.filter {
+        $0["op"] == "snapshot" && $0["nonce"] == n3 && $0["origin"] == s3.state.id
+      }.count == 1)
     s3.sendMessage()
     s3.begin(["mode": "direct", "text": s3.draft])
     s3.acceptPreview([:])
@@ -3138,6 +3188,116 @@ import SwiftUI
     allowDispatch = false
     precondition(!s5.send("dispatch", ["nonce": sentNonce, "token": "tok-b"]))
     precondition(s5.ticketByJob["job-sent"] == "t-sent" && s5.ticketByJob["older-job"] == "older-ticket")
+    // 6. Real lost sent -> snapshotLost -> bound read-only snapshot -> recovered sent -> duplicate sent without resend.
+    let (s6, calls6) = freshSession()
+    let room6 = s6.state.id
+    s6.refreshDraft("丢回执恢复")
+    let rev6 = s6.draftRevision
+    s6.begin(["mode": "direct", "text": s6.draft, "preview": true])
+    let n6 = s6.nonce
+    s6.receive("preview", ["id": room6, "nonce": n6, "token": "tok6"])
+    s6.acceptPreview([:])
+    s6.receive("prepared", ["origin": room6, "nonce": n6, "token": "deliv6", "turns": []])
+    precondition(calls6.items.filter { $0["op"] == "dispatch" && $0["nonce"] == n6 }.count == 1)
+    let snapBefore6 = calls6.items.filter { $0["op"] == "snapshot" }.count
+    s6.receive("snapshotLost", [:])
+    precondition(s6.nonce == n6 && s6.panel?.id == "confirm" && s6.draft == "丢回执恢复")
+    let snap6 = calls6.items.last!
+    precondition(
+      calls6.items.filter { $0["op"] == "snapshot" }.count == snapBefore6 + 1
+        && snap6["op"] == "snapshot" && snap6["nonce"] == n6 && snap6["origin"] == room6)
+    // Unbound or mismatched-origin no-text sent must be ignored.
+    s6.receive("sent", ["id": room6, "origin": "wrong-origin", "nonce": n6])
+    s6.receive("sent", ["id": room6, "nonce": n6])
+    precondition(s6.nonce == n6 && s6.draft == "丢回执恢复")
+    let focus6 = s6.focus
+    let scroll6 = s6.scrollRequest
+    let drafts6 = calls6.items.filter { $0["op"] == "draft" }.count
+    s6.receive("sent", ["id": room6, "origin": room6, "nonce": n6])
+    precondition(s6.nonce.isEmpty && s6.panel == nil && s6.draft.isEmpty && s6.draftRevision != rev6)
+    precondition(s6.focus == focus6 + 1 && s6.scrollRequest == scroll6 + 1)
+    precondition(calls6.items.filter { $0["op"] == "draft" }.count == drafts6 + 1)
+    precondition(calls6.items.filter { $0["op"] == "dispatch" }.count == 1)
+    precondition(calls6.items.filter { $0["op"] == "begin" }.count == 1)
+    // Duplicate recovered and original sent frames are ignored.
+    s6.receive("sent", ["id": room6, "origin": room6, "nonce": n6])
+    s6.receive("sent", ["id": room6, "origin": room6, "nonce": n6, "text": "丢回执恢复"])
+    precondition(s6.focus == focus6 + 1 && s6.scrollRequest == scroll6 + 1)
+    precondition(calls6.items.filter { $0["op"] == "draft" }.count == drafts6 + 1)
+    precondition(calls6.items.filter { $0["op"] == "dispatch" }.count == 1)
+    // 7. Original sent arrives first, late recovered sent is ignored.
+    let (s7, calls7) = freshSession()
+    let room7 = s7.state.id
+    s7.refreshDraft("先到原回执")
+    s7.begin(["mode": "direct", "text": s7.draft, "preview": true])
+    let n7 = s7.nonce
+    s7.receive("preview", ["id": room7, "nonce": n7, "token": "tok7"])
+    s7.acceptPreview([:])
+    s7.receive("prepared", ["origin": room7, "nonce": n7, "token": "deliv7", "turns": []])
+    let focus7 = s7.focus
+    let drafts7 = calls7.items.filter { $0["op"] == "draft" }.count
+    s7.receive("sent", ["id": room7, "origin": room7, "nonce": n7, "text": "先到原回执"])
+    s7.receive("sent", ["id": room7, "origin": room7, "nonce": n7])
+    precondition(s7.nonce.isEmpty && s7.draft.isEmpty && s7.focus == focus7 + 1)
+    precondition(calls7.items.filter { $0["op"] == "draft" }.count == drafts7 + 1)
+    precondition(calls7.items.filter { $0["op"] == "dispatch" }.count == 1)
+    // 8. Recovered sent with empty text (draft not consumed) unlocks without clearing draft.
+    let (s8, calls8) = freshSession()
+    let room8 = s8.state.id
+    s8.refreshDraft("未消费草稿")
+    let rev8 = s8.draftRevision
+    s8.begin(["mode": "direct", "text": s8.draft, "preview": true])
+    let n8 = s8.nonce
+    s8.receive("preview", ["id": room8, "nonce": n8, "token": "tok8"])
+    s8.acceptPreview([:])
+    s8.receive("prepared", ["origin": room8, "nonce": n8, "token": "deliv8", "turns": []])
+    let drafts8 = calls8.items.filter { $0["op"] == "draft" }.count
+    s8.receive("sent", ["id": room8, "origin": room8, "nonce": n8, "text": ""])
+    precondition(
+      s8.nonce.isEmpty && s8.panel == nil && s8.draft == "未消费草稿" && s8.draftRevision == rev8)
+    precondition(calls8.items.filter { $0["op"] == "draft" }.count == drafts8)
+    // 9. Explicit backend issue(op=dispatch) for absent pending dispatch unlocks, keeps draft and revokes ticket.
+    let (s9, calls9) = freshSession()
+    let room9 = s9.state.id
+    s9.refreshDraft("未决不存在保留草稿")
+    s9.begin(["mode": "direct", "text": s9.draft, "preview": true])
+    let n9 = s9.nonce
+    s9.receive("preview", ["id": room9, "nonce": n9, "token": "tok9"])
+    s9.acceptPreview([:])
+    s9.receive("prepared", ["origin": room9, "nonce": n9, "token": "deliv9", "turns": []])
+    s9.recordDispatchTickets(["job-9": "ticket-9"], for: n9)
+    let abandon9 = calls9.items.filter { $0["op"] == "abandon" }.count
+    let drafts9 = calls9.items.filter { $0["op"] == "draft" }.count
+    s9.receive("issue", ["op": "dispatch", "nonce": n9, "text": "未找到本次待确认的派单记录"])
+    precondition(
+      s9.nonce.isEmpty && s9.panel == nil && s9.draft == "未决不存在保留草稿"
+        && s9.ticketByJob["job-9"] == nil && !s9.message.isEmpty)
+    precondition(calls9.items.filter { $0["op"] == "abandon" }.count == abandon9)
+    precondition(calls9.items.filter { $0["op"] == "draft" }.count == drafts9)
+    precondition(calls9.items.filter { $0["op"] == "dispatch" }.count == 1)
+    // 10. Blank-room origin "" transitioned to new room before recovered sent arrived: unlocks without extra draft save.
+    let (s10, calls10) = freshSession()
+    var blank10 = state
+    blank10["id"] = ""
+    blank10["draft"] = ""
+    s10.setState(SineItem(blank10))
+    s10.refreshDraft("新房间首条")
+    s10.begin(["mode": "direct", "text": s10.draft, "preview": true])
+    let n10 = s10.nonce
+    s10.receive("preview", ["id": "", "nonce": n10, "token": "tok10"])
+    s10.acceptPreview([:])
+    s10.receive("prepared", ["origin": "", "nonce": n10, "token": "deliv10", "turns": []])
+    var newRoom10 = state
+    newRoom10["id"] = "room-created-10"
+    newRoom10["draft"] = ""
+    s10.setState(SineItem(newRoom10))
+    s10.receive("snapshotLost", [:])
+    let snap10 = calls10.items.last!
+    precondition(snap10["op"] == "snapshot" && snap10["nonce"] == n10 && snap10["origin"] == "")
+    let drafts10 = calls10.items.filter { $0["op"] == "draft" }.count
+    s10.receive("sent", ["id": "room-created-10", "origin": "", "nonce": n10])
+    precondition(s10.nonce.isEmpty && s10.panel == nil && s10.draft.isEmpty)
+    precondition(calls10.items.filter { $0["op"] == "draft" }.count == drafts10)
     print("PASS confirmation timeout keeps dispatched turns, blocks duplicates, ignores stale/cancelled nonces and revokes only failed dispatch tickets")
   }
 

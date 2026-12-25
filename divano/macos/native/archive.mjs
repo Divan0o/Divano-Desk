@@ -217,17 +217,20 @@ const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => ({
   terms: rules.privateLabels[key] ?? [],
 }));
 
+const foldPrivacyText = (plain) => plain.normalize("NFKD").replace(/\p{M}/gu, "");
+
 export function sensitiveReason(text) {
   const plain = cleanText(text);
   if (!plain) return "";
+  const checkText = foldPrivacyText(plain);
   for (const rule of privacyRules) {
-    if (rule.test(plain)) return rule.reason;
+    if (rule.test(plain) || (checkText !== plain && rule.test(checkText))) return rule.reason;
   }
-  const folded = plain.toLowerCase().replace(/[\s._-]+/gu, "");
+  const folded = checkText.toLowerCase().replace(/[\s._-]+/gu, "");
   for (const rule of sharedLabels) {
     if (rule.terms.some((term) => folded.includes(term))) return rule.reason;
   }
-  const masked = maskSafeDevNumbers(plain);
+  const masked = maskSafeDevNumbers(checkText);
   if (phoneOrLongNumber.test(masked)) return sensitiveReasons.contact;
   if (verificationCode.test(masked)) return sensitiveReasons.code;
   return "";
@@ -482,7 +485,11 @@ export class ArchiveQueue {
           continue;
         const room = c.store.room(item.id);
         if (room?.revision !== item.revision) continue;
-        await c.refreshRoom(room);
+        try {
+          await c.refreshRoom(room);
+        } catch {
+          continue;
+        }
         if (!this.active(prefs)) break;
         const next = this.recheck(item);
         if (!next) continue;
@@ -588,10 +595,17 @@ export class ArchiveQueue {
       c.publish();
       return;
     }
-    await c.refreshRoom(room);
+    let refreshed = true;
+    try {
+      await c.refreshRoom(room);
+    } catch {
+      refreshed = false;
+    }
     if (!this.active(item.consent) || item.root !== c.archive.root) return;
-    const current = this.recheck(item);
-    if (current?.contentId === item.contentId) this.mark(item, entry);
+    if (refreshed) {
+      const current = this.recheck(item);
+      if (current?.contentId === item.contentId) this.mark(item, entry);
+    }
     c.publish();
   }
 }

@@ -218,6 +218,7 @@ function person(c, a) {
 function flags(c, a) {
   const r = c.store.room(a.id);
   need(r);
+  need(!isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
   if (a.op === "restore") {
     need(r.archived);
     r.archived = false;
@@ -755,6 +756,25 @@ export async function handle(c, a) {
     case "snapshot":
       // A bad pipe frame must never trigger a dispatch or a provider/network retry.
       c.lastSent = "";
+      if (typeof a.nonce === "string" && isUUID(a.nonce) && typeof a.origin === "string") {
+        const receipt = c._lastDispatchReceipt;
+        if (receipt && receipt.nonce === a.nonce) {
+          if (receipt.origin === a.origin) {
+            c.emit("sent", {
+              id: receipt.id,
+              origin: receipt.origin,
+              nonce: receipt.nonce,
+              ...(receipt.draftCleared ? {} : { text: "" }),
+            });
+          }
+        } else if (c.batch?.nonce !== a.nonce && c.preparing?.nonce !== a.nonce) {
+          c.emit("issue", {
+            op: "dispatch",
+            nonce: a.nonce,
+            text: "未找到本次待确认的派单记录，可能未提交或已结束，请核对对话，未自动重发。",
+          });
+        }
+      }
       break;
     case "refresh": {
       const r = c.store.room(c.selected);
