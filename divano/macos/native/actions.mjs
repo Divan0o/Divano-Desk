@@ -215,6 +215,77 @@ function person(c, a) {
     ...(requestId ? { requestId } : {}),
   });
 }
+const labelBidi = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const labelControl = /[\p{Cc}\u000B\u000C\u0085]/u;
+const labelInvisible =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0]/u;
+const labelVariation = /\p{Variation_Selector}/u;
+const labelCombining = /\p{M}/u;
+const labelVisible = (ch) =>
+  !/\s/u.test(ch) &&
+  !labelControl.test(ch) &&
+  !labelInvisible.test(ch) &&
+  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Mn}\p{Me}]/u.test(ch);
+
+export function validateLabelText(value, { max, allowEmpty = false, name }) {
+  if (typeof value !== "string") return `${name}无效。`;
+  if (value.length === 0) return allowEmpty ? "" : `请输入 1 至 ${max} 字的${name}。`;
+  if (!value.isWellFormed()) return `${name}包含无效字符。`;
+  const chars = [...value];
+  let hasVisible = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const code = ch.codePointAt(0);
+    if (labelBidi.test(ch)) return `${name}不能包含双向控制字符。`;
+    if (ch === "\u2028" || ch === "\u2029") return `${name}不能包含行或段落分隔符。`;
+    if (labelControl.test(ch)) return `${name}不能包含换行或控制字符。`;
+    if (ch === "\u200C" || ch === "\u200D") {
+      const prev = chars[i - 1];
+      const next = chars[i + 1];
+      if (
+        !prev ||
+        !next ||
+        prev === "\u200C" ||
+        prev === "\u200D" ||
+        next === "\u200C" ||
+        next === "\u200D" ||
+        /\s/u.test(prev) ||
+        /\s/u.test(next)
+      ) {
+        return `${name}不能包含无效的隐藏连接或变体字符。`;
+      }
+      continue;
+    }
+    if (labelVariation.test(ch)) {
+      const prev = chars[i - 1];
+      const next = chars[i + 1];
+      const prevCode = prev?.codePointAt(0) ?? -1;
+      const isAscii = prevCode >= 0 && prevCode <= 0x7f;
+      const isAsciiKeycap =
+        (code === 0xfe0e || code === 0xfe0f) &&
+        (prev === "#" || prev === "*" || (prevCode >= 0x30 && prevCode <= 0x39)) &&
+        next === "\u20e3";
+      if (
+        !prev ||
+        /\s/u.test(prev) ||
+        labelInvisible.test(prev) ||
+        labelControl.test(prev) ||
+        labelVariation.test(prev) ||
+        labelCombining.test(prev) ||
+        (isAscii && !isAsciiKeycap)
+      ) {
+        return `${name}不能包含无效的隐藏连接或变体字符。`;
+      }
+      continue;
+    }
+    if (labelInvisible.test(ch)) return `${name}不能包含不可见或隐藏填充字符。`;
+    if (labelVisible(ch)) hasVisible = true;
+  }
+  if (!hasVisible || !value.trim()) return `${name}不能全是空白或不可见字符。`;
+  if (value.length > max) return `${name}过长（最多 ${max} 个字符单元）。`;
+  return "";
+}
+
 function flags(c, a) {
   const r = c.store.room(a.id);
   need(r);
@@ -224,14 +295,14 @@ function flags(c, a) {
     r.archived = false;
     r.restored = Date.now();
   } else if (a.op === "rename") {
-    need(
-      typeof a.title === "string" &&
-        a.title.trim() &&
-        a.title.length <= 100 &&
-        !/[\r\n\0]/u.test(a.title),
-      "请输入 1 至 100 字的对话名称。",
-    );
+    const requestId = optionalRequestId(a, "重命名操作标识无效。");
+    need(!r.archived, "已归档的对话不能重命名。");
+    const reason = validateLabelText(a.title, { max: 100, allowEmpty: false, name: "对话名称" });
+    need(!reason, reason);
     r.title = a.title.trim();
+    c.store.save(r);
+    if (requestId) c.emit("saved", { op: "rename", id: r.id, requestId });
+    return;
   } else if (a.op === "steps") {
     need(
       r.id === c.selected && !r.archived && !isReadOnlyRoom(r, c.store.environment) && r.playbook,
@@ -423,6 +494,10 @@ export async function handle(c, a) {
       return createTopic(c, a);
     case "contact": {
       const requestId = optionalRequestId(a);
+      if (a.key === "section") {
+        const reason = validateLabelText(a.value, { max: 24, allowEmpty: true, name: "分区名" });
+        need(!reason, reason);
+      }
       updateContact(c, a);
       if (requestId) c.emit("saved", { op: a.op, id: a.contact, requestId });
       break;

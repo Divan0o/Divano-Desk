@@ -35,19 +35,27 @@ export function archiveFailureMessage(failure) {
   return archiveFailureMessages[archiveFailureKey(failure)];
 }
 export const normalizeLines = (text) => text.replace(/\r\n?|\u2028|\u2029/gu, "\n");
+const hiddenFillerPattern = /[\u115F\u1160\u3164\uFFA0]/u;
+const invisibleDisguisePattern =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]/gu;
+const invisibleDisguiseSplitPattern =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]+/gu;
 const cleanText = (s) =>
   normalizeLines(String(s ?? ""))
     .normalize("NFKC")
-    .replace(/[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "");
+    .replace(invisibleDisguisePattern, "");
 
 // Keep glyphs (superscripts, full/halfwidth, decomposed marks, ZWJ/ZWNJ, variation
-// selectors) in archived output while replacing unpaired UTF-16 surrogates, normalizing
-// line breaks to LF, and removing dangerous controls, bidi overrides/isolates, and
-// zero-width disguises.
+// selectors, normal Korean) in archived output while replacing unpaired UTF-16 surrogates,
+// normalizing line breaks to LF, and removing dangerous controls, Hangul fillers, bidi
+// overrides/isolates, and zero-width disguises.
 const displayText = (s) =>
   normalizeLines(String(s ?? ""))
     .toWellFormed()
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u180E]/gu, "")
+    .replace(
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u3164\uFFA0]/gu,
+      "",
+    )
     .replace(/(?![\u200C\u200D])\p{Cf}/gu, "");
 
 const citationPattern = /笔记引用\s|安全表单/u;
@@ -66,8 +74,7 @@ const separatedCodePatterns = ["2fa", "cvc", "cvv"]
   .filter((word) => rules.privateLabelWords.includes(word))
   .map((word) => {
     const body = [...word].join("[^\\p{L}\\p{N}]*");
-    const boundary = word === "2fa" ? "(?<![A-Za-z0-9])" : "(?<![A-Za-z])";
-    return new RegExp(`${boundary}${body}(?![A-Za-z])`, "iu");
+    return new RegExp(`(?<![A-Za-z])${body}(?![A-Za-z])`, "iu");
   });
 const standalonePin = /(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])/u;
 const querySecretSuffix = /(?:token|auth|key)$/iu;
@@ -212,23 +219,72 @@ const labelReasons = {
   contact: sensitiveReasons.contact,
   codes: sensitiveReasons.code,
 };
-const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => ({
-  reason,
-  terms: rules.privateLabels[key] ?? [],
-}));
+const compoundLabelTerms = new Set(rules.privateLabelCompounds ?? []);
+const compoundSep = "[\\s._·-]*";
+const compoundSlashSep = "[\\s._·/|-]+";
+const compoundPluralSep = "[\\s._·/|-]*";
+const escapeRegExp = (ch) => ch.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const buildCompoundMatcher = (term) => {
+  const chars = [...term].map(escapeRegExp);
+  return new RegExp(
+    `(?:${chars.join(compoundSep)}|${chars.join(compoundSlashSep)})(${compoundPluralSep}s)?`,
+    "giu",
+  );
+};
+const asciiLower = (code) => code >= 97 && code <= 122;
+const asciiUpper = (code) => code >= 65 && code <= 90;
+const isAsciiLetter = (code) => asciiLower(code) || asciiUpper(code);
+const isCompoundBoundary = (left, right) =>
+  !isAsciiLetter(left) || !isAsciiLetter(right) || (asciiLower(left) && asciiUpper(right));
+function checkCompoundEnd(text, pos) {
+  if (pos >= text.length) return true;
+  return isCompoundBoundary(text.charCodeAt(pos - 1), text.charCodeAt(pos));
+}
+function hasCompoundTerm(text, pattern) {
+  pattern.lastIndex = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const leftOk =
+      start === 0 || isCompoundBoundary(text.charCodeAt(start - 1), text.charCodeAt(start));
+    if (leftOk) {
+      let rightOk = checkCompoundEnd(text, end);
+      if (!rightOk && match[1] !== undefined) {
+        rightOk = checkCompoundEnd(text, end - match[1].length);
+      }
+      if (rightOk) return true;
+    }
+    pattern.lastIndex = start + 1;
+  }
+  return false;
+}
+const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => {
+  const terms = rules.privateLabels[key] ?? [];
+  return {
+    reason,
+    simple: terms.filter((term) => !compoundLabelTerms.has(term)),
+    compounds: terms.filter((term) => compoundLabelTerms.has(term)).map(buildCompoundMatcher),
+  };
+});
 
 const foldPrivacyText = (plain) => plain.normalize("NFKD").replace(/\p{M}/gu, "");
 
 export function sensitiveReason(text) {
-  const plain = cleanText(text);
+  const raw = normalizeLines(String(text ?? "")).normalize("NFKC");
+  const plain = raw.replace(invisibleDisguisePattern, "");
   if (!plain) return "";
   const checkText = foldPrivacyText(plain);
   for (const rule of privacyRules) {
     if (rule.test(plain) || (checkText !== plain && rule.test(checkText))) return rule.reason;
   }
+  const separatedText = foldPrivacyText(raw.replace(invisibleDisguiseSplitPattern, " "));
   const folded = checkText.toLowerCase().replace(/[\s._-]+/gu, "");
   for (const rule of sharedLabels) {
-    if (rule.terms.some((term) => folded.includes(term))) return rule.reason;
+    if (rule.simple.some((term) => folded.includes(term))) return rule.reason;
+    if (rule.compounds.some((pattern) => hasCompoundTerm(separatedText, pattern))) {
+      return rule.reason;
+    }
   }
   const masked = maskSafeDevNumbers(checkText);
   if (phoneOrLongNumber.test(masked)) return sensitiveReasons.contact;
@@ -313,20 +369,30 @@ export function archiveBlockReason(room, v) {
     return hit;
   };
   let reason = "";
+  let generic = false;
+  const checkField = (value) => {
+    const text = typeof value === "string" ? value : String(value ?? "");
+    if (!text) return "";
+    if (hiddenFillerPattern.test(text)) generic = true;
+    return check(text);
+  };
   if (room.containsAttachment) reason = mergeSensitiveReason(reason, sensitiveReasons.attachment);
   // Older split rounds show only the shared goal in the timeline. A later
   // reply can echo an excerpt without its original citation marker.
   for (const entry of room.entries ?? []) {
     for (const p of entry.packets ?? []) {
-      reason = mergeSensitiveReason(reason, check(p.body));
+      reason = mergeSensitiveReason(reason, checkField(p.body));
     }
   }
-  reason = mergeSensitiveReason(reason, check(titleOf(room)));
-  let generic = false;
+  const title = titleOf(room);
+  if (title && !cleanText(title).trim()) generic = true;
+  reason = mergeSensitiveReason(reason, checkField(title));
   for (const r of content) {
     if (r.sensitive) generic = true;
-    reason = mergeSensitiveReason(reason, check(r.name));
-    reason = mergeSensitiveReason(reason, check(r.body));
+    if (r.body && !cleanText(r.body).trim()) generic = true;
+    if (r.name && !cleanText(r.name).trim()) generic = true;
+    reason = mergeSensitiveReason(reason, checkField(r.name));
+    reason = mergeSensitiveReason(reason, checkField(r.body));
   }
   if (room.restricted) {
     const stored = mergeSensitiveReason("", room.restrictedReason);

@@ -54,7 +54,7 @@ struct SinePanels: View {
           usable.width - 100),
         height: min(
           ["section", "primaryTopic"].contains(id)
-            ? 244 : id == "quickPerson" ? 422 : id == "newGroup" ? 570 : 650,
+            ? 276 : id == "quickPerson" ? 422 : id == "newGroup" ? 570 : 650,
           usable.height - 120)
       )
       .interactiveDismissDisabled(
@@ -187,22 +187,22 @@ struct SinePanels: View {
     let book = model.state.child("book")
     let snapshot = model.state
     let checked = Set(snapshot.raw["checked"] as? [Int] ?? [])
-    let editable = model.online && !model.isSwitching && !snapshot.flag("readonly")
-      && !snapshot.flag("archived") && !snapshot["bookVersion"].isEmpty
+    let editable = model.canToggleSteps
     return VStack(alignment: .leading, spacing: 16) {
       Text(book["name"]).font(.system(size: 19, weight: .semibold))
+      if model.isAwaitingReconnectState {
+        Text("正在等待重连后的首个有效快照，暂不可勾选。")
+          .font(.system(size: 14))
+          .foregroundStyle(Ink.warning)
+      }
       ForEach(Array(book.strings("steps").enumerated()), id: \.offset) { i, name in
         Toggle(
           name,
           isOn: Binding(
             get: { checked.contains(i) },
             set: { on in
-              guard editable, model.online, !model.isSwitching, model.state.id == snapshot.id,
-                !model.state.flag("readonly"), !model.state.flag("archived")
-              else { return }
-              model.send("steps", [
-                "id": snapshot.id, "index": i, "on": on, "bookVersion": snapshot["bookVersion"],
-              ])
+              _ = model.toggleStep(
+                roomID: snapshot.id, index: i, on: on, bookVersion: snapshot["bookVersion"])
             })).disabled(!editable)
       }
       Text("验收标准").fontWeight(.semibold)
@@ -283,28 +283,44 @@ struct RenamePanel: View {
   @ObservedObject var model: SineSession
   @SineState private var text = ""
   private static let maxTitleUTF16Length = 100
-  private var isTooLong: Bool { text.utf16.count > Self.maxTitleUTF16Length }
+  static func validationError(_ text: String) -> String? {
+    SineRules.validateLabel(text, maxUTF16: maxTitleUTF16Length, allowEmpty: false, name: "对话名称")
+  }
   static func acceptsTitle(_ text: String) -> Bool {
-    !text.trimmed.isEmpty && text.utf16.count <= maxTitleUTF16Length
-      && !text.unicodeScalars.contains { $0.value == 0 || $0 == "\r" || $0 == "\n" }
+    validationError(text) == nil
   }
   var body: some View {
+    let targetID = model.selectedRoom.id
+    let locked = model.isRoomLockedForRename(targetID)
+    let error = locked ? "已归档或只读的对话不能重命名。" : Self.validationError(text)
+    let busy = model.isCreating
     VStack(alignment: .leading, spacing: 16) {
-      TextField("对话名称", text: $text).sineField()
-      if isTooLong {
-        Text("对话名称过长（最多 \(Self.maxTitleUTF16Length) 个字符单元，当前 \(text.utf16.count)）。")
+      TextField("对话名称", text: $text)
+        .sineField()
+        .disabled(locked || busy)
+        .onChange(of: text) { _, value in
+          model.saveRenameDraft(value, for: targetID)
+        }
+      if let error {
+        Text(verbatim: error)
           .font(.system(size: 13))
           .foregroundStyle(Ink.warning)
+          .fixedSize(horizontal: false, vertical: true)
       }
       Button("保存") {
-        guard Self.acceptsTitle(text),
-          model.send("rename", ["id": model.selectedRoom.id, "title": text])
-        else { return }
-        model.panel = nil
+        guard !locked, error == nil, model.online, !busy else { return }
+        model.message = ""
+        model.saveRenameDraft(text, for: targetID)
+        _ = model.send("rename", ["id": targetID, "title": text])
       }
-      .buttonStyle(QuietButton(prominent: true)).disabled(!Self.acceptsTitle(text))
+      .buttonStyle(QuietButton(prominent: true))
+      .disabled(locked || busy || !model.online || error != nil)
       .keyboardShortcut(.defaultAction)
-    }.onAppear { text = model.selectedRoom["title"] }
+    }
+    .onAppear { text = model.initialRenameDraft(for: model.selectedRoom) }
+    .onChange(of: model.selectedRoom.id) { _, _ in
+      text = model.initialRenameDraft(for: model.selectedRoom)
+    }
   }
 }
 

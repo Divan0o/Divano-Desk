@@ -45,18 +45,55 @@ struct ContactFace: View {
 }
 
 struct ContactRow: View {
-  @ObservedObject var model: SineSession
+  let model: SineSession
   let contact: SineContact
-  @SineState private var hover = false
-  var body: some View {
-    let selected = model.activeContact?.id == contact.id
-    let editable =
-      !contact.isGroup
+  let selected: Bool
+  let scale: CGFloat
+  let editable: Bool
+  @SineState private var hoverID: String?
+
+  static func isEditable(_ contact: SineContact, primary: String) -> Bool {
+    !contact.isGroup
       && contact.canCreate
-      && (contact.members.first.map { $0.id != model.primary } ?? false)
+      && (contact.members.first.map { $0.id != primary } ?? false)
+  }
+
+  init(
+    model: SineSession,
+    contact: SineContact,
+    selected: Bool,
+    scale: CGFloat,
+    editable: Bool
+  ) {
+    self.model = model
+    self.contact = contact
+    self.selected = selected
+    self.scale = scale
+    self.editable = editable
+  }
+
+  init(model: SineSession, contact: SineContact) {
+    let primary = model.primary
+    self.init(
+      model: model,
+      contact: contact,
+      selected: model.activeContact?.id == contact.id,
+      scale: model.scale,
+      editable: Self.isEditable(contact, primary: primary)
+    )
+  }
+
+  var body: some View {
+    let contactID = contact.id
+    let subtitle = contact.subtitle
+    let memberID = contact.members.first?.id
+    let expectedPinned = contact.pinned
+    let expectedHidden = contact.hidden
+    let hovered = hoverID == contactID
     HStack(spacing: 5) {
       Button {
-        model.openContact(contact)
+        guard let current = model.directory.byId[contactID] else { return }
+        model.openContact(current)
       } label: {
         HStack(spacing: 8) {
           ContactFace(contact: contact, size: 38, active: contact.busy)
@@ -64,14 +101,14 @@ struct ContactRow: View {
             Text(verbatim: contact.name)
               .font(
                 .system(
-                  size: 16 * min(1.12, model.scale),
+                  size: 16 * min(1.12, scale),
                   weight: selected ? .semibold : .medium)
               )
               .foregroundStyle(selected ? Ink.green : Ink.text)
               .lineLimit(1).minimumScaleFactor(0.91)
               .truncationMode(.tail)
-            if !contact.subtitle.isEmpty {
-              Text(contact.subtitle)
+            if !subtitle.isEmpty {
+              Text(subtitle)
                 .font(.system(size: 14))
                 .foregroundStyle(selected ? Ink.green.opacity(0.8) : Ink.sub)
                 .lineLimit(1)
@@ -83,11 +120,13 @@ struct ContactRow: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel(
-        contact.subtitle.isEmpty ? contact.name : "\(contact.name)，\(contact.subtitle)")
+      .accessibilityLabel(subtitle.isEmpty ? contact.name : "\(contact.name)，\(subtitle)")
       if let attention = contact.attention {
         Button {
-          model.openAttention(contact)
+          guard let current = model.directory.byId[contactID], current.attention != nil else {
+            return
+          }
+          model.openAttention(current)
         } label: {
           Text("等确认")
             .font(.system(size: 13, weight: .semibold))
@@ -109,27 +148,70 @@ struct ContactRow: View {
     .padding(.vertical, 7)
     .frame(minHeight: 54)
     .background(
-      selected ? Ink.selected : hover ? Ink.border.opacity(0.32) : .clear,
+      selected ? Ink.selected : hovered ? Ink.border.opacity(0.32) : .clear,
       in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .contentShape(Rectangle())
     .help(contact.name)
-    .onHover { hover = $0 }
+    .onHover { inside in
+      if inside {
+        hoverID = contactID
+      } else if hoverID == contactID {
+        hoverID = nil
+      }
+    }
+    .onChange(of: contactID) { _, _ in
+      if hoverID != nil { hoverID = nil }
+    }
     .contextMenu {
-      Button("新话题") { model.newTopic(for: contact) }.disabled(!contact.canCreate)
-      Button("查看话题") { model.showTopics(contact) }
-      if !contact.isGroup, contact.canCreate, let person = contact.members.first {
-        Button("复制配置") { model.startPerson(copying: person) }
+      Button("新话题") {
+        guard let current = model.directory.byId[contactID], current.canCreate else { return }
+        model.newTopic(for: current)
+      }.disabled(!contact.canCreate)
+      Button("查看话题") {
+        guard let current = model.directory.byId[contactID] else { return }
+        model.showTopics(current)
+      }
+      if !contact.isGroup, contact.canCreate, let memberID {
+        Button("复制配置") {
+          guard let current = model.directory.byId[contactID],
+            !current.isGroup, current.canCreate,
+            let liveMember = current.members.first,
+            liveMember.id == memberID
+          else { return }
+          let latest = model.people.first(where: { $0.id == memberID }) ?? liveMember
+          model.startPerson(copying: latest)
+        }
       }
       Divider()
-      Button(contact.pinned ? "取消置顶" : "置顶") { model.pinContact(contact) }
-      Button("分区…") { model.editSection(contact) }
-      Button(contact.hidden ? "恢复显示" : "隐藏") { model.hideContact(contact) }
-        .disabled(!contact.canHide)
-      if editable, let person = contact.members.first {
+      Button(expectedPinned ? "取消置顶" : "置顶") {
+        guard let current = model.directory.byId[contactID],
+          current.pinned == expectedPinned
+        else { return }
+        model.pinContact(current)
+      }
+      Button("分区…") {
+        guard let current = model.directory.byId[contactID] else { return }
+        model.editSection(current)
+      }
+      Button(expectedHidden ? "恢复显示" : "隐藏") {
+        guard let current = model.directory.byId[contactID],
+          current.hidden == expectedHidden
+        else { return }
+        model.hideContact(current)
+      }
+      .disabled(!contact.canHide)
+      if editable, let memberID {
         Divider()
         Button("助手设置") {
-          model.personSeed = person
+          guard let current = model.directory.byId[contactID],
+            !current.isGroup, current.canCreate,
+            let liveMember = current.members.first,
+            liveMember.id == memberID,
+            liveMember.id != model.primary
+          else { return }
+          let latest = model.people.first(where: { $0.id == memberID }) ?? liveMember
+          model.personSeed = latest
           model.show("assistant")
         }
       }

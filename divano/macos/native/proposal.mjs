@@ -413,17 +413,78 @@ export function cardReplyId(a, saved) {
     : undefined;
 }
 
-function previewCardModel(replying) {
-  const raw = replying.chatModel || replying.model || "";
-  if (replying.to === "api") {
-    const slash = raw.indexOf("/");
-    if (slash > 0 && isUUID(raw.slice(0, slash))) {
-      const rest = raw.slice(slash + 1);
-      return rest && !isUUID(rest) ? rest : "原模型";
-    }
-    if (isUUID(raw)) return "原模型";
+const secretPrefixPattern = /(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w-]{5,}/iu;
+const embeddedUUIDPattern = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
+
+export function sanitizeEndpointHost(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  let url;
+  try {
+    url = new URL(trimmed.includes("://") ? trimmed : "https://" + trimmed);
+  } catch {
+    return "";
   }
-  return raw || "原模型";
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  const host = (url.hostname || "").toLowerCase();
+  if (
+    !host ||
+    isUUID(host) ||
+    embeddedUUIDPattern.test(host) ||
+    host.includes("@") ||
+    host.includes("/") ||
+    host.includes("?") ||
+    host.includes("#") ||
+    /^(?:sk-|rk-|gh[pousr]_|github_pat_|aiza|akia|xox[baprs]-)/iu.test(host)
+  ) {
+    return "";
+  }
+  return url.port ? `${host}:${url.port}` : host;
+}
+
+function safeDisplayPart(value) {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (
+    !text ||
+    isUUID(text) ||
+    embeddedUUIDPattern.test(text) ||
+    text.includes("://") ||
+    secretPrefixPattern.test(text)
+  ) {
+    return "";
+  }
+  return text;
+}
+
+function describeCardEndpoint(c, member, rawModel) {
+  const raw = typeof rawModel === "string" ? rawModel : "";
+  if (member !== "api") {
+    return `${safeDisplayPart(member) || "助手"} / ${safeDisplayPart(raw) || "原模型"}`;
+  }
+  const slash = raw.indexOf("/");
+  const hasProfilePrefix = slash > 0 && isUUID(raw.slice(0, slash));
+  const profileId = hasProfilePrefix ? raw.slice(0, slash) : "";
+  const modelPart = hasProfilePrefix ? raw.slice(slash + 1) : isUUID(raw) ? "" : raw;
+  const safeModel = safeDisplayPart(modelPart) || "原模型";
+  const available = catalog(c.cfg, c.profiles).find(
+    (item) => item.member === "api" && item.model === raw,
+  );
+  const profile = profileId ? c.profiles.find((p) => p.id === profileId) : undefined;
+  const matchesProfile = Boolean(available) || (profile && profile.model === modelPart);
+  const configName = matchesProfile
+    ? safeDisplayPart(available?.service) || safeDisplayPart(profile?.name)
+    : "";
+  const endpointHost = matchesProfile
+    ? sanitizeEndpointHost(profile?.base) || sanitizeEndpointHost(available?.endpoint)
+    : "";
+  const modelDisplay = (matchesProfile && safeDisplayPart(available?.name)) || safeModel;
+  const base = `api / ${modelDisplay}`;
+  const extras = [configName, endpointHost].filter((part) => part && part !== modelDisplay);
+  if (hasProfilePrefix && !profile && !available) extras.push("原连接已删除，无法核实");
+  else if (hasProfilePrefix && profile && !matchesProfile) extras.push("原连接已变更，无法核实");
+  return extras.length ? `${base}（${extras.join(" · ")}）` : base;
 }
 
 export function proposeRound(c, a, project, draftContext) {
@@ -666,7 +727,7 @@ export function proposeRound(c, a, project, draftContext) {
     effortLabel: j.route.effort
       ? (j.model.picked.levels?.find((l) => l.id === j.route.effort)?.name ?? j.route.effort)
       : j.model.picked.automatic,
-    endpoint: j.model.profile?.base ?? "",
+    endpoint: sanitizeEndpointHost(j.model.profile?.base ?? ""),
     notes: j.notes?.shelf.notes.map(({ id, text }) => ({ id, text })) ?? [],
     selected: j.notes?.selected ?? [],
     changing: j.notes && !j.notes.confirmed,
@@ -677,6 +738,7 @@ export function proposeRound(c, a, project, draftContext) {
       cards,
       nonce: a.nonce,
       id: a.id || "",
+      origin: batch.origin,
       token: batch.token,
       project: room.projectName,
       workspace: room.scratch ? "每位助手使用独立临时目录" : room.workspace,
@@ -696,9 +758,7 @@ export function proposeRound(c, a, project, draftContext) {
                   " 卡片来自「" +
                   personOf(room, replying).name +
                   "」 · " +
-                  replying.to +
-                  " / " +
-                  previewCardModel(replying) +
+                  describeCardEndpoint(c, replying.to, replying.chatModel || replying.model || "") +
                   "。请核对下方实际接收人和模型。"
                 : "") +
               (jobs.some((j) => j.packet.replyCard) ? " 已请求交互卡片，只能填入草稿。" : ""),

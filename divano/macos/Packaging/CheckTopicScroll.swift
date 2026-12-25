@@ -22,14 +22,47 @@ import SwiftUI
     NSApplication.shared.setActivationPolicy(.prohibited)
     let host = Workbench()
     let m = SineSession(host, skillStore: nil)
-    let search = CommandLine.arguments.contains("--search")
-    let accessible = CommandLine.arguments.contains("--accessible")
-    let contactsMode = CommandLine.arguments.contains("--contacts")
-    let freshMode = CommandLine.arguments.contains("--fresh")
+    let args = Array(CommandLine.arguments.dropFirst())
+    func optionValue(_ name: String) -> String? {
+      if let idx = args.firstIndex(of: name), idx + 1 < args.count { return args[idx + 1] }
+      let prefix = name + "="
+      if let hit = args.first(where: { $0.hasPrefix(prefix) }) {
+        return String(hit.dropFirst(prefix.count))
+      }
+      return nil
+    }
+    let search = args.contains("--search")
+    let accessible = args.contains("--accessible")
+    let contactsMode = args.contains("--contacts")
+    let freshMode = args.contains("--fresh")
+    let diagnose = args.contains("--diagnose")
+    let dynamicMode = args.contains("--dynamic")
+    let defaultContactCount = contactsMode ? 50 : 1
+    let contactCount: Int
+    if let rawCount = optionValue("--contact-count") {
+      guard let parsed = Int(rawCount), [1, 12, 13, 50].contains(parsed) else {
+        print("invalid --contact-count (expected 1, 12, 13, or 50):", rawCount)
+        exit(1)
+      }
+      contactCount = parsed
+    } else {
+      contactCount = defaultContactCount
+    }
+    let customTargetY: CGFloat?
+    if let rawTarget = optionValue("--target-y") {
+      guard let parsed = Double(rawTarget), parsed.isFinite, parsed >= 0 else {
+        print("invalid --target-y (expected non-negative number):", rawTarget)
+        exit(1)
+      }
+      customTargetY = CGFloat(parsed)
+    } else {
+      customTargetY = nil
+    }
+    let multiContact = contactsMode || contactCount != 1
     let rooms: [DeskObject] = (0..<500).map { i in
       [
         "id": "test-\(i)", "title": "界面测试任务 · 第 \(i) 个话题",
-        "contact": contactsMode ? "contact-\(i % 50)" : "one", "draft": i % 9 == 0,
+        "contact": multiContact ? "contact-\(i % contactCount)" : "one", "draft": i % 9 == 0,
         "pending": i % 13 == 0 ? 1 : 0,
       ]
     }
@@ -41,8 +74,8 @@ import SwiftUI
       + (freshMode ? "-fresh" : "")
       + (accessible ? "-accessible" : "")
     let contacts: [DeskObject] =
-      contactsMode
-      ? (0..<50).map { i in
+      multiContact
+      ? (0..<contactCount).map { i in
         [
           "id": "contact-\(i)", "name": "验收助手 \(i)", "assistant": "a-\(i)", "canCreate": true,
           "visited": 500 - i,
@@ -53,6 +86,9 @@ import SwiftUI
     func sha256Hex(_ data: Data) -> String {
       SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+    func contactsDigest(_ list: [DeskObject]) throws -> String {
+      sha256Hex(try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys]))
+    }
     var freshSummariesHash = ""
     var freshContactsHash = ""
     if freshMode {
@@ -62,43 +98,92 @@ import SwiftUI
         joined.append(try JSONSerialization.data(withJSONObject: room, options: [.sortedKeys]))
       }
       freshSummariesHash = sha256Hex(joined)
-      freshContactsHash = sha256Hex(
-        try JSONSerialization.data(withJSONObject: contacts, options: [.sortedKeys]))
+      freshContactsHash = try contactsDigest(contacts)
+    } else if dynamicMode {
+      freshContactsHash = try contactsDigest(contacts)
     }
-    func rawSnapshot(_ i: Int) -> DeskObject {
-      let owner = contactsMode ? "a-\(i % 50)" : "a"
+    func rawSnapshot(
+      _ i: Int,
+      contactsList: [DeskObject]? = nil,
+      contactsHashOverride: String? = nil
+    ) -> DeskObject {
+      let owner = multiContact ? "a-\(i % contactCount)" : "a"
       let row: DeskObject = [
         "id":"answer-\(i)", "role":"assistant", "state":"completed", "replyCard":true,
         "owner":owner, "member":"codex", "model":"demo", "body":sample, "name":"验收助手",
       ]
       var raw: DeskObject = [
-        "id":"test-\(i)", "ready":true, "rooms":rooms, "contacts":contacts,
+        "id":"test-\(i)", "ready":true, "rooms":rooms, "contacts":contactsList ?? contacts,
         "rows":[row], "assistant":owner, "route":["member":"codex", "model":"demo"],
       ]
       if freshMode {
         raw["summariesHash"] = freshSummariesHash
-        raw["contactsHash"] = freshContactsHash
+        raw["contactsHash"] = contactsHashOverride ?? freshContactsHash
+      } else if let contactsHashOverride {
+        raw["contactsHash"] = contactsHashOverride
       }
       return raw
     }
-    func snapshot(_ i: Int) -> SineItem { SineItem(rawSnapshot(i)) }
-    func decodeFresh(_ i: Int) throws -> (item: SineItem, rooms: NSArray, contacts: NSArray) {
-      let data = try JSONSerialization.data(withJSONObject: rawSnapshot(i), options: [])
+    func snapshot(_ i: Int, contactsHashOverride: String? = nil) -> SineItem {
+      SineItem(rawSnapshot(i, contactsHashOverride: contactsHashOverride))
+    }
+    func decodeFresh(
+      _ i: Int,
+      contactsList: [DeskObject]? = nil,
+      contactsHashOverride: String? = nil
+    ) throws -> (item: SineItem, rooms: NSArray, contacts: NSArray) {
+      let data = try JSONSerialization.data(
+        withJSONObject: rawSnapshot(
+          i, contactsList: contactsList, contactsHashOverride: contactsHashOverride),
+        options: [])
       guard let decoded = try JSONSerialization.jsonObject(with: data, options: []) as? DeskObject,
         let roomsObj = decoded["rooms"] as? NSArray,
         let contactsObj = decoded["contacts"] as? NSArray
       else { fatalError("invalid fresh snapshot") }
       return (SineItem(decoded), roomsObj, contactsObj)
     }
+    var dynamicContacts = contacts
+    var dynamicHashes = [String]()
+    var dynamicVisited = [Int]()
     let initialDecoded = freshMode ? try decodeFresh(1) : nil
-    let switchDecoded = freshMode ? try (0..<21).map { try decodeFresh($0) } : []
-    if let initialDecoded {
+    let switchDecoded: [(item: SineItem, rooms: NSArray, contacts: NSArray)]
+    if dynamicMode {
+      var prevHash = freshContactsHash
+      var built = [(item: SineItem, rooms: NSArray, contacts: NSArray)]()
+      for i in 0..<21 {
+        let targetIdx = multiContact ? (i % contactCount) : 0
+        let visited = 1000 + i * 10
+        dynamicContacts[targetIdx]["last"] = "test-\(i)"
+        dynamicContacts[targetIdx]["visited"] = visited
+        let nextHash = try contactsDigest(dynamicContacts)
+        precondition(nextHash != prevHash)
+        prevHash = nextHash
+        dynamicHashes.append(nextHash)
+        dynamicVisited.append(visited)
+        if freshMode {
+          built.append(
+            try decodeFresh(i, contactsList: dynamicContacts, contactsHashOverride: nextHash))
+        } else {
+          let raw = rawSnapshot(i, contactsList: dynamicContacts, contactsHashOverride: nextHash)
+          built.append((SineItem(raw), [] as NSArray, [] as NSArray))
+        }
+      }
+      switchDecoded = built
+    } else if freshMode {
+      switchDecoded = try (0..<21).map { try decodeFresh($0) }
+    } else {
+      switchDecoded = []
+    }
+    if freshMode, let initialDecoded {
       let all = [initialDecoded] + switchDecoded
       precondition(Set(all.map { ObjectIdentifier($0.rooms) }).count == all.count)
       precondition(Set(all.map { ObjectIdentifier($0.contacts) }).count == all.count)
     }
-    let initialSnapshot = initialDecoded?.item ?? snapshot(1)
-    let switchSnapshots = freshMode ? switchDecoded.map(\.item) : (0..<21).map { snapshot($0) }
+    let initialSnapshot =
+      initialDecoded?.item
+      ?? snapshot(1, contactsHashOverride: dynamicMode ? freshContactsHash : nil)
+    let switchSnapshots =
+      (freshMode || dynamicMode) ? switchDecoded.map(\.item) : (0..<21).map { snapshot($0) }
     m.setState(initialSnapshot)
     let stream = NSHostingView(rootView: ConversationStream(model: m))
     stream.frame = NSRect(x: 0, y: 0, width: 750, height: 600)
@@ -136,21 +221,40 @@ import SwiftUI
       print("incomplete-rooms", m.directory.rooms.count)
       exit(1)
     }
-    if contactsMode && m.directory.all.count != 50 {
+    if multiContact && m.directory.all.count != contactCount {
       print("incomplete-contacts", m.directory.all.count)
       exit(1)
     }
     func p95(_ x: [Double]) -> Double { x.sorted()[Int(ceil(Double(x.count) * 0.95)) - 1] }
     let switching = (0..<21).map { i in
       let next = switchSnapshots[i]
-      let expectedContact = contactsMode ? "contact-\(i % 50)" : "one"
-      return ms {
+      let expectedContact = multiContact ? "contact-\(i % contactCount)" : "one"
+      let elapsed = ms {
         m.select(next.id)
         precondition(m.isSwitching)
         m.setState(next)
         precondition(
           !m.isSwitching && m.state.id == next.id && m.directory.activeID == expectedContact)
       }
+      if dynamicMode {
+        let expectedVisited = dynamicVisited[i]
+        guard let updated = m.directory.byId[expectedContact] else {
+          fatalError("dynamic missing contact \(expectedContact)")
+        }
+        precondition(updated.last?.id == next.id)
+        precondition(updated.recent == Double(expectedVisited))
+        let allContacts = m.directory.all
+        precondition(allContacts.first?.id == expectedContact)
+        for pair in zip(allContacts, allContacts.dropFirst()) {
+          precondition(pair.0.recent >= pair.1.recent)
+        }
+        let visibleContacts = m.directory.visible
+        precondition(visibleContacts.first?.id == expectedContact)
+        for pair in zip(visibleContacts, visibleContacts.dropFirst()) {
+          precondition(pair.0.recent >= pair.1.recent)
+        }
+      }
+      return elapsed
     }
     let initial = m.replyCache.parseCount
     var typing = [Double]()
@@ -163,10 +267,14 @@ import SwiftUI
       if contactsMode { typing.append(sampleMs) }
     }
     precondition(initial > 0 && m.replyCache.parseCount == initial)
-    let jumps = (0..<36).map { i in
-      ms {
-        let span = accessible ? max(0, d.bounds.height - sv.contentSize.height) : height
-        sv.contentView.scroll(to: NSPoint(x: 0, y: span * CGFloat((i * 11 + 1) % 36) / 35))
+    var diagRecords = [(index: Int, step: Int, targetY: CGFloat, minY: CGFloat, ms: Double)]()
+    if diagnose { diagRecords.reserveCapacity(36) }
+    let jumps: [Double] = (0..<36).map { i in
+      let step = (i * 11 + 1) % 36
+      let span = accessible ? max(0, d.bounds.height - sv.contentSize.height) : height
+      let targetY = span * CGFloat(step) / 35
+      let elapsed = ms {
+        sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         sv.reflectScrolledClipView(sv.contentView)
         d.layoutSubtreeIfNeeded()
         if accessible {
@@ -174,8 +282,12 @@ import SwiftUI
           layout()
         }
       }
+      if diagnose {
+        diagRecords.append((i, step, targetY, sv.contentView.bounds.minY, elapsed))
+      }
+      return elapsed
     }
-    let dir = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("/") })
+    let dir = args.first(where: { $0.hasPrefix("/") })
     var reachedBottom = false
     var bottomMinY: CGFloat = -1
     if !accessible {
@@ -185,6 +297,84 @@ import SwiftUI
           "cached", initial, "contacts", m.directory.all.count, "typingP95Ms", p95(typing))
       } else {
         print("bench", mode, first, p95(switching), p95(jumps), height, sv.contentView.bounds.minY, "cached", initial)
+      }
+    }
+    if dynamicMode {
+      print(
+        "PASS dynamic", mode, "contacts", m.directory.all.count,
+        "switches", switching.count, "uniqueHashes", Set(dynamicHashes).count,
+        "switchP95Ms", p95(switching), "topContact", m.directory.all.first?.id ?? "")
+    }
+    if diagnose {
+      let viewport = sv.contentSize.height
+      let topicsHeight: CGFloat = 500 * (41 + 8) - 8
+      let contactEnd: CGFloat = search ? max(0, d.bounds.height - topicsHeight) : 0
+      func zone(minY: CGFloat) -> String {
+        guard search, contactEnd > 0 else { return "topics" }
+        if minY + viewport <= contactEnd { return "contacts" }
+        if minY >= contactEnd { return "topics" }
+        return "boundary"
+      }
+      func fmt(_ value: CGFloat) -> String { String(format: "%.1f", Double(value)) }
+      func fmtMs(_ value: Double) -> String { String(format: "%.3f", value) }
+      print(
+        "diagnose-meta", mode, "contacts", m.directory.all.count,
+        "docH", fmt(d.bounds.height), "viewport", fmt(viewport),
+        "span", fmt(max(0, d.bounds.height - viewport)), "contactEnd", fmt(contactEnd),
+        "p95Ms", fmtMs(p95(jumps)))
+      var byZone = [String: [Double]]()
+      for rec in diagRecords {
+        let z = zone(minY: rec.minY)
+        byZone[z, default: []].append(rec.ms)
+        print(
+          "diagnose-jump", "i=\(rec.index)", "step=\(rec.step)",
+          "targetY=\(fmt(rec.targetY))", "minY=\(fmt(rec.minY))",
+          "zone=\(z)", "ms=\(fmtMs(rec.ms))")
+      }
+      for z in ["contacts", "boundary", "topics"] {
+        if let values = byZone[z], !values.isEmpty {
+          print(
+            "diagnose-zone", z, "count=\(values.count)",
+            "p95Ms=\(fmtMs(p95(values)))", "maxMs=\(fmtMs(values.max() ?? 0))")
+        }
+      }
+      let liveSpan = max(0, d.bounds.height - viewport)
+      func clampY(_ y: CGFloat) -> CGFloat { min(max(0, y), liveSpan) }
+      var probes = [(label: String, y: CGFloat, fromY: CGFloat)]()
+      if search && contactEnd > 0 {
+        probes.append(("contacts-top", 0, liveSpan))
+        probes.append(("contacts-mid", clampY((contactEnd - viewport) * 0.5), liveSpan))
+        probes.append(("boundary", clampY(contactEnd - viewport * 0.5), liveSpan))
+        probes.append(("topics-top", clampY(contactEnd + 16), 0))
+      }
+      probes.append(("topics-mid", clampY(liveSpan * 0.5), 0))
+      probes.append(("topics-bottom", liveSpan, 0))
+      if let customTargetY {
+        let clamped = clampY(customTargetY)
+        let fromY: CGFloat = clamped < liveSpan * 0.5 ? liveSpan : 0
+        probes.append(("fixed", clamped, fromY))
+      }
+      func jumpOnce(_ y: CGFloat) -> Double {
+        ms {
+          sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+          sv.reflectScrolledClipView(sv.contentView)
+          d.layoutSubtreeIfNeeded()
+          if accessible {
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60.0))
+            layout()
+          }
+        }
+      }
+      for probe in probes {
+        _ = jumpOnce(probe.fromY)
+        let jumpMs = jumpOnce(probe.y)
+        let actualY = sv.contentView.bounds.minY
+        let repeatMs = jumpOnce(probe.y)
+        print(
+          "diagnose-probe", probe.label,
+          "fromY=\(fmt(probe.fromY))", "targetY=\(fmt(probe.y))",
+          "minY=\(fmt(actualY))", "zone=\(zone(minY: actualY))",
+          "jumpMs=\(fmtMs(jumpMs))", "repeatMs=\(fmtMs(repeatMs))")
       }
     }
     if accessible || dir != nil {

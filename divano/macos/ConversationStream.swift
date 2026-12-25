@@ -54,28 +54,40 @@ struct ConversationStream: View {
         }
       }.onAppear {
         let target = stream.focusReply
+        let roomID = stream.roomID
+        let token = stream.focusReplyToken
         DispatchQueue.main.async {
           if target.isEmpty {
-            proxy.scrollTo("bottom", anchor: .bottom)
-          } else if model.focusReply == target {
+            if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+          } else if model.consumeFocusReply(target, roomID: roomID, token: token) {
             following = false
             proxy.scrollTo(target, anchor: .top)
-            model.focusReply = ""
           }
         }
       }
       .onChange(of: stream.tailKey) { _, _ in
-        if following { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
-      }.onChange(of: stream.focusReply) { _, id in
+        let roomID = stream.roomID
+        if following {
+          DispatchQueue.main.async {
+            if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+          }
+        }
+      }.onChange(of: stream.focusReplyToken) { _, token in
+        let id = stream.focusReply
+        let roomID = stream.roomID
         guard !id.isEmpty else { return }
         following = false
         DispatchQueue.main.async {
+          guard model.consumeFocusReply(id, roomID: roomID, token: token) else { return }
+          following = false
           proxy.scrollTo(id, anchor: .top)
-          model.focusReply = ""
         }
       }.onChange(of: stream.scrollRequest) { _, _ in
+        let roomID = stream.roomID
         following = true
-        DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+        DispatchQueue.main.async {
+          if model.state.id == roomID { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
       }
     }
   }
@@ -170,7 +182,8 @@ private struct ChatRow: View {
                 MessageText(value: card.intro, font: size, expand: row.flag("expanded"))
               }
               if let source = parsedInfo.source, let identity = parsedInfo.identity {
-                ReplyCardView(model: model, source: source, card: card).id(identity)
+                ReplyCardView(model: model, source: source, card: card, identity: identity)
+                  .id(identity)
               } else {
                 Label("只读卡片", systemImage: "lock").foregroundStyle(Ink.sub)
                 Text(verbatim: card.labels.joined(separator: " · ")).textSelection(.enabled)

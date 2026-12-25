@@ -68,7 +68,7 @@ struct CardSource: Hashable {
 
 extension SineSession {
   var cardBlockReason: String? {
-    if !online { return "等待重新连接" }
+    if !online || isAwaitingReconnectState { return "等待重新连接" }
     if hasCurrentOfflineConflict { return "请先核对离线草稿" }
     if staged != nil { return "请先处理暂存的技能草稿" }
     if context.hasSelections { return "请先核对或取消本轮交接" }
@@ -105,6 +105,7 @@ extension SineSession {
     let name = row["name"].or(source.member)
     let caption = "回复「\(name)」的「\(card.title)」"
     refreshDraft(Self.quoteCardDraft(caption + "\n" + answer))
+    clearCardDraft(source.identity)
     focus += 1
     return true
   }
@@ -115,35 +116,82 @@ struct ReplyCardView: View {
   @ObservedObject private var cardState: CardSlice
   let source: CardSource
   let card: ReplyCard
-  @SineState private var selected = Set<Int>()
-  @SineState private var values = [Int: String]()
-  @SineState private var confirming = false
-  init(model: SineSession, source: CardSource, card: ReplyCard) {
+  let identity: CardSource.Identity
+  init(
+    model: SineSession, source: CardSource, card: ReplyCard,
+    identity: CardSource.Identity? = nil
+  ) {
     self.model = model
     _cardState = ObservedObject(wrappedValue: model.cardSlice)
     self.source = source
     self.card = card
+    self.identity = identity ?? source.identity
   }
-  private var heading: String {
+  private var currentDraft: CardDraft {
+    cardState.drafts[identity.room]?[identity] ?? CardDraft()
+  }
+  private func heading(for draft: CardDraft) -> String {
     switch card.kind {
     case .Choice: return "选择方案"
     case .Form: return "填写参数"
-    case .Tasks: return "任务清单 · 已选 \(selected.count)/\(card.items.count)"
+    case .Tasks: return "任务清单 · 已选 \(draft.selected.count)/\(card.items.count)"
     }
   }
 
-  private func readableName(_ value: String) -> String? {
+  static func sanitizeEndpoint(_ raw: String) -> String? {
+    let trimmed = raw.trimmed
+    guard !trimmed.isEmpty else { return nil }
+    let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
+    guard let components = URLComponents(string: candidate),
+      let scheme = components.scheme?.lowercased(),
+      scheme == "http" || scheme == "https",
+      let rawHost = components.host?.lowercased(),
+      !rawHost.isEmpty
+    else { return nil }
+    let unbracketed =
+      rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+      ? String(rawHost.dropFirst().dropLast()) : rawHost
+    guard UUID(uuidString: unbracketed) == nil,
+      !rawHost.contains("@"), !rawHost.contains("/"),
+      !rawHost.contains("?"), !rawHost.contains("#"),
+      !rawHost.contains(where: \.isWhitespace),
+      unbracketed.range(
+        of: #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
+        options: [.regularExpression, .caseInsensitive]) == nil,
+      unbracketed.range(
+        of: #"^(?:sk-|rk-|gh[pousr]_|github_pat_|aiza|akia|xox[baprs]-)"#,
+        options: [.regularExpression, .caseInsensitive]) == nil
+    else { return nil }
+    let host = unbracketed.contains(":") ? "[\(unbracketed)]" : unbracketed
+    if let port = components.port {
+      let isDefault = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+      return isDefault ? host : "\(host):\(port)"
+    }
+    return host
+  }
+
+  static func readableName(_ value: String) -> String? {
     let text = value.trimmed
-    guard !text.isEmpty, UUID(uuidString: text) == nil else { return nil }
+    guard !text.isEmpty, UUID(uuidString: text) == nil,
+      !text.contains("://"),
+      text.range(
+        of: #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
+        options: [.regularExpression, .caseInsensitive]) == nil,
+      text.range(
+        of: #"(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w-]{5,}"#,
+        options: [.regularExpression, .caseInsensitive]) == nil
+    else { return nil }
     return text
   }
 
-  private func serviceName(_ member: String) -> String {
+  static func serviceName(_ member: String) -> String {
     Ink.letters[member] ?? readableName(member) ?? "助手"
   }
 
-  private func readableModel(member: String, model slug: String, route: String) -> String {
-    if let item = model.models.first(where: { $0.id == route }),
+  static func readableModel(
+    member: String, model slug: String, route: String, models: [SineItem]
+  ) -> String {
+    if let item = models.first(where: { $0.id == route }),
       let name = readableName(item["name"])
     {
       return name
@@ -156,58 +204,90 @@ struct ReplyCardView: View {
     return readableName(slug) ?? serviceName(member)
   }
 
+  static func describeRoute(
+    member: String, model slug: String, route: String, models: [SineItem]
+  ) -> (routeLabel: String, missingConnection: Bool) {
+    if let entry = models.first(where: { $0.id == route }) {
+      let service = readableName(entry["service"]) ?? serviceName(member)
+      let modelName = readableName(entry["name"])
+        ?? readableModel(member: member, model: slug, route: route, models: models)
+      let endpoint = sanitizeEndpoint(entry["endpoint"])
+      var parts = [service]
+      if modelName != service { parts.append(modelName) }
+      if let endpoint, endpoint != service, endpoint != modelName { parts.append(endpoint) }
+      return (parts.joined(separator: " · "), false)
+    }
+    let service = serviceName(member)
+    let modelLabel = readableModel(member: member, model: slug, route: route, models: models)
+    let base = modelLabel == service ? service : "\(service) / \(modelLabel)"
+    if member == "api" {
+      return ("\(base)（原连接已删除，无法核实）", true)
+    }
+    return (base, false)
+  }
+
+  static func endpointSummary(
+    displayName: String?, member: String, model slug: String, route: String, models: [SineItem]
+  ) -> String {
+    let service = serviceName(member)
+    let info = describeRoute(member: member, model: slug, route: route, models: models)
+    guard let name = displayName.flatMap(readableName), name != service else {
+      return info.routeLabel
+    }
+    return "\(name) · \(info.routeLabel)"
+  }
+
   private var sourceSummary: String {
-    let service = serviceName(source.member)
     let rowName = model.rows.first(where: { $0.id == source.message }).flatMap {
-      readableName($0["name"])
+      Self.readableName($0["name"])
     }
     let ownerName = model.people.first(where: { $0.id == source.owner }).flatMap {
-      readableName($0["name"])
+      Self.readableName($0["name"])
     }
-    let name = rowName ?? ownerName ?? service
-    let modelLabel = readableModel(
-      member: source.member, model: source.model, route: source.member + ":" + source.model)
-    let routeLabel = modelLabel == service ? service : "\(service) / \(modelLabel)"
-    return name == service ? routeLabel : "\(name) · \(routeLabel)"
+    return Self.endpointSummary(
+      displayName: rowName ?? ownerName,
+      member: source.member, model: source.model,
+      route: source.member + ":" + source.model, models: model.models)
   }
 
   private var targetSummary: String {
     let parsed = SineSession.parseRouteID(source.route)
     let member = parsed?.member ?? ""
     let slug = parsed?.model ?? ""
-    let service = serviceName(member)
-    let currentName = readableName(model.person.id == source.assistant ? model.person["name"] : "")
+    let currentName = Self.readableName(
+      model.person.id == source.assistant ? model.person["name"] : "")
     let listedName = model.people.first(where: { $0.id == source.assistant }).flatMap {
-      readableName($0["name"])
+      Self.readableName($0["name"])
     }
-    let name = currentName ?? listedName ?? service
-    let modelLabel = readableModel(member: member, model: slug, route: source.route)
-    let routeLabel = modelLabel == service ? service : "\(service) / \(modelLabel)"
-    return name == service ? routeLabel : "\(name) · \(routeLabel)"
+    return Self.endpointSummary(
+      displayName: currentName ?? listedName,
+      member: member, model: slug, route: source.route, models: model.models)
   }
 
-  private func apply(_ confirmed: Bool) {
-    if model.useCard(source, selected: selected, values: values, confirmed: confirmed) {
-      selected.removeAll()
-      values.removeAll()
-    }
+  private func apply(_ confirmed: Bool, draft: CardDraft) {
+    _ = model.useCard(source, selected: draft.selected, values: draft.values, confirmed: confirmed)
   }
   var body: some View {
     let issue = cardState.blockReason
+    let editable = cardState.isEditable
     let scale = cardState.scale
-    let valid = card.answer(selected: selected, values: values) != nil
+    let draft = currentDraft
+    let valid = card.answer(selected: draft.selected, values: draft.values) != nil
     let caption = source.previous ? "历史卡片 · 再次使用" :
       source.redirect ? "当前接收人或模型不同" : "仅填草稿，发送前核对"
     let needsCheck = source.previous || source.redirect
+    let dialogPresented = Binding(
+      get: { draft.confirmingSource == source && issue == nil },
+      set: { active in model.setCardConfirming(source, active: active) }
+    )
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Label(heading, systemImage: card.kind == .Tasks ? "checklist" : "rectangle.on.rectangle")
+        Label(heading(for: draft), systemImage: card.kind == .Tasks ? "checklist" : "rectangle.on.rectangle")
           .foregroundStyle(Ink.green).font(.system(size: 15, weight: .medium))
         Spacer()
-        if !selected.isEmpty || !values.isEmpty {
-          Button("重置") {
-            selected.removeAll()
-            values.removeAll()
+        if draft.hasInput || draft.confirmingSource != nil {
+          Button(card.kind == .Form ? "清空" : "重置") {
+            model.clearCardDraft(identity)
           }.buttonStyle(QuietButton())
         }
       }
@@ -217,10 +297,12 @@ struct ReplyCardView: View {
         Text("只填普通参数。密码、手机号和验证码请用安全表单。")
           .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
         ForEach(card.fields.indices, id: \.self) { index in
-          input(index, card.fields[index])
+          input(index, card.fields[index], draft: draft, editable: editable)
         }
       } else {
-        ForEach(card.items.indices, id: \.self) { index in option(index) }
+        ForEach(card.items.indices, id: \.self) { index in
+          option(index, draft: draft, editable: editable)
+        }
       }
       Divider()
       HStack {
@@ -228,12 +310,12 @@ struct ReplyCardView: View {
           .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
         Spacer()
         Button(needsCheck ? "核对后使用" : "放入草稿") {
-          if needsCheck { confirming = true } else { apply(false) }
+          if needsCheck { model.setCardConfirming(source, active: true) } else { apply(false, draft: draft) }
         }.buttonStyle(QuietButton(prominent: true, pad: 14))
           .disabled(issue != nil || !valid)
-          .confirmationDialog("核对卡片来源", isPresented: $confirming, titleVisibility: .visible) {
-            Button("仍放入草稿") { apply(true) }
-            Button("取消", role: .cancel) {}
+          .confirmationDialog("核对卡片来源", isPresented: dialogPresented, titleVisibility: .visible) {
+            Button("仍放入草稿") { apply(true, draft: draft) }
+            Button("取消", role: .cancel) { model.setCardConfirming(source, active: false) }
           } message: {
             Text(verbatim: (source.previous ? "这是旧回合的卡片。\n" : "") +
               "来源为 \(sourceSummary)\n" +
@@ -244,20 +326,28 @@ struct ReplyCardView: View {
       .background(Ink.page, in: RoundedRectangle(cornerRadius: 16))
       .overlay(RoundedRectangle(cornerRadius: 16).stroke(Ink.border))
       .tint(Ink.green)
-      .onChange(of: source) { _, _ in confirming = false }
+      .onChange(of: source) { oldValue, _ in
+        model.setCardConfirming(oldValue, active: false)
+        model.setCardConfirming(source, active: false)
+      }
+      .onChange(of: cardState.blockReason) { _, reason in
+        if reason != nil { model.setCardConfirming(source, active: false) }
+      }
   }
 
-  private func option(_ index: Int) -> some View {
-    let checked = selected.contains(index)
+  private func option(_ index: Int, draft: CardDraft, editable: Bool) -> some View {
+    let checked = draft.selected.contains(index)
     let mark = card.kind == .Tasks ? "square" : "circle"
     return Button {
+      var next = draft.selected
       if card.kind == .Choice {
-        selected = [index]
+        next = [index]
       } else if checked {
-        selected.remove(index)
+        next.remove(index)
       } else {
-        selected.insert(index)
+        next.insert(index)
       }
+      model.setCardSelected(source, selected: next)
     } label: {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: checked ? "checkmark." + mark + ".fill" : mark)
@@ -269,11 +359,16 @@ struct ReplyCardView: View {
         checked ? Ink.selected : Ink.chip, in: RoundedRectangle(cornerRadius: 10)
       )
       .contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityValue(checked ? "已选" : "未选")
+    }.buttonStyle(.plain).disabled(!editable).accessibilityValue(checked ? "已选" : "未选")
   }
 
-  private func input(_ index: Int, _ field: ReplyCard.Field) -> some View {
-    let value = Binding(get: { values[index] ?? "" }, set: { values[index] = $0.isEmpty ? nil : $0 })
+  private func input(
+    _ index: Int, _ field: ReplyCard.Field, draft: CardDraft, editable: Bool
+  ) -> some View {
+    let value = Binding(
+      get: { draft.values[index] ?? "" },
+      set: { model.setCardFieldValue(source, index: index, value: $0) }
+    )
     return VStack(alignment: .leading, spacing: 5) {
       Text(verbatim: field.label + (field.required == false ? "（选填）" : ""))
         .fixedSize(horizontal: false, vertical: true)
@@ -281,7 +376,7 @@ struct ReplyCardView: View {
         Picker(field.label, selection: value) {
           Text("请选择").tag("")
           ForEach(options, id: \.self) { option in Text(verbatim: option).tag(option) }
-        }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
+        }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading).disabled(!editable)
         if !value.wrappedValue.isEmpty {
           Text(verbatim: value.wrappedValue).foregroundStyle(Ink.sub)
             .fixedSize(horizontal: false, vertical: true)
@@ -290,7 +385,7 @@ struct ReplyCardView: View {
         }
       } else {
         TextField(field.type == .number ? "输入数字" : "最多 240 字", text: value)
-          .sineField().accessibilityLabel(field.label)
+          .sineField().disabled(!editable).accessibilityLabel(field.label)
         if !value.wrappedValue.isEmpty, let message = field.error(for: value.wrappedValue) {
           Text(verbatim: message).foregroundStyle(Ink.warning)
         } else if value.wrappedValue.isEmpty && field.required != false {

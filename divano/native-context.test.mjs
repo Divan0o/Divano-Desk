@@ -5998,3 +5998,336 @@ test("readonly, imported, historyOnly and cross-env rooms render legacy pending/
     assert.ok(view.rows.find((r) => r.body === "历史检查执行中")?.localToken);
   }
 });
+
+test("shared rules.json privateLabelExamples and archive noteFor block Hangul fillers, pure invisible text and compound fields while preserving Korean and emojis", async (t) => {
+  const { default: rules } = await import("./macos/native/rules.json", { with: { type: "json" } });
+  const { noteFor, sensitive } = await import("./macos/native/archive.mjs");
+  assert.ok(Object.keys(rules.privateLabelExamples).length > 0);
+  for (const [sample, expected] of Object.entries(rules.privateLabelExamples)) {
+    assert.equal(sensitive(sample), expected, sample);
+  }
+  const f = fixture(t, { signedIn: false });
+  const baseRoom = f.room();
+  const makeView = (body, name = "小弦") => ({
+    time: 2,
+    rows: [
+      { id: "u1", role: "user", body: "核对归档", time: 1 },
+      { id: "a1", role: "assistant", name, state: "completed", body, time: 2 },
+    ],
+  });
+  for (const blocked of [
+    "密\u3164码",
+    "p\u115Fassword",
+    "jwt\u3164Token",
+    "oauth\u1160Token",
+    "id\u3164Token",
+    "login\uFFA0Token",
+    "sms\u3164Otp",
+    "bank\u115FPin",
+    "work\u1160Phone",
+    "12-f-a",
+    "12\u3164-\u1160f\uFFA0-\u115Fa",
+    "API\u3164Token 预算",
+    "正常\u3164文字",
+    "\u3164",
+    "\u115F\u1160\uFFA0",
+    "\u200B",
+    "\u200D",
+    "\uFE0F",
+  ]) {
+    assert.equal(noteFor(baseRoom, makeView(blocked)), undefined, blocked);
+  }
+  assert.equal(noteFor({ ...baseRoom, title: "密\u3164码" }, makeView("正常回复")), undefined);
+  const packetDisguised = {
+    ...baseRoom,
+    entries: [
+      { id: uuid(), time: 1, text: "问", kind: "follow", packets: [{ body: "work\u3164Phone" }] },
+    ],
+  };
+  assert.equal(noteFor(packetDisguised, makeView("正常回复")), undefined);
+  const keptText =
+    "한글 제목 · 안녕하세요 · 👩🏽‍💻 · 👨‍👩‍👧‍👦 · 🏳️‍🌈 · ❤️ · می\u200Cخواهم · iPhone · headphones · OpenCV C++ · Step 2: Fast · Token 额度";
+  const keptNote = noteFor(baseRoom, makeView(keptText));
+  assert.ok(keptNote);
+  assert.ok(keptNote.text.includes(keptText));
+  // Compound word boundaries distinguish technical phrases from complete sensitive compounds.
+  const { sensitiveReason, sensitiveReasons } = await import("./macos/native/archive.mjs");
+  for (const allowed of [
+    "pin codec",
+    "pin codecs",
+    "Pin Codec",
+    "pinCodec",
+    "pinCodecs",
+    "valid token budget",
+    "invalid token count",
+    "VALID TOKEN BUDGET",
+    "INVALID TOKEN COUNT",
+    "capital key",
+    "network phone",
+    "src/recovery/code.ts",
+  ]) {
+    assert.equal(sensitiveReason(allowed), "", allowed);
+  }
+  assert.equal(sensitiveReason("valid\u3164token\u3164budget"), "");
+  assert.equal(noteFor(baseRoom, makeView("valid\u3164token\u3164budget")), undefined);
+  const techText = "pin codec · valid token budget · invalid token count";
+  assert.ok(noteFor(baseRoom, makeView(techText))?.text.includes(techText));
+  for (const [sample, expected] of [
+    ["pin code", sensitiveReasons.code],
+    ["pinCode", sensitiveReasons.code],
+    ["pin_code", sensitiveReasons.code],
+    ["pin-code", sensitiveReasons.code],
+    ["pin\u3164code", sensitiveReasons.code],
+    ["myPinCode", sensitiveReasons.code],
+    ["pinCodeString", sensitiveReasons.code],
+    ["PIN_CODE", sensitiveReasons.code],
+    ["bankPin", sensitiveReasons.code],
+    ["bank pin", sensitiveReasons.code],
+    ["bank\u115FPin", sensitiveReasons.code],
+    ["myBankPin", sensitiveReasons.code],
+    ["BANK_PIN", sensitiveReasons.code],
+    ["idToken", sensitiveReasons.credential],
+    ["id token", sensitiveReasons.credential],
+    ["id_token", sensitiveReasons.credential],
+    ["id-token", sensitiveReasons.credential],
+    ["id\u3164Token", sensitiveReasons.credential],
+    ["userIdToken", sensitiveReasons.credential],
+    ["idTokens", sensitiveReasons.credential],
+    ["ID_TOKEN", sensitiveReasons.credential],
+    ["valid\u3164id\u3164token", sensitiveReasons.credential],
+    ["银行卡", sensitiveReasons.contact],
+    ["银行卡号", sensitiveReasons.contact],
+    ["j/w/t/T/o/k/e/n", sensitiveReasons.credential],
+    ["j|w|t|T|o|k|e|n", sensitiveReasons.credential],
+    ["j / w / t / T / o / k / e / n", sensitiveReasons.credential],
+    ["j | w | t | T | o | k | e | n", sensitiveReasons.credential],
+    ["J/W/T/T/O/K/E/N", sensitiveReasons.credential],
+    ["j/w/t/T/o/k/e/n/s", sensitiveReasons.credential],
+    ["j/w/t/T/o/k/e/ns", sensitiveReasons.credential],
+    ["ｊ／ｗ／ｔ／Ｔ／ｏ／ｋ／ｅ／ｎ", sensitiveReasons.credential],
+    ["j/w|t/T|o/k|e/n", sensitiveReasons.credential],
+    ["j/\u0301w/t/T/o/k/e/n", sensitiveReasons.credential],
+    ["请检查j/w/t/T/o/k/e/n字段", sensitiveReasons.credential],
+    ["i/d/T/o/k/e/n", sensitiveReasons.credential],
+    ["i|d|T|o|k|e|n", sensitiveReasons.credential],
+    ["i/d/t/o/k/e/n", sensitiveReasons.credential],
+    ["s/m/s/O/t/p", sensitiveReasons.code],
+    ["s|m|s|O|t|p", sensitiveReasons.code],
+    ["\u017f/m/s/O/t/p", sensitiveReasons.code],
+    ["\u017fmsOtp", sensitiveReasons.code],
+    ["w/o/r/k/P/h/o/n/e", sensitiveReasons.contact],
+    ["w|o|r/k|P/h|o/n|e", sensitiveReasons.contact],
+    ["w|o|r|k|P|h|o|n|e", sensitiveReasons.contact],
+    ["b/a/n/k/P/i/n", sensitiveReasons.code],
+    ["b|a|n|k|P|i|n", sensitiveReasons.code],
+    ["p/i/n/C/o/d/e", sensitiveReasons.code],
+    ["p|i|n|C|o|d|e", sensitiveReasons.code],
+    ["ｐ｜ｉ｜ｎ｜Ｃ｜ｏ｜ｄ｜ｅ", sensitiveReasons.code],
+    ["| p|i|n|C|o|d|e |", sensitiveReasons.code],
+    ["bank/pin 和 b/a/n/k/P/i/n", sensitiveReasons.code],
+    ["sms/otp", sensitiveReasons.code],
+  ]) {
+    assert.equal(sensitiveReason(sample), expected, sample);
+    assert.equal(noteFor(baseRoom, makeView(sample)), undefined, sample);
+  }
+  for (const allowed of [
+    "src/recovery/code.ts",
+    "docs/api/key.md",
+    "docs/jwt/token",
+    "auth/token",
+    "jwt/token",
+    "id/token",
+    "work/phone",
+    "bank/pin",
+    "pin/code",
+    "pin/codes",
+    "pin/codec",
+    "| recovery | code |",
+    "| jwt | token |",
+    "| id | token | 说明 |",
+    "jwt | token 说明",
+    "bank | pin 流程",
+    "pin | code 枚举",
+    "work | phone 字段说明",
+  ]) {
+    assert.equal(sensitiveReason(allowed), "", allowed);
+    assert.ok(noteFor(baseRoom, makeView(allowed))?.text.includes(allowed), allowed);
+  }
+});
+
+test("archived rooms cannot be renamed and rename/section enforce Unicode validation with correlated requestId receipts", async (t) => {
+  const f = fixture(t, { signedIn: false });
+  const { c, events } = f;
+  const roomId = c.selected;
+  const archivedId = uuid();
+  c.store.save({ ...f.room(), id: archivedId, revision: "", archived: true, title: "归档原标题" });
+  const badArchivedReq = uuid();
+  await c.receive({ op: "rename", id: archivedId, title: "新名称", requestId: badArchivedReq });
+  const archivedIssue = events.findLast(([n]) => n === "issue")?.[1];
+  assert.equal(archivedIssue?.op, "rename");
+  assert.equal(archivedIssue?.requestId, badArchivedReq);
+  assert.match(archivedIssue?.text ?? "", /已归档/u);
+  assert.equal(c.store.room(archivedId).title, "归档原标题");
+
+  const invalidSamples = [
+    "   ",
+    "\u3164",
+    "a\u3164b",
+    "a\u115Fb",
+    "a\u1160b",
+    "a\uFFA0b",
+    "\u200B",
+    "\u034F",
+    "\u180E",
+    "\u2060",
+    "\uFEFF",
+    "\u00AD",
+    "\u200Ea",
+    "a\u200F",
+    "\u202Aa",
+    "\u202Ea",
+    "\u2066a",
+    "\u2069a",
+    "\u061Ca",
+    "a\u2028b",
+    "a\u2029b",
+    "a\nb",
+    "a\rb",
+    "a\tb",
+    "a\0b",
+    "a\u0007b",
+    "a\u0085b",
+    "\u200D",
+    "a\u200D",
+    "a\u200D\u200Db",
+    "\uFE0F",
+    "a\uFE0F",
+    "❤️\uFE0F",
+    "\u0301",
+  ];
+  for (const bad of [...invalidSamples, "", "\u{1F30A}".repeat(50) + "字"]) {
+    const requestId = uuid();
+    await c.receive({ op: "rename", id: roomId, title: bad, requestId });
+    const issue = events.findLast(([n]) => n === "issue")?.[1];
+    assert.equal(issue?.op, "rename", bad);
+    assert.equal(issue?.requestId, requestId, bad);
+    assert.equal(c.store.room(roomId).title, undefined, bad);
+  }
+  const okRenameReq = uuid();
+  const okTitle = "\u{1F30A}".repeat(50);
+  await c.receive({ op: "rename", id: roomId, title: okTitle, requestId: okRenameReq });
+  assert.deepEqual(events.findLast(([n]) => n === "saved")?.[1], {
+    op: "rename",
+    id: roomId,
+    requestId: okRenameReq,
+  });
+  assert.equal(c.store.room(roomId).title, okTitle);
+  for (const goodTitle of ["한글 제목", "发布 👩🏽‍💻", "设计 ❤️", "می\u200Cخواهم"]) {
+    const req = uuid();
+    await c.receive({ op: "rename", id: roomId, title: goodTitle, requestId: req });
+    assert.equal(c.store.room(roomId).title, goodTitle, goodTitle);
+  }
+
+  const contactId = "person:" + primary.id;
+  for (const bad of [...invalidSamples, "\u{1F30A}".repeat(12) + "字", "置顶"]) {
+    const requestId = uuid();
+    await c.receive({ op: "contact", contact: contactId, key: "section", value: bad, requestId });
+    const issue = events.findLast(([n]) => n === "issue")?.[1];
+    assert.equal(issue?.op, "contact", bad);
+    assert.equal(issue?.requestId, requestId, bad);
+  }
+  for (const goodSection of ["\u{1F30A}".repeat(12), "한글", ""]) {
+    const requestId = uuid();
+    await c.receive({
+      op: "contact",
+      contact: contactId,
+      key: "section",
+      value: goodSection,
+      requestId,
+    });
+    assert.deepEqual(events.findLast(([n]) => n === "saved")?.[1], {
+      op: "contact",
+      id: contactId,
+      requestId,
+    });
+  }
+});
+
+test("multi-connection same-model API card preview distinguishes sanitized source/target, warns on deleted profile and binds origin", async (t) => {
+  const profA = {
+    id: uuid(),
+    name: "华东网关",
+    base: "https://user:pass@east.example:8443/v1?api_key=sk-eastsecret",
+    model: "demo",
+    protocol: "chat",
+    levels: [],
+  };
+  const profB = {
+    id: uuid(),
+    name: "华北网关",
+    base: "https://north.example/v1?token=sk-northsecret",
+    model: "demo",
+    protocol: "chat",
+    levels: [],
+  };
+  const f = fixture(t);
+  f.c.profiles = [profA, profB];
+  const routeA = { member: "api", model: profA.id + "/demo" };
+  const routeB = { member: "api", model: profB.id + "/demo" };
+  const card = f.add(routeA, "说明\n```a2ui\n{}\n```");
+  const room = f.room();
+  room.entries[0].packets[0].replyCard = 1;
+  f.c.store.save(room);
+  const d = {
+    text: "回复同名多连接卡片",
+    replyToCard: card.messageId,
+    draftRevision: uuid(),
+    route: routeB,
+  };
+  await handle(f.c, f.input({ op: "draft", ...d }));
+  await plan(f, { ...d, preview: false });
+  const preview = f.events.findLast(([n]) => n === "preview")?.[1];
+  assert.equal(preview.origin, f.c.selected);
+  assert.equal(preview.id, f.c.selected);
+  assert.ok(preview.explain.includes("api / demo"), preview.explain);
+  assert.ok(preview.explain.includes("华东网关"), preview.explain);
+  assert.ok(preview.explain.includes("east.example:8443"), preview.explain);
+  assert.equal(preview.cards[0].service, "华北网关");
+  assert.equal(preview.cards[0].model, "demo");
+  assert.equal(preview.cards[0].endpoint, "north.example");
+  for (const secret of [
+    profA.id,
+    profB.id,
+    "user:pass",
+    "/v1",
+    "sk-eastsecret",
+    "sk-northsecret",
+  ]) {
+    assert.ok(!preview.explain.includes(secret), secret);
+    assert.ok(!preview.cards[0].endpoint.includes(secret), secret);
+  }
+  // Deleted historical source connection warns explicitly without leaking UUID.
+  f.c.batch = null;
+  f.c.profiles = [profB];
+  await plan(f, { ...d, preview: false });
+  const deletedPreview = f.events.findLast(([n]) => n === "preview")?.[1];
+  assert.ok(deletedPreview.explain.includes("原连接已删除，无法核实"), deletedPreview.explain);
+  assert.ok(!deletedPreview.explain.includes(profA.id));
+  // Blank session preview keeps empty origin and id.
+  f.c.batch = null;
+  f.c.selected = "";
+  await handle(f.c, {
+    op: "begin",
+    id: "",
+    assistant: primary.id,
+    project: project.id,
+    mode: "direct",
+    route: routeB,
+    text: "空白会话预览",
+    nonce: uuid(),
+    preview: true,
+  });
+  const blankPreview = f.events.findLast(([n]) => n === "preview")?.[1];
+  assert.equal(blankPreview.origin, "");
+  assert.equal(blankPreview.id, "");
+});

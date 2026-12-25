@@ -1,4 +1,5 @@
 import Foundation
+import SineCards
 
 struct SineRules: Decodable, Sendable {
   struct APIRule: Decodable, Sendable {
@@ -27,8 +28,10 @@ struct SineRules: Decodable, Sendable {
   let cardGuards: CardGuards
   let privateLabels: [String: [String]]
   let privateLabelWords: [String]
+  let privateLabelCompounds: [String]
   let safeMobileSuffixes: [String]
   let safeTokenSuffixes: [String]
+  let privateLabelExamples: [String: Bool]
   let slashExamples: [String: Bool]
   let skills: Set<String>
   let pathRoots: Set<String>
@@ -42,8 +45,9 @@ struct SineRules: Decodable, Sendable {
   private static let fallback = SineRules(
     uiPrompt: "",
     cardGuards: CardGuards(previousAnswer: "", negatedLead: "", negatedCard: "", metaGuard: ""),
-    privateLabels: [:], privateLabelWords: [], safeMobileSuffixes: [], safeTokenSuffixes: [],
-    slashExamples: [:], skills: [],
+    privateLabels: [:], privateLabelWords: [], privateLabelCompounds: [],
+    safeMobileSuffixes: [], safeTokenSuffixes: [],
+    privateLabelExamples: [:], slashExamples: [:], skills: [],
     pathRoots: [],
     api: [:],
     archiveErrors: [:],
@@ -111,16 +115,47 @@ struct SineRules: Decodable, Sendable {
   }
 
   private static func isCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
-    switch scalar.properties.generalCategory {
-    case .nonspacingMark, .spacingMark, .enclosingMark:
-      return true
-    default:
-      return false
-    }
+    SineUnicodeText.isCombiningMark(scalar)
+  }
+
+  static func isInvisibleFiller(_ scalar: Unicode.Scalar) -> Bool {
+    SineUnicodeText.isInvisibleFiller(scalar)
   }
 
   private static func isFormatOrInvisible(_ scalar: Unicode.Scalar) -> Bool {
-    scalar.properties.generalCategory == .format || scalar == "\u{034F}" || scalar == "\u{180E}"
+    SineUnicodeText.isFormatOrInvisible(scalar)
+  }
+
+  /// Validate single-line user-visible labels (room title, contact section) without mutating input.
+  static func validateLabel(
+    _ value: String, maxUTF16: Int, allowEmpty: Bool = false, name: String
+  ) -> String? {
+    if value.isEmpty {
+      return allowEmpty ? nil : "请输入 1 至 \(maxUTF16) 字的\(name)。"
+    }
+    switch SineUnicodeText.validateScalars(value, stopOnInvalidJoiner: true) {
+    case .bidi:
+      return "\(name)不能包含双向控制字符。"
+    case .lineSeparator:
+      return "\(name)不能包含行或段落分隔符。"
+    case .control:
+      return "\(name)不能包含换行或控制字符。"
+    case .invalidJoiner:
+      return "\(name)不能包含无效的隐藏连接或变体字符。"
+    case .invisible:
+      return "\(name)不能包含不可见或隐藏填充字符。"
+    case .noVisible:
+      return "\(name)不能全是空白或不可见字符。"
+    case nil:
+      break
+    }
+    if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return "\(name)不能全是空白或不可见字符。"
+    }
+    if value.utf16.count > maxUTF16 {
+      return "\(name)过长（最多 \(maxUTF16) 个字符单元，当前 \(value.utf16.count)）。"
+    }
+    return nil
   }
 
   private static func isHorizontalWhitespace(_ scalar: Unicode.Scalar) -> Bool {
@@ -135,7 +170,7 @@ struct SineRules: Decodable, Sendable {
     return String(String.UnicodeScalarView(scalars)).lowercased()
   }
 
-  private static func detectionKey(_ value: String) -> String {
+  private static func detectionKeyCased(_ value: String) -> String {
     // Replace format/invisible scalars before stripping combining marks so U+034F separates words.
     let scalars = value.decomposedStringWithCompatibilityMapping.unicodeScalars.compactMap {
       scalar -> Unicode.Scalar? in
@@ -143,7 +178,101 @@ struct SineRules: Decodable, Sendable {
       if isCombiningMark(scalar) { return nil }
       return scalar
     }
-    return String(String.UnicodeScalarView(scalars)).lowercased()
+    return String(String.UnicodeScalarView(scalars))
+  }
+
+  private static let privateLabelSep =
+    #"[\W_\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u200C\u200D\u3164\uFFA0]*"#
+
+  private final class RegexCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = [String: NSRegularExpression]()
+    func get(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+      let key = "\(options.rawValue):\(pattern)"
+      lock.lock()
+      defer { lock.unlock() }
+      if let cached = storage[key] { return cached }
+      guard let built = try? NSRegularExpression(pattern: pattern, options: options) else {
+        return nil
+      }
+      storage[key] = built
+      return built
+    }
+  }
+
+  private static let compoundLabelTerms = Set(shared.privateLabelCompounds)
+  private static let simpleLabelTerms: [String] =
+    shared.privateLabels.values.joined().filter { !compoundLabelTerms.contains($0) }
+  private static let compoundLabelList: [String] =
+    shared.privateLabels.values.joined().filter { compoundLabelTerms.contains($0) }
+  private static let regexCache = RegexCache()
+  private static func separatedBody(_ term: String) -> String {
+    term.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: privateLabelSep)
+  }
+  private static func isAsciiAlnum(_ s: Unicode.Scalar) -> Bool {
+    isAsciiLower(s) || (s.value >= 48 && s.value <= 57)
+  }
+  private static func asciiCompactKey(_ key: String) -> String {
+    String(String.UnicodeScalarView(key.unicodeScalars.compactMap { s -> Unicode.Scalar? in
+      if isAsciiAlnum(s) { return s }
+      return s.value == 0x017F ? Unicode.Scalar(0x73) : (s.value == 0x212A ? Unicode.Scalar(0x6B) : nil)
+    }))
+  }
+  private static func mayContainTerm(_ term: String, in key: String, compact: String) -> Bool {
+    if term.unicodeScalars.allSatisfy(isAsciiAlnum) { return compact.contains(term) }
+    guard term.unicodeScalars.allSatisfy({ $0.properties.generalCategory == .otherLetter }) else { return true }
+    var pos = key.unicodeScalars.startIndex
+    for s in term.unicodeScalars {
+      guard let hit = key.unicodeScalars[pos...].firstIndex(of: s) else { return false }
+      pos = key.unicodeScalars.index(after: hit)
+    }
+    return true
+  }
+
+  private static func isAsciiLower(_ s: Unicode.Scalar) -> Bool { s.value >= 97 && s.value <= 122 }
+  private static func isAsciiUpper(_ s: Unicode.Scalar) -> Bool { s.value >= 65 && s.value <= 90 }
+  private static func isCompoundBoundary(_ left: Unicode.Scalar, _ right: Unicode.Scalar) -> Bool {
+    let leftLetter = isAsciiLower(left) || isAsciiUpper(left)
+    let rightLetter = isAsciiLower(right) || isAsciiUpper(right)
+    return !leftLetter || !rightLetter || (isAsciiLower(left) && isAsciiUpper(right))
+  }
+
+  private static func checkCompoundEnd(in text: String, at end: String.Index) -> Bool {
+    guard end < text.unicodeScalars.endIndex else { return true }
+    let prev = text.unicodeScalars[text.unicodeScalars.index(before: end)]
+    let next = text.unicodeScalars[end]
+    return isCompoundBoundary(prev, next)
+  }
+
+  private static func hasCompoundMatch(in text: String, regex: NSRegularExpression) -> Bool {
+    let total = (text as NSString).length
+    var location = 0
+    while location < total {
+      guard let match = regex.firstMatch(
+        in: text, range: NSRange(location: location, length: total - location)),
+        let range = Range(match.range, in: text),
+        let start = range.lowerBound.samePosition(in: text.unicodeScalars),
+        let end = range.upperBound.samePosition(in: text.unicodeScalars)
+      else { return false }
+      let leftOk: Bool = {
+        guard start > text.unicodeScalars.startIndex else { return true }
+        let prev = text.unicodeScalars[text.unicodeScalars.index(before: start)]
+        return isCompoundBoundary(prev, text.unicodeScalars[start])
+      }()
+      if leftOk {
+        var rightOk = checkCompoundEnd(in: text, at: end)
+        if !rightOk, match.numberOfRanges > 1,
+          let pluralRange = Range(match.range(at: 1), in: text),
+          let pluralStart = pluralRange.lowerBound.samePosition(in: text.unicodeScalars)
+        {
+          rightOk = checkCompoundEnd(in: text, at: pluralStart)
+        }
+        if rightOk { return true }
+      }
+      let nextScalar = text.unicodeScalars.index(after: start)
+      location = NSRange(nextScalar..<nextScalar, in: text).location
+    }
+    return false
   }
 
   private static func countMatches(of pattern: String, in text: String) -> Int {
@@ -211,28 +340,38 @@ struct SineRules: Decodable, Sendable {
     // Allow only exact ASCII lowercase "/pin" skill and "pin 依赖/版本" wording;
     // uppercase PIN, fullwidth and separated spellings never qualify.
     let skill =
-      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\u034F\u180E-])/pin(?![A-Za-z0-9_/.:=：\p{M}\p{Cf}\u034F\u180E-]|[\s\p{Z}\p{Cf}\u034F\u180E\p{M}]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号|码))"#
+      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0-])/pin(?![A-Za-z0-9_/.:=：\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0-]|[\s\p{Z}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0\p{M}]*(?:\d|[:=：]|(?i:code|number)(?![A-Za-z])|值|号|码))"#
     let dep =
-      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\u034F\u180E-])pin(?![\p{M}\p{Cf}\u034F\u180E])[ \t]*(?:依赖|版本)"#
+      #"(?<![A-Za-z0-9_/.\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0-])pin(?![\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0])[ \t]*(?:依赖|版本)"#
     return countMatches(of: skill + "|" + dep, in: value) == expectedCount
   }
 
   static func isPrivateLabel(_ value: String) -> Bool {
     let words = value.precomposedStringWithCompatibilityMapping.lowercased()
-    let key = detectionKey(value)
+    let casedKey = detectionKeyCased(value)
+    let key = casedKey.lowercased()
     let folded = key.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-    let terms = shared.privateLabels.values.joined()
-    if terms.contains(where: { folded.contains($0) }) { return true }
+    if simpleLabelTerms.contains(where: { folded.contains($0) }) { return true }
+    let compact = asciiCompactKey(key)
+    if compoundLabelList.contains(where: { term in
+      guard mayContainTerm(term, in: key, compact: compact),
+        let regex = regexCache.get(
+          separatedBody(term) + "(" + privateLabelSep + "s)?", options: [.caseInsensitive])
+      else { return false }
+      return hasCompoundMatch(in: casedKey, regex: regex)
+    }) {
+      return true
+    }
     for word in shared.privateLabelWords where !word.isEmpty {
-      let sep = #"[\W_\p{M}\p{Cf}\u034F\u180E\u200C\u200D]*"#
-      let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
-        .joined(separator: sep)
+      guard mayContainTerm(word, in: key, compact: compact) else { continue }
+      let body = separatedBody(word)
       let plural =
         ["token", "phone", "pin", "otp", "cvc", "cvv"].contains(word)
-        ? "(?:" + sep + "s)?"
+        ? "(?:" + privateLabelSep + "s)?"
         : ""
       let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + plural + "(?![a-z])" : body
-      let count = countMatches(of: pattern, in: key)
+      guard let regex = regexCache.get(pattern) else { continue }
+      let count = regex.numberOfMatches(in: key, range: NSRange(key.startIndex..., in: key))
       if count == 0 { continue }
       if word == "pin" {
         if !hasOnlySafePinOccurrences(in: value, expectedCount: count) { return true }
@@ -241,8 +380,8 @@ struct SineRules: Decodable, Sendable {
       if word == "token" || word == "手机" {
         let safePattern =
           word == "token"
-          ? #"(?<![a-z\p{M}\p{Cf}\u034F\u180E])token(?![a-z\p{M}\p{Cf}\u034F\u180E])"#
-          : #"手机(?![\p{M}\p{Cf}\u034F\u180E])"#
+          ? #"(?<![a-z\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0])token(?![a-z\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0])"#
+          : #"手机(?![\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u3164\uFFA0])"#
         var safeCount = 0
         var searchStart = words.startIndex
         while let range = words.range(

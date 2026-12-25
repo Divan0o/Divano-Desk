@@ -2476,6 +2476,336 @@ import SwiftUI
     )
   }
 
+  static func checkDirectoryCache(_ host: Workbench, state: DeskObject) {
+    let people: [DeskObject] = [
+      ["id": "a", "name": "助手甲", "member": "codex", "model": "demo"],
+      ["id": "b", "name": "助手乙", "member": "codex", "model": "demo"],
+      ["id": "c", "name": "助手丙", "member": "codex", "model": "demo"],
+    ]
+    let peopleItems = people.map(SineItem.init)
+    func makeRooms(
+      rA1Title: String = "话题 A1",
+      rA1Pending: Int = 0,
+      rA1State: String = "idle"
+    ) -> [DeskObject] {
+      [
+        [
+          "id": "rA1", "title": rA1Title, "contact": "person:a", "time": 30,
+          "pending": rA1Pending, "state": rA1State,
+        ] as DeskObject,
+        ["id": "rA2", "title": "话题 A2", "contact": "person:a", "time": 10] as DeskObject,
+        ["id": "rB1", "title": "话题 B1", "contact": "person:b", "time": 20] as DeskObject,
+        ["id": "rB2", "title": "话题 B2", "contact": "person:b", "time": 15] as DeskObject,
+        ["id": "rC1", "title": "话题 C1", "contact": "person:c", "time": 5] as DeskObject,
+      ]
+    }
+    func makeContact(
+      _ cid: String, name: String, assistant: String, last: String, visited: Double,
+      pinned: Bool = false, hidden: Bool = false, section: String = ""
+    ) -> DeskObject {
+      [
+        "id": cid, "name": name, "assistant": assistant, "last": last, "visited": visited,
+        "pinned": pinned, "hidden": hidden, "section": section,
+      ]
+    }
+    func makeState(
+      selected: String,
+      rooms: [DeskObject],
+      contacts: [DeskObject],
+      peopleList: [DeskObject] = people,
+      summariesHash: String? = "s1",
+      contactsHash: String? = "c1"
+    ) -> SineItem {
+      var raw: DeskObject = [
+        "id": selected, "ready": true, "rooms": rooms, "contacts": contacts,
+        "people": peopleList, "primary": "p",
+      ]
+      if let summariesHash { raw["summariesHash"] = summariesHash }
+      if let contactsHash { raw["contactsHash"] = contactsHash }
+      return SineItem(raw)
+    }
+
+    let baseContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 10),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB1", visited: 10),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5),
+    ]
+    let d0 = TopicDirectory(
+      state: makeState(selected: "rA1", rooms: makeRooms(), contacts: baseContacts),
+      people: peopleItems)
+    precondition(d0.all.map(\.id) == ["person:a", "person:b", "person:c"])
+    precondition(d0.byId["person:b"]?.last?.id == "rB1")
+
+    // 1. Dynamic contactsHash with visit-only last/visited change preserves contentVersion and re-sorts.
+    let visitContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 10),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5),
+    ]
+    let d1 = d0.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: visitContacts, contactsHash: "c2"),
+      people: peopleItems)
+    precondition(d1.contentVersion == d0.contentVersion && d1.contentIdentity === d0.contentIdentity)
+    precondition(d1.version == d0.version &+ 1 && d1.versionIdentity !== d0.versionIdentity)
+    precondition(d1.all.map(\.id) == ["person:b", "person:a", "person:c"])
+    precondition(d1.visible.map(\.id) == ["person:b", "person:a", "person:c"])
+    precondition(d1.sections.first?.contacts.map(\.id) == ["person:b", "person:a", "person:c"])
+    precondition(d1.byId["person:b"]?.last?.id == "rB2" && d1.byId["person:b"]?.recent == 100)
+
+    // 2. Updating last/visited on the currently selected contact updates defaultLast for later switch.
+    let dSel = d1.updating(
+      state: makeState(
+        selected: "rA2", rooms: makeRooms(), contacts: visitContacts, contactsHash: "c2"),
+      people: peopleItems)
+    precondition(dSel.contentVersion == d0.contentVersion && dSel.byId["person:a"]?.last?.id == "rA2")
+    let selectedVisitContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA2", visited: 20),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5),
+    ]
+    let d2 = dSel.updating(
+      state: makeState(
+        selected: "rA2", rooms: makeRooms(), contacts: selectedVisitContacts, contactsHash: "c3"),
+      people: peopleItems)
+    precondition(d2.contentVersion == d0.contentVersion && d2.version == dSel.version &+ 1)
+    let d3 = d2.updating(
+      state: makeState(
+        selected: "rB1", rooms: makeRooms(), contacts: selectedVisitContacts, contactsHash: "c3"),
+      people: peopleItems)
+    precondition(d3.contentVersion == d0.contentVersion && d3.byId["person:a"]?.last?.id == "rA2")
+    precondition(d3.byId["person:b"]?.last?.id == "rB1")
+
+    // 3. TopicFilterCache reorders matching contacts on visit reorder without re-running search.
+    let cache = TopicFilterCache()
+    TopicBrowser.filterCount = 0
+    let search0 = cache.resolve(directory: d0, scoped: false, contactID: "", query: "助手")
+    precondition(TopicBrowser.filterCount == 1)
+    precondition(search0.contacts.map(\.id) == ["person:a", "person:b", "person:c"])
+    let searchRepeat = cache.resolve(directory: d0, scoped: false, contactID: "", query: "助手")
+    precondition(TopicBrowser.filterCount == 1 && searchRepeat.contacts.map(\.id) == ["person:a", "person:b", "person:c"])
+    let search1 = cache.resolve(directory: d1, scoped: false, contactID: "", query: "助手")
+    precondition(TopicBrowser.filterCount == 1)
+    precondition(search1.contacts.map(\.id) == ["person:b", "person:a", "person:c"])
+    precondition(search1.contacts[0].last?.id == "rB2")
+    let scopedSearch = cache.resolve(directory: d0, scoped: true, contactID: "person:a", query: "话题")
+    precondition(TopicBrowser.filterCount == 2 && scopedSearch.topics.count == 2)
+    let scopedHit = cache.resolve(directory: d1, scoped: true, contactID: "person:a", query: "话题")
+    precondition(TopicBrowser.filterCount == 2 && scopedHit.topics.count == 2)
+
+    // 4. Zero-change dynamic contactsHash refreshes hash cache without bumping version or contentVersion.
+    let dNoopHash = d3.updating(
+      state: makeState(
+        selected: "rB1", rooms: makeRooms(), contacts: selectedVisitContacts, contactsHash: "c4"),
+      people: peopleItems)
+    precondition(dNoopHash.version == d3.version && dNoopHash.contentVersion == d3.contentVersion)
+
+    // 5. No-hash mode handles visit-only, selection-only and unchanged updates without bumping contentVersion.
+    let noHashBase = TopicDirectory(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: baseContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    let noHashVisitContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 10),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB1", visited: 10),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 200),
+    ]
+    let noHashVisit = noHashBase.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: noHashVisitContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    precondition(noHashVisit.contentVersion == noHashBase.contentVersion)
+    precondition(noHashVisit.version == noHashBase.version &+ 1)
+    precondition(noHashVisit.all.map(\.id) == ["person:c", "person:a", "person:b"])
+    let noHashSame = noHashVisit.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: noHashVisitContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    precondition(noHashSame.version == noHashVisit.version && noHashSame.contentVersion == noHashVisit.contentVersion)
+    let noHashSel = noHashVisit.updating(
+      state: makeState(
+        selected: "rB2", rooms: makeRooms(), contacts: noHashVisitContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    precondition(noHashSel.contentVersion == noHashBase.contentVersion && noHashSel.byId["person:b"]?.last?.id == "rB2")
+
+    // 6. Equal-recent tie-breaking matches fresh buildContacts order.
+    let tiedContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 500),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB1", visited: 500),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 500),
+    ]
+    let dTied = noHashVisit.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: tiedContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    let dFreshTied = TopicDirectory(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: tiedContacts,
+        summariesHash: nil, contactsHash: nil),
+      people: peopleItems)
+    precondition(dTied.all.map(\.id) == dFreshTied.all.map(\.id))
+    precondition(dTied.contentVersion == noHashVisit.contentVersion)
+
+    // 7. Combined visit + selection update keeps contentVersion unchanged.
+    let dBoth = d1.updating(
+      state: makeState(
+        selected: "rC1", rooms: makeRooms(), contacts: selectedVisitContacts, contactsHash: "c5"),
+      people: peopleItems)
+    precondition(dBoth.contentVersion == d1.contentVersion && dBoth.version == d1.version &+ 1)
+    precondition(dBoth.byId["person:a"]?.last?.id == "rA2" && dBoth.byId["person:c"]?.last?.id == "rC1")
+
+    // 8. Pinned & hidden transitions bump contentVersion; visit updates inside pinned/hidden preserve sections.
+    let pinnedContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 10),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dPinned = d1.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: pinnedContacts, contactsHash: "c6"),
+      people: peopleItems)
+    precondition(dPinned.contentVersion == d1.contentVersion &+ 1)
+    precondition(dPinned.sections.first?.id == "pinned")
+    precondition(dPinned.sections.first?.contacts.map(\.id) == ["person:c"])
+    let pinnedVisit: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 150),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dPinnedVisit = dPinned.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: pinnedVisit, contactsHash: "c7"),
+      people: peopleItems)
+    precondition(dPinnedVisit.contentVersion == dPinned.contentVersion)
+    precondition(dPinnedVisit.sections.first?.contacts.map(\.id) == ["person:c"])
+    precondition(dPinnedVisit.sections[1].contacts.map(\.id) == ["person:a", "person:b"])
+
+    let hiddenContacts: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA1", visited: 150, hidden: true),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dHidden = dPinnedVisit.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: hiddenContacts, contactsHash: "c8"),
+      people: peopleItems)
+    precondition(dHidden.contentVersion == dPinnedVisit.contentVersion &+ 1)
+    precondition(dHidden.hidden.map(\.id) == ["person:a"] && !dHidden.visible.contains { $0.id == "person:a" })
+    let hiddenVisit: [DeskObject] = [
+      makeContact("person:a", name: "助手甲", assistant: "a", last: "rA2", visited: 300, hidden: true),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dHiddenVisit = dHidden.updating(
+      state: makeState(
+        selected: "rA1", rooms: makeRooms(), contacts: hiddenVisit, contactsHash: "c9"),
+      people: peopleItems)
+    precondition(dHiddenVisit.contentVersion == dHidden.contentVersion)
+    precondition(dHiddenVisit.hidden.map(\.id) == ["person:a"] && dHiddenVisit.hidden[0].recent == 300)
+
+    // 9. Real changes: pending approval unhides contact; contact rename, section edit, room rename, people change and invalid visit type all bump contentVersion.
+    let dPending = dHiddenVisit.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Pending: 1, rA1State: "waiting"),
+        contacts: hiddenVisit,
+        summariesHash: "s2",
+        contactsHash: "c9"),
+      people: peopleItems)
+    precondition(dPending.contentVersion == dHiddenVisit.contentVersion &+ 1)
+    precondition(dPending.busyCount > 0 && dPending.byId["person:a"]?.attention?.id == "rA1")
+    precondition(dPending.byId["person:a"]?.hidden == false && dPending.byId["person:a"]?.canHide == false)
+    precondition(dPending.visible.contains { $0.id == "person:a" })
+
+    let renamedContacts: [DeskObject] = [
+      makeContact("person:a", name: "改名甲", assistant: "a", last: "rA2", visited: 300, hidden: true),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dRenamed = dPending.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Pending: 1, rA1State: "waiting"),
+        contacts: renamedContacts,
+        summariesHash: "s2",
+        contactsHash: "c10"),
+      people: peopleItems)
+    precondition(dRenamed.contentVersion == dPending.contentVersion &+ 1)
+    precondition(dRenamed.contentIdentity !== dPending.contentIdentity)
+    precondition(dRenamed.byId["person:a"]?.name == "改名甲")
+    let searchAfterRename = cache.resolve(directory: dRenamed, scoped: false, contactID: "", query: "助手")
+    precondition(TopicBrowser.filterCount == 3)
+    precondition(searchAfterRename.contacts.map(\.id) == ["person:b", "person:c"])
+
+    let sectionedContacts: [DeskObject] = [
+      makeContact("person:a", name: "改名甲", assistant: "a", last: "rA2", visited: 300, section: "重点"),
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dSection = dRenamed.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Pending: 1, rA1State: "waiting"),
+        contacts: sectionedContacts,
+        summariesHash: "s2",
+        contactsHash: "c11"),
+      people: peopleItems)
+    precondition(dSection.contentVersion == dRenamed.contentVersion &+ 1)
+    precondition(dSection.sections.contains { $0.title == "重点" })
+
+    let dRoomRename = dSection.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Title: "新标题 A1", rA1Pending: 1, rA1State: "waiting"),
+        contacts: sectionedContacts,
+        summariesHash: "s3",
+        contactsHash: "c11"),
+      people: peopleItems)
+    precondition(dRoomRename.contentVersion == dSection.contentVersion &+ 1)
+    precondition(dRoomRename.rawRoomById["rA1"]?["title"] == "新标题 A1")
+
+    let invalidVisitContacts: [DeskObject] = [
+      [
+        "id": "person:a", "name": "改名甲", "assistant": "a", "last": "rA2", "visited": true,
+        "pinned": false, "hidden": false, "section": "重点",
+      ] as DeskObject,
+      makeContact("person:b", name: "助手乙", assistant: "b", last: "rB2", visited: 100),
+      makeContact("person:c", name: "助手丙", assistant: "c", last: "rC1", visited: 5, pinned: true),
+    ]
+    let dInvalid = dRoomRename.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Title: "新标题 A1", rA1Pending: 1, rA1State: "waiting"),
+        contacts: invalidVisitContacts,
+        summariesHash: "s3",
+        contactsHash: "c12"),
+      people: peopleItems)
+    precondition(dInvalid.contentVersion == dRoomRename.contentVersion &+ 1)
+
+    let updatedPeople: [DeskObject] = [
+      ["id": "a", "name": "改名甲", "member": "codex", "model": "demo"],
+      ["id": "b", "name": "助手乙", "member": "codex", "model": "demo"],
+      ["id": "c", "name": "助手丙", "member": "codex", "model": "demo"],
+    ]
+    let dPeople = dInvalid.updating(
+      state: makeState(
+        selected: "rA1",
+        rooms: makeRooms(rA1Title: "新标题 A1", rA1Pending: 1, rA1State: "waiting"),
+        contacts: invalidVisitContacts,
+        peopleList: updatedPeople,
+        summariesHash: "s3",
+        contactsHash: "c12"),
+      people: updatedPeople.map(SineItem.init))
+    precondition(dPeople.contentVersion == dInvalid.contentVersion &+ 1)
+
+    print("PASS directory visit cache, dynamic/no-hash updates, tie-break, TopicFilterCache reorder, pinned/hidden, rename and pending approval")
+  }
+
   static func checkContacts(_ host: Workbench, state: DeskObject) {
     let sample = contactSample(state)
     let m = SineSession(host, skillStore: nil)
@@ -3245,8 +3575,394 @@ import SwiftUI
     precondition(
       recorded.last?["op"] == "begin" && recorded.last?.raw["replyToCard"] == nil
         && recorded.last?["mode"] == "direct")
+    // Shared rules.json vectors for compound credentials/codes/contact, Hangul fillers, Korean, emojis and Token quota.
+    precondition(!SineRules.shared.privateLabelExamples.isEmpty)
+    for (label, expected) in SineRules.shared.privateLabelExamples {
+      precondition(SineRules.isPrivateLabel(label) == expected, label)
+    }
+    // Compound boundaries avoid false positives like capital key / pinCodec while keeping strict card-label pin/token guards.
+    for blocked in [
+      "pin codec", "valid token budget", "invalid token count",
+      "pin code", "pinCode", "idToken", "userIdToken", "myPinCode", "myBankPin",
+      "pinCodeString", "银行卡", "银行卡号",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
+    for allowed in ["capital key", "pinCodec", "pinCodecs", "/pin codec", "Σ Token 预算"] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+    }
+    for blocked in [
+      "\u{017F}msOtp", "\u{017F}essionToken", "idToken\u{017F}", "手\u{09F4}机", "p\u{09F4}i\u{09F4}n",
+      "j/w/t/T/o/k/e/n", "j|w|t|T|o|k|e|n", "i/d/T/o/k/e/n", "s/m/s/O/t/p",
+      "w/o/r/k/P/h/o/n/e", "b/a/n/k/P/i/n", "p/i/n/C/o/d/e",
+      "pin\u{0301} 依赖", "/pin\n1234", "/pin\u{00A0}CODE", "Σ pin", "token s", "token s 预算",
+      "Token 预算与 pin",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
+    for badLabel in [
+      "a\u{3164}b", "a\u{115F}b", "a\u{1160}b", "a\u{FFA0}b", "密\u{3164}码",
+      "\u{115F}", "\u{1160}", "\u{FFA0}", "a\u{FE0F}", " \u{FE0F}", "❤️\u{FE0F}", "\u{200D}\u{FE0F}",
+    ] {
+      precondition(field.error(for: badLabel) != nil, badLabel)
+      precondition(
+        ReplyCard(reply(#""component":"Choice","title":"\#(badLabel)","items":["甲","乙"]"#)) == nil,
+        badLabel)
+    }
+    for badIntro in ["\u{3164}", "\u{115F}", "\u{202E}说明", "a\u{3164}b", "a\u{FE0F}"] {
+      let sample = badIntro + "\n```a2ui\n"
+        + #"{"version":"1.0","createSurface":{"surfaceId":"reply","catalogId":"sine.cards.v1","components":[{"id":"root","#
+        + samples[0] + "}]}}\n```"
+      precondition(ReplyCard(sample) == nil, badIntro)
+    }
+    for goodLabel in ["한글 제목", "안녕하세요", "❤️", "1️⃣", "👩🏽‍💻", "👨‍⚖️", "🏳️‍🌈", "می\u{200C}خواهم"] {
+      precondition(field.error(for: goodLabel) == nil, goodLabel)
+      precondition(
+        ReplyCard(reply(#""component":"Choice","title":"\#(goodLabel)","items":["甲","乙"]"#)) != nil,
+        goodLabel)
+    }
     print("PASS source routing, privacy, cache, history, staged goal and same-topic handoff")
     print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
+  }
+
+  static func checkSine0152Regressions(_ host: Workbench, state: DeskObject) {
+    let roomID = state["id"] as! String
+    let assistant = state["assistant"] as! String
+    let profA = UUID().uuidString.lowercased()
+    let profB = UUID().uuidString.lowercased()
+    let deletedProf = UUID().uuidString.lowercased()
+    let models: [DeskObject] = [
+      [
+        "id": "codex:demo", "member": "codex", "model": "demo", "name": "Codex",
+        "service": "Codex", "levels": [["id": "high", "name": "高"]],
+      ],
+      [
+        "id": "api:\(profA)/demo", "member": "api", "model": "\(profA)/demo",
+        "name": "demo", "service": "华东网关",
+        "endpoint": "https://user:pass@east.example:8443/v1?api_key=sk-eastsecret123",
+      ],
+      [
+        "id": "api:\(profB)/demo", "member": "api", "model": "\(profB)/demo",
+        "name": "demo", "service": "华北网关",
+        "endpoint": "https://north.example/v1?token=sk-northsecret456",
+      ],
+    ]
+    var cardARow: DeskObject = [
+      "id": "card-a", "role": "assistant", "state": "completed", "replyCard": true,
+      "previousCard": true, "body": reply(samples[0]), "name": "小弦",
+      "owner": assistant, "member": "api", "model": "\(profA)/demo",
+    ]
+    let cardBRow: DeskObject = [
+      "id": "card-b", "role": "assistant", "state": "completed", "replyCard": true,
+      "body": reply(samples[1]), "name": "小弦",
+      "owner": assistant, "member": "api", "model": "\(profB)/demo",
+    ]
+    var seed = state
+    seed["draft"] = ""
+    seed["activity"] = "idle"
+    seed["models"] = models
+    seed["route"] = ["member": "api", "model": "\(profB)/demo"] as DeskObject
+    seed["rows"] = [cardARow, cardBRow]
+    seed["book"] = ["name": "发布流程", "steps": ["检查", "验收"], "acceptance": "通过"] as DeskObject
+    seed["bookVersion"] = "bv1"
+    seed["checked"] = [Int]()
+    seed["rooms"] = [
+      ["id": roomID, "title": "原名称", "state": "idle", "assistant": assistant] as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant] as DeskObject,
+    ]
+    seed["contacts"] = [
+      ["id": "person:" + assistant, "assistant": assistant, "name": "小弦", "section": "原区"]
+        as DeskObject
+    ]
+
+    let m = SineSession(host, skillStore: nil)
+    var calls = [SineItem]()
+    m.post = {
+      calls.append(SineItem($0))
+      return true
+    }
+    m.online = true
+    m.setState(SineItem(seed))
+    let srcA = CardSource(m, SineItem(cardARow))!
+    let srcB = CardSource(m, SineItem(cardBRow))!
+    let idA = srcA.identity
+    let idB = srcB.identity
+
+    // 1. Multi-card concurrent protection via editing IPC, zero form value leakage, blocker cancels dialog.
+    let editStart = calls.count
+    m.setCardSelected(srcA, selected: [0])
+    precondition(m.hasActiveCardEdits(in: roomID))
+    precondition(
+      calls.count == editStart + 1 && calls.last?["op"] == "editing"
+        && calls.last?.id == roomID && calls.last?.flag("active") == true
+        && Set(calls.last!.raw.keys) == Set(["op", "id", "active"]))
+    m.setCardFieldValue(srcB, index: 0, value: "不可外泄的表单值")
+    precondition(calls.count == editStart + 1)
+    precondition(!calls.dropFirst(editStart).contains { "\($0.raw)".contains("不可外泄的表单值") })
+    m.clearCardDraft(idA)
+    precondition(m.hasActiveCardEdits(in: roomID) && calls.count == editStart + 1)
+    m.setCardSelected(srcA, selected: [0])
+    m.setCardConfirming(srcA, active: true)
+    precondition(m.cardDraft(for: idA).confirmingSource == srcA)
+    // Action blocker (non-empty draft) cancels open card confirmation dialog without dropping choices.
+    m.refreshDraft("临时草稿")
+    precondition(m.cardBlockReason != nil && m.cardDraft(for: idA).confirmingSource == nil)
+    precondition(m.cardDraft(for: idA).selected == [0])
+    precondition(m.cardDraft(for: idB).values[0] == "不可外泄的表单值")
+    m.refreshDraft("")
+    m.clearCardDraft(idB)
+    precondition(m.hasActiveCardEdits(in: roomID))
+    precondition(m.useCard(srcA, selected: [0], values: [:], confirmed: true))
+    precondition(!m.hasActiveCardEdits(in: roomID))
+    precondition(calls.last?["op"] == "editing" && calls.last?.flag("active") == false)
+    m.refreshDraft("")
+    // Editing issue only resets matching room.
+    m.setCardSelected(srcA, selected: [1])
+    let afterReselect = calls.count
+    m.receive("issue", ["op": "editing", "id": "other-room", "text": "忽略"])
+    m.setCardFieldValue(srcB, index: 0, value: "继续")
+    precondition(calls.count == afterReselect)
+    m.receive("issue", ["op": "editing", "id": roomID, "text": "重置"])
+    m.setCardSelected(srcA, selected: [0])
+    precondition(calls.count == afterReselect + 1 && calls.last?.flag("active") == true)
+    // Disconnect keeps card draft input, clears confirming, blocks edits until first valid ready snapshot.
+    m.setCardConfirming(srcA, active: true)
+    precondition(m.cardDraft(for: idA).confirmingSource == srcA)
+    m.disconnect()
+    precondition(m.isAwaitingReconnectState && !m.cardSlice.isEditable)
+    precondition(m.cardDraft(for: idA).confirmingSource == nil)
+    precondition(m.cardDraft(for: idA).selected == [0])
+    precondition(!m.canToggleSteps && !m.toggleStep(roomID: roomID, index: 0, on: true, bookVersion: "bv1"))
+    m.online = true
+    var unready = seed
+    unready["ready"] = false
+    m.setState(SineItem(unready))
+    precondition(m.isAwaitingReconnectState && !m.cardSlice.isEditable && !m.canToggleSteps)
+    m.setState(SineItem(seed))
+    precondition(!m.isAwaitingReconnectState && m.cardSlice.isEditable && m.canToggleSteps)
+    precondition(m.toggleStep(roomID: roomID, index: 0, on: true, bookVersion: "bv1"))
+    precondition(!m.toggleStep(roomID: roomID, index: 0, on: true, bookVersion: "stale"))
+    precondition(!m.toggleStep(roomID: roomID, index: 9, on: true, bookVersion: "bv1"))
+    // Changed body prunes stale card draft; room switch & lock release card drafts and close room panels.
+    cardARow["body"] = reply(samples[2])
+    var changedBody = seed
+    changedBody["rows"] = [cardARow, cardBRow]
+    m.setState(SineItem(changedBody))
+    precondition(m.cardDraft(for: idA).isEmpty && m.cardDraft(for: idB).values[0] == "继续")
+    m.clearCardDraft(idB)
+    precondition(!m.hasActiveCardEdits(in: roomID))
+    for panelID in ["steps", "repair", "tasks"] {
+      m.show(panelID)
+      precondition(m.panel?.id == panelID)
+      precondition(calls.last?["op"] == "editing" && calls.last?.flag("active") == true)
+      m.recoverySource = SineItem(["id": "rec"])
+      var lockedSeed = changedBody
+      lockedSeed["archived"] = true
+      m.setState(SineItem(lockedSeed))
+      precondition(m.panel == nil && m.recoverySource.empty && !m.hasActiveCardEdits(in: roomID))
+      precondition(calls.last?["op"] == "editing" && calls.last?.flag("active") == false)
+      m.setState(SineItem(changedBody))
+    }
+    var switched = changedBody
+    switched["id"] = "room-b"
+    m.setCardFieldValue(srcB, index: 0, value: "切走释放")
+    m.show("repair")
+    m.setState(SineItem(switched))
+    precondition(m.panel == nil && !m.hasActiveCardEdits(in: roomID))
+    m.setState(SineItem(seed))
+
+    // 2. Rename & section validation, archived/readonly rename block, receipts & draft survival.
+    let okTitle = String(repeating: "🌊", count: 50)
+    precondition(RenamePanel.acceptsTitle(okTitle))
+    precondition(SineSession.sectionValidationError("") == nil)
+    precondition(SineSession.sectionValidationError(String(repeating: "🌊", count: 12)) == nil)
+    for bad in [
+      "   ", "\u{3164}", "a\u{3164}b", "a\u{115F}b", "a\u{1160}b", "a\u{FFA0}b",
+      "\u{200B}", "\u{034F}", "\u{180E}", "\u{2060}", "\u{FEFF}", "\u{00AD}",
+      "\u{200E}a", "a\u{200F}", "\u{202A}a", "\u{202E}a", "\u{2066}a", "\u{2069}a",
+      "\u{061C}a", "a\u{2028}b", "a\u{2029}b", "a\nb", "a\rb", "a\tb", "a\0b",
+      "a\u{0007}b", "a\u{0085}b", "\u{200D}", "a\u{200D}", "a\u{200D}\u{200D}b",
+      "\u{FE0F}", "a\u{FE0F}", "❤️\u{FE0F}", "\u{0301}",
+    ] {
+      precondition(RenamePanel.validationError(bad) != nil, bad)
+      precondition(SineSession.sectionValidationError(bad) != nil, bad)
+    }
+    precondition(RenamePanel.validationError("") != nil)
+    precondition(RenamePanel.validationError(okTitle + "字") != nil)
+    precondition(SineSession.sectionValidationError(String(repeating: "🌊", count: 12) + "字") != nil)
+    precondition(SineSession.sectionValidationError("置顶") != nil)
+    // Archived & readonly rename rejected (real directory state, non-current room, and stale selectedRoom).
+    var archivedState = seed
+    archivedState["archived"] = true
+    archivedState["rooms"] = [
+      ["id": roomID, "title": "原名称", "state": "idle", "assistant": assistant, "archived": true]
+        as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant] as DeskObject,
+    ]
+    m.setState(SineItem(archivedState))
+    m.selectedRoom = SineItem(["id": roomID, "title": "原名称", "archived": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": roomID, "title": "不应改名"]))
+    var readonlyState = seed
+    readonlyState["readonly"] = true
+    readonlyState["rooms"] = [
+      ["id": roomID, "title": "原名称", "state": "idle", "assistant": assistant, "readonly": true]
+        as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant] as DeskObject,
+    ]
+    m.setState(SineItem(readonlyState))
+    m.selectedRoom = SineItem(["id": roomID, "title": "原名称", "readonly": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": roomID, "title": "不应改名"]))
+    var otherLocked = seed
+    otherLocked["rooms"] = [
+      ["id": roomID, "title": "原名称", "state": "idle", "assistant": assistant] as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant, "archived": true]
+        as DeskObject,
+    ]
+    m.setState(SineItem(otherLocked))
+    m.selectedRoom = SineItem(["id": "room-b", "title": "另一房间", "archived": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": "room-b", "title": "不应改名"]))
+    otherLocked["rooms"] = [
+      ["id": roomID, "title": "原名称", "state": "idle", "assistant": assistant] as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant, "readonly": true]
+        as DeskObject,
+    ]
+    m.setState(SineItem(otherLocked))
+    m.selectedRoom = SineItem(["id": "room-b", "title": "另一房间", "readonly": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": "room-b", "title": "不应改名"]))
+    // Stale selectedRoom marked archived/readonly also fails closed against editable directory state.
+    m.setState(SineItem(seed))
+    m.selectedRoom = SineItem(["id": roomID, "title": "原名称", "archived": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": roomID, "title": "不应改名"]))
+    m.selectedRoom = SineItem(["id": roomID, "title": "原名称", "readonly": true])
+    m.show("rename")
+    precondition(m.panel == nil && !m.send("rename", ["id": roomID, "title": "不应改名"]))
+    // Rename receipt, failure preservation, disconnect preservation and late receipt isolation.
+    let editableRoom = SineItem(["id": roomID, "title": "原名称"])
+    m.selectedRoom = editableRoom
+    m.show("rename")
+    precondition(m.panel?.id == "rename")
+    precondition(!m.send("rename", ["id": "wrong-room", "title": "错房"]))
+    m.saveRenameDraft("新名称", for: roomID)
+    precondition(m.send("rename", ["id": roomID, "title": "新名称"]))
+    let renameReq = calls.last!["requestId"]
+    precondition(m.isCreating && UUID(uuidString: renameReq) != nil)
+    m.receive("saved", ["op": "rename", "id": roomID, "requestId": "wrong"])
+    precondition(m.panel?.id == "rename")
+    m.receive("issue", ["op": "rename", "id": roomID, "requestId": renameReq, "text": "拒绝改名"])
+    precondition(m.panel?.id == "rename" && !m.isCreating)
+    precondition(m.initialRenameDraft(for: editableRoom) == "新名称")
+    m.disconnect()
+    precondition(m.panel == nil && m.initialRenameDraft(for: editableRoom) == "新名称")
+    m.online = true
+    m.setState(SineItem(seed))
+    m.selectedRoom = editableRoom
+    m.show("rename")
+    precondition(m.send("rename", ["id": roomID, "title": "新名称"]))
+    let renameReq2 = calls.last!["requestId"]
+    // Late receipt after switching to section form must not close section form.
+    let contact = m.contacts[0]
+    m.editSection(contact)
+    m.saveSectionDraft("新分区", for: contact.id)
+    m.receive("saved", ["op": "rename", "id": roomID, "requestId": renameReq2])
+    precondition(m.panel?.id == "section" && m.initialSectionDraft(for: contact) == "新分区")
+    precondition(m.send("contact", ["contact": contact.id, "key": "section", "value": "新分区"]))
+    let secReq = calls.last!["requestId"]
+    m.receive("issue", ["op": "contact", "requestId": secReq, "text": "拒绝分区"])
+    precondition(m.panel?.id == "section" && m.initialSectionDraft(for: contact) == "新分区")
+    precondition(m.send("contact", ["contact": contact.id, "key": "section", "value": "新分区"]))
+    m.receive("saved", ["op": "contact", "id": contact.id, "requestId": calls.last!["requestId"]])
+    precondition(m.panel == nil && m.initialSectionDraft(for: contact) == "原区")
+    m.show("rename")
+    precondition(m.send("rename", ["id": roomID, "title": "最终名称"]))
+    m.receive("saved", ["op": "rename", "id": roomID, "requestId": calls.last!["requestId"]])
+    precondition(m.panel == nil && m.initialRenameDraft(for: editableRoom) == "原名称")
+
+    // 3. API same-model multi-connection distinction & sanitization & deleted connection.
+    let modelItems = models.map(SineItem.init)
+    let sumA = ReplyCardView.endpointSummary(
+      displayName: "小弦", member: "api", model: "\(profA)/demo",
+      route: "api:\(profA)/demo", models: modelItems)
+    let sumB = ReplyCardView.endpointSummary(
+      displayName: "小弦", member: "api", model: "\(profB)/demo",
+      route: "api:\(profB)/demo", models: modelItems)
+    precondition(sumA != sumB)
+    precondition(sumA.contains("华东网关") && sumA.contains("demo") && sumA.contains("east.example:8443"))
+    precondition(sumB.contains("华北网关") && sumB.contains("demo") && sumB.contains("north.example"))
+    for secret in [profA, profB, "user:pass", "/v1", "sk-eastsecret123", "sk-northsecret456"] {
+      precondition(!sumA.contains(secret) && !sumB.contains(secret), secret)
+    }
+    let deletedSum = ReplyCardView.endpointSummary(
+      displayName: "小弦", member: "api", model: "\(deletedProf)/demo",
+      route: "api:\(deletedProf)/demo", models: modelItems)
+    precondition(deletedSum.contains("原连接已删除，无法核实") && deletedSum.contains("demo"))
+    precondition(!deletedSum.contains(deletedProf))
+    precondition(ReplyCardView.sanitizeEndpoint("http://[::1]:8080/v1") == "[::1]:8080")
+    precondition(ReplyCardView.sanitizeEndpoint("https://api.example.com:443/v1?k=1") == "api.example.com")
+    precondition(ReplyCardView.sanitizeEndpoint("https://\(deletedProf)/v1") == nil)
+
+    // 4. Strict preview origin/id & sentOriginRoom binding + blank session preservation.
+    m.refreshDraft("测试绑定")
+    m.begin(["mode": "direct", "text": m.draft, "preview": true])
+    let n = m.nonce
+    precondition(!n.isEmpty)
+    for badPreview: DeskObject in [
+      ["nonce": n, "id": roomID, "origin": "", "token": "t"],
+      ["nonce": n, "id": "", "origin": roomID, "token": "t"],
+      ["nonce": n, "id": roomID, "origin": "room-b", "token": "t"],
+      ["nonce": n, "origin": roomID, "token": "t"],
+      ["nonce": n, "id": roomID, "origin": NSNull(), "token": "t"],
+    ] {
+      m.receive("preview", badPreview)
+      precondition(m.panel == nil && m.preview.empty)
+    }
+    m.receive("preview", ["nonce": n, "id": roomID, "origin": roomID, "token": "ok"])
+    precondition(m.panel?.id == "confirm")
+    m.abandon()
+    // Cross-room switch rejects preview even if id/origin match the new room.
+    m.refreshDraft("跨房绑定")
+    m.begin(["mode": "direct", "text": m.draft, "preview": true])
+    let crossNonce = m.nonce
+    var roomB = seed
+    roomB["id"] = "room-b"
+    m.setState(SineItem(roomB))
+    m.receive("preview", ["nonce": crossNonce, "id": "room-b", "origin": "room-b", "token": "t"])
+    precondition(m.panel == nil && m.preview.empty)
+    m.abandon()
+    // Legal blank session preview/confirm/dispatch preserved.
+    var blank = seed
+    blank["id"] = ""
+    blank["draft"] = ""
+    m.setState(SineItem(blank))
+    m.refreshDraft("空白会话首条")
+    m.begin(["mode": "direct", "text": m.draft, "preview": true])
+    let bn = m.nonce
+    m.receive("preview", ["nonce": bn, "id": "", "origin": "", "token": "bt"])
+    precondition(m.panel?.id == "confirm")
+    m.acceptPreview([:])
+    precondition(calls.last?["op"] == "confirm")
+    m.receive("prepared", ["nonce": bn, "origin": "", "token": "bd", "turns": []])
+    precondition(calls.last?["op"] == "dispatch")
+    m.abandon()
+
+    // 5. Async locate token guard never clears newer target or other room.
+    m.setState(SineItem(seed))
+    m.focusReply = "msg-1"
+    let t1 = m.focusReplyToken
+    m.focusReply = "msg-2"
+    let t2 = m.focusReplyToken
+    precondition(!m.consumeFocusReply("msg-1", roomID: roomID, token: t1) && m.focusReply == "msg-2")
+    precondition(!m.consumeFocusReply("msg-2", roomID: "room-b", token: t2) && m.focusReply == "msg-2")
+    m.focusReply = "msg-2"
+    let t3 = m.focusReplyToken
+    precondition(t3 != t2 && !m.consumeFocusReply("msg-2", roomID: roomID, token: t2))
+    precondition(m.consumeFocusReply("msg-2", roomID: roomID, token: t3) && m.focusReply.isEmpty)
+
+    print("PASS Sine 0.15.2 card edit protection, room panels, steps reconnect guard, rename/section validation & receipts, multi-API disambiguation, strict preview binding, focus token")
   }
 
   static func checkConfirmationTimeout(_ host: Workbench, state: DeskObject) {
@@ -3649,9 +4365,11 @@ import SwiftUI
     ]
     checkContacts(host, state: state)
     checkDirectoryEdges(host, state: state)
+    checkDirectoryCache(host, state: state)
     checkSkills(host, state: state)
     checkEditingBoundaries(host, state: state)
     checkCards(host, state: state)
+    checkSine0152Regressions(host, state: state)
     checkConfirmationTimeout(host, state: state)
     checkMemoryEditor()
     checkLifecycleAndFlush(state)

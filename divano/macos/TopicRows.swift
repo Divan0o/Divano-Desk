@@ -54,10 +54,52 @@ struct TopicScroller<Content: View>: View {
 }
 
 @MainActor private final class WindowAnchor: ObservableObject {
-  // Intentionally not @Published: keeps the last mounted slot range parked while off-screen without extra updates.
-  var first = 0
-  var count = 0
-  var hasRange = false
+  // Intentionally not @Published: keeps the mounted slot pool parked while off-screen without extra updates.
+  var slots: [Int] = []
+  var itemCount = 0
+  var revision: UInt64 = 0
+  var lastFirst = -1
+  var lastLast = -1
+  // Keep a strong reference so buffer address equality remains immune to allocator reuse and CoW mutation.
+  private var lastRooms: [SineItem] = []
+  private var roomsIdentity = DirectoryIdentity()
+  private var lastContacts: [SineContact] = []
+  private var contactsIdentity = DirectoryIdentity()
+
+  func resolveRoomsIdentity(_ rooms: [SineItem]) -> DirectoryIdentity {
+    if WindowMetrics.sameStorage(lastRooms, rooms) { return roomsIdentity }
+    lastRooms = rooms
+    roomsIdentity = DirectoryIdentity()
+    return roomsIdentity
+  }
+
+  func resolveContactsIdentity(_ contacts: [SineContact]) -> DirectoryIdentity {
+    if WindowMetrics.sameStorage(lastContacts, contacts) { return contactsIdentity }
+    lastContacts = contacts
+    contactsIdentity = DirectoryIdentity()
+    return contactsIdentity
+  }
+
+  func resetSlots(bumpRevision: Bool = false) {
+    guard !slots.isEmpty || itemCount != 0 || lastFirst != -1 || lastLast != -1 else { return }
+    slots = []
+    itemCount = 0
+    lastFirst = -1
+    lastLast = -1
+    if bumpRevision { revision &+= 1 }
+  }
+
+  func releaseCachedArrays() {
+    resetSlots(bumpRevision: true)
+    if !lastRooms.isEmpty {
+      lastRooms = []
+      roomsIdentity = DirectoryIdentity()
+    }
+    if !lastContacts.isEmpty {
+      lastContacts = []
+      contactsIdentity = DirectoryIdentity()
+    }
+  }
 }
 
 private enum WindowMetrics {
@@ -78,83 +120,107 @@ private enum WindowMetrics {
     }
   }
 
-  static func itemIndex(slot: Int, first: Int, count: Int) -> Int {
-    guard count > 0 else { return first }
-    let base = first % count
-    return first + (slot - base + count) % count
+  static func sameContactLast(_ lhs: SineItem?, _ rhs: SineItem?) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil):
+      return true
+    case let (a?, b?):
+      return a.id == b.id
+        && a.flag("private") == b.flag("private")
+        && a.flag("draft") == b.flag("draft")
+        && a["title"] == b["title"]
+    default:
+      return false
+    }
   }
 
-  @MainActor static func range(
+  @MainActor static func slots(
     itemCount: Int,
     rowHeight: CGFloat,
-    overscan: Int,
     bounds: CGRect?,
     totalHeight: CGFloat,
     anchor: WindowAnchor
-  ) -> (first: Int, count: Int) {
-    guard itemCount > 0 else { return (0, 0) }
-    guard let viewport = bounds, viewport.height.isFinite, viewport.height > 0,
-      viewport.minY.isFinite
-    else {
-      if anchor.hasRange && anchor.count > 0 {
-        let count = min(anchor.count, itemCount)
-        let first = min(max(0, anchor.first), itemCount - count)
-        return (first, count)
-      }
-      return clampedRange(
-        itemCount: itemCount,
-        rowHeight: rowHeight,
-        overscan: overscan,
-        offsetY: 0,
-        visibleHeight: fallbackHeight,
-        totalHeight: totalHeight
-      )
-    }
-    let visibleHeight = viewport.height
-    let offsetY = viewport.minY
-    let offscreen = offsetY + visibleHeight <= 0 || offsetY >= totalHeight
-    if offscreen && anchor.hasRange && anchor.count > 0 {
-      // Park the mounted pool when completely off-screen instead of tearing down or rebinding to the far end.
-      let count = min(anchor.count, itemCount)
-      let first = min(max(0, anchor.first), itemCount - count)
-      return (first, count)
-    }
-    let next = clampedRange(
-      itemCount: itemCount,
-      rowHeight: rowHeight,
-      overscan: overscan,
-      offsetY: offsetY,
-      visibleHeight: visibleHeight,
-      totalHeight: totalHeight
-    )
-    anchor.first = next.first
-    anchor.count = next.count
-    anchor.hasRange = true
-    return next
-  }
-
-  private static func clampedRange(
-    itemCount: Int,
-    rowHeight: CGFloat,
-    overscan: Int,
-    offsetY: CGFloat,
-    visibleHeight: CGFloat,
-    totalHeight: CGFloat
-  ) -> (first: Int, count: Int) {
+  ) -> (slots: [Int], revision: UInt64) {
     let pitch = rowHeight + spacing
+    guard itemCount > 0, totalHeight > 0, pitch > 0 else {
+      anchor.resetSlots(bumpRevision: true)
+      return ([], 0)
+    }
+    let canPark = anchor.itemCount == itemCount && !anchor.slots.isEmpty
+    let visibleTop: CGFloat
+    let visibleBottom: CGFloat
+    let visibleHeight: CGFloat
+    let offScreenTarget: Int?
+    if let viewport = bounds, viewport.height.isFinite, viewport.height > 0,
+      viewport.minY.isFinite
+    {
+      visibleHeight = viewport.height
+      visibleTop = max(0, viewport.minY)
+      visibleBottom = min(totalHeight, viewport.minY + viewport.height)
+      if visibleBottom <= visibleTop {
+        // Completely off-screen: park an already mounted pool, or prefill using actual viewport.height.
+        if canPark { return (anchor.slots, anchor.revision) }
+        offScreenTarget = viewport.minY >= totalHeight ? itemCount - 1 : 0
+      } else {
+        offScreenTarget = nil
+      }
+    } else if canPark {
+      // Park the mounted pool while ScrollView bounds are unavailable.
+      return (anchor.slots, anchor.revision)
+    } else {
+      visibleHeight = fallbackHeight
+      visibleTop = 0
+      visibleBottom = min(totalHeight, fallbackHeight)
+      offScreenTarget = nil
+    }
+    let desiredFirst: Int
+    let desiredLast: Int
+    if let offScreenTarget {
+      desiredFirst = offScreenTarget
+      desiredLast = offScreenTarget
+    } else {
+      let rawFirst = Int(floor((visibleTop - rowHeight) / pitch)) + 1
+      let rawLast = Int(ceil(visibleBottom / pitch)) - 1
+      if rawFirst > rawLast {
+        // Slice lies purely within a spacing gap between rows: keep mounted slots parked.
+        if canPark { return (anchor.slots, anchor.revision) }
+        desiredFirst = min(itemCount - 1, max(0, rawFirst))
+        desiredLast = desiredFirst
+      } else {
+        desiredFirst = min(itemCount - 1, max(0, rawFirst))
+        desiredLast = min(itemCount - 1, max(desiredFirst, rawLast))
+      }
+    }
     let visibleCount =
       visibleHeight >= totalHeight ? itemCount : max(1, Int(ceil(visibleHeight / pitch)))
-    let count = min(itemCount, visibleCount + max(1, overscan * 2))
-    let rawFirst: Int
-    if offsetY <= 0 {
-      rawFirst = 0
-    } else if offsetY >= totalHeight {
-      rawFirst = itemCount
-    } else {
-      rawFirst = Int(offsetY / pitch)
+    let poolCount = min(itemCount, max(desiredLast - desiredFirst + 1, visibleCount + 1))
+    let samePool = canPark && anchor.slots.count == poolCount
+    if samePool && anchor.lastFirst == desiredFirst && anchor.lastLast == desiredLast {
+      return (anchor.slots, anchor.revision)
     }
-    let first = min(max(0, rawFirst - overscan), itemCount - count)
-    return (first, count)
+    if samePool {
+      var changed = false
+      for index in desiredFirst...desiredLast {
+        let slot = index % poolCount
+        if anchor.slots[slot] != index {
+          anchor.slots[slot] = index
+          changed = true
+        }
+      }
+      if changed { anchor.revision &+= 1 }
+    } else {
+      let fillStart = min(max(0, desiredFirst), itemCount - poolCount)
+      var next = [Int](repeating: 0, count: poolCount)
+      for index in fillStart..<(fillStart + poolCount) {
+        next[index % poolCount] = index
+      }
+      anchor.slots = next
+      anchor.itemCount = itemCount
+      anchor.revision &+= 1
+    }
+    anchor.lastFirst = desiredFirst
+    anchor.lastLast = desiredLast
+    return (anchor.slots, anchor.revision)
   }
 }
 
@@ -177,25 +243,35 @@ private struct ContactActionStyle: ButtonStyle {
   }
 }
 
-private struct ContactActionButton: View {
+private struct ContactActionButton: View, Equatable {
   let model: SineSession
-  let contact: SineContact
+  let contactID: String
+  let isHidden: Bool
+  let topicCount: Int
   @SineState private var hoverID: String?
 
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.model === rhs.model
+      && lhs.contactID == rhs.contactID
+      && lhs.isHidden == rhs.isHidden
+      && lhs.topicCount == rhs.topicCount
+  }
+
   var body: some View {
-    let title = contact.hidden ? "恢复显示" : "话题 \(contact.topics.count)"
+    let title = isHidden ? "恢复显示" : "话题 \(topicCount)"
     Button(title) {
+      guard let contact = model.directory.byId[contactID] else { return }
       if contact.hidden { model.hideContact(contact) } else { model.showTopics(contact) }
     }
-    .buttonStyle(ContactActionStyle(hovered: hoverID == contact.id))
+    .buttonStyle(ContactActionStyle(hovered: hoverID == contactID))
     .onHover { inside in
       if inside {
-        hoverID = contact.id
-      } else if hoverID == contact.id {
+        hoverID = contactID
+      } else if hoverID == contactID {
         hoverID = nil
       }
     }
-    .onChange(of: contact.id) { _, _ in
+    .onChange(of: contactID) { _, _ in
       if hoverID != nil { hoverID = nil }
     }
   }
@@ -203,31 +279,42 @@ private struct ContactActionButton: View {
 
 private struct ContactRowSlot: View, Equatable {
   let model: SineSession
-  let contacts: [SineContact]
-  let itemIndex: Int
-  let versionIdentity: DirectoryIdentity?
-  let selectedID: String
+  let contact: SineContact
+  let contentIdentity: DirectoryIdentity?
+  let isActive: Bool
   let scale: CGFloat
+  let editable: Bool
   let rowHeight: CGFloat
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.model === rhs.model,
-      lhs.itemIndex == rhs.itemIndex,
-      lhs.selectedID == rhs.selectedID,
+      lhs.isActive == rhs.isActive,
       lhs.scale == rhs.scale,
+      lhs.editable == rhs.editable,
       lhs.rowHeight == rhs.rowHeight,
-      let lhsVersion = lhs.versionIdentity,
-      let rhsVersion = rhs.versionIdentity,
-      lhsVersion === rhsVersion
+      lhs.contact.id == rhs.contact.id,
+      let lhsContent = lhs.contentIdentity,
+      let rhsContent = rhs.contentIdentity,
+      lhsContent === rhsContent
     else { return false }
-    return WindowMetrics.sameStorage(lhs.contacts, rhs.contacts)
+    return WindowMetrics.sameContactLast(lhs.contact.last, rhs.contact.last)
   }
 
   var body: some View {
-    let contact = contacts[itemIndex]
     HStack {
-      ContactRow(model: model, contact: contact)
-      ContactActionButton(model: model, contact: contact)
+      ContactRow(
+        model: model,
+        contact: contact,
+        selected: isActive,
+        scale: scale,
+        editable: editable
+      )
+      ContactActionButton(
+        model: model,
+        contactID: contact.id,
+        isHidden: contact.hidden,
+        topicCount: contact.topics.count
+      ).equatable()
     }
     .frame(height: rowHeight)
   }
@@ -236,42 +323,52 @@ private struct ContactRowSlot: View, Equatable {
 private struct ContactWindowSlice: View, Equatable {
   let model: SineSession
   let contacts: [SineContact]
+  let contactsIdentity: DirectoryIdentity
   let versionIdentity: DirectoryIdentity?
-  let selectedID: String
+  let contentIdentity: DirectoryIdentity?
+  let activeID: String
+  let primary: String
   let scale: CGFloat
-  let first: Int
-  let count: Int
+  let slots: [Int]
+  let revision: UInt64
   let rowHeight: CGFloat
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.model === rhs.model,
-      lhs.first == rhs.first,
-      lhs.count == rhs.count,
-      lhs.selectedID == rhs.selectedID,
+      lhs.revision == rhs.revision,
+      lhs.activeID == rhs.activeID,
+      lhs.primary == rhs.primary,
       lhs.scale == rhs.scale,
       lhs.rowHeight == rhs.rowHeight,
+      lhs.contactsIdentity === rhs.contactsIdentity,
       let lhsVersion = lhs.versionIdentity,
       let rhsVersion = rhs.versionIdentity,
-      lhsVersion === rhsVersion
+      lhsVersion === rhsVersion,
+      let lhsContent = lhs.contentIdentity,
+      let rhsContent = rhs.contentIdentity,
+      lhsContent === rhsContent
     else { return false }
-    return WindowMetrics.sameStorage(lhs.contacts, rhs.contacts)
+    return true
   }
 
   var body: some View {
     let pitch = rowHeight + WindowMetrics.spacing
     ZStack(alignment: .topLeading) {
-      ForEach(0..<count, id: \.self) { slot in
-        let itemIndex = WindowMetrics.itemIndex(slot: slot, first: first, count: count)
+      ForEach(0..<slots.count, id: \.self) { slot in
+        let itemIndex = slots[slot]
+        let contact = contacts[itemIndex]
         ContactRowSlot(
           model: model,
-          contacts: contacts,
-          itemIndex: itemIndex,
-          versionIdentity: versionIdentity,
-          selectedID: selectedID,
+          contact: contact,
+          contentIdentity: contentIdentity,
+          isActive: activeID == contact.id,
           scale: scale,
+          editable: ContactRow.isEditable(contact, primary: primary),
           rowHeight: rowHeight
         )
         .equatable()
+        // Fix each slot's layout size and position by offset so scroll jumps avoid height re-measurement.
+        .frame(maxWidth: .infinity, alignment: .leading)
         .offset(y: CGFloat(itemIndex) * pitch)
       }
     }
@@ -288,27 +385,49 @@ struct ContactRows: View {
   var scale: CGFloat = 1
   private let rowHeight: CGFloat = 58
   private let threshold = 12
-  private let overscan = 1
   @StateObject private var anchor = WindowAnchor()
 
   var body: some View {
     if contacts.isEmpty {
+      let _ = anchor.releaseCachedArrays()
       EmptyView()
     } else if native || contacts.count <= threshold {
+      let _ = anchor.releaseCachedArrays()
+      let resolvedDirectory = directory ?? model.directory
+      let primary = model.primary
+      let activeID = resolvedDirectory.selectedID.isEmpty
+        ? (resolvedDirectory.byId["person:" + model.assistant.or(primary)]?.id ?? "")
+        : resolvedDirectory.activeID
       ForEach(contacts) { contact in
         HStack {
-          ContactRow(model: model, contact: contact)
-          ContactActionButton(model: model, contact: contact)
+          ContactRow(
+            model: model,
+            contact: contact,
+            selected: contact.id == activeID,
+            scale: scale,
+            editable: ContactRow.isEditable(contact, primary: primary)
+          )
+          ContactActionButton(
+            model: model,
+            contactID: contact.id,
+            isHidden: contact.hidden,
+            topicCount: contact.topics.count
+          ).equatable()
         }
         .frame(height: rowHeight)
       }
     } else {
+      let resolvedDirectory = directory ?? model.directory
+      let primary = model.primary
+      let activeID = resolvedDirectory.selectedID.isEmpty
+        ? (resolvedDirectory.byId["person:" + model.assistant.or(primary)]?.id ?? "")
+        : resolvedDirectory.activeID
+      let contactsIdentity = anchor.resolveContactsIdentity(contacts)
       let totalHeight = WindowMetrics.totalHeight(itemCount: contacts.count, rowHeight: rowHeight)
       GeometryReader { proxy in
-        let range = WindowMetrics.range(
+        let window = WindowMetrics.slots(
           itemCount: contacts.count,
           rowHeight: rowHeight,
-          overscan: overscan,
           bounds: proxy.bounds(of: .scrollView),
           totalHeight: totalHeight,
           anchor: anchor
@@ -316,11 +435,14 @@ struct ContactRows: View {
         ContactWindowSlice(
           model: model,
           contacts: contacts,
-          versionIdentity: directory?.versionIdentity,
-          selectedID: selectedID,
+          contactsIdentity: contactsIdentity,
+          versionIdentity: resolvedDirectory.versionIdentity,
+          contentIdentity: resolvedDirectory.contentIdentity,
+          activeID: activeID,
+          primary: primary,
           scale: scale,
-          first: range.first,
-          count: range.count,
+          slots: window.slots,
+          revision: window.revision,
           rowHeight: rowHeight
         ).equatable()
       }
@@ -331,34 +453,36 @@ struct ContactRows: View {
 
 private struct TopicRowSlot: View, Equatable {
   let model: SineSession
-  let rooms: [SineItem]
-  let itemIndex: Int
+  let room: SineItem
+  let roomID: String
+  let roomIndex: Int
+  let roomsIdentity: DirectoryIdentity
   let selected: Bool
   let scale: CGFloat
   let showContact: Bool
-  let directory: TopicDirectory?
+  let contactName: String
   let rowHeight: CGFloat
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.model === rhs.model,
-      lhs.itemIndex == rhs.itemIndex,
       lhs.selected == rhs.selected,
       lhs.scale == rhs.scale,
       lhs.showContact == rhs.showContact,
       lhs.rowHeight == rhs.rowHeight,
-      WindowMetrics.sameStorage(lhs.rooms, rhs.rooms)
+      lhs.roomID == rhs.roomID,
+      !lhs.showContact || lhs.contactName == rhs.contactName
     else { return false }
-    guard lhs.showContact else { return true }
-    guard let lhsDir = lhs.directory, let rhsDir = rhs.directory else { return false }
-    return lhsDir.contentIdentity === rhsDir.contentIdentity
+    if lhs.roomsIdentity === rhs.roomsIdentity && lhs.roomIndex == rhs.roomIndex {
+      return true
+    }
+    return TopicDirectory.sameDeskValue(lhs.room.raw, rhs.room.raw)
   }
 
   var body: some View {
-    let room = rooms[itemIndex]
-    if showContact, let contact = (directory ?? model.directory).byId[room["contact"]] {
+    if showContact && !contactName.isEmpty {
       HStack {
         ConversationLink(model: model, room: room, selected: selected, scale: scale)
-        Text(verbatim: contact.name).font(.system(size: 14)).foregroundStyle(Ink.sub)
+        Text(verbatim: contactName).font(.system(size: 14)).foregroundStyle(Ink.sub)
           .lineLimit(1)
       }.frame(height: rowHeight)
     } else {
@@ -371,23 +495,23 @@ private struct TopicRowSlot: View, Equatable {
 private struct TopicWindowSlice: View, Equatable {
   let model: SineSession
   let rooms: [SineItem]
+  let roomsIdentity: DirectoryIdentity
   let current: String
   let scale: CGFloat
   let showContact: Bool
   let directory: TopicDirectory?
-  let first: Int
-  let count: Int
+  let slots: [Int]
+  let revision: UInt64
   let rowHeight: CGFloat
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.model === rhs.model,
-      lhs.first == rhs.first,
-      lhs.count == rhs.count,
+      lhs.revision == rhs.revision,
       lhs.current == rhs.current,
       lhs.scale == rhs.scale,
       lhs.showContact == rhs.showContact,
       lhs.rowHeight == rhs.rowHeight,
-      WindowMetrics.sameStorage(lhs.rooms, rhs.rooms)
+      lhs.roomsIdentity === rhs.roomsIdentity
     else { return false }
     guard lhs.showContact else { return true }
     guard let lhsDir = lhs.directory, let rhsDir = rhs.directory else { return false }
@@ -398,16 +522,21 @@ private struct TopicWindowSlice: View, Equatable {
     let pitch = rowHeight + WindowMetrics.spacing
     let resolvedDirectory = showContact ? directory : nil
     ZStack(alignment: .topLeading) {
-      ForEach(0..<count, id: \.self) { slot in
-        let itemIndex = WindowMetrics.itemIndex(slot: slot, first: first, count: count)
+      ForEach(0..<slots.count, id: \.self) { slot in
+        let itemIndex = slots[slot]
+        let room = rooms[itemIndex]
+        let roomID = room.id
+        let contactName = showContact ? (resolvedDirectory?.byId[room["contact"]]?.name ?? "") : ""
         TopicRowSlot(
           model: model,
-          rooms: rooms,
-          itemIndex: itemIndex,
-          selected: rooms[itemIndex].id == current,
+          room: room,
+          roomID: roomID,
+          roomIndex: itemIndex,
+          roomsIdentity: roomsIdentity,
+          selected: roomID == current,
           scale: scale,
           showContact: showContact,
-          directory: resolvedDirectory,
+          contactName: contactName,
           rowHeight: rowHeight
         )
         .equatable()
@@ -428,13 +557,14 @@ struct TopicRows: View {
   var directory: TopicDirectory? = nil
   private let rowHeight: CGFloat = 41
   private let threshold = 22
-  private let overscan = 1
   @StateObject private var anchor = WindowAnchor()
 
   var body: some View {
     if rooms.isEmpty {
+      let _ = anchor.releaseCachedArrays()
       EmptyView()
     } else if native || rooms.count <= threshold {
+      let _ = anchor.releaseCachedArrays()
       let resolvedDirectory = showContact ? (directory ?? model.directory) : nil
       ForEach(rooms) { room in
         if showContact, let contact = resolvedDirectory?.byId[room["contact"]] {
@@ -450,11 +580,12 @@ struct TopicRows: View {
       }
     } else {
       let totalHeight = WindowMetrics.totalHeight(itemCount: rooms.count, rowHeight: rowHeight)
+      let resolvedDirectory = directory ?? (showContact ? model.directory : nil)
+      let roomsIdentity = anchor.resolveRoomsIdentity(rooms)
       GeometryReader { proxy in
-        let range = WindowMetrics.range(
+        let window = WindowMetrics.slots(
           itemCount: rooms.count,
           rowHeight: rowHeight,
-          overscan: overscan,
           bounds: proxy.bounds(of: .scrollView),
           totalHeight: totalHeight,
           anchor: anchor
@@ -462,12 +593,13 @@ struct TopicRows: View {
         TopicWindowSlice(
           model: model,
           rooms: rooms,
+          roomsIdentity: roomsIdentity,
           current: current,
           scale: scale,
           showContact: showContact,
-          directory: showContact ? directory : nil,
-          first: range.first,
-          count: range.count,
+          directory: resolvedDirectory,
+          slots: window.slots,
+          revision: window.revision,
           rowHeight: rowHeight
         ).equatable()
       }

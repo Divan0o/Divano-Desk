@@ -232,6 +232,7 @@ private struct TailJumpButton: View {
 struct SineSidebar: View {
   let model: SineSession
   @ObservedObject private var dir: DirectorySlice
+  @SineState private var assistantRevision: UInt64 = 0
   init(model: SineSession) {
     self.model = model
     _dir = ObservedObject(wrappedValue: model.directorySlice)
@@ -239,6 +240,12 @@ struct SineSidebar: View {
   var body: some View {
     let directory = dir.directory
     let groups = directory.sections
+    let primary = model.primary
+    let scale = dir.scale
+    let selectedContactID = dir.selectedID.isEmpty
+      ? (directory.byId["person:" + model.assistant.or(primary)]?.id ?? "")
+      : directory.activeID
+    let _ = assistantRevision
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
         if let logo = LocalIcons.brand {
@@ -272,7 +279,13 @@ struct SineSidebar: View {
               .padding(.top, section.id == groups.first?.id ? 4 : 14)
               .padding(.bottom, 3)
             ForEach(section.contacts) { contact in
-              ContactRow(model: model, contact: contact)
+              ContactRow(
+                model: model,
+                contact: contact,
+                selected: contact.id == selectedContactID,
+                scale: scale,
+                editable: ContactRow.isEditable(contact, primary: primary)
+              )
             }
           }
           if groups.isEmpty {
@@ -302,6 +315,11 @@ struct SineSidebar: View {
         SineGlyph("gearshape", "设置  ⌘,", size: 19) { model.show("settings") }
       }.padding(.horizontal, 17).padding(.vertical, 14)
     }.background(Ink.sidebar)
+    .onReceive(model.$assistant) { next in
+      if dir.selectedID.isEmpty && model.state.id.isEmpty && model.assistant != next {
+        assistantRevision &+= 1
+      }
+    }
   }
 }
 

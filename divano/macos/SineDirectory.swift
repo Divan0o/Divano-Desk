@@ -19,6 +19,10 @@ struct SineContact: Identifiable {
   let last, attention: SineItem?
   let recent: Double
   private let defaultLast: SineItem?
+  private let defaultFallback: SineItem?
+  private let lastID: String
+  private let visited: Double
+  private let maxTopicTime: Double
 
   var subtitle: String {
     if members.first?.flag("unbound") == true { return "未连接" }
@@ -27,7 +31,10 @@ struct SineContact: Identifiable {
     return (last.flag("draft") ? "草稿 · " : "") + last["title"].or("新话题")
   }
 
-  private init(copying other: SineContact, last: SineItem?) {
+  private init(
+    copying other: SineContact, last: SineItem?, defaultLast: SineItem?,
+    lastID: String, visited: Double, recent: Double
+  ) {
     id = other.id
     name = other.name
     section = other.section
@@ -41,8 +48,12 @@ struct SineContact: Identifiable {
     topics = other.topics
     self.last = last
     attention = other.attention
-    recent = other.recent
-    defaultLast = other.defaultLast
+    self.recent = recent
+    self.defaultLast = defaultLast
+    defaultFallback = other.defaultFallback
+    self.lastID = lastID
+    self.visited = visited
+    maxTopicTime = other.maxTopicTime
   }
 
   init(_ entry: SineItem, topics: [SineItem], person: SineItem?, selected: String) {
@@ -53,7 +64,8 @@ struct SineContact: Identifiable {
     section = entry["section"]
     members = person.map { [$0] } ?? entry.items("members")
     self.topics = topics
-    let lastID = entry["last"]
+    let entryLastID = entry["last"]
+    let entryVisited = entry.number("visited")
     var firstAvailable: SineItem?
     var current: SineItem?
     var lastMatch: SineItem?
@@ -71,7 +83,7 @@ struct SineContact: Identifiable {
       let t = topic.number("time")
       if t > maxTime { maxTime = t }
       if current == nil && tid == selected { current = topic }
-      if !lastID.isEmpty && lastMatch == nil && tid == lastID { lastMatch = topic }
+      if !entryLastID.isEmpty && lastMatch == nil && tid == entryLastID { lastMatch = topic }
       if !tid.isEmpty && (bestReal == nil || bestRealTime < t) {
         bestReal = topic
         bestRealTime = t
@@ -84,9 +96,14 @@ struct SineContact: Identifiable {
       }
       if !hasNeedsAttention && topic.needsAttention { hasNeedsAttention = true }
     }
-    defaultLast = lastMatch ?? bestReal ?? firstAvailable
+    let fallback = bestReal ?? firstAvailable
+    defaultFallback = fallback
+    defaultLast = lastMatch ?? fallback
     last = current ?? defaultLast
-    recent = max(entry.number("visited"), maxTime)
+    lastID = entryLastID
+    visited = entryVisited
+    maxTopicTime = maxTime
+    recent = max(entryVisited, maxTime)
     canCreate = isGroup ? !topics.isEmpty : person != nil
     busy = isBusy
     attention = pendingAttn ?? otherAttn
@@ -94,12 +111,40 @@ struct SineContact: Identifiable {
     hidden = entry.flag("hidden") && canHide
   }
 
-  func withSelected(_ selected: String) -> SineContact {
-    let current = topics.first { !$0.flag("archived") && $0.id == selected }
-    let nextLast = current ?? defaultLast
-    if nextLast?.id == last?.id { return self }
-    return SineContact(copying: self, last: nextLast)
+  func withVisitOrSelection(lastID nextLastID: String, visited nextVisited: Double, selected: String)
+    -> (contact: SineContact, changed: Bool, recentChanged: Bool)
+  {
+    let nextDefaultLast: SineItem? = {
+      if nextLastID == lastID { return defaultLast }
+      if !nextLastID.isEmpty,
+        let match = topics.first(where: { !$0.flag("archived") && $0.id == nextLastID })
+      {
+        return match
+      }
+      return defaultFallback
+    }()
+    let nextLast =
+      topics.first(where: { !$0.flag("archived") && $0.id == selected }) ?? nextDefaultLast
+    let nextRecent = max(nextVisited, maxTopicTime)
+    let visitMetaChanged = nextLastID != lastID || nextVisited != visited
+    let displayChanged =
+      nextLast?.id != last?.id || nextDefaultLast?.id != defaultLast?.id || nextRecent != recent
+    guard visitMetaChanged || displayChanged else { return (self, false, false) }
+    return (
+      SineContact(
+        copying: self, last: nextLast, defaultLast: nextDefaultLast,
+        lastID: nextLastID, visited: nextVisited, recent: nextRecent),
+      true,
+      nextRecent != recent
+    )
   }
+
+  func withSelected(_ selected: String) -> SineContact {
+    withVisitOrSelection(lastID: lastID, visited: visited, selected: selected).contact
+  }
+
+  fileprivate var storedLastID: String { lastID }
+  fileprivate var storedVisited: Double { visited }
 }
 
 final class DirectoryIdentity: Sendable {}
@@ -415,7 +460,7 @@ struct TopicDirectory {
     self.selectedID = selectedID
     self.version = version
     self.contentVersion = contentVersion
-    versionIdentity = DirectoryIdentity()
+    versionIdentity = version == base.version ? base.versionIdentity : DirectoryIdentity()
     contentIdentity =
       contentVersion == base.contentVersion ? base.contentIdentity : DirectoryIdentity()
     rooms = base.rooms
@@ -436,6 +481,165 @@ struct TopicDirectory {
     blankDraft = base.blankDraft
     blankAssistant = base.blankAssistant
     rawPrimary = base.rawPrimary
+  }
+
+  private static func isVisitKey(_ key: String) -> Bool {
+    key == "last" || key == "visited"
+  }
+
+  private static func isValidLastValue(_ value: Any?) -> Bool {
+    value == nil || value is String
+  }
+
+  private static func isValidVisitedValue(_ value: Any?) -> Bool {
+    guard let value else { return true }
+    guard let n = value as? NSNumber, !isBoolNumber(n) else { return false }
+    return !n.doubleValue.isNaN
+  }
+
+  private static func sameNonVisitFields(_ a: DeskObject, _ b: DeskObject) -> Bool {
+    var aNonVisitCount = 0
+    for (k, va) in a where !isVisitKey(k) {
+      aNonVisitCount += 1
+      guard let vb = b[k], sameDeskValue(va, vb) else { return false }
+    }
+    var bNonVisitCount = 0
+    for k in b.keys where !isVisitKey(k) { bNonVisitCount += 1 }
+    return aNonVisitCount == bNonVisitCount
+  }
+
+  private func applyingVisitOrSelection(
+    visitChanges: [String: (last: String, visited: Double)],
+    nextContacts: [DeskObject]?,
+    nextSelected: String,
+    nextActiveID: String
+  ) -> (built: BuiltContacts, changed: Bool)? {
+    var affected = Set(visitChanges.keys)
+    if nextSelected != selectedID {
+      if !activeID.isEmpty { affected.insert(activeID) }
+      if !nextActiveID.isEmpty { affected.insert(nextActiveID) }
+    }
+    var replacements: [String: SineContact] = [:]
+    var recentChanged = false
+    for cid in affected {
+      guard let existing = byId[cid] else { continue }
+      let visit = visitChanges[cid]
+      let result = existing.withVisitOrSelection(
+        lastID: visit?.last ?? existing.storedLastID,
+        visited: visit?.visited ?? existing.storedVisited,
+        selected: nextSelected
+      )
+      if result.changed {
+        replacements[cid] = result.contact
+        if result.recentChanged { recentChanged = true }
+      }
+    }
+    if replacements.isEmpty {
+      return (
+        BuiltContacts(all: all, visible: visible, hidden: hidden, sections: sections, byId: byId),
+        false
+      )
+    }
+    var nextById = byId
+    for (cid, updated) in replacements { nextById[cid] = updated }
+    if recentChanged {
+      let sourceList = nextContacts ?? []
+      var ordered: [SineContact] = []
+      ordered.reserveCapacity(sourceList.count)
+      for raw in sourceList {
+        guard let id = raw["id"] as? String, let contact = nextById[id] else { return nil }
+        ordered.append(contact)
+      }
+      ordered.sort { $0.recent > $1.recent }
+      var nextVisible: [SineContact] = []
+      var nextHidden: [SineContact] = []
+      for contact in ordered {
+        if contact.hidden {
+          nextHidden.append(contact)
+        } else if contact.canCreate || contact.last != nil {
+          nextVisible.append(contact)
+        }
+      }
+      let nextSections = Self.buildSections(from: nextVisible)
+      return (
+        BuiltContacts(
+          all: ordered, visible: nextVisible, hidden: nextHidden, sections: nextSections,
+          byId: nextById),
+        true
+      )
+    }
+    var nextAll = all
+    for i in nextAll.indices {
+      if let updated = replacements[nextAll[i].id] { nextAll[i] = updated }
+    }
+    var nextVisible = visible
+    for i in nextVisible.indices {
+      if let updated = replacements[nextVisible[i].id] { nextVisible[i] = updated }
+    }
+    var nextHidden = hidden
+    for i in nextHidden.indices {
+      if let updated = replacements[nextHidden[i].id] { nextHidden[i] = updated }
+    }
+    let nextSections = sections.map { section in
+      var items = section.contacts
+      var changed = false
+      for i in items.indices {
+        if let updated = replacements[items[i].id] {
+          items[i] = updated
+          changed = true
+        }
+      }
+      return changed
+        ? ContactSection(id: section.id, title: section.title, contacts: items) : section
+    }
+    return (
+      BuiltContacts(
+        all: nextAll, visible: nextVisible, hidden: nextHidden, sections: nextSections,
+        byId: nextById),
+      true
+    )
+  }
+
+  private func tryVisitOnlyUpdate(
+    nextContacts: [DeskObject]?,
+    nextPeople: [DeskObject]?,
+    nextUnbound: [DeskObject]?,
+    nextContactsHash: String?,
+    nextActiveID: String,
+    nextSelected: String
+  ) -> TopicDirectory? {
+    let oldList = rawContacts ?? []
+    let newList = nextContacts ?? []
+    guard oldList.count == newList.count, byId.count == oldList.count else { return nil }
+    var visitChanges: [String: (last: String, visited: Double)] = [:]
+    for (oldRaw, newRaw) in zip(oldList, newList) {
+      guard let oldID = oldRaw["id"] as? String,
+        let newID = newRaw["id"] as? String,
+        oldID == newID,
+        Self.isValidLastValue(oldRaw["last"]),
+        Self.isValidLastValue(newRaw["last"]),
+        Self.isValidVisitedValue(oldRaw["visited"]),
+        Self.isValidVisitedValue(newRaw["visited"]),
+        Self.sameNonVisitFields(oldRaw, newRaw)
+      else { return nil }
+      let oldLast = (oldRaw["last"] as? String) ?? ""
+      let newLast = (newRaw["last"] as? String) ?? ""
+      let oldVisited = (oldRaw["visited"] as? NSNumber)?.doubleValue ?? 0
+      let newVisited = (newRaw["visited"] as? NSNumber)?.doubleValue ?? 0
+      if oldLast != newLast || oldVisited != newVisited {
+        visitChanges[oldID] = (last: newLast, visited: newVisited)
+      }
+    }
+    guard let applied = applyingVisitOrSelection(
+      visitChanges: visitChanges, nextContacts: newList,
+      nextSelected: nextSelected, nextActiveID: nextActiveID)
+    else { return nil }
+    let versionChanged = applied.changed || nextSelected != selectedID
+    return TopicDirectory(
+      reusingRoomsFrom: self, contacts: applied.built, rawContacts: nextContacts,
+      rawPeople: nextPeople, rawUnbound: nextUnbound, contactsHash: nextContactsHash,
+      activeID: nextActiveID, selectedID: nextSelected,
+      version: versionChanged ? version &+ 1 : version, contentVersion: contentVersion)
   }
 
   func updating(state s: SineItem, people: [SineItem]) -> TopicDirectory {
@@ -481,6 +685,14 @@ struct TopicDirectory {
       for: nextSelected, blankDraft: blankDraft, blankAssistant: blankAssistant,
       rawPrimary: rawPrimary, rawRoomById: rawRoomById)
     guard sameContacts else {
+      if samePeople,
+        let fast = tryVisitOnlyUpdate(
+          nextContacts: nextContacts, nextPeople: nextPeople, nextUnbound: nextUnbound,
+          nextContactsHash: nextContactsHash, nextActiveID: nextActiveID,
+          nextSelected: nextSelected)
+      {
+        return fast
+      }
       let built = Self.buildContacts(
         from: nextContacts, groups: roomGroups, people: people, selectedID: nextSelected)
       return TopicDirectory(
@@ -491,58 +703,12 @@ struct TopicDirectory {
     }
 
     guard nextSelected != selectedID else { return self }
-    var affected = Set<String>()
-    if !activeID.isEmpty { affected.insert(activeID) }
-    if !nextActiveID.isEmpty { affected.insert(nextActiveID) }
-    var replacements: [String: SineContact] = [:]
-    for cid in affected {
-      if let existing = byId[cid] {
-        let updated = existing.withSelected(nextSelected)
-        if updated.last?.id != existing.last?.id {
-          replacements[cid] = updated
-        }
-      }
-    }
-    if replacements.isEmpty {
-      return TopicDirectory(
-        reusingRoomsFrom: self,
-        contacts: BuiltContacts(
-          all: all, visible: visible, hidden: hidden, sections: sections, byId: byId),
-        rawContacts: rawContacts, rawPeople: rawPeople, rawUnbound: rawUnbound,
-        contactsHash: contactsHash, activeID: nextActiveID, selectedID: nextSelected,
-        version: version &+ 1, contentVersion: contentVersion)
-    }
-    var nextAll = all
-    for i in nextAll.indices {
-      if let updated = replacements[nextAll[i].id] { nextAll[i] = updated }
-    }
-    var nextVisible = visible
-    for i in nextVisible.indices {
-      if let updated = replacements[nextVisible[i].id] { nextVisible[i] = updated }
-    }
-    var nextHidden = hidden
-    for i in nextHidden.indices {
-      if let updated = replacements[nextHidden[i].id] { nextHidden[i] = updated }
-    }
-    var nextById = byId
-    for (cid, updated) in replacements { nextById[cid] = updated }
-    let nextSections = sections.map { section in
-      var items = section.contacts
-      var changed = false
-      for i in items.indices {
-        if let updated = replacements[items[i].id] {
-          items[i] = updated
-          changed = true
-        }
-      }
-      return changed
-        ? ContactSection(id: section.id, title: section.title, contacts: items) : section
-    }
+    guard let applied = applyingVisitOrSelection(
+      visitChanges: [:], nextContacts: rawContacts,
+      nextSelected: nextSelected, nextActiveID: nextActiveID)
+    else { return self }
     return TopicDirectory(
-      reusingRoomsFrom: self,
-      contacts: BuiltContacts(
-        all: nextAll, visible: nextVisible, hidden: nextHidden, sections: nextSections,
-        byId: nextById),
+      reusingRoomsFrom: self, contacts: applied.built,
       rawContacts: rawContacts, rawPeople: rawPeople, rawUnbound: rawUnbound,
       contactsHash: contactsHash, activeID: nextActiveID, selectedID: nextSelected,
       version: version &+ 1, contentVersion: contentVersion)
@@ -789,8 +955,20 @@ struct ContactSectionEditor: View {
   @SineState private var section = ""
   var body: some View {
     if let contact = model.topicContact {
+      let validationError = SineSession.sectionValidationError(section)
+      let busy = model.isCreating
       VStack(alignment: .leading, spacing: 16) {
-        TextField("分区名，留空移回最近", text: $section).sineField()
+        TextField("分区名，留空移回最近", text: $section)
+          .sineField()
+          .onChange(of: section) { _, value in
+            model.saveSectionDraft(value, for: contact.id)
+          }
+        if let validationError {
+          Text(verbatim: validationError)
+            .font(.system(size: 14))
+            .foregroundStyle(Ink.warning)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         let choices = Set(model.directory.all.map(\.section)).subtracting([""]).sorted()
         if !choices.isEmpty {
           Picker("已有分区", selection: $section) {
@@ -802,24 +980,31 @@ struct ContactSectionEditor: View {
         HStack {
           Spacer()
           Button("移回最近") { section = "" }.buttonStyle(QuietButton())
-          if section.trimmed == "置顶" {
-            Text("「置顶」是内置分区").font(.system(size: 14)).foregroundStyle(Ink.warning)
-          }
           Button("保存分区") {
+            guard validationError == nil, model.online, !busy else { return }
             model.message = ""
-            model.send(
-              "contact", ["contact": contact.id, "key": "section", "value": section.trimmed])
-          }.buttonStyle(QuietButton(prominent: true, pad: 12)).disabled(
-            model.isCreating || section.trimmed == "置顶" || section.trimmed.utf16.count > 24)
+            let value = section.isEmpty ? "" : section.trimmed
+            model.saveSectionDraft(section, for: contact.id)
+            _ = model.send("contact", ["contact": contact.id, "key": "section", "value": value])
+          }
+          .buttonStyle(QuietButton(prominent: true, pad: 12))
+          .disabled(busy || !model.online || validationError != nil)
         }
-      }.disabled(model.isCreating).onAppear { section = contact.section }
+      }
+      .disabled(busy)
+      .onAppear { section = model.initialSectionDraft(for: contact) }
+      .onChange(of: contact.id) { _, _ in
+        section = model.initialSectionDraft(for: contact)
+      }
     }
   }
 }
 
-private final class TopicFilterCache: ObservableObject {
+final class TopicFilterCache: ObservableObject {
   private var contentVersion: UInt64 = 0
   private var selectionVersion: UInt64 = 0
+  private var contentIdentity: DirectoryIdentity?
+  private var versionIdentity: DirectoryIdentity?
   private var scoped = false
   private var contactID = ""
   private var query = ""
@@ -835,12 +1020,19 @@ private final class TopicFilterCache: ObservableObject {
       let t = scoped ? (directory.byId[contactID]?.topics ?? []) : directory.rooms
       return (c, t)
     }
-    if contentVersion == directory.contentVersion && self.scoped == scoped
+    if contentIdentity === directory.contentIdentity
+      && contentVersion == directory.contentVersion && self.scoped == scoped
       && self.contactID == scopeKey && self.query == query
     {
-      if selectionVersion != directory.version && !contacts.isEmpty {
-        contacts = contacts.map { directory.byId[$0.id] ?? $0 }
+      if versionIdentity !== directory.versionIdentity || selectionVersion != directory.version {
+        if contacts.count == 1, let only = contacts.first {
+          contacts = [directory.byId[only.id] ?? only]
+        } else if !contacts.isEmpty {
+          let matchedIDs = Set(contacts.map(\.id))
+          contacts = directory.all.filter { matchedIDs.contains($0.id) }
+        }
         selectionVersion = directory.version
+        versionIdentity = directory.versionIdentity
       }
       return (contacts, topics)
     }
@@ -858,6 +1050,8 @@ private final class TopicFilterCache: ObservableObject {
       }
     contentVersion = directory.contentVersion
     selectionVersion = directory.version
+    contentIdentity = directory.contentIdentity
+    versionIdentity = directory.versionIdentity
     self.scoped = scoped
     self.contactID = scopeKey
     self.query = query

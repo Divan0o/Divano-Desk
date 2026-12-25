@@ -61,6 +61,7 @@ struct CachedCard {
   @Published fileprivate(set) var scale: CGFloat = 1
   @Published fileprivate(set) var computerBeat = ""
   @Published fileprivate(set) var focusReply = ""
+  @Published fileprivate(set) var focusReplyToken: UInt64 = 0
   @Published fileprivate(set) var scrollRequest = 0
   @Published fileprivate(set) var tailKey = ""
   @Published fileprivate(set) var memoryOwners = Set<String>(["codex", "antigravity"])
@@ -100,18 +101,29 @@ struct CachedCard {
   func updateComputerBeat(_ value: String) {
     if computerBeat != value { computerBeat = value }
   }
-  func updateFocusReply(_ value: String) {
+  func updateFocusReply(_ value: String, token: UInt64) {
     if focusReply != value { focusReply = value }
+    if focusReplyToken != token { focusReplyToken = token }
   }
   func updateScrollRequest(_ value: Int) {
     if scrollRequest != value { scrollRequest = value }
   }
 }
 
+struct CardDraft: Equatable {
+  var selected: Set<Int> = []
+  var values: [Int: String] = [:]
+  var confirmingSource: CardSource? = nil
+  var hasInput: Bool { !selected.isEmpty || !values.isEmpty }
+  var isEmpty: Bool { !hasInput && confirmingSource == nil }
+}
+
 @MainActor final class CardSlice: ObservableObject {
   @Published fileprivate(set) var blockReason: String?
   @Published fileprivate(set) var scale: CGFloat = 1
   @Published fileprivate(set) var labelVersion: UInt64 = 0
+  @Published fileprivate(set) var drafts = [String: [CardSource.Identity: CardDraft]]()
+  @Published fileprivate(set) var isEditable = false
 }
 
 @MainActor final class SineSession: ObservableObject {
@@ -261,8 +273,18 @@ struct CachedCard {
   }
   @Published var focusReply = "" {
     didSet {
-      if !updating && oldValue != focusReply { streamSlice.updateFocusReply(focusReply) }
+      if !focusReply.isEmpty { focusReplyToken &+= 1 }
+      if !updating && (oldValue != focusReply || !focusReply.isEmpty) {
+        streamSlice.updateFocusReply(focusReply, token: focusReplyToken)
+      }
     }
+  }
+  private(set) var focusReplyToken: UInt64 = 0
+  func consumeFocusReply(_ target: String, roomID: String, token: UInt64) -> Bool {
+    guard !target.isEmpty, state.id == roomID, focusReply == target, focusReplyToken == token
+    else { return false }
+    focusReply = ""
+    return true
   }
   @Published var recoverySource = SineItem()
   @Published var goalSeed = ""
@@ -346,6 +368,248 @@ struct CachedCard {
   private var awaitingReconnectState = false {
     didSet { if !updating && oldValue != awaitingReconnectState { syncCardSlice() } }
   }
+  var isAwaitingReconnectState: Bool { awaitingReconnectState }
+  private var renameDrafts: [String: String] = [:]
+  private var sectionDrafts: [String: String] = [:]
+  var canToggleSteps: Bool {
+    online && !awaitingReconnectState && !isSwitching && state.flag("ready")
+      && !state.id.isEmpty && !state.flag("readonly") && !state.flag("archived")
+      && !state["bookVersion"].isEmpty
+  }
+  @discardableResult
+  func toggleStep(roomID: String, index: Int, on: Bool, bookVersion: String) -> Bool {
+    guard canToggleSteps, state.id == roomID, !bookVersion.isEmpty,
+      state["bookVersion"] == bookVersion,
+      state.child("book").strings("steps").indices.contains(index)
+    else { return false }
+    return send("steps", [
+      "id": roomID, "index": index, "on": on, "bookVersion": bookVersion,
+    ])
+  }
+  func isRoomLockedForRename(_ id: String) -> Bool {
+    if id.isEmpty { return true }
+    if id == state.id && (state.flag("archived") || state.flag("readonly")) { return true }
+    if let room = directory.rawRoomById[id], room.flag("archived") || room.flag("readonly") {
+      return true
+    }
+    if selectedRoom.id == id, selectedRoom.flag("archived") || selectedRoom.flag("readonly") {
+      return true
+    }
+    return false
+  }
+  func initialRenameDraft(for room: SineItem) -> String {
+    guard !room.id.isEmpty else { return "" }
+    return renameDrafts[room.id] ?? room["title"]
+  }
+  func saveRenameDraft(_ value: String, for roomID: String) {
+    guard !roomID.isEmpty else { return }
+    let original = directory.rawRoomById[roomID]?["title"]
+      ?? (selectedRoom.id == roomID ? selectedRoom["title"] : nil)
+    if let original, value == original {
+      renameDrafts.removeValue(forKey: roomID)
+    } else {
+      renameDrafts[roomID] = value
+    }
+  }
+  static func sectionValidationError(_ value: String) -> String? {
+    if let error = SineRules.validateLabel(value, maxUTF16: 24, allowEmpty: true, name: "分区名") {
+      return error
+    }
+    if value.trimmed == "置顶" {
+      return "「置顶」是内置分区，请换一个名称。"
+    }
+    return nil
+  }
+  func initialSectionDraft(for contact: SineContact) -> String {
+    sectionDrafts[contact.id] ?? contact.section
+  }
+  func saveSectionDraft(_ value: String, for contactID: String) {
+    guard !contactID.isEmpty else { return }
+    if let existing = directory.byId[contactID], value == existing.section {
+      sectionDrafts.removeValue(forKey: contactID)
+    } else {
+      sectionDrafts[contactID] = value
+    }
+  }
+  func cardDraft(for identity: CardSource.Identity) -> CardDraft {
+    cardSlice.drafts[identity.room]?[identity] ?? CardDraft()
+  }
+  func hasActiveCardEdits(in roomID: String) -> Bool {
+    guard !roomID.isEmpty, let bucket = cardSlice.drafts[roomID] else { return false }
+    return bucket.values.contains { !$0.isEmpty }
+  }
+  private func isLiveCardRow(_ source: CardSource, exact: Bool = false) -> Bool {
+    guard let row = rows.first(where: { $0.id == source.message }),
+      row["body"].utf8.elementsEqual(source.body.utf8),
+      let current = CardSource(self, row),
+      !exact || current == source,
+      !replyCache.entry(row).blocked,
+      replyCache.entry(row).card != nil
+    else { return false }
+    return true
+  }
+  private func updateCardDraft(
+    _ source: CardSource,
+    clearing: Bool,
+    canWrite: () -> Bool,
+    mutate: (inout CardDraft) -> Bool
+  ) {
+    let id = source.identity
+    if clearing {
+      guard var bucket = cardSlice.drafts[id.room], var draft = bucket[id], mutate(&draft) else {
+        return
+      }
+      if draft.isEmpty { bucket.removeValue(forKey: id) } else { bucket[id] = draft }
+      if bucket.isEmpty {
+        cardSlice.drafts.removeValue(forKey: id.room)
+      } else {
+        cardSlice.drafts[id.room] = bucket
+      }
+      syncEditingState()
+      return
+    }
+    guard canWrite() else { return }
+    var bucket = cardSlice.drafts[id.room] ?? [:]
+    var draft = bucket[id] ?? CardDraft()
+    guard mutate(&draft) else { return }
+    bucket[id] = draft
+    cardSlice.drafts[id.room] = bucket
+    syncEditingState()
+  }
+  func setCardSelected(_ source: CardSource, selected: Set<Int>) {
+    updateCardDraft(
+      source,
+      clearing: selected.isEmpty,
+      canWrite: { cardSlice.isEditable && source.room == state.id && isLiveCardRow(source) }
+    ) { draft in
+      guard draft.selected != selected else { return false }
+      draft.selected = selected
+      return true
+    }
+  }
+  func setCardFieldValue(_ source: CardSource, index: Int, value: String) {
+    updateCardDraft(
+      source,
+      clearing: value.isEmpty,
+      canWrite: { cardSlice.isEditable && source.room == state.id && isLiveCardRow(source) }
+    ) { draft in
+      if value.isEmpty { return draft.values.removeValue(forKey: index) != nil }
+      guard draft.values[index] != value else { return false }
+      draft.values[index] = value
+      return true
+    }
+  }
+  func setCardConfirming(_ source: CardSource, active: Bool) {
+    updateCardDraft(
+      source,
+      clearing: !active,
+      canWrite: {
+        cardBlockReason == nil && source.room == state.id && isLiveCardRow(source, exact: true)
+      }
+    ) { draft in
+      if !active {
+        guard draft.confirmingSource == source else { return false }
+        draft.confirmingSource = nil
+        return true
+      }
+      guard draft.confirmingSource != source else { return false }
+      draft.confirmingSource = source
+      return true
+    }
+  }
+  func clearCardDraft(_ identity: CardSource.Identity) {
+    guard var bucket = cardSlice.drafts[identity.room],
+      bucket.removeValue(forKey: identity) != nil
+    else { return }
+    if bucket.isEmpty {
+      cardSlice.drafts.removeValue(forKey: identity.room)
+    } else {
+      cardSlice.drafts[identity.room] = bucket
+    }
+    syncEditingState()
+  }
+  func clearCardDrafts(in roomID: String? = nil) {
+    if let roomID {
+      guard cardSlice.drafts.removeValue(forKey: roomID) != nil else { return }
+    } else {
+      guard !cardSlice.drafts.isEmpty else { return }
+      cardSlice.drafts.removeAll()
+    }
+    syncEditingState()
+  }
+  @discardableResult
+  private func clearCardConfirmationsLocked(notify: Bool) -> Bool {
+    var changed = false
+    for roomID in Array(cardSlice.drafts.keys) {
+      guard var bucket = cardSlice.drafts[roomID] else { continue }
+      var roomChanged = false
+      for id in Array(bucket.keys) {
+        guard var draft = bucket[id], draft.confirmingSource != nil else { continue }
+        draft.confirmingSource = nil
+        roomChanged = true
+        if draft.isEmpty {
+          bucket.removeValue(forKey: id)
+        } else {
+          bucket[id] = draft
+        }
+      }
+      if roomChanged {
+        changed = true
+        if bucket.isEmpty {
+          cardSlice.drafts.removeValue(forKey: roomID)
+        } else {
+          cardSlice.drafts[roomID] = bucket
+        }
+      }
+    }
+    if changed && notify { syncEditingState() }
+    return changed
+  }
+  private func pruneCardDrafts(in roomID: String, hasEarlier: Bool) {
+    guard var bucket = cardSlice.drafts[roomID], !bucket.isEmpty else { return }
+    var changed = false
+    for id in Array(bucket.keys) {
+      guard var draft = bucket[id] else { continue }
+      if let row = rows.first(where: { $0.id == id.message }) {
+        guard row["body"].utf8.elementsEqual(id.body),
+          let currentSource = CardSource(self, row),
+          !replyCache.entry(row).blocked,
+          replyCache.entry(row).card != nil
+        else {
+          bucket.removeValue(forKey: id)
+          changed = true
+          continue
+        }
+        if let confirming = draft.confirmingSource, confirming != currentSource {
+          draft.confirmingSource = nil
+          if draft.isEmpty {
+            bucket.removeValue(forKey: id)
+          } else {
+            bucket[id] = draft
+          }
+          changed = true
+        }
+      } else if !hasEarlier {
+        bucket.removeValue(forKey: id)
+        changed = true
+      } else if draft.confirmingSource != nil {
+        draft.confirmingSource = nil
+        if draft.isEmpty {
+          bucket.removeValue(forKey: id)
+        } else {
+          bucket[id] = draft
+        }
+        changed = true
+      }
+    }
+    if changed {
+      if bucket.isEmpty {
+        cardSlice.drafts.removeValue(forKey: roomID)
+      } else {
+        cardSlice.drafts[roomID] = bucket
+      }
+    }
+  }
   @Published private(set) var offlineDrafts: [String: OfflineDraft] = [:]
   @Published private(set) var offlineConflicts: Set<String> = [] {
     didSet { if !updating && oldValue != offlineConflicts { syncCardSlice() } }
@@ -391,7 +655,10 @@ struct CachedCard {
     case "savePerson" where panel?.id == "quickPerson": return ""
     case "savePerson", "deletePerson": return panel?.id == "assistant" ? personSeed.id : nil
     case "team": return panel?.id == "team" ? teamSeed.id : nil
-    case "contact": return panel?.id == "section" ? contactSelection : nil
+    case "contact": return panel?.id == "section" && !contactSelection.isEmpty ? contactSelection : nil
+    case "rename":
+      return panel?.id == "rename" && !selectedRoom.id.isEmpty
+        && !isRoomLockedForRename(selectedRoom.id) ? selectedRoom.id : nil
     default: return nil
     }
   }
@@ -652,15 +919,21 @@ struct CachedCard {
   }
   private var sentDraftRevision = ""
   private var sentOriginRoom = ""
+  private var hasSentOrigin = false
   private var sentGoalCommand = false
-  private static let editingPanels: Set<String> = ["goal", "context", "round", "confirm"]
+  private static let editingPanels: Set<String> = [
+    "goal", "context", "round", "confirm", "steps", "repair", "tasks",
+  ]
   private var reportedEditingRoom: String?
   private var syncingEditing = false
   private var shouldReportEditing: Bool {
-    online && !state.id.isEmpty && !state.flag("archived") && !state.flag("readonly")
+    online && !awaitingReconnectState && state.flag("ready")
+      && !state.id.isEmpty && !state.flag("archived") && !state.flag("readonly")
       && (staged != nil || skillMenu != nil
-        || (!nonce.isEmpty && (sentOriginRoom.isEmpty || sentOriginRoom == state.id))
-        || Self.editingPanels.contains(panel?.id ?? ""))
+        || hasActiveCardEdits(in: state.id)
+        || (!nonce.isEmpty && (!hasSentOrigin || sentOriginRoom == state.id))
+        || Self.editingPanels.contains(panel?.id ?? "")
+        || (panel?.id == "rename" && selectedRoom.id == state.id))
   }
   func locate(_ row: SineItem) {
     closePanel()
@@ -907,7 +1180,9 @@ struct CachedCard {
     if streamSlice.isGroup != nextGroup { streamSlice.isGroup = nextGroup }
     if streamSlice.scale != scale { streamSlice.scale = scale }
     if streamSlice.computerBeat != computerBeat { streamSlice.computerBeat = computerBeat }
-    if streamSlice.focusReply != focusReply { streamSlice.focusReply = focusReply }
+    if streamSlice.focusReply != focusReply || streamSlice.focusReplyToken != focusReplyToken {
+      streamSlice.updateFocusReply(focusReply, token: focusReplyToken)
+    }
     if streamSlice.scrollRequest != scrollRequest { streamSlice.scrollRequest = scrollRequest }
     if streamSlice.memoryOwners != _cachedMemoryOwners {
       streamSlice.memoryOwners = _cachedMemoryOwners
@@ -915,9 +1190,15 @@ struct CachedCard {
   }
   private func syncCardSlice(bumpLabels: Bool = false) {
     let reason = cardBlockReason
+    let clearedConfirm = reason != nil && clearCardConfirmationsLocked(notify: false)
     if cardSlice.blockReason != reason { cardSlice.blockReason = reason }
+    let editable =
+      online && !awaitingReconnectState && !state.id.isEmpty && state.flag("ready")
+      && !state.flag("archived") && !state.flag("readonly")
+    if cardSlice.isEditable != editable { cardSlice.isEditable = editable }
     if cardSlice.scale != scale { cardSlice.scale = scale }
     if bumpLabels { cardSlice.labelVersion &+= 1 }
+    if clearedConfirm && !updating { syncEditingState() }
   }
   private func syncViewSlices(labelsChanged: Bool = false, quotasChanged: Bool = false) {
     syncDirectorySlice(quotasChanged: quotasChanged)
@@ -958,7 +1239,10 @@ struct CachedCard {
         }
       } else if let oldRoom = reportedEditingRoom {
         reportedEditingRoom = nil
-        if online, !send("editing", ["id": oldRoom, "active": false]) { break }
+        if online, !send("editing", ["id": oldRoom, "active": false]) {
+          if oldRoom == currentRoom { reportedEditingRoom = oldRoom }
+          break
+        }
         continue
       }
       break
@@ -977,11 +1261,19 @@ struct CachedCard {
       else { return false }
       memoryRequest = SineItem(["op": op, "owner": req["owner"], "requestId": req["requestId"]])
     }
-    if ["folder", "savePerson", "deletePerson", "team"].contains(op)
+    if ["folder", "savePerson", "deletePerson", "team", "rename"].contains(op)
       || (op == "contact" && input["key"] as? String == "section")
     {
       // A single editor owns the receipt slot until it closes or gets an answer.
       guard pendingChoice == nil, let origin = choiceOrigin(op) else { return false }
+      if op == "rename", let targetID = input["id"] as? String, targetID != origin {
+        return false
+      }
+      if op == "contact", let targetContact = input["contact"] as? String,
+        targetContact != origin
+      {
+        return false
+      }
       let creationID = op == "team" && origin.isEmpty ? (input["creationId"] as? String) : nil
       let request = PendingChoice(op: op, origin: origin, creationID: creationID)
       pendingChoice = request
@@ -1070,6 +1362,15 @@ struct CachedCard {
       return
     }
     guard online || ["settings", "skills", "connections"].contains(id) else { return }
+    if ["steps", "repair", "tasks"].contains(id) {
+      guard !awaitingReconnectState, !state.id.isEmpty, state.flag("ready"),
+        !state.flag("archived"), !state.flag("readonly")
+      else { return }
+    }
+    if id == "rename", isRoomLockedForRename(selectedRoom.id) {
+      note("已归档或只读的对话不能重命名。", temporary: true)
+      return
+    }
     if ["goal", "round", "context"].contains(id), !validateDraft() { return }
     if id == "context", !replyToCard.isEmpty {
       note(Self.cardDraftBusyMessage, temporary: true)
@@ -1482,6 +1783,8 @@ struct CachedCard {
     show("round")
   }
   func setState(_ s: SineItem) {
+    let previousRoomID = state.id
+    let hasValidSnapshot = s.flag("ready")
     let roomSwitched = state.flag("ready") && state.id != s.id
     let changed = state.id != s.id || !state.flag("ready") || choosing?.destination == s.id
     let reconnectingThisRoom = awaitingReconnectState && s.id == state.id
@@ -1491,7 +1794,7 @@ struct CachedCard {
       !changed && !reconnectingThisRoom && !isSwitching
       && state.id == s.id && state.flag("ready") && state.flag("archived")
       && !locked && !hasUnconfirmedCurrentDraft
-    let reloadDraft = changed || reconnectingThisRoom || restoredFromArchived
+    let reloadDraft = hasValidSnapshot && (changed || reconnectingThisRoom || restoredFromArchived)
     let sameRoomOnline =
       online && !awaitingReconnectState && !changed && !reconnectingThisRoom && !locked
       && !isSwitching && state.id == s.id && state.flag("ready") && s.flag("ready")
@@ -1515,16 +1818,28 @@ struct CachedCard {
       skillMenu = nil
       staged = nil
     }
+    if roomSwitched {
+      cardSlice.drafts.removeValue(forKey: previousRoomID)
+    }
     if locked {
+      cardSlice.drafts.removeValue(forKey: s.id)
       context = ContextSession()
       roundDraft = nil
       roundSkill = nil
+      recoverySource = SineItem()
       goalCommandDraft = ""
       goalCommandRevision = ""
       goalSeed = ""
       if Self.editingPanels.contains(panel?.id ?? "") { panel = nil }
-    } else if roomSwitched && !fromSend, Self.editingPanels.contains(panel?.id ?? "") {
+    } else if roomSwitched && !fromSend {
+      recoverySource = SineItem()
+      if Self.editingPanels.contains(panel?.id ?? "") { panel = nil }
+    }
+    if panel?.id == "rename", isRoomLockedForRename(selectedRoom.id) {
       panel = nil
+    }
+    if !locked && hasValidSnapshot && (!changed || reconnectingThisRoom) {
+      pruneCardDrafts(in: s.id, hasEarlier: s.count("earlier") > 0)
     }
     if reloadDraft {
       awaitingReconnectState = false
@@ -1719,6 +2034,7 @@ struct CachedCard {
     sentDraft = ""
     sentDraftRevision = ""
     sentOriginRoom = ""
+    hasSentOrigin = false
     sentGoalCommand = false
     prepared = false
     dispatched = false
@@ -1849,6 +2165,7 @@ struct CachedCard {
     prepared = false
     nonce = UUID().uuidString
     sentOriginRoom = state.id
+    hasSentOrigin = true
     sentGoalCommand = includeGoalCommand
     if mode == "goal" {
       sentDraft = includeGoalCommand ? goalCommandDraft : ""
@@ -1890,8 +2207,11 @@ struct CachedCard {
     }
   }
   func acceptPreview(_ picks: [String: [String]]) {
-    guard online, !isSwitching, !state.flag("archived"), !state.flag("readonly"),
-      nonce == preview["nonce"], !nonce.isEmpty, !dispatched, !prepared
+    guard online, !awaitingReconnectState, !isSwitching, !state.flag("archived"),
+      !state.flag("readonly"), nonce == preview["nonce"], !nonce.isEmpty, !dispatched, !prepared,
+      !hasSentOrigin || sentOriginRoom == state.id,
+      (preview.raw["id"] as? String) == state.id,
+      preview.raw["origin"] == nil || (preview.raw["origin"] as? String) == state.id
     else { return }
     prepared = true
     send("confirm", ["nonce": nonce, "token": preview["token"], "picks": picks])
@@ -1918,7 +2238,10 @@ struct CachedCard {
     send("memory", ["owner": memory["owner"], "requestId": UUID().uuidString.lowercased()])
   }
   func acceptPrepared(_ s: SineItem) throws {
-    guard !nonce.isEmpty, s["nonce"] == nonce, s["origin"] == state.id, !dispatched, online,
+    guard !nonce.isEmpty, s["nonce"] == nonce,
+      (s.raw["origin"] as? String) == state.id,
+      !hasSentOrigin || sentOriginRoom == state.id,
+      !dispatched, online, !awaitingReconnectState,
       !state.flag("archived"), !state.flag("readonly"), preview.empty || prepared
     else { throw DeskIssue.expired }
     let turns = try deskDecode([APITurn].self, s.raw["turns"] as Any)
@@ -1964,6 +2287,8 @@ struct CachedCard {
     context = ContextSession()
     epoch = UUID()
     roundDraft = nil
+    recoverySource = SineItem()
+    clearCardConfirmationsLocked(notify: false)
     locks = []
     resetPendingTurn()
     ticketByJob.removeAll()
@@ -2113,7 +2438,11 @@ struct CachedCard {
         note(s["text"])
         return
       }
-      if ["savePerson", "deletePerson", "team", "folder", "contact"].contains(op)
+      if op == "editing" {
+        if s.id.isEmpty || s.id == reportedEditingRoom { reportedEditingRoom = nil }
+        return
+      }
+      if ["savePerson", "deletePerson", "team", "folder", "contact", "rename"].contains(op)
         && !s["requestId"].isEmpty
       {
         guard pendingChoice?.op == op, pendingChoice?.requestID == s["requestId"] else { return }
@@ -2178,7 +2507,10 @@ struct CachedCard {
     case "folder":
       if consumeChoice(s, op: "folder") { chooseProject(s.id) }
     case "prepared":
-      guard !nonce.isEmpty, s["nonce"] == nonce, s["origin"] == state.id, !dispatched, online,
+      guard !nonce.isEmpty, s["nonce"] == nonce,
+        (s.raw["origin"] as? String) == state.id,
+        !hasSentOrigin || sentOriginRoom == state.id,
+        !dispatched, online, !awaitingReconnectState,
         !state.flag("archived"), !state.flag("readonly"), preview.empty || prepared
       else { return }
       do { try acceptPrepared(s) } catch {
@@ -2186,10 +2518,15 @@ struct CachedCard {
         note(error.localizedDescription)
       }
     case "preview":
-      guard !nonce.isEmpty, s["nonce"] == nonce, !dispatched, !prepared, online, !isSwitching,
+      let previewID = s.raw["id"] as? String
+      let hasOrigin = s.raw["origin"] != nil
+      let previewOrigin = s.raw["origin"] as? String
+      guard !nonce.isEmpty, s["nonce"] == nonce, !dispatched, !prepared, online,
+        !awaitingReconnectState, !isSwitching,
         !state.flag("archived"), !state.flag("readonly"),
-        s["origin"].isEmpty || s["origin"] == state.id,
-        s.id.isEmpty || s.id == state.id
+        !hasSentOrigin || sentOriginRoom == state.id,
+        previewID == state.id,
+        !hasOrigin || previewOrigin == state.id
       else { return }
       preview = s
       show("confirm")
@@ -2249,6 +2586,10 @@ struct CachedCard {
       let op = s["op"]
       guard op != "folder", consumeChoice(s, op: op) else { return }
       if op == "contact" {
+        sectionDrafts.removeValue(forKey: s.id)
+        closePanel()
+      } else if op == "rename" {
+        renameDrafts.removeValue(forKey: s.id)
         closePanel()
       } else if op == "savePerson" && (panel?.id == "quickPerson" || personSeed.flag("unbound")) {
         personSeed = SineItem()
