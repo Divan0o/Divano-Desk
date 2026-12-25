@@ -1,6 +1,13 @@
 import * as NodePath from "node:path";
 import * as NodeFS from "node:fs";
-import { canChangeProject, createTopic, projectFields, updateContact } from "./contacts.mjs";
+import {
+  canChangeProject,
+  createTopic,
+  projectFields,
+  updateContact,
+  validateLabelText,
+} from "./contacts.mjs";
+export { validateLabelText };
 import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
@@ -215,77 +222,6 @@ function person(c, a) {
     ...(requestId ? { requestId } : {}),
   });
 }
-const labelBidi = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
-const labelControl = /[\p{Cc}\u000B\u000C\u0085]/u;
-const labelInvisible =
-  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0]/u;
-const labelVariation = /\p{Variation_Selector}/u;
-const labelCombining = /\p{M}/u;
-const labelVisible = (ch) =>
-  !/\s/u.test(ch) &&
-  !labelControl.test(ch) &&
-  !labelInvisible.test(ch) &&
-  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Mn}\p{Me}]/u.test(ch);
-
-export function validateLabelText(value, { max, allowEmpty = false, name }) {
-  if (typeof value !== "string") return `${name}无效。`;
-  if (value.length === 0) return allowEmpty ? "" : `请输入 1 至 ${max} 字的${name}。`;
-  if (!value.isWellFormed()) return `${name}包含无效字符。`;
-  const chars = [...value];
-  let hasVisible = false;
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    const code = ch.codePointAt(0);
-    if (labelBidi.test(ch)) return `${name}不能包含双向控制字符。`;
-    if (ch === "\u2028" || ch === "\u2029") return `${name}不能包含行或段落分隔符。`;
-    if (labelControl.test(ch)) return `${name}不能包含换行或控制字符。`;
-    if (ch === "\u200C" || ch === "\u200D") {
-      const prev = chars[i - 1];
-      const next = chars[i + 1];
-      if (
-        !prev ||
-        !next ||
-        prev === "\u200C" ||
-        prev === "\u200D" ||
-        next === "\u200C" ||
-        next === "\u200D" ||
-        /\s/u.test(prev) ||
-        /\s/u.test(next)
-      ) {
-        return `${name}不能包含无效的隐藏连接或变体字符。`;
-      }
-      continue;
-    }
-    if (labelVariation.test(ch)) {
-      const prev = chars[i - 1];
-      const next = chars[i + 1];
-      const prevCode = prev?.codePointAt(0) ?? -1;
-      const isAscii = prevCode >= 0 && prevCode <= 0x7f;
-      const isAsciiKeycap =
-        (code === 0xfe0e || code === 0xfe0f) &&
-        (prev === "#" || prev === "*" || (prevCode >= 0x30 && prevCode <= 0x39)) &&
-        next === "\u20e3";
-      if (
-        !prev ||
-        /\s/u.test(prev) ||
-        labelInvisible.test(prev) ||
-        labelControl.test(prev) ||
-        labelVariation.test(prev) ||
-        labelCombining.test(prev) ||
-        (isAscii && !isAsciiKeycap)
-      ) {
-        return `${name}不能包含无效的隐藏连接或变体字符。`;
-      }
-      continue;
-    }
-    if (labelInvisible.test(ch)) return `${name}不能包含不可见或隐藏填充字符。`;
-    if (labelVisible(ch)) hasVisible = true;
-  }
-  if (!hasVisible || !value.trim()) return `${name}不能全是空白或不可见字符。`;
-  if (value.length > max) return `${name}过长（最多 ${max} 个字符单元）。`;
-  return "";
-}
-
 function flags(c, a) {
   const r = c.store.room(a.id);
   need(r);
@@ -324,12 +260,21 @@ function flags(c, a) {
       : checked.filter((i) => i !== a.index);
   } else {
     need(["pinned", "private", "excluded", "archived"].includes(a.key));
-    if (a.key === "archived") {
+    if (a.key !== "archived") {
+      need(!r.archived, "已归档的对话不能修改标记，请先恢复对话。");
+    } else {
       need(!isReadOnlyRoom(r, c.store.environment), "这段对话仅供查阅。");
       const v = c.view(r);
       need(
         a.value && !v.activeCount && !v.pending && !v.unresolved && !v.uncertain && !v.openGoals,
         "请先处理等待中的操作。",
+      );
+      need(
+        c.editing !== r.id &&
+          !c.unsavedDrafts?.has(r.id) &&
+          !(c.preparing && !c.preparing.abandoned && c.preparing.id === r.id) &&
+          !(c.batch && (c.batch.origin === r.id || c.batch.room?.id === r.id)),
+        "当前对话正在编辑或待确认发送，请先完成或取消后再归档。",
       );
     }
     r[a.key] = a.value === true;
@@ -405,7 +350,7 @@ function prepareRoomExport(c, room) {
     for (const p of entry.packets) {
       need(p.state !== "pending", "还有消息未确认送达，请先在原对话核实，避免重复派单。");
       const row = rowsById.get(p.messageId);
-      const uncertain = p.state === "unknown" || (p.to === "api" && row?.state === "unverified");
+      const uncertain = p.state === "unknown" || row?.state === "unverified";
       if (uncertain) {
         need(row?.handled === true, "还有结果未知的消息未处理，请先核实并标记已处理后再导出。");
         omit = true;
@@ -415,29 +360,37 @@ function prepareRoomExport(c, room) {
   }
   if (omittedEntries.size === 0) return { room, omitted: 0 };
   const roster = new Map((room.agents ?? []).map((agent) => [agent.id, agent.member]));
-  const omittedMessageIds = new Set();
-  const keptSpeakers = new Set();
-  for (const entry of room.entries) {
-    if (omittedEntries.has(entry)) {
-      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
-      continue;
-    }
-    const orphan = entry.packets.some(
-      (p) =>
-        (p.retryOf !== undefined && omittedMessageIds.has(p.retryOf)) ||
-        (Array.isArray(p.references) &&
-          p.references.some((r) => omittedMessageIds.has(r?.anchor))) ||
-        (p.fromAgentId !== undefined &&
-          roster.get(p.fromAgentId) !== p.from &&
-          !keptSpeakers.has(JSON.stringify([p.fromAgentId, p.from]))),
-    );
-    if (orphan) {
-      omittedEntries.add(entry);
-      for (const p of entry.packets) omittedMessageIds.add(p.messageId);
-      continue;
-    }
+  const omittedIds = new Set();
+  const markOmitted = (entry) => {
+    omittedEntries.add(entry);
+    if (entry.id !== undefined) omittedIds.add(entry.id);
     for (const p of entry.packets) {
-      if (p.agentId) keptSpeakers.add(JSON.stringify([p.agentId, p.to]));
+      if (p.messageId !== undefined) omittedIds.add(p.messageId);
+    }
+  };
+  for (const entry of omittedEntries) markOmitted(entry);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const keptSpeakers = new Set();
+    for (const entry of room.entries) {
+      if (omittedEntries.has(entry)) continue;
+      const orphan = entry.packets.some(
+        (p) =>
+          (p.retryOf !== undefined && omittedIds.has(p.retryOf)) ||
+          (Array.isArray(p.references) && p.references.some((r) => omittedIds.has(r?.anchor))) ||
+          (p.fromAgentId !== undefined &&
+            roster.get(p.fromAgentId) !== p.from &&
+            !keptSpeakers.has(JSON.stringify([p.fromAgentId, p.from]))),
+      );
+      if (orphan) {
+        markOmitted(entry);
+        changed = true;
+        continue;
+      }
+      for (const p of entry.packets) {
+        if (p.agentId) keptSpeakers.add(JSON.stringify([p.agentId, p.to]));
+      }
     }
   }
   const kept = room.entries.filter((entry) => !omittedEntries.has(entry));

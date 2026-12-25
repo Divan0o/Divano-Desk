@@ -64,6 +64,7 @@ swiftc "${checkFlags[@]}" "$native"/*.swift "$native/Packaging/CheckTopicScroll.
 "$working/CheckTopicScroll" --search --contacts --fresh
 "$working/CheckTopicScroll" --accessible
 "$working/CheckTopicScroll" --search --contacts --fresh --accessible
+"$working/CheckTopicScroll" --search --contacts --fresh --dynamic
 node "$native/Packaging/stage.mjs" "$app/Contents/Resources"
 node "$native/Packaging/signing.mjs" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

@@ -204,20 +204,56 @@ export function migrationReport(items) {
   };
 }
 
+function assertSafeStoreFile(filePath, reason = "对话目录已更改。") {
+  const stat = NodeFS.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return null;
+  need(
+    !stat.isSymbolicLink() &&
+      stat.isFile() &&
+      stat.nlink === 1 &&
+      NodeFS.realpathSync(filePath) === filePath,
+    reason,
+  );
+  return stat;
+}
+
 export class DesktopStore {
   constructor(home, environment, read = legacyValues) {
+    need(typeof home === "string" && NodePath.isAbsolute(home), "对话目录已更改。");
     const folder = NodePath.join(home, "sine-native");
-    NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const path = NodePath.join(folder, "conversations.sqlite");
+    const parent = NodePath.dirname(folder);
+    const parentStat = NodeFS.lstatSync(parent, { throwIfNoEntry: false });
+    if (parentStat) {
+      need(
+        !parentStat.isSymbolicLink() &&
+          parentStat.isDirectory() &&
+          NodeFS.realpathSync(parent) === parent,
+        "对话目录已更改。",
+      );
+    }
+    let folderStat = NodeFS.lstatSync(folder, { throwIfNoEntry: false });
+    if (!folderStat) {
+      NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      folderStat = NodeFS.lstatSync(folder, { throwIfNoEntry: false });
+    }
     need(
-      NodeFS.realpathSync(folder) === folder &&
-        (!NodeFS.existsSync(path) ||
-          (NodeFS.realpathSync(path) === path && NodeFS.lstatSync(path).nlink === 1)),
+      folderStat &&
+        !folderStat.isSymbolicLink() &&
+        folderStat.isDirectory() &&
+        NodeFS.realpathSync(folder) === folder,
       "对话目录已更改。",
     );
+    if ((folderStat.mode & 0o7777 & ~0o700) !== 0) {
+      NodeFS.chmodSync(folder, folderStat.mode & 0o700);
+    }
+    const path = NodePath.join(folder, "conversations.sqlite");
+    for (const file of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+      assertSafeStoreFile(file);
+    }
     const db = (this.db = new NodeSqlite.DatabaseSync(path));
     try {
-      NodeFS.chmodSync(path, 0o600);
+      const dbStat = assertSafeStoreFile(path);
+      if (dbStat && (dbStat.mode & 0o7777) !== 0o600) NodeFS.chmodSync(path, 0o600);
       db.exec(
         "PRAGMA busy_timeout=4000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS native(key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS originals(key TEXT PRIMARY KEY,data TEXT NOT NULL,checksum TEXT NOT NULL)",
       );

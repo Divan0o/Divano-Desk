@@ -185,17 +185,14 @@ struct SineRules: Decodable, Sendable {
     #"[\W_\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u034F\u115F\u1160\u180E\u200C\u200D\u3164\uFFA0]*"#
 
   private final class RegexCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage = [String: NSRegularExpression]()
+    private let storage = NSCache<NSString, NSRegularExpression>()
     func get(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
-      let key = "\(options.rawValue):\(pattern)"
-      lock.lock()
-      defer { lock.unlock() }
-      if let cached = storage[key] { return cached }
+      let key = "\(options.rawValue):\(pattern)" as NSString
+      if let cached = storage.object(forKey: key) { return cached }
       guard let built = try? NSRegularExpression(pattern: pattern, options: options) else {
         return nil
       }
-      storage[key] = built
+      storage.setObject(built, forKey: key)
       return built
     }
   }
@@ -229,8 +226,73 @@ struct SineRules: Decodable, Sendable {
     return true
   }
 
+  private static let pluralLabelWords: Set<String> = ["token", "phone", "pin", "otp", "cvc", "cvv"]
   private static func isAsciiLower(_ s: Unicode.Scalar) -> Bool { s.value >= 97 && s.value <= 122 }
   private static func isAsciiUpper(_ s: Unicode.Scalar) -> Bool { s.value >= 65 && s.value <= 90 }
+  private static func asciiLowerValue(_ s: Unicode.Scalar) -> UInt32 {
+    isAsciiUpper(s) ? s.value + 32 : s.value
+  }
+  private static func isIPhoneBrand(
+    in scalars: String.UnicodeScalarView, at start: String.Index
+  ) -> Bool {
+    let phone: [UInt32] = [80, 104, 111, 110, 101]
+    var idx = start
+    for expected in phone {
+      guard idx < scalars.endIndex, scalars[idx].value == expected else { return false }
+      idx = scalars.index(after: idx)
+    }
+    guard start > scalars.startIndex else { return false }
+    let prev = scalars.index(before: start)
+    guard scalars[prev].value == 105 else { return false }
+    guard prev > scalars.startIndex else { return true }
+    let prev2 = scalars[scalars.index(before: prev)]
+    return !isAsciiLower(prev2) && !isAsciiUpper(prev2)
+  }
+  private static func hasCamelWordMatch(_ word: String, in text: String) -> Bool {
+    let target = word.unicodeScalars.map(\.value)
+    guard !target.isEmpty else { return false }
+    let allowsPlural = pluralLabelWords.contains(word)
+    let scalars = text.unicodeScalars
+    var start = scalars.startIndex
+    while start < scalars.endIndex {
+      if start > scalars.startIndex {
+        let prev = scalars[scalars.index(before: start)]
+        if isAsciiLower(prev), isCompoundBoundary(prev, scalars[start]) {
+          var idx = start
+          var matched = true
+          var firstLetterUpper: Bool?
+          for expected in target {
+            guard idx < scalars.endIndex else {
+              matched = false
+              break
+            }
+            let s = scalars[idx]
+            if asciiLowerValue(s) != expected {
+              matched = false
+              break
+            }
+            if firstLetterUpper == nil, isAsciiLower(s) || isAsciiUpper(s) {
+              firstLetterUpper = isAsciiUpper(s)
+            }
+            idx = scalars.index(after: idx)
+          }
+          if matched, firstLetterUpper == true,
+            !(word == "phone" && isIPhoneBrand(in: scalars, at: start))
+          {
+            var end = idx
+            if allowsPlural, end < scalars.endIndex, scalars[end].value == 115 {
+              end = scalars.index(after: end)
+            }
+            if end == scalars.endIndex || !isAsciiLower(scalars[end]) {
+              return true
+            }
+          }
+        }
+      }
+      start = scalars.index(after: start)
+    }
+    return false
+  }
   private static func isCompoundBoundary(_ left: Unicode.Scalar, _ right: Unicode.Scalar) -> Bool {
     let leftLetter = isAsciiLower(left) || isAsciiUpper(left)
     let rightLetter = isAsciiLower(right) || isAsciiUpper(right)
@@ -276,7 +338,7 @@ struct SineRules: Decodable, Sendable {
   }
 
   private static func countMatches(of pattern: String, in text: String) -> Int {
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0 }
+    guard let regex = regexCache.get(pattern) else { return 0 }
     return regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
   }
 
@@ -364,9 +426,10 @@ struct SineRules: Decodable, Sendable {
     }
     for word in shared.privateLabelWords where !word.isEmpty {
       guard mayContainTerm(word, in: key, compact: compact) else { continue }
+      if word.allSatisfy(\.isASCII), hasCamelWordMatch(word, in: casedKey) { return true }
       let body = separatedBody(word)
       let plural =
-        ["token", "phone", "pin", "otp", "cvc", "cvv"].contains(word)
+        pluralLabelWords.contains(word)
         ? "(?:" + privateLabelSep + "s)?"
         : ""
       let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + plural + "(?![a-z])" : body

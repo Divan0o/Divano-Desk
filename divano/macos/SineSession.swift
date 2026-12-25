@@ -341,6 +341,7 @@ struct CardDraft: Equatable {
     let draftRevision: String
     let epoch: UUID
     let purpose: DraftFlushPurpose
+    let explicitRoute: Bool
     let completion: (DraftFlushOutcome) -> Void
   }
   // Only one folder picker or editor can own the active UI at a time.
@@ -1451,8 +1452,12 @@ struct CardDraft: Equatable {
       "id": state.id, "text": draft, "project": project,
       "assistant": assistant, "draftRevision": draftRevision,
     ]
-    let currentRoute = route
-    if !currentRoute.isEmpty { payload["route"] = currentRoute }
+    let isImplicitGroupRoute =
+      state.flag("group") && !draftRouteChanged && !routeWasExplicitlyChosen
+    if !isImplicitGroupRoute {
+      let currentRoute = route
+      if !currentRoute.isEmpty { payload["route"] = currentRoute }
+    }
     if !replyToCard.isEmpty { payload["replyToCard"] = replyToCard }
     if let flushToken { payload["flushToken"] = flushToken }
     if !send("draft", payload) { return false }
@@ -1551,6 +1556,7 @@ struct CardDraft: Equatable {
       draftRevision: revision,
       epoch: flushEpoch,
       purpose: purpose,
+      explicitRoute: draftRouteChanged || routeWasExplicitlyChosen,
       completion: completion
     )
     guard sendDraftPayload(flushToken: token) else {
@@ -2479,9 +2485,11 @@ struct CardDraft: Equatable {
         }
         if !routeSaved {
           routeWasExplicitlyChosen = false
+          let isInvalidRoute =
+            Self.isValidRouteID(modelID) && availableRoute(modelID, effort: effort) == nil
           let canFinishEmptyUnavailableRoute =
-            draft.trimmed.isEmpty && Self.isValidRouteID(modelID)
-            && hasUnavailableSelectedModel
+            draft.trimmed.isEmpty
+            && (isInvalidRoute || (state.flag("group") && !pending.explicitRoute))
           if !canFinishEmptyUnavailableRoute {
             draftSaveFailed = true
             draftDirty = true

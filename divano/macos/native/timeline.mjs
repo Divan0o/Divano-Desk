@@ -19,7 +19,13 @@ export const isReadOnlyRoom = (room, environment) =>
     (environment !== undefined && room.environmentId !== environment),
   );
 export const finished = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
-export const titleOf = (room) => graphemePrefix((room.title || room.goal).split("\n")[0], 64);
+export const titleOf = (room, maxTitleLength = 64) => {
+  const hasTitle = Boolean(room.title);
+  return graphemePrefix(
+    (hasTitle ? room.title : room.goal).split("\n")[0],
+    hasTitle ? Math.min(maxTitleLength, 100) : 64,
+  );
+};
 export const packets = (room) => room.entries.flatMap((e) => e.packets);
 export const threads = (room) => [
   ...new Set(

@@ -146,6 +146,77 @@ export function directory(c, rooms, options = {}) {
   return [...index.values()];
 }
 
+const labelBidi = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const labelControl = /[\p{Cc}\u000B\u000C\u0085]/u;
+const labelInvisible =
+  /[\p{Default_Ignorable_Code_Point}\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0]/u;
+const labelVariation = /\p{Variation_Selector}/u;
+const labelCombining = /\p{M}/u;
+const labelVisible = (ch) =>
+  !/\s/u.test(ch) &&
+  !labelControl.test(ch) &&
+  !labelInvisible.test(ch) &&
+  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Mn}\p{Me}]/u.test(ch);
+
+export function validateLabelText(value, { max, allowEmpty = false, name }) {
+  if (typeof value !== "string") return `${name}无效。`;
+  if (value.length === 0) return allowEmpty ? "" : `请输入 1 至 ${max} 字的${name}。`;
+  if (!value.isWellFormed()) return `${name}包含无效字符。`;
+  const chars = [...value];
+  let hasVisible = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const code = ch.codePointAt(0);
+    if (labelBidi.test(ch)) return `${name}不能包含双向控制字符。`;
+    if (ch === "\u2028" || ch === "\u2029") return `${name}不能包含行或段落分隔符。`;
+    if (labelControl.test(ch)) return `${name}不能包含换行或控制字符。`;
+    if (ch === "\u200C" || ch === "\u200D") {
+      const prev = chars[i - 1];
+      const next = chars[i + 1];
+      if (
+        !prev ||
+        !next ||
+        prev === "\u200C" ||
+        prev === "\u200D" ||
+        next === "\u200C" ||
+        next === "\u200D" ||
+        /\s/u.test(prev) ||
+        /\s/u.test(next)
+      ) {
+        return `${name}不能包含无效的隐藏连接或变体字符。`;
+      }
+      continue;
+    }
+    if (labelVariation.test(ch)) {
+      const prev = chars[i - 1];
+      const next = chars[i + 1];
+      const prevCode = prev?.codePointAt(0) ?? -1;
+      const isAscii = prevCode >= 0 && prevCode <= 0x7f;
+      const isAsciiKeycap =
+        (code === 0xfe0e || code === 0xfe0f) &&
+        (prev === "#" || prev === "*" || (prevCode >= 0x30 && prevCode <= 0x39)) &&
+        next === "\u20e3";
+      if (
+        !prev ||
+        /\s/u.test(prev) ||
+        labelInvisible.test(prev) ||
+        labelControl.test(prev) ||
+        labelVariation.test(prev) ||
+        labelCombining.test(prev) ||
+        (isAscii && !isAsciiKeycap)
+      ) {
+        return `${name}不能包含无效的隐藏连接或变体字符。`;
+      }
+      continue;
+    }
+    if (labelInvisible.test(ch)) return `${name}不能包含不可见或隐藏填充字符。`;
+    if (labelVisible(ch)) hasVisible = true;
+  }
+  if (!hasVisible || !value.trim()) return `${name}不能全是空白或不可见字符。`;
+  if (value.length > max) return `${name}过长（最多 ${max} 个字符单元）。`;
+  return "";
+}
+
 export function updateContact(c, a) {
   const rooms = c.rooms();
   need(
@@ -181,9 +252,19 @@ export function updateContact(c, a) {
   c.store.set(key, prefs);
 }
 
+const groupJoiner = /[\u200C\u200D]/gu;
+const validGroupJoiner =
+  /\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?\u200D(?=\p{Extended_Pictographic})|(?!\P{L})\p{Script=Arabic}\p{M}*\u200C(?=(?!\P{L})\p{Script=Arabic})/gu;
+
 function newGroup(c, a) {
-  const name = typeof a.name === "string" ? a.name.trim() : "";
-  need(name && name.length <= 60 && labelKey(name), "群聊名称需为 1 至 60 字，不能换行。");
+  const reason = validateLabelText(a.name, { max: 60, allowEmpty: false, name: "群聊名称" });
+  need(!reason, reason);
+  const totalJoiners = a.name.match(groupJoiner)?.length ?? 0;
+  need(
+    !totalJoiners || (a.name.match(validGroupJoiner)?.length ?? 0) === totalJoiners,
+    "群聊名称不能包含无效的隐藏连接或变体字符。",
+  );
+  const name = a.name.trim();
   const book = a.team ? c.store.get("team:" + a.team)?.book : undefined;
   if (a.team) need(book, "原团队已经变更，请重新选择。");
   const ids = book ? [...peers, ...(book.agents ?? []).map((p) => p.id)] : a.members;

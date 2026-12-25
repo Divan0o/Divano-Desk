@@ -211,15 +211,18 @@ struct SinePanels: View {
   }
 }
 
-private final class ListFilterCache: ObservableObject {
+final class ListFilterCache: ObservableObject {
   private var contentVersion: UInt64 = 0
+  private var contentIdentity: DirectoryIdentity?
   private var mode = ""
   private var query = ""
   private var entries: [SineItem] = []
 
   @MainActor func resolve(directory: TopicDirectory, mode: String, query: String) -> [SineItem] {
     if query.isEmpty { return directory.rooms(forMode: mode) }
-    if contentVersion == directory.contentVersion && self.mode == mode && self.query == query {
+    if contentIdentity === directory.contentIdentity
+      && contentVersion == directory.contentVersion && self.mode == mode && self.query == query
+    {
       return entries
     }
     #if SINE_CHECKS
@@ -227,6 +230,7 @@ private final class ListFilterCache: ObservableObject {
     #endif
     let filtered = directory.rooms(forMode: mode).filter { directory.matches($0, query: query) }
     contentVersion = directory.contentVersion
+    contentIdentity = directory.contentIdentity
     self.mode = mode
     self.query = query
     entries = filtered

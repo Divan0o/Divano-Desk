@@ -6331,3 +6331,578 @@ test("multi-connection same-model API card preview distinguishes sanitized sourc
   assert.equal(blankPreview.origin, "");
   assert.equal(blankPreview.id, "");
 });
+
+test("DesktopStore rejects symlink, dangling symlink, non-regular and hard-linked store/sidecar paths and tightens sine-native to 0700 without chmodding parent", (t) => {
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sine-store-")),
+  );
+  t.after(() => {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  });
+  const externalDir = NodePath.join(root, "external");
+  const externalFile = NodePath.join(externalDir, "target.sqlite");
+  NodeFS.mkdirSync(externalDir, { mode: 0o755 });
+  NodeFS.chmodSync(externalDir, 0o755);
+  NodeFS.writeFileSync(externalFile, "dummy", { mode: 0o644 });
+  NodeFS.chmodSync(externalFile, 0o644);
+  const missingTarget = NodePath.join(root, "does-not-exist");
+
+  // Symlink home is rejected before creating sine-native or chmodding external dir.
+  const linkedHome = NodePath.join(root, "linked-home");
+  NodeFS.symlinkSync(externalDir, linkedHome);
+  assert.throws(() => new DesktopStore(linkedHome, "local", () => new Map()), /对话目录已更改/u);
+  assert.equal(NodeFS.existsSync(NodePath.join(externalDir, "sine-native")), false);
+  assert.equal(NodeFS.lstatSync(externalDir).mode & 0o777, 0o755);
+
+  // Live symlink and dangling symlink sine-native directories are rejected without following or chmodding.
+  for (const [label, target] of [
+    ["live-dir-link", externalDir],
+    ["dangling-dir-link", missingTarget],
+  ]) {
+    const home = NodePath.join(root, label);
+    NodeFS.mkdirSync(home, { mode: 0o755 });
+    NodeFS.chmodSync(home, 0o755);
+    NodeFS.symlinkSync(target, NodePath.join(home, "sine-native"));
+    assert.throws(() => new DesktopStore(home, "local", () => new Map()), /对话目录已更改/u, label);
+    assert.equal(NodeFS.lstatSync(home).mode & 0o777, 0o755, label);
+    assert.equal(NodeFS.lstatSync(externalDir).mode & 0o777, 0o755, label);
+  }
+
+  // Regular file in place of sine-native directory is rejected.
+  const fileFolderHome = NodePath.join(root, "file-folder");
+  NodeFS.mkdirSync(fileFolderHome, { mode: 0o755 });
+  NodeFS.writeFileSync(NodePath.join(fileFolderHome, "sine-native"), "not-a-dir");
+  assert.throws(
+    () => new DesktopStore(fileFolderHome, "local", () => new Map()),
+    /对话目录已更改/u,
+  );
+
+  // Database and SQLite sidecars reject live symlink, dangling symlink, directory and hard link.
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const fileName = "conversations.sqlite" + suffix;
+    for (const kind of ["live-link", "dangling-link", "dir", "hard-link"]) {
+      const home = NodePath.join(root, `bad-${suffix || "main"}-${kind}`);
+      const folder = NodePath.join(home, "sine-native");
+      NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      NodeFS.chmodSync(folder, 0o700);
+      const targetPath = NodePath.join(folder, fileName);
+      let extraHardLink = "";
+      if (kind === "live-link") {
+        NodeFS.symlinkSync(externalFile, targetPath);
+      } else if (kind === "dangling-link") {
+        NodeFS.symlinkSync(missingTarget, targetPath);
+      } else if (kind === "dir") {
+        NodeFS.mkdirSync(targetPath);
+      } else {
+        extraHardLink = NodePath.join(folder, "extra-link-" + fileName);
+        NodeFS.writeFileSync(targetPath, "dummy");
+        NodeFS.linkSync(targetPath, extraHardLink);
+      }
+      assert.throws(
+        () => new DesktopStore(home, "local", () => new Map()),
+        /对话目录已更改/u,
+        `${fileName}:${kind}`,
+      );
+      assert.equal(NodeFS.readFileSync(externalFile, "utf8"), "dummy");
+      if (extraHardLink) NodeFS.unlinkSync(extraHardLink);
+    }
+  }
+
+  // Existing sine-native at 0755 is tightened to 0700 while parent home remains 0755 and DB works.
+  const okHome = NodePath.join(root, "ok-home");
+  const okFolder = NodePath.join(okHome, "sine-native");
+  NodeFS.mkdirSync(okFolder, { recursive: true, mode: 0o755 });
+  NodeFS.chmodSync(okHome, 0o755);
+  NodeFS.chmodSync(okFolder, 0o755);
+  const store = new DesktopStore(okHome, "local", () => new Map());
+  try {
+    assert.equal(NodeFS.lstatSync(okHome).mode & 0o777, 0o755);
+    assert.equal(NodeFS.lstatSync(okFolder).mode & 0o777, 0o700);
+    assert.equal(
+      NodeFS.lstatSync(NodePath.join(okFolder, "conversations.sqlite")).mode & 0o777,
+      0o600,
+    );
+    store.set("probe", { ok: true });
+    assert.deepEqual(store.get("probe"), { ok: true });
+  } finally {
+    store.close();
+  }
+  const reopened = new DesktopStore(okHome, "local", () => new Map());
+  try {
+    assert.deepEqual(reopened.get("probe"), { ok: true });
+  } finally {
+    reopened.close();
+  }
+});
+
+test("titleOf keeps explicit room.title up to 100 UTF-16 units in snapshot and rooms[].title, caps derived titles at 64, and never backfills private goals", async (t) => {
+  const { titleOf } = await import("./macos/native/timeline.mjs");
+  const { sendPacket } = await import("./macos/native/proposal.mjs");
+  const f = fixture(t, { signedIn: false });
+  const { c, events } = f;
+  const roomId = c.selected;
+  const longGoal = "字".repeat(100);
+  c.store.save({ ...f.room(), goal: longGoal });
+  assert.equal(titleOf(f.room()).length, 64);
+  assert.equal(titleOf(f.room(), 100).length, 64);
+  const autoState = published(f);
+  assert.equal(autoState.title.length, 64);
+  assert.equal(autoState.rooms.find((r) => r.id === roomId).title.length, 64);
+  assert.equal(titleOf({ title: "", goal: "\u{1F30A}".repeat(40) }).length, 64);
+  assert.equal(titleOf({ title: "", goal: "\u{1F30A}".repeat(40) }, 100).length, 64);
+  assert.equal(titleOf({ title: "字".repeat(63) + "\u{1F30A}", goal: "goal" }), "字".repeat(63));
+  assert.equal(
+    titleOf({ title: "字".repeat(63) + "\u{1F30A}", goal: "goal" }, 100),
+    "字".repeat(63) + "\u{1F30A}",
+  );
+  assert.equal(titleOf({ title: "\u{1F30A}".repeat(55), goal: "goal" }), "\u{1F30A}".repeat(32));
+  assert.equal(
+    titleOf({ title: "\u{1F30A}".repeat(55), goal: "goal" }, 100),
+    "\u{1F30A}".repeat(50),
+  );
+  assert.equal(
+    titleOf({ title: "\u{1F30A}".repeat(55), goal: "goal" }, 120),
+    "\u{1F30A}".repeat(50),
+  );
+  assert.equal(
+    titleOf({ title: "字".repeat(99) + "\u{1F30A}", goal: "goal" }, 100),
+    "字".repeat(99),
+  );
+  assert.equal(titleOf({ title: "\nsecond", goal: "私密目标" }), "");
+  assert.equal(titleOf({ title: "\nsecond", goal: "私密目标" }, 100), "");
+  assert.equal(titleOf({ title: "   ", goal: "私密目标" }), "   ");
+  assert.equal(titleOf({ title: "   ", goal: "私密目标" }, 100), "   ");
+
+  const longEmojiTitle = "\u{1F30A}".repeat(50);
+  const req1 = uuid();
+  await c.receive({ op: "rename", id: roomId, title: longEmojiTitle, requestId: req1 });
+  assert.deepEqual(events.findLast(([n]) => n === "saved")?.[1], {
+    op: "rename",
+    id: roomId,
+    requestId: req1,
+  });
+  assert.equal(titleOf(f.room()), "\u{1F30A}".repeat(32));
+  assert.equal(titleOf(f.room(), 100), longEmojiTitle);
+  const longState = published(f);
+  assert.equal(longState.title, longEmojiTitle);
+  assert.equal(longState.rooms.find((r) => r.id === roomId).title, longEmojiTitle);
+
+  const editedTitle = "新" + "字".repeat(99);
+  const req2 = uuid();
+  await c.receive({ op: "rename", id: roomId, title: editedTitle, requestId: req2 });
+  assert.deepEqual(events.findLast(([n]) => n === "saved")?.[1], {
+    op: "rename",
+    id: roomId,
+    requestId: req2,
+  });
+  assert.equal(titleOf(f.room()), editedTitle.slice(0, 64));
+  assert.equal(titleOf(f.room(), 100), editedTitle);
+  const editedState = published(f);
+  assert.equal(editedState.title, editedTitle);
+  assert.equal(editedState.rooms.find((r) => r.id === roomId).title, editedTitle);
+
+  const badReq = uuid();
+  await c.receive({ op: "rename", id: roomId, title: editedTitle + "超", requestId: badReq });
+  assert.equal(events.findLast(([n]) => n === "issue")?.[1].requestId, badReq);
+  assert.equal(c.store.room(roomId).title, editedTitle);
+
+  // Private rooms keep masked labels in oldDrafts and launched thread titles.
+  c.store.save({ ...f.room(), private: true, goal: "private-goal-fixture" });
+  const draftId = uuid();
+  c.store.set("oldDraft:" + draftId, {
+    id: draftId,
+    room: roomId,
+    prompt: "private-draft",
+    attachment: false,
+  });
+  const privState = published(f);
+  assert.equal(privState.oldDrafts.find((d) => d.id === draftId)?.title, "私密话题");
+  let launchTitle = "";
+  c.rpc.request = async (op, body) => {
+    assert.equal(op, "orchestration.launchThread");
+    launchTitle = body.title;
+    return {
+      threadId: body.threadId,
+      projection: {
+        thread: {
+          id: body.threadId,
+          projectId: project.id,
+          providerInstanceId: "codex",
+          modelSelection: body.modelSelection,
+          worktreePath: null,
+        },
+      },
+    };
+  };
+  await sendPacket(
+    c,
+    { room: f.room() },
+    {
+      packet: { commandId: uuid(), messageId: uuid(), threadId: uuid(), to: "codex" },
+      text: "body",
+      person: { name: "agent" },
+      model: { wire: { instanceId: "codex", model: "demo" } },
+    },
+  );
+  assert.equal(launchTitle, "私密话题");
+});
+
+test("sanitizeEndpointHost filters secret-like prefixes across nested subdomains without blocking normal hosts", async (t) => {
+  const { sanitizeEndpointHost } = await import("./macos/native/proposal.mjs");
+  for (const blocked of [
+    "api.sk-abcde.example",
+    "https://api.sk-abcde.example:8443/v1",
+    "https://a.b.SK-ABCDE.example",
+    "https://sk-a.example",
+    "https://proxy-sk-abcde.example",
+    "https://api.foo_sk-abcde.example",
+    "https://api.rk-12345.example",
+    "https://api.ghp_abcde.example",
+    "https://api.github_pat_abcde.example",
+    "https://api.AIzaSy12345.example",
+    "https://api.AKIAIOSFODNN7.example",
+    "https://api.xoxb-12345.example",
+  ]) {
+    assert.equal(sanitizeEndpointHost(blocked), "", blocked);
+  }
+  for (const [raw, expected] of [
+    ["https://east.example:8443/v1?api_key=sk-secret", "east.example:8443"],
+    ["https://task-runner.example", "task-runner.example"],
+    ["https://desk-api.example", "desk-api.example"],
+    ["https://network-proxy.example", "network-proxy.example"],
+    ["https://[::1]:8080/v1", "[::1]:8080"],
+  ]) {
+    assert.equal(sanitizeEndpointHost(raw), expected, raw);
+  }
+
+  const secretProf = {
+    id: uuid(),
+    name: "嵌套子域网关",
+    base: "https://api.sk-abcde.example/v1",
+    model: "demo",
+    protocol: "chat",
+    levels: [],
+  };
+  const f = fixture(t);
+  f.c.profiles = [secretProf];
+  await plan(f, {
+    route: { member: "api", model: secretProf.id + "/demo" },
+    text: "预览端点脱敏",
+    preview: true,
+  });
+  const preview = f.events.findLast(([n]) => n === "preview")?.[1];
+  assert.equal(preview?.cards[0].endpoint, "");
+});
+
+test("archived rooms reject pinned/private/excluded flags, manual archive guards active editing/batch/preparing/unsavedDrafts, and export blocks unverified non-API rounds while clearing entry.id and messageId refs", async (t) => {
+  // Archived rooms reject conventional flags while keeping restore.
+  {
+    const f = fixture(t, { signedIn: false });
+    const { c } = f;
+    const roomId = c.selected;
+    const archived = c.store.save({ ...f.room(), archived: true });
+    for (const key of ["pinned", "private", "excluded"]) {
+      for (const value of [true, false]) {
+        await assert.rejects(handle(c, { op: "flag", id: roomId, key, value }), /已归档/u);
+      }
+    }
+    assert.equal(c.store.room(roomId).revision, archived.revision);
+    assert.equal(c.store.room(roomId).archived, true);
+    await handle(c, { op: "restore", id: roomId });
+    assert.equal(c.store.room(roomId).archived, false);
+    await handle(c, { op: "flag", id: roomId, key: "pinned", value: true });
+    assert.equal(c.store.room(roomId).pinned, true);
+  }
+
+  // Manual archive protects the targeted room without blocking unrelated or idle rooms.
+  {
+    const f = fixture(t, { signedIn: false });
+    const { c } = f;
+    const targetId = c.selected;
+    const otherId = uuid();
+    c.store.save({ ...f.room(), id: otherId, revision: "" });
+    await handle(
+      c,
+      f.input({ op: "draft", id: targetId, text: "已持久化草稿", draftRevision: uuid() }),
+    );
+
+    const blockers = [
+      [
+        "editing",
+        () => {
+          c.editing = targetId;
+        },
+        () => {
+          c.editing = null;
+        },
+      ],
+      [
+        "unsavedDrafts",
+        () => {
+          c.unsavedDrafts.add(targetId);
+        },
+        () => {
+          c.unsavedDrafts.delete(targetId);
+        },
+      ],
+      [
+        "preparing",
+        () => {
+          c.preparing = { nonce: uuid(), id: targetId, abandoned: false };
+        },
+        () => {
+          c.preparing = false;
+        },
+      ],
+      [
+        "batch",
+        () => {
+          c.batch = { origin: targetId, room: f.room(), nonce: uuid(), token: uuid() };
+        },
+        () => {
+          c.batch = null;
+        },
+      ],
+    ];
+    for (const [label, enter, leave] of blockers) {
+      enter();
+      try {
+        await assert.rejects(
+          handle(c, { op: "flag", id: targetId, key: "archived", value: true }),
+          /编辑|待确认/u,
+          label,
+        );
+        assert.equal(c.store.room(targetId).archived, false, label);
+      } finally {
+        leave();
+      }
+    }
+
+    // Unrelated room can still be archived while targetId is guarded.
+    c.editing = targetId;
+    c.batch = { origin: targetId, room: f.room(), nonce: uuid(), token: uuid() };
+    await handle(c, { op: "flag", id: otherId, key: "archived", value: true });
+    assert.equal(c.store.room(otherId).archived, true);
+    c.editing = null;
+    c.batch = null;
+
+    // Idle room with only a persisted draft can still be archived manually.
+    await handle(c, { op: "flag", id: targetId, key: "archived", value: true });
+    assert.equal(c.store.room(targetId).archived, true);
+  }
+
+  // Export uniformly intercepts unverified non-API rounds and cleans both entry.id and messageId refs.
+  {
+    const f = fixture(t);
+    const { c } = f;
+    const unverified = f.add(route, "无投影回复", "unverified-entry-question");
+    c.projected.delete(unverified.threadId);
+    const exportReq = { op: "export", id: c.selected, kind: "room" };
+    // With receipt present, unverified non-API round cannot be dismissed or exported.
+    await assert.rejects(handle(c, exportReq), /结果未知的消息未处理/u);
+
+    // Without receipt, export stays blocked until resolved; then entry.id and messageId refs are omitted.
+    const r = f.room();
+    const entry1 = r.entries[0];
+    delete entry1.packets[0].receipt;
+    c.store.save(r);
+    const refByEntry = f.add(route, "引用了条目ID", "ref-entry-question");
+    const chained = f.add(route, "链式引用条目", "chained-ref-question");
+    const refByMsg = f.add(route, "引用了消息ID", "ref-msg-question");
+    const kept = f.add(route, "确认保留", "kept-question");
+    const updated = f.room();
+    updated.entries[1].packets[0].references = [{ kind: "prompt", anchor: entry1.id }];
+    updated.entries[2].packets[0].references = [{ kind: "reply", anchor: refByEntry.messageId }];
+    updated.entries[3].packets[0].references = [{ kind: "reply", anchor: unverified.messageId }];
+    c.store.save(updated);
+
+    await assert.rejects(handle(c, exportReq), /结果未知的消息未处理/u);
+    const row = c.view(f.room()).rows.find((x) => x.id === unverified.messageId);
+    assert.equal(row.state, "unverified");
+    assert.ok(row.issueToken);
+    await handle(c, {
+      op: "resolve",
+      id: c.selected,
+      message: unverified.messageId,
+      token: row.issueToken,
+    });
+    await handle(c, exportReq);
+    const exported = f.events.findLast(([n]) => n === "export")?.[1];
+    assert.equal(exported.omitted, 4);
+    assert.equal(JSON.parse(exported.text).omittedUnknownRounds, 4);
+    for (const omittedId of [
+      entry1.id,
+      unverified.messageId,
+      refByEntry.messageId,
+      chained.messageId,
+      refByMsg.messageId,
+    ]) {
+      assert.ok(!exported.text.includes(omittedId), omittedId);
+    }
+    assert.ok(exported.text.includes(kept.messageId));
+    assert.equal(importRoom(exported.text, "local", [], true).room.entries.length, 1);
+  }
+});
+
+test("newTopic group names reuse validateLabelText Unicode rules (max 60) while keeping source/assistant empty-name defaults", async (t) => {
+  const { validateLabelText: contactsValidate } = await import("./macos/native/contacts.mjs");
+  const { validateLabelText: actionsValidate } = await import("./macos/native/actions.mjs");
+  assert.equal(actionsValidate, contactsValidate);
+  const f = fixture(t);
+  const { c } = f;
+  c.scratch = project.id;
+
+  const invalidNames = [
+    undefined,
+    "",
+    "   ",
+    "\u3164",
+    "a\u3164b",
+    "a\u115Fb",
+    "a\u1160b",
+    "a\uFFA0b",
+    "\u200B",
+    "\u200Ea",
+    "a\u202Eb",
+    "a\u2028b",
+    "a\nb",
+    "a\u200C",
+    "\u200Ca",
+    "a\u200C b",
+    "a\u200C\u200Cb",
+    "a\u200D",
+    "a\uFE0F",
+    "❤️\uFE0F",
+    "\u0301",
+    "\ud800",
+    "\u{1F30A}".repeat(30) + "字",
+    "  " + "a".repeat(59),
+    "小\u200D弦",
+    "小\u200C弦",
+    "a\u200Db",
+    "a\u200Cb",
+    "小\u0301\u200D弦",
+    "a\u0301\u200Db",
+    "한\u200D글",
+    "می\u200Dخواهم",
+    "👨\u200C👩",
+    "۱\u200C۲",
+    "👩🏽‍💻 小\u200D弦",
+  ];
+  for (const name of invalidNames) {
+    await assert.rejects(
+      handle(c, {
+        op: "newTopic",
+        origin: c.selected,
+        id: uuid(),
+        name,
+        members: ["codex", "antigravity"],
+      }),
+      undefined,
+      String(name),
+    );
+  }
+
+  let groupRoomId = "";
+  for (const goodName of [
+    "\u{1F30A}".repeat(30),
+    "한글 그룹",
+    "发布 👩🏽‍💻",
+    "设计 ❤️",
+    "می\u200Cخواهم",
+    "👨‍⚖️",
+    "بِ\u200Cخوبی",
+    "café",
+    "a\u0301b",
+    "1️⃣",
+  ]) {
+    const id = uuid();
+    await handle(c, {
+      op: "newTopic",
+      origin: c.selected,
+      id,
+      name: goodName,
+      members: ["codex", "antigravity"],
+    });
+    assert.equal(c.store.room(id)?.groupName, goodName, goodName);
+    groupRoomId = id;
+  }
+
+  // Empty/omitted name remains allowed for existing group topic and direct assistant topic.
+  const groupRoom = c.store.room(groupRoomId);
+  const existingGroupTopicId = uuid();
+  await handle(c, {
+    op: "newTopic",
+    origin: c.selected,
+    id: existingGroupTopicId,
+    source: groupRoomId,
+    contact: "group:" + groupRoom.groupId,
+    name: "",
+  });
+  assert.equal(c.store.room(existingGroupTopicId)?.groupId, groupRoom.groupId);
+
+  const directTopicId = uuid();
+  await handle(c, {
+    op: "newTopic",
+    origin: c.selected,
+    id: directTopicId,
+    assistant: primary.id,
+    route,
+  });
+  assert.equal(c.store.room(directTopicId)?.direct, true);
+});
+
+test("archive blocks camelCase sensitive fields and simple privacy words separated char-by-char by · / |", async (t) => {
+  const { noteFor, sensitiveReason, sensitiveReasons } = await import("./macos/native/archive.mjs");
+  const f = fixture(t, { signedIn: false });
+  const baseRoom = f.room();
+  const makeView = (body) => ({
+    time: 2,
+    rows: [
+      { id: "u1", role: "user", body: "核对归档", time: 1 },
+      { id: "a1", role: "assistant", name: "小弦", state: "completed", body, time: 2 },
+    ],
+  });
+  for (const [sample, expected] of [
+    ["userJwtToken", sensitiveReasons.credential],
+    ["appOauthToken", sensitiveReasons.credential],
+    ["loginTokenValue", sensitiveReasons.credential],
+    ["userBankPin", sensitiveReasons.code],
+    ["userPinCode", sensitiveReasons.code],
+    ["smsOtpValue", sensitiveReasons.code],
+    ["myWorkPhone", sensitiveReasons.contact],
+    ["p·i·n", sensitiveReasons.code],
+    ["p/i/n", sensitiveReasons.code],
+    ["p|i|n", sensitiveReasons.code],
+    ["o·t·p", sensitiveReasons.code],
+    ["o/t/p", sensitiveReasons.code],
+    ["o|t|p", sensitiveReasons.code],
+    ["2·f·a", sensitiveReasons.code],
+    ["2/f/a", sensitiveReasons.code],
+    ["2|f|a", sensitiveReasons.code],
+    ["c·v·v", sensitiveReasons.code],
+    ["c/v/v", sensitiveReasons.code],
+    ["c|v|v", sensitiveReasons.code],
+    ["p·a·s·s·w·o·r·d", sensitiveReasons.credential],
+    ["p/a/s/s/w/o/r/d", sensitiveReasons.credential],
+    ["p|a|s|s|w|o|r|d", sensitiveReasons.credential],
+    ["密·码", sensitiveReasons.credential],
+    ["密/码", sensitiveReasons.credential],
+    ["密|码", sensitiveReasons.credential],
+    ["我的密/码是", sensitiveReasons.credential],
+    ["我的密|码是", sensitiveReasons.credential],
+    ["p·i·n·C·o·d·e", sensitiveReasons.code],
+    ["j·w·t·T·o·k·e·n", sensitiveReasons.credential],
+    ["i·d·T·o·k·e·n", sensitiveReasons.credential],
+    ["s·m·s·O·t·p", sensitiveReasons.code],
+    ["b·a·n·k·P·i·n", sensitiveReasons.code],
+    ["w·o·r·k·P·h·o·n·e", sensitiveReasons.contact],
+  ]) {
+    assert.equal(sensitiveReason(sample), expected, sample);
+    assert.equal(noteFor(baseRoom, makeView(sample)), undefined, sample);
+  }
+  for (const allowed of ["pin codec", "src/recovery/code.ts", "jwt/token", "pin | code 枚举"]) {
+    assert.equal(sensitiveReason(allowed), "", allowed);
+    assert.ok(noteFor(baseRoom, makeView(allowed))?.text.includes(allowed), allowed);
+  }
+});

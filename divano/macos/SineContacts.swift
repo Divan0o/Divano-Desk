@@ -475,8 +475,38 @@ struct NewGroupPanel: View {
   @SineState private var primaryEffort = ""
   @FocusState private var nameFocused: Bool
 
+  private static let validGroupJoiner = try? NSRegularExpression(
+    pattern:
+      "\\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?\u{200D}(?=\\p{Extended_Pictographic})|(?!\\P{L})\\p{Script=Arabic}\\p{M}*\u{200C}(?=(?!\\P{L})\\p{Script=Arabic})"
+  )
+
+  static func validationError(_ value: String) -> String? {
+    if let error = SineRules.validateLabel(value, maxUTF16: 60, allowEmpty: false, name: "群聊名称") {
+      return error
+    }
+    let total = value.unicodeScalars.reduce(0) {
+      $0 + ($1 == "\u{200C}" || $1 == "\u{200D}" ? 1 : 0)
+    }
+    guard total > 0 else { return nil }
+    guard let validGroupJoiner,
+      validGroupJoiner.numberOfMatches(in: value, range: NSRange(value.startIndex..., in: value))
+        == total
+    else {
+      return "群聊名称不能包含无效的隐藏连接或变体字符。"
+    }
+    return nil
+  }
+
+  static func acceptsName(_ value: String) -> Bool {
+    validationError(value) == nil
+  }
+
   private var trimmedName: String {
     name.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private var nameError: String? {
+    Self.validationError(name)
   }
 
   private var orderedSelectedIDs: [String] {
@@ -486,7 +516,7 @@ struct NewGroupPanel: View {
   }
 
   private var canCreate: Bool {
-    !trimmedName.isEmpty && trimmedName.utf16.count <= 60 && orderedSelectedIDs.count >= 2
+    nameError == nil && orderedSelectedIDs.count >= 2
       && orderedSelectedIDs.count == selectedIDs.count
       && (!selectedIDs.contains(model.primary)
         || model.availableRoute(primaryModel, effort: primaryEffort) != nil)
@@ -501,9 +531,10 @@ struct NewGroupPanel: View {
           .sineField()
           .focused($nameFocused)
           .disabled(model.isCreating)
-        if trimmedName.utf16.count > 60 {
-          Text("群聊名称最多 60 字，部分表情会占用多个位置。")
+        if !name.isEmpty, let nameError {
+          Text(verbatim: nameError)
             .font(.system(size: 14)).foregroundStyle(Ink.warning)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
 

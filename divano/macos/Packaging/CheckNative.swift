@@ -2803,6 +2803,24 @@ import SwiftUI
       people: updatedPeople.map(SineItem.init))
     precondition(dPeople.contentVersion == dInvalid.contentVersion &+ 1)
 
+    // 10. ListFilterCache checks contentIdentity so fresh directories at version 1 never reuse stale results.
+    let listCache = ListFilterCache()
+    ConversationList.filterCount = 0
+    let list0 = listCache.resolve(directory: d0, mode: "recent", query: "话题")
+    precondition(ConversationList.filterCount == 1 && list0.count == 5)
+    let listVisitHit = listCache.resolve(directory: d1, mode: "recent", query: "话题")
+    precondition(ConversationList.filterCount == 1 && listVisitHit.count == 5)
+    let freshRooms: [DeskObject] = [
+      ["id": "fresh-1", "title": "全新清单", "contact": "person:a", "time": 40] as DeskObject,
+      ["id": "fresh-2", "title": "话题 X", "contact": "person:b", "time": 35] as DeskObject,
+    ]
+    let dFresh = TopicDirectory(
+      state: makeState(selected: "fresh-1", rooms: freshRooms, contacts: baseContacts),
+      people: peopleItems)
+    precondition(dFresh.contentVersion == d0.contentVersion && dFresh.contentIdentity !== d0.contentIdentity)
+    let listFresh = listCache.resolve(directory: dFresh, mode: "recent", query: "话题")
+    precondition(ConversationList.filterCount == 2 && listFresh.map(\.id) == ["fresh-2"])
+
     print("PASS directory visit cache, dynamic/no-hash updates, tie-break, TopicFilterCache reorder, pinned/hidden, rename and pending approval")
   }
 
@@ -3580,6 +3598,9 @@ import SwiftUI
     for (label, expected) in SineRules.shared.privateLabelExamples {
       precondition(SineRules.isPrivateLabel(label) == expected, label)
     }
+    for blocked in ["githubToken", "userPin", "homePhone", "密·码"] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
     // Compound boundaries avoid false positives like capital key / pinCodec while keeping strict card-label pin/token guards.
     for blocked in [
       "pin codec", "valid token budget", "invalid token count",
@@ -3882,6 +3903,53 @@ import SwiftUI
     m.receive("saved", ["op": "rename", "id": roomID, "requestId": calls.last!["requestId"]])
     precondition(m.panel == nil && m.initialRenameDraft(for: editableRoom) == "原名称")
 
+    // 2b. NewGroupPanel name validation (60 UTF-16 max, ZWJ/ZWNJ allowed, forbidden controls rejected).
+    let okGroupName = String(repeating: "🌊", count: 30)
+    precondition(NewGroupPanel.acceptsName(okGroupName))
+    for goodGroup in [
+      "设计组", "👩🏽‍💻 开发组", "👨‍👩‍👧‍👦 家庭", "🏳️‍🌈 讨论", "می\u{200C}خواهم",
+      "👨‍⚖️", "بِ\u{200C}خوبی", "café", "a\u{0301}b", "1️⃣",
+    ] {
+      precondition(NewGroupPanel.acceptsName(goodGroup), goodGroup)
+      precondition(NewGroupPanel.validationError(goodGroup) == nil, goodGroup)
+    }
+    for badGroup in [
+      "", "   ", okGroupName + "字", "\u{3164}", "a\u{3164}b", "a\u{200B}b",
+      "a\u{202E}b", "a\nb", "a\rb", "a\tb", "a\0b", "\u{200D}", "a\u{200D}",
+      "❤️\u{FE0F}", "\u{0301}",
+      "小\u{200D}弦", "小\u{200C}弦", "a\u{200D}b", "a\u{200C}b", "小\u{0301}\u{200D}弦",
+      "a\u{0301}\u{200D}b", "한\u{200D}글", "می\u{200D}خواهم", "👨\u{200C}👩", "۱\u{200C}۲",
+      "👩🏽‍💻 小\u{200D}弦",
+    ] {
+      precondition(!NewGroupPanel.acceptsName(badGroup), badGroup)
+      precondition(NewGroupPanel.validationError(badGroup) != nil, badGroup)
+    }
+
+    // 2c. 100 UTF-16 manual title round-trips into RenamePanel without truncation to 64.
+    let title100 = String(repeating: "🌊", count: 50)
+    precondition(title100.utf16.count == 100 && RenamePanel.acceptsTitle(title100))
+    precondition(!RenamePanel.acceptsTitle(title100 + "字"))
+    let title100Item = SineItem(["id": roomID, "title": title100])
+    var title100Seed = seed
+    title100Seed["title"] = title100
+    title100Seed["rooms"] = [
+      ["id": roomID, "title": title100, "state": "idle", "assistant": assistant] as DeskObject,
+      ["id": "room-b", "title": "另一房间", "state": "idle", "assistant": assistant] as DeskObject,
+    ]
+    m.setState(SineItem(title100Seed))
+    m.selectedRoom = title100Item
+    m.show("rename")
+    precondition(m.panel?.id == "rename" && m.initialRenameDraft(for: m.selectedRoom) == title100)
+    m.saveRenameDraft(title100, for: roomID)
+    precondition(m.send("rename", ["id": roomID, "title": title100]))
+    precondition(calls.last?["title"] == title100)
+    m.receive("saved", ["op": "rename", "id": roomID, "requestId": calls.last!["requestId"]])
+    precondition(m.panel == nil)
+    m.show("rename")
+    precondition(m.initialRenameDraft(for: m.selectedRoom) == title100)
+    m.closePanel()
+    m.setState(SineItem(seed))
+
     // 3. API same-model multi-connection distinction & sanitization & deleted connection.
     let modelItems = models.map(SineItem.init)
     let sumA = ReplyCardView.endpointSummary(
@@ -3904,6 +3972,83 @@ import SwiftUI
     precondition(ReplyCardView.sanitizeEndpoint("http://[::1]:8080/v1") == "[::1]:8080")
     precondition(ReplyCardView.sanitizeEndpoint("https://api.example.com:443/v1?k=1") == "api.example.com")
     precondition(ReplyCardView.sanitizeEndpoint("https://\(deletedProf)/v1") == nil)
+
+    // 3b. Same-host endpoint disambiguation, changed-profile vs deleted-profile route description, and subdomain secret sanitization.
+    let sameHostModels = [
+      SineItem([
+        "id": "api:\(profA)/demo-v2", "member": "api", "model": "\(profA)/demo-v2",
+        "name": "demo-v2", "service": "华东网关",
+        "endpoint": "https://same.example:8443/v1?api_key=sk-eastsecret123",
+      ]),
+      SineItem([
+        "id": "api:\(profB)/demo", "member": "api", "model": "\(profB)/demo",
+        "name": "demo", "service": "华北网关",
+        "endpoint": "https://same.example:8443/v1?token=sk-northsecret456",
+      ]),
+    ]
+    let sameA = ReplyCardView.endpointSummary(
+      displayName: "小弦", member: "api", model: "\(profA)/demo-v2",
+      route: "api:\(profA)/demo-v2", models: sameHostModels)
+    let sameB = ReplyCardView.endpointSummary(
+      displayName: "小弦", member: "api", model: "\(profB)/demo",
+      route: "api:\(profB)/demo", models: sameHostModels)
+    precondition(sameA != sameB && sameA.contains("华东网关") && sameB.contains("华北网关"))
+    precondition(sameA.contains("same.example:8443") && sameB.contains("same.example:8443"))
+    precondition(!sameA.contains(profA) && !sameB.contains(profB))
+    let changedDesc = ReplyCardView.describeRoute(
+      member: "api", model: "\(profA)/demo",
+      route: "api:\(profA)/demo", models: sameHostModels)
+    precondition(changedDesc.missingConnection)
+    precondition(
+      changedDesc.routeLabel.contains("原连接已变更，无法核实")
+        && changedDesc.routeLabel.contains("华东网关")
+        && changedDesc.routeLabel.contains("demo")
+        && changedDesc.routeLabel.contains("same.example:8443"))
+    precondition(
+      !changedDesc.routeLabel.contains("原连接已删除")
+        && !changedDesc.routeLabel.contains("demo-v2")
+        && !changedDesc.routeLabel.contains(profA)
+        && !changedDesc.routeLabel.contains("sk-eastsecret123")
+        && !changedDesc.routeLabel.contains("/v1"))
+    let deletedDesc = ReplyCardView.describeRoute(
+      member: "api", model: "\(deletedProf)/demo",
+      route: "api:\(deletedProf)/demo", models: sameHostModels)
+    precondition(
+      deletedDesc.missingConnection
+        && deletedDesc.routeLabel.contains("原连接已删除，无法核实")
+        && !deletedDesc.routeLabel.contains(deletedProf))
+    let secretEndpointModels = [
+      SineItem([
+        "id": "api:\(profA)/demo-v2", "member": "api", "model": "\(profA)/demo-v2",
+        "name": "demo-v2", "service": "华东网关",
+        "endpoint": "https://api.sk-abcde.example/v1",
+      ])
+    ]
+    let secretChangedDesc = ReplyCardView.describeRoute(
+      member: "api", model: "\(profA)/demo",
+      route: "api:\(profA)/demo", models: secretEndpointModels)
+    precondition(
+      secretChangedDesc.missingConnection
+        && secretChangedDesc.routeLabel.contains("原连接已变更，无法核实")
+        && !secretChangedDesc.routeLabel.contains("sk-abcde"))
+    for badEndpoint in [
+      "https://api.sk-abcde.example/v1",
+      "api.sk-abcde.example",
+      "http://a.b.rk-12.example:8080/v1",
+      "https://api.ghp_abc.example",
+      "https://api.github_pat_abc.example",
+      "https://api.AIza123.example",
+      "https://api.AKIA123.example",
+      "https://api.xoxb-123.example",
+      "https://sk-abcde.example",
+      "https://proxy-sk-abcde.example",
+      "https://user:pass@api.sk-abcde.example/v1",
+    ] {
+      precondition(ReplyCardView.sanitizeEndpoint(badEndpoint) == nil, badEndpoint)
+    }
+    precondition(
+      ReplyCardView.sanitizeEndpoint("https://desk-api.example:8443/v1?api_key=sk-secret123")
+        == "desk-api.example:8443")
 
     // 4. Strict preview origin/id & sentOriginRoom binding + blank session preservation.
     m.refreshDraft("测试绑定")
@@ -3961,6 +4106,208 @@ import SwiftUI
     let t3 = m.focusReplyToken
     precondition(t3 != t2 && !m.consumeFocusReply("msg-2", roomID: roomID, token: t2))
     precondition(m.consumeFocusReply("msg-2", roomID: roomID, token: t3) && m.focusReply.isEmpty)
+
+    // 6. Group implicit unavailable route omission and empty-draft routeSaved=false handling.
+    final class RouteLog {
+      var items = [SineItem]()
+    }
+    func makeRouteSession(_ seedObj: DeskObject) -> (SineSession, RouteLog) {
+      let log = RouteLog()
+      let s = SineSession(host, skillStore: nil)
+      s.post = {
+        log.items.append(SineItem($0))
+        return true
+      }
+      s.online = true
+      s.setState(SineItem(seedObj))
+      return (s, log)
+    }
+    var groupDeadSeed = seed
+    groupDeadSeed["group"] = true
+    groupDeadSeed["route"] = ["member": "api", "model": "\(deletedProf)/demo"] as DeskObject
+    let (groupDead, groupDeadLog) = makeRouteSession(groupDeadSeed)
+    precondition(groupDead.modelID == "api:\(deletedProf)/demo")
+    // Non-empty group draft omits implicit single-chat route and still fails closed on routeSaved=false.
+    groupDead.refreshDraft("群聊草稿")
+    let groupDraftReq = groupDeadLog.items.last!
+    precondition(groupDraftReq["op"] == "draft" && groupDraftReq.raw["route"] == nil)
+    precondition(groupDead.modelID == "api:\(deletedProf)/demo")
+    groupDead.select("room-b")
+    let groupNonEmptyFlush = groupDeadLog.items.last!
+    precondition(groupNonEmptyFlush["op"] == "draft" && groupNonEmptyFlush.raw["route"] == nil)
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupNonEmptyFlush["draftRevision"],
+        "flushToken": groupNonEmptyFlush["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      !groupDead.isSwitching && groupDead.hasUnconfirmedCurrentDraft && groupDead.draft == "群聊草稿")
+    // Empty group draft with dead implicit route ignores bogus receipts and completes switch on matching receipt.
+    groupDead.refreshDraft("")
+    groupDead.select("room-b")
+    let groupEmptyFlush = groupDeadLog.items.last!
+    precondition(groupEmptyFlush["op"] == "draft" && groupEmptyFlush.raw["route"] == nil)
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupEmptyFlush["draftRevision"],
+        "flushToken": "wrong", "routeSaved": false,
+      ])
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": UUID().uuidString.lowercased(),
+        "flushToken": groupEmptyFlush["flushToken"], "routeSaved": false,
+      ])
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": "room-b", "draftRevision": groupEmptyFlush["draftRevision"],
+        "flushToken": groupEmptyFlush["flushToken"], "routeSaved": false,
+      ])
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupEmptyFlush["draftRevision"],
+        "flushToken": groupEmptyFlush["flushToken"], "routeSaved": false, "text": "bad",
+      ])
+    precondition(!groupDead.isSwitching && groupDead.hasUnconfirmedCurrentDraft)
+    groupDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupEmptyFlush["draftRevision"],
+        "flushToken": groupEmptyFlush["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      groupDead.isSwitching && groupDeadLog.items.last?["op"] == "select"
+        && groupDead.modelID == "api:\(deletedProf)/demo"
+        && !groupDeadLog.items.contains { ["begin", "dispatch"].contains($0["op"]) })
+    // Group terminate flush with dead implicit route.
+    let (groupQuitSession, groupQuitLog) = makeRouteSession(groupDeadSeed)
+    groupQuitSession.refreshDraft("临时")
+    groupQuitSession.refreshDraft("")
+    var groupQuit: SineSession.DraftFlushOutcome?
+    groupQuitSession.flushDraftForTerminate { groupQuit = $0 }
+    let groupQuitReq = groupQuitLog.items.last!
+    precondition(groupQuitReq["op"] == "draft" && groupQuitReq.raw["route"] == nil)
+    groupQuitSession.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupQuitReq["draftRevision"],
+        "flushToken": groupQuitReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(groupQuit == .flushed && groupQuitSession.modelID == "api:\(deletedProf)/demo")
+    // Group with explicit valid route rejected must NOT be swallowed.
+    let (groupValid, groupValidLog) = makeRouteSession(groupDeadSeed)
+    groupValid.chooseModel("codex:demo")
+    groupValid.select("room-b")
+    let groupValidReq = groupValidLog.items.last!
+    precondition(groupValidReq.child("route").routeID == "codex:demo")
+    groupValid.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupValidReq["draftRevision"],
+        "flushToken": groupValidReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(!groupValid.isSwitching && groupValid.hasUnconfirmedCurrentDraft)
+    // Group with explicit invalid route and empty draft releases without auto-switching.
+    let (groupExpDead, groupExpDeadLog) = makeRouteSession(groupDeadSeed)
+    groupExpDead.chooseModel("api:\(deletedProf)/demo")
+    groupExpDead.refreshDraft("临时")
+    groupExpDead.refreshDraft("")
+    groupExpDead.select("room-b")
+    let groupExpDeadReq = groupExpDeadLog.items.last!
+    precondition(groupExpDeadReq.child("route").routeID == "api:\(deletedProf)/demo")
+    groupExpDead.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": groupExpDeadReq["draftRevision"],
+        "flushToken": groupExpDeadReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      groupExpDead.isSwitching && groupExpDeadLog.items.last?["op"] == "select"
+        && groupExpDead.modelID == "api:\(deletedProf)/demo")
+    // Direct chat with valid model but invalid effort: non-empty fails; empty passes without auto-switching.
+    var badEffortSeed = seed
+    badEffortSeed["route"] = ["member": "codex", "model": "demo", "effort": "max"] as DeskObject
+    let (badEffort, badEffortLog) = makeRouteSession(badEffortSeed)
+    precondition(
+      badEffort.modelID == "codex:demo" && !badEffort.model.empty && badEffort.effort == "max")
+    badEffort.refreshDraft("保留正文")
+    badEffort.select("room-b")
+    let effortNonEmpty = badEffortLog.items.last!
+    badEffort.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": effortNonEmpty["draftRevision"],
+        "flushToken": effortNonEmpty["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      !badEffort.isSwitching && badEffort.hasUnconfirmedCurrentDraft && badEffort.draft == "保留正文")
+    badEffort.refreshDraft("")
+    badEffort.select("room-b")
+    let effortEmpty = badEffortLog.items.last!
+    badEffort.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": effortEmpty["draftRevision"],
+        "flushToken": effortEmpty["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      badEffort.isSwitching && badEffortLog.items.last?["op"] == "select"
+        && badEffort.modelID == "codex:demo" && badEffort.effort == "max"
+        && !badEffortLog.items.contains { ["begin", "dispatch"].contains($0["op"]) })
+    // Direct chat invalid effort terminate flush (including empty levels list).
+    var emptyLevelsSeed = seed
+    emptyLevelsSeed["models"] = [
+      ["id": "codex:demo", "member": "codex", "model": "demo", "levels": [DeskObject]()]
+        as DeskObject
+    ]
+    emptyLevelsSeed["route"] = ["member": "codex", "model": "demo", "effort": "high"] as DeskObject
+    let (effortQuitSession, effortQuitLog) = makeRouteSession(emptyLevelsSeed)
+    effortQuitSession.refreshDraft("临时")
+    effortQuitSession.refreshDraft("")
+    var effortQuit: SineSession.DraftFlushOutcome?
+    effortQuitSession.flushDraftForTerminate { effortQuit = $0 }
+    let effortQuitReq = effortQuitLog.items.last!
+    effortQuitSession.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": effortQuitReq["draftRevision"],
+        "flushToken": effortQuitReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(
+      effortQuit == .flushed && effortQuitSession.modelID == "codex:demo"
+        && effortQuitSession.effort == "high")
+    // Valid direct route + valid effort rejected must NOT be swallowed.
+    let (validEffort, validEffortLog) = makeRouteSession(badEffortSeed)
+    validEffort.chooseEffort("high")
+    validEffort.select("room-b")
+    let validEffortReq = validEffortLog.items.last!
+    validEffort.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": validEffortReq["draftRevision"],
+        "flushToken": validEffortReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(!validEffort.isSwitching && validEffort.hasUnconfirmedCurrentDraft)
+    // Direct chat with empty modelID rejected must NOT be swallowed.
+    var noModelSeed = seed
+    noModelSeed["route"] = [:] as DeskObject
+    noModelSeed["models"] = [DeskObject]()
+    let (noModel, noModelLog) = makeRouteSession(noModelSeed)
+    noModel.refreshDraft("临时")
+    noModel.refreshDraft("")
+    noModel.select("room-b")
+    let noModelReq = noModelLog.items.last!
+    noModel.receive(
+      "draftFlushed",
+      [
+        "id": roomID, "draftRevision": noModelReq["draftRevision"],
+        "flushToken": noModelReq["flushToken"], "routeSaved": false,
+      ])
+    precondition(!noModel.isSwitching && noModel.hasUnconfirmedCurrentDraft)
 
     print("PASS Sine 0.15.2 card edit protection, room panels, steps reconnect guard, rename/section validation & receipts, multi-API disambiguation, strict preview binding, focus token")
   }

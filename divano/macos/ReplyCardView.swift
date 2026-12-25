@@ -151,16 +151,15 @@ struct ReplyCardView: View {
     let unbracketed =
       rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
       ? String(rawHost.dropFirst().dropLast()) : rawHost
-    guard UUID(uuidString: unbracketed) == nil,
-      !rawHost.contains("@"), !rawHost.contains("/"),
+    guard !rawHost.contains("@"), !rawHost.contains("/"),
       !rawHost.contains("?"), !rawHost.contains("#"),
       !rawHost.contains(where: \.isWhitespace),
-      unbracketed.range(
-        of: #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
-        options: [.regularExpression, .caseInsensitive]) == nil,
-      unbracketed.range(
-        of: #"^(?:sk-|rk-|gh[pousr]_|github_pat_|aiza|akia|xox[baprs]-)"#,
-        options: [.regularExpression, .caseInsensitive]) == nil
+      readableName(unbracketed) != nil,
+      !unbracketed.split(separator: ".").contains(where: { label in
+        label.range(
+          of: #"^(?:sk-|rk-|gh[pousr]_|github_pat_|aiza|akia|xox[baprs]-)"#,
+          options: [.regularExpression, .caseInsensitive]) != nil
+      })
     else { return nil }
     let host = unbracketed.contains(":") ? "[\(unbracketed)]" : unbracketed
     if let port = components.port {
@@ -221,6 +220,24 @@ struct ReplyCardView: View {
     let modelLabel = readableModel(member: member, model: slug, route: route, models: models)
     let base = modelLabel == service ? service : "\(service) / \(modelLabel)"
     if member == "api" {
+      if let slash = slug.firstIndex(of: "/") {
+        let profileID = String(slug[..<slash])
+        if UUID(uuidString: profileID) != nil {
+          let prefix = profileID.lowercased() + "/"
+          if let current = models.first(where: {
+            $0["member"] == "api" && $0["model"].lowercased().hasPrefix(prefix)
+          }) {
+            let configName = readableName(current["service"]) ?? service
+            let endpoint = sanitizeEndpoint(current["endpoint"])
+            var parts = [configName]
+            if modelLabel != service, modelLabel != configName { parts.append(modelLabel) }
+            if let endpoint, endpoint != configName, endpoint != modelLabel {
+              parts.append(endpoint)
+            }
+            return ("\(parts.joined(separator: " · "))（原连接已变更，无法核实）", true)
+          }
+        }
+      }
       return ("\(base)（原连接已删除，无法核实）", true)
     }
     return (base, false)

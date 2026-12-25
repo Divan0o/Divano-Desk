@@ -182,7 +182,7 @@ function makeRoomSummary(c, room, view, hasDraft) {
   const person = room.direct ? room.agents[0] : null;
   return {
     id: room.id,
-    title: titleOf(room),
+    title: titleOf(room, 100),
     time: view.time,
     archived: room.archived,
     readonly: isReadOnlyRoom(room, c.store.environment),
@@ -1158,7 +1158,7 @@ export class Workspace {
         draftRevision: draft?.draftRevision ?? "",
         route: route ?? preferred(all, "codex", state.settingCodex) ?? all[0],
         project: resolveDraftProject(this, room, draft),
-        title: room ? titleOf(room) : "",
+        title: room ? titleOf(room, 100) : "",
         group: !!room && !room.direct,
         person: currentPerson,
         roster: room?.agents ?? [],

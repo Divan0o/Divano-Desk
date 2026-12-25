@@ -413,7 +413,9 @@ export function cardReplyId(a, saved) {
     : undefined;
 }
 
-const secretPrefixPattern = /(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w-]{5,}/iu;
+const secretPrefixSource = "(?:sk-|rk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)";
+const secretPrefixPattern = new RegExp(`${secretPrefixSource}[\\w-]{5,}`, "iu");
+const secretHostPattern = new RegExp(`(?:^|[._-])${secretPrefixSource}`, "iu");
 const embeddedUUIDPattern = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
 
 export function sanitizeEndpointHost(raw) {
@@ -436,7 +438,7 @@ export function sanitizeEndpointHost(raw) {
     host.includes("/") ||
     host.includes("?") ||
     host.includes("#") ||
-    /^(?:sk-|rk-|gh[pousr]_|github_pat_|aiza|akia|xox[baprs]-)/iu.test(host)
+    secretHostPattern.test(host)
   ) {
     return "";
   }

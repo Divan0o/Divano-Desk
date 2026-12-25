@@ -77,6 +77,8 @@ const separatedCodePatterns = ["2fa", "cvc", "cvv"]
     return new RegExp(`(?<![A-Za-z])${body}(?![A-Za-z])`, "iu");
   });
 const standalonePin = /(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])/u;
+const separatedPinOrOtp =
+  /(?<![A-Za-z])(?:p[ \t]*[·/|][ \t]*i[ \t]*[·/|][ \t]*n|o[ \t]*[·/|][ \t]*t[ \t]*[·/|][ \t]*p)(?![A-Za-z])/iu;
 const querySecretSuffix = /(?:token|auth|key)$/iu;
 const longTokenPattern = /[A-Za-z0-9_-]{32,}/gu;
 const plainSnakeCase = /^[a-z]{2,}(?:_[a-z]{2,})+$/u;
@@ -210,6 +212,7 @@ const privacyRules = [
     test: (s) =>
       otpKeyword.test(s) ||
       standalonePin.test(s) ||
+      separatedPinOrOtp.test(s) ||
       separatedCodePatterns.some((pattern) => pattern.test(s)),
   },
 ];
@@ -219,6 +222,16 @@ const labelReasons = {
   contact: sensitiveReasons.contact,
   codes: sensitiveReasons.code,
 };
+const wordReasons = {
+  token: sensitiveReasons.credential,
+  phone: sensitiveReasons.contact,
+  pin: sensitiveReasons.code,
+  otp: sensitiveReasons.code,
+  "2fa": sensitiveReasons.code,
+  cvc: sensitiveReasons.code,
+  cvv: sensitiveReasons.code,
+};
+const pluralLabelWords = new Set(["token", "phone", "pin", "otp", "cvc", "cvv"]);
 const compoundLabelTerms = new Set(rules.privateLabelCompounds ?? []);
 const compoundSep = "[\\s._·-]*";
 const compoundSlashSep = "[\\s._·/|-]+";
@@ -231,14 +244,36 @@ const buildCompoundMatcher = (term) => {
     "giu",
   );
 };
+const asciiAlnumPattern = /^[a-z0-9]+$/u;
 const asciiLower = (code) => code >= 97 && code <= 122;
 const asciiUpper = (code) => code >= 65 && code <= 90;
 const isAsciiLetter = (code) => asciiLower(code) || asciiUpper(code);
+const asciiLowerCode = (code) => (asciiUpper(code) ? code + 32 : code);
 const isCompoundBoundary = (left, right) =>
   !isAsciiLetter(left) || !isAsciiLetter(right) || (asciiLower(left) && asciiUpper(right));
 function checkCompoundEnd(text, pos) {
   if (pos >= text.length) return true;
   return isCompoundBoundary(text.charCodeAt(pos - 1), text.charCodeAt(pos));
+}
+function hasCharsInOrder(text, term) {
+  let pos = 0;
+  for (const ch of term) {
+    const hit = text.indexOf(ch, pos);
+    if (hit === -1) return false;
+    pos = hit + ch.length;
+  }
+  return true;
+}
+function mayContainLabel(entry, text, compact) {
+  if (entry.ascii) return compact.includes(entry.term);
+  return hasCharsInOrder(text, entry.term);
+}
+function makeLabelMatcher(term) {
+  return {
+    term,
+    ascii: asciiAlnumPattern.test(term),
+    pattern: buildCompoundMatcher(term),
+  };
 }
 function hasCompoundTerm(text, pattern) {
   pattern.lastIndex = 0;
@@ -259,12 +294,48 @@ function hasCompoundTerm(text, pattern) {
   }
   return false;
 }
+function isIPhoneBrand(text, start) {
+  if (!text.startsWith("Phone", start) || start < 1 || text.charCodeAt(start - 1) !== 105) {
+    return false;
+  }
+  return start === 1 || !isAsciiLetter(text.charCodeAt(start - 2));
+}
+function hasCamelWord(text, word, allowsPlural) {
+  const len = word.length;
+  for (let start = 1; start + len <= text.length; start++) {
+    const prev = text.charCodeAt(start - 1);
+    if (!asciiLower(prev) || !isCompoundBoundary(prev, text.charCodeAt(start))) continue;
+    let matched = true;
+    let firstLetterUpper = null;
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(start + i);
+      if (asciiLowerCode(code) !== word.charCodeAt(i)) {
+        matched = false;
+        break;
+      }
+      if (firstLetterUpper === null && isAsciiLetter(code)) {
+        firstLetterUpper = asciiUpper(code);
+      }
+    }
+    if (!matched || !firstLetterUpper) continue;
+    if (word === "phone" && isIPhoneBrand(text, start)) continue;
+    let end = start + len;
+    if (allowsPlural && end < text.length && text.charCodeAt(end) === 115) end++;
+    if (end === text.length || !asciiLower(text.charCodeAt(end))) return true;
+  }
+  return false;
+}
+const camelLabelWords = (rules.privateLabelWords ?? [])
+  .filter((word) => Object.hasOwn(wordReasons, word))
+  .map((word) => ({ word, reason: wordReasons[word], plural: pluralLabelWords.has(word) }));
 const sharedLabels = Object.entries(labelReasons).map(([key, reason]) => {
   const terms = rules.privateLabels[key] ?? [];
+  const simple = terms.filter((term) => !compoundLabelTerms.has(term));
+  const compounds = terms.filter((term) => compoundLabelTerms.has(term));
   return {
     reason,
-    simple: terms.filter((term) => !compoundLabelTerms.has(term)),
-    compounds: terms.filter((term) => compoundLabelTerms.has(term)).map(buildCompoundMatcher),
+    simple,
+    matchers: [...simple, ...compounds].map(makeLabelMatcher),
   };
 });
 
@@ -280,10 +351,25 @@ export function sensitiveReason(text) {
   }
   const separatedText = foldPrivacyText(raw.replace(invisibleDisguiseSplitPattern, " "));
   const folded = checkText.toLowerCase().replace(/[\s._-]+/gu, "");
+  const compact = checkText
+    .toLowerCase()
+    .replaceAll("\u017f", "s")
+    .replace(/[^a-z0-9]+/gu, "");
   for (const rule of sharedLabels) {
     if (rule.simple.some((term) => folded.includes(term))) return rule.reason;
-    if (rule.compounds.some((pattern) => hasCompoundTerm(separatedText, pattern))) {
+    if (
+      rule.matchers.some(
+        (entry) =>
+          mayContainLabel(entry, separatedText, compact) &&
+          hasCompoundTerm(separatedText, entry.pattern),
+      )
+    ) {
       return rule.reason;
+    }
+  }
+  for (const entry of camelLabelWords) {
+    if (compact.includes(entry.word) && hasCamelWord(checkText, entry.word, entry.plural)) {
+      return entry.reason;
     }
   }
   const masked = maskSafeDevNumbers(checkText);
