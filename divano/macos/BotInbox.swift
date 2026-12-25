@@ -10,6 +10,7 @@ import SwiftUI
   @Published var draft: SkillDraft.BotSteps?
   @Published private(set) var pending = ""
   @Published private(set) var issue = ""
+  @Published private(set) var granted = ""
   @Published var target = ""
   @Published var selectedBot = ""
   @Published var prompt = ""
@@ -28,6 +29,7 @@ import SwiftUI
     bots = []
     routines = []
     skills = []
+    granted = ""
     resident = false
     draft = nil
     issue = ""
@@ -48,6 +50,11 @@ import SwiftUI
       } else if ["memory.propose", "routines.triggerNow"].contains(method) {
         target = data.id
         model.show("botInbox")
+      } else if method == "jobs.grantCli" {
+        granted = data.id
+      } else if ["jobs.dispatchCode", "jobs.handoff"].contains(method) {
+        target = data.id
+        model.show("botJobs")
       } else if method == "jobs.dispatch" {
         prompt = ""
         dispatchKey = UUID().uuidString.lowercased()
@@ -187,11 +194,14 @@ struct BotPanel: View {
             if !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
             if job["status"] == "completed" && !job["reply"].isEmpty {
               Button("提取技能草案") { bots.send(model, "skills.extractFromJob", ["jobId": job.id]) }
-              if bots.bots.contains(where: { $0.id == job["botId"] && $0["tier"] == "L1A_FILE_IO" }) {
+              if ["L1A_FILE_IO","L1B_SANDBOX_EXEC"].contains(job["effective"]) {
                 Button("将回复追加到记忆…") {
                   bots.send(model, "memory.propose", ["jobId": job.id, "addition": job["reply"]])
                 }.disabled(job["reply"].utf16.count > 4096)
               }
+            }
+            if ["running","needs_approval"].contains(job["status"]) {
+              WorkerControls(model: model, bots: bots, job: job)
             }
             if ["needs_approval","needs_verification"].contains(job["status"]) {
               Button("前往核对") { bots.target = job.id; model.show("botInbox") }
@@ -231,5 +241,50 @@ private struct VerificationCard: View {
         }
       Button("中止任务") { verify("abort") }
     }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+  }
+}
+
+private struct WorkerControls: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let job: SineItem
+  @SineState private var confirm = false
+  @SineState private var worker = ""
+  @SineState private var task = ""
+  @SineState private var level = ""
+  var body: some View {
+    if job.count("depth") < 2 {
+      DisclosureGroup("委派给其他 Bot") {
+        VStack(alignment: .leading, spacing: 8) {
+          Picker("执行助手", selection: $worker) {
+            Text("请选择").tag("")
+            ForEach(bots.bots.filter { $0.id != job["botId"] }) { bot in
+              Text(verbatim: bot["name"]).tag(bot.id)
+            }
+          }
+          Picker("本次权限", selection: $level) {
+            Text("双方权限交集").tag("")
+            Text("只读").tag("L0_READONLY")
+            Text("隔离文件读写").tag("L1A_FILE_IO")
+            Text("强沙箱检查").tag("L1B_SANDBOX_EXEC")
+          }
+          TextField("子任务说明", text: $task, axis: .vertical).sineField()
+          Button("提交委派") {
+            var fields: DeskObject = ["parentId":job.id,"botId":worker,"prompt":task,
+              "key":UUID().uuidString.lowercased()]
+            if !level.isEmpty { fields["requested"] = level }
+            bots.send(model, "jobs.handoff", fields)
+          }.disabled(worker.isEmpty || task.trimmed.isEmpty)
+        }
+      }
+    }
+    Button("授权本机 sine CLI…") { confirm = true }
+      .confirmationDialog("允许本机 CLI 查询、取消此任务或发起受控委派？", isPresented: $confirm, titleVisibility: .visible) {
+        Button("授权此任务，最长十分钟") { bots.send(model, "jobs.grantCli", ["jobId":job.id]) }
+      }
+    if bots.granted == job.id {
+      Text("已生成任务授权文件。请勿分享。").foregroundStyle(Ink.sub)
+      Text(verbatim: job.id).font(.caption.monospaced()).textSelection(.enabled)
+    }
   }
 }
