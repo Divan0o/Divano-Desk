@@ -95,7 +95,7 @@ export class Routines {
       const files = p.trigger_type === "fsevents";
       need(files || p.trigger_type === "cron", invalid);
       if (files) {
-        need(b.autonomy_tier === "L1A_FILE_IO", invalid);
+        need(b.autonomy_tier !== "L0_READONLY", invalid);
         directory(s.root, b.vault_dir_rel, "inbox");
       }
       const now = clock(),
@@ -206,7 +206,7 @@ export class Routines {
       if (
         !this.allowed(b, r) ||
         r.trigger_type !== "fsevents" ||
-        b.autonomy_tier !== "L1A_FILE_IO"
+        b.autonomy_tier === "L0_READONLY"
       ) {
         this.drop(r.id);
         continue;

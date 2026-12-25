@@ -37,6 +37,8 @@ export class BotStore {
           ).run(epoch, epoch, clock());
         }
         need(version === 0 || version === 1, "任务库版本不兼容，已停止写入。");
+        if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
+          db.exec("ALTER TABLE job_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'");
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;

@@ -1,3 +1,4 @@
+import type { Level } from "./policy.ts";
 import { need, invalid } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -15,11 +16,18 @@ export type Bot = Binding & {
   status: string;
   vault_dir_rel: string;
   auth_generation: number;
-  autonomy_tier: string;
+  autonomy_tier: Level;
+  budget_json: string;
 };
 export type Job = Binding & {
   job_id: string;
   bot_id: string;
+  parent_job_id: string | null;
+  root_job_id: string;
+  depth: number;
+  scope_json: string;
+  workspace_mode: string;
+  git_branch: string | null;
   thread_id: string;
   trigger_source: string;
   auth_generation: number;
@@ -105,6 +113,29 @@ export function transition(
     ) === 1,
     invalid,
   );
+  if (j.parent_job_id) {
+    const edge =
+      next === "running"
+        ? "accepted"
+        : next === "completed"
+          ? "completed"
+          : next === "cancelled"
+            ? "cancelled"
+            : finished
+              ? "failed"
+              : null;
+    if (
+      edge &&
+      s.run(
+        "UPDATE handoff_edges SET status=?,updated_at=? WHERE to_job_id=? AND status!=?",
+        edge,
+        now,
+        j.job_id,
+        edge,
+      )
+    )
+      s.event("handoff", j.job_id, edge, now);
+  }
   s.event("job", j.job_id, next, now);
 }
 export function sameBinding(a: Binding, b: Binding | undefined) {
@@ -118,8 +149,21 @@ export function sameBinding(a: Binding, b: Binding | undefined) {
     a.provider_id === b.provider_id
   );
 }
+export function tier(s: BotStore, j: Job): Level {
+  return JSON.parse(j.scope_json).effective ?? botFor(s, j.bot_id).autonomy_tier;
+}
 export function authorized(s: BotStore, j: Job, provider: Provider) {
   const b = botFor(s, j.bot_id);
+  if (j.parent_job_id) {
+    const parent = jobFor(s, j.parent_job_id);
+    if (
+      parent.depth + 1 !== j.depth ||
+      parent.root_job_id !== j.root_job_id ||
+      ["cancelled", "expired", "failed", "blocked"].includes(parent.status) ||
+      !authorized(s, parent, provider)
+    )
+      return false;
+  }
   return (
     b.status === "active" &&
     b.auth_generation === j.auth_generation &&

@@ -25,6 +25,16 @@ function checkpoint(s: BotStore, j: Job) {
   const actions = actionsFor(s, j.job_id);
   const receipt = JSON.parse(actions.at(-1)?.receipt_json ?? "null");
   return JSON.stringify({
+    ...(j.scope_json === "{}"
+      ? {}
+      : {
+          scope: hash(j.scope_json),
+          root: j.root_job_id,
+          parent: j.parent_job_id,
+          depth: j.depth,
+          workspace: j.workspace_mode,
+          branch: j.git_branch,
+        }),
     session_id: j.thread_id,
     provider_thread_id: receipt && receipt.via !== "desktop" ? receipt.id : null,
     provider_id: j.provider_id,
