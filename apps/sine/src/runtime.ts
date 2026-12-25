@@ -112,14 +112,16 @@ const layerNoDirectEndpoints = Layer.succeed(
 
 // Local timers and directory watches share the authenticated BotService. No webhook port.
 const RoutineSchedulerLayer = Layer.merge(
-  Bots.layer,
+  Bots.layer.pipe(
+    Layer.provide(Shared.layerGitWorkflow),
+    Layer.provide(Shared.layerCheckpointStore),
+  ),
   Layer.succeed(ScheduledTaskWebhookOrigin, Effect.succeed({ relayHookBaseUrl: null })),
 );
 
 const layerLocalOrchestrationV2Runtime = RuntimeLayer.layerLocalSession.pipe(
   Layer.provide(UsageLimitSources.layerResetFallback),
   Layer.provide(Shared.layerTaskFolders),
-
   Layer.provide(ProviderUsageAnalytics.layer),
   Layer.provide(Shared.layerCheckpointStore),
   Layer.provide(Shared.layerGitWorkflow),

@@ -32,7 +32,8 @@ struct BotEditor: View {
         Button("手动派发") { bots.dispatch(model) }
           .buttonStyle(QuietButton(prominent: true, pad: 14))
           .disabled(bots.prompt.trimmed.isEmpty || bots.prompt.utf16.count > 4096)
-      RoutineControls(model: model, bots: bots, bot: selected).id(selected.id)
+        CodeJobControl(model: model, bots: bots, bot: selected).id(selected.id)
+        RoutineControls(model: model, bots: bots, bot: selected).id(selected.id)
       } else if !bots.bots.isEmpty {
         Text("选择一个 Bot 即可派发任务。").foregroundStyle(Ink.sub)
       }
@@ -48,6 +49,8 @@ private struct BotSettings: View {
   @SineState private var slug = ""
   @SineState private var selection = ""
   @SineState private var files = false
+  @SineState private var sandbox = false
+  @SineState private var fanout = 4
   @SineState private var confirm = false
   var choices: [SineItem] { model.models.filter { $0["member"] == "codex" } }
   var body: some View {
@@ -62,6 +65,14 @@ private struct BotSettings: View {
       Toggle("允许隔离文件读写（L1a）", isOn: $files)
       Text(files ? "完成后在隔离目录保存 result.md 并追加 RUNLOG.md。" : "只在任务库保留回执和回复，不写入工作文件。")
         .foregroundStyle(Ink.sub)
+      if files {
+        Toggle("允许在系统沙箱内自动检查代码（L1b）", isOn: $sandbox)
+        if sandbox {
+          Text("仅运行隔离工作树中的测试、构建和静态检查。禁止联网，合并须另行审批。")
+            .foregroundStyle(Ink.warning)
+        }
+      }
+      Stepper("每个根任务最多委派 "+String(fanout)+" 次", value: $fanout, in: 1...8)
       if !current.id.isEmpty {
         Text("更改目录、权限、账号或模型会撤销在途审批。").foregroundStyle(Ink.warning)
       }
@@ -74,16 +85,21 @@ private struct BotSettings: View {
             Button("确认保存") {
               bots.send(model, current.id.isEmpty ? "bots.create" : "bots.update",
                 ["botId":current.id, "generation":current.count("generation"), "name":name.trimmed,
-                 "slug":slug.trimmed, "files":files, "provider":"codex", "model":selection])
+                 "slug":slug.trimmed, "files":files, "sandbox":files && sandbox, "fanout":fanout, "provider":"codex", "model":selection])
             }
           } message: {
+            if files && sandbox {
+              Text("L1b 允许在隔离工作树内自动运行 test.mjs、build.mjs 或检查 index.js，程序可读写工作树。外发和合并仍需确认。")
+            }
             Text(verbatim: "Codex · " + selection + "\n" + slug + (files ? " · 允许隔离文件读写" : " · 只读"))
           }
       }
     }.onAppear {
       name = current["name"]
       slug = current["slug"]
-      files = current["tier"] == "L1A_FILE_IO"
+      sandbox = current["tier"] == "L1B_SANDBOX_EXEC"
+      files = current["tier"] == "L1A_FILE_IO" || sandbox
+      fanout = current.count("fanout") > 0 ? current.count("fanout") : 4
       selection = current["model"]
     }
   }
@@ -152,7 +168,7 @@ private struct RoutineControls: View {
   private var form: some View {
     VStack(alignment: .leading, spacing: 10) {
       TextField("任务名称", text: $name).sineField()
-      if bot["tier"] == "L1A_FILE_IO" {
+      if ["L1A_FILE_IO", "L1B_SANDBOX_EXEC"].contains(bot["tier"]) {
         Toggle("监听隔离目录中的 inbox", isOn: $files)
       }
       if files {
@@ -178,6 +194,35 @@ private struct RoutineControls: View {
           "enabled":true,"trigger_type":files ? "fsevents":"cron","expression":expression,
           "timezone":zone,"missed_run_policy":policy,"prompt":prompt,"skillId":skill])
       }.disabled(name.trimmed.isEmpty || (skill.isEmpty && prompt.trimmed.isEmpty))
+    }
+  }
+}
+
+private struct CodeJobControl: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let bot: SineItem
+  @SineState private var command = "lint"
+  var body: some View {
+    DisclosureGroup("独立工作树检查") {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("选择干净的 Git 仓库。仅在独立分支内检查，产生改动后请前往 Needs You 核对。").foregroundStyle(Ink.sub)
+        Picker("检查方式", selection: $command) {
+          Text("静态检查 index.js").tag("lint")
+          Text("运行 test.mjs").tag("test")
+          Text("构建 build.mjs").tag("build")
+        }
+        Button("选择仓库并派发…") {
+          let picker = NSOpenPanel()
+          picker.canChooseFiles = false
+          picker.canChooseDirectories = true
+          picker.allowsMultipleSelection = false
+          picker.prompt = "派发到独立工作树"
+          guard picker.runModal() == .OK, let repo = picker.url?.path else { return }
+          bots.send(model, "jobs.dispatchCode", ["repo":repo, "botId":bot.id, "check":command,
+            "key":UUID().uuidString.lowercased()])
+        }
+      }
     }
   }
 }

@@ -208,6 +208,12 @@ struct BotApprovalCard: View {
       ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
       if ticket["kind"] == "memory.append" {
         Label("本机记忆 · MEMORY.md", systemImage: "doc.text")
+      } else if ticket["kind"] == "worktree.merge" {
+        Label("本机分支 · 完整改动", systemImage: "arrow.triangle.merge")
+      } else if ticket["kind"] == "sandbox.run" {
+        Label("隔离工作树 · 禁止联网", systemImage: "lock")
+      } else if ticket["kind"] == "handoff_escalation" {
+        Label("委派提权 · 仅限本任务", systemImage: "person.2")
       } else {
         Text(verbatim: ReplyCardView.endpointSummary(
         displayName: nil, member: "codex", model: ticket["model"],

@@ -1,10 +1,11 @@
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { authorized, jobFor, transition, type Job, type Provider } from "./domain.ts";
-import { hash, invalid, need, stale } from "./guards.ts";
+import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
 type Ticket = {
+  preview_json: string;
   action_kind: string;
   base_file_sha256: string | null;
   job_id: string;
@@ -15,24 +16,39 @@ type Ticket = {
   auth_generation: number;
 };
 export type Decision = { ticketId: string; token: string; decision: "approve" | "reject" };
+export type LocalAction = {
+  kind: "handoff_escalation" | "worktree.merge" | "sandbox.run";
+  preview: string;
+};
+const titles = {
+  handoff_escalation: "允许本次委派增加权限？",
+  "worktree.merge": "将以下改动合并到原分支？",
+  "sandbox.run": "允许在强隔离环境中运行一次检查？",
+};
 export function requestApproval(
   s: BotStore,
   j: Job,
   now: number,
   change?: { base: string; target: string; diff: string; conflict: boolean },
+  op?: LocalAction,
 ) {
   const id = NodeCrypto.randomUUID();
   const payload = JSON.stringify({
+    ...(op
+      ? { kind: op.kind, scope: hash(j.scope_json), preview: hash(text(op.preview, 65536, true)) }
+      : {}),
     ...(change ? { base: change.base, target: change.target } : {}),
     session: j.thread_id,
     model: j.model_id,
     objective: j.objective_digest,
   });
-  const title = change
-    ? change.conflict
-      ? "记忆已变化，重新确认追加内容？"
-      : "追加到本机记忆？"
-    : "将本次任务发送至指定模型？";
+  const title = op
+    ? titles[op.kind]
+    : change
+      ? change.conflict
+        ? "记忆已变化，重新确认追加内容？"
+        : "追加到本机记忆？"
+      : "将本次任务发送至指定模型？";
   const options = ["批准一次", "拒绝"];
   const card = {
     version: "1.0",
@@ -48,14 +64,22 @@ export function requestApproval(
     id,
     j.job_id,
     j.bot_id,
-    change ? "L2" : "L3",
-    change ? "memory.append" : "provider.send",
+    op || change ? "L2" : "L3",
+    op ? op.kind : change ? "memory.append" : "provider.send",
     title,
-    change ? "只在本机写入。加号表示新增行。" : "仅发送下方文字，可能消耗模型额度。",
+    op
+      ? op.kind === "sandbox.run"
+        ? "当前不能静默执行。批准后仍须通过系统隔离检查。"
+        : "仅批准下方操作。本次授权不会改变助手的默认权限。"
+      : change
+        ? "只在本机写入。加号表示新增行。"
+        : "仅发送下方文字，可能消耗模型额度。",
     payload,
     hash(payload),
     change?.base ?? null,
-    JSON.stringify(change ? { diff: change.diff } : { model: j.model_id }),
+    JSON.stringify(
+      op ? { diff: op.preview } : change ? { diff: change.diff } : { model: j.model_id },
+    ),
     JSON.stringify(card),
     JSON.stringify(options),
     NodeCrypto.randomUUID(),
@@ -107,11 +131,19 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       return j.job_id;
     }
     const memory = t.action_kind === "memory.append";
-    need(memory ? t.base_file_sha256 : t.action_kind === "provider.send", invalid);
+    const local = Object.hasOwn(titles, t.action_kind);
+    need(memory ? t.base_file_sha256 : local || t.action_kind === "provider.send", invalid);
     need(
       t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
+            ...(local
+              ? {
+                  kind: t.action_kind,
+                  scope: hash(j.scope_json),
+                  preview: hash(JSON.parse(t.preview_json).diff),
+                }
+              : {}),
             ...(memory
               ? { base: t.base_file_sha256, target: JSON.parse(t.payload_json).target }
               : {}),
@@ -131,7 +163,7 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       t.ticket_id,
       j.bot_id,
       t.action_kind,
-      memory ? "MEMORY.md" : j.model_id,
+      local ? t.action_kind : memory ? "MEMORY.md" : j.model_id,
       t.payload_json,
       t.payload_sha256,
       NodeCrypto.randomUUID(),

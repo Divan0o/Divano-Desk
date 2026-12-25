@@ -102,6 +102,8 @@ class Inbox {
           provider: a.provider,
           model: a.model,
           files: a.files,
+          sandbox: a.sandbox,
+          fanout: a.fanout,
         };
         if (a.method === "bots.update")
           Object.assign(payload, { id: a.botId, generation: a.generation });
@@ -155,6 +157,21 @@ class Inbox {
         need(typeof a.enabled === "boolean" && this.c.setResident, messages.unavailable);
         await this.c.setResident(a.enabled);
         return;
+      case "jobs.dispatchCode":
+        payload = { botId: a.botId, repo: a.repo, key: a.key, check: a.check };
+        break;
+      case "jobs.handoff":
+        payload = {
+          botId: a.botId,
+          parentId: a.parentId,
+          prompt: a.prompt,
+          key: a.key,
+          requested: a.requested,
+        };
+        break;
+      case "jobs.grantCli":
+        payload = { jobId: a.jobId };
+        break;
       case "jobs.dispatch":
         need(isUUID(a.key) && isUUID(a.botId));
         payload = { botId: a.botId, prompt: a.prompt, key: a.key, depth: 0 };

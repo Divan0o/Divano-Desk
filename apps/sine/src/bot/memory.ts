@@ -36,7 +36,7 @@ function proposal(body: string, addition: string) {
   return { next, diff: text(diff, 49152, true) };
 }
 export function propose(s: BotStore, j: Job, now: number, conflict = false) {
-  need(botFor(s, j.bot_id).autonomy_tier === "L1A_FILE_IO", invalid);
+  need(botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY", invalid);
   const base = memory(vault(s, j));
   const { next, diff } = proposal(base.body, j.input_prompt);
   requestApproval(s, j, now, { base: base.digest, target: hash(next), diff, conflict });
@@ -51,7 +51,7 @@ export function applyMemory(s: BotStore, provider: Provider, a: Action, now: num
       j.status === "running" &&
         authorized(s, j, provider) &&
         validCheckpoint(s, j) &&
-        botFor(s, j.bot_id).autonomy_tier === "L1A_FILE_IO",
+        botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY",
       invalid,
     );
     need(

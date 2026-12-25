@@ -40,6 +40,17 @@ import { isGitImport, parseTurnDiffFilesFromNumstat, type TurnDiffFileSummary } 
 const MAX_PATHSPEC_CHARS = 24_000;
 const REPOSITORY_DIFF_CONCURRENCY = 6;
 
+// Approval previews consume the raw patch before the timeline folds binaries,
+// drops imported files or truncates large results.
+export function readCheckpointPatch(
+  store: CheckpointStore.CheckpointStore["Service"],
+  input: CheckpointStore.DiffCheckpointsInput,
+  maxBytes: number,
+) {
+  return store
+    .diffCheckpoints({ ...input, maxOutputBytes: maxBytes + 1 })
+    .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
+}
 function batchFilePaths(files: ReadonlyArray<TurnDiffFileSummary>) {
   const batches: string[][] = [];
   let batch: string[] = [];
@@ -161,14 +172,11 @@ export const make = Effect.gen(function* () {
     let diff = "";
     let remainingBytes = maxBytes;
     for (const filePaths of pathBatches) {
-      const rawPatch = yield* checkpointStore
-        .diffCheckpoints({
-          ...comparison,
-          ...(filePaths === undefined ? {} : { filePaths }),
-          // One extra byte distinguishes an exact fit from a truncated patch.
-          maxOutputBytes: remainingBytes + 1,
-        })
-        .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
+      const rawPatch = yield* readCheckpointPatch(
+        checkpointStore,
+        { ...comparison, ...(filePaths === undefined ? {} : { filePaths }) },
+        remainingBytes,
+      );
       const patch = collapseBinaryFormatPatches(rawPatch);
       const patchBytes = Buffer.byteLength(patch);
       diff += patch;

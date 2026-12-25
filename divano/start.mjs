@@ -262,6 +262,7 @@ export function serviceEnv(home, botCodex) {
   return {
     ...envFor(home),
     SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "",
+    SINE_BOT_CLI: isBundledRoot(root) ? join(root, "../MacOS/sine") : "",
     SINE_BOT_BUILD: isBundledRoot(root) ? identityFor(root).serverEntry : "",
   };
 }

@@ -1,3 +1,8 @@
+import type { JobCli } from "./cli.ts";
+import { runCode } from "./codeJob.ts";
+import type { Projects } from "./worktree.ts";
+import { escalate } from "./handoff.ts";
+import { Seatbelt } from "./sandbox.ts";
 import { Routines } from "./scheduler.ts";
 import { skills } from "./skills.ts";
 import { vault, propose, applyMemory } from "./memory.ts";
@@ -13,6 +18,7 @@ import {
   botFor,
   jobFor,
   sameBinding,
+  tier as effectiveTier,
   transition,
   type Job,
   type Provider,
@@ -28,10 +34,19 @@ export type Settings = {
   provider: string;
   model: string;
   files: boolean;
+  sandbox?: boolean | undefined;
+  fanout?: number | undefined;
 };
 export type Dispatch = { botId: string; prompt: string; key: string; depth?: number };
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
 export class BotEngine extends Executions {
+  readonly sandbox = new Seatbelt();
+  projects?: Projects;
+  cli?: JobCli;
+  grantCli(id: string) {
+    need(this.cli, invalid);
+    return this.cli.grant(id);
+  }
   readonly routines = new Routines(this);
   private writers = new VaultWriters();
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
@@ -56,7 +71,12 @@ export class BotEngine extends Executions {
         sameBinding(binding, binding),
       unavailable,
     );
-    const tier = input.files ? "L1A_FILE_IO" : "L0_READONLY";
+    const limit = input.fanout ?? 4;
+    need(
+      Number.isInteger(limit) && limit >= 1 && limit <= 8 && (!input.sandbox || input.files),
+      invalid,
+    );
+    const tier = input.sandbox ? "L1B_SANDBOX_EXEC" : input.files ? "L1A_FILE_IO" : "L0_READONLY";
     const cap = JSON.stringify({ fileIO: input.files });
     const botId = id ?? NodeCrypto.randomUUID();
     const release: string[] = [];
@@ -83,8 +103,10 @@ export class BotEngine extends Executions {
             "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
             id,
           )) {
-            this.stop(job_id, now);
-            release.push(job_id);
+            if (
+              ["queued", "running", "blocked", "needs_approval"].includes(jobFor(s, job_id).status)
+            )
+              this.cascade(job_id, now, release);
           }
         }
         s.run(
@@ -120,6 +142,11 @@ export class BotEngine extends Executions {
           now,
         );
       }
+      s.run(
+        "UPDATE bots SET budget_json=json_set(budget_json,'$.fanout',?) WHERE bot_id=?",
+        limit,
+        botId,
+      );
       s.event("bot", botId, id ? "updated" : "created", now);
     });
     for (const job of release) this.release(job);
@@ -139,7 +166,12 @@ export class BotEngine extends Executions {
     const s = this.s;
     return s.tx(() => {
       const source = jobFor(s, jobId);
-      need(source.status === "completed" && authorized(s, source, this.provider), invalid);
+      need(
+        effectiveTier(s, source) !== "L0_READONLY" &&
+          source.status === "completed" &&
+          authorized(s, source, this.provider),
+        invalid,
+      );
       const id = this.enqueue({
         botId: source.bot_id,
         prompt: addition,
@@ -239,9 +271,27 @@ export class BotEngine extends Executions {
       id,
     );
   }
+  override release(id: string) {
+    this.sandbox.stop(id);
+    super.release(id);
+  }
+  private cascade(id: string, now: number, released: string[]) {
+    const descendants = this.s.all<Job>(
+      `WITH RECURSIVE family(job_id) AS (
+        SELECT job_id FROM job_runs WHERE parent_job_id=?
+        UNION SELECT j.job_id FROM job_runs j JOIN family f ON f.job_id=j.parent_job_id)
+        SELECT * FROM job_runs WHERE job_id IN family AND status IN ('queued','running','blocked','needs_approval') ORDER BY depth DESC`,
+      id,
+    );
+    for (const next of [...descendants.map((j) => j.job_id), id]) {
+      this.stop(next, now);
+      released.push(next);
+    }
+  }
   cancel(id: string) {
-    this.s.tx(() => this.stop(id, this.clock()));
-    this.release(id);
+    const released: string[] = [];
+    this.s.tx(() => this.cascade(id, this.clock(), released));
+    for (const job of released) this.release(job);
   }
   block(id: string) {
     const s = this.s;
@@ -279,7 +329,7 @@ export class BotEngine extends Executions {
     const b = botFor(s, j.bot_id);
     const reply = receipt.reply ? text(receipt.reply, 32768, true) : null;
     const artifacts = [];
-    if (!failed && b.autonomy_tier === "L1A_FILE_IO") {
+    if (!failed && effectiveTier(s, j) !== "L0_READONLY") {
       if (reply) {
         const digest = writeIsolated(j.workspace_path, "result.md", reply);
         need(hash(readIsolated(j.workspace_path, "result.md")) === digest, invalid);
@@ -318,7 +368,12 @@ export class BotEngine extends Executions {
   async drive(id: string) {
     const s = this.s;
     const job = jobFor(s, id);
+    if (job.workspace_mode === "git_worktree") return runCode(this, id);
     const last = actionsFor(s, id).at(-1);
+    if (last?.action_kind === "handoff_escalation" && job.status === "running") {
+      escalate(this, job, last);
+      return;
+    }
     if (last?.action_kind === "memory.append") {
       if (job.status !== "running") return;
       await this.writers.write(vault(s, job), () => {
@@ -393,6 +448,7 @@ export class BotEngine extends Executions {
     this.active.set(id, task);
   }
   tick() {
+    this.cli?.sweep();
     const s = this.s;
     const now = this.clock();
     for (const j of s.all<Job>("SELECT * FROM job_runs WHERE status='needs_approval'")) {
@@ -439,11 +495,11 @@ export class BotEngine extends Executions {
         )
         .map((r) => r.id),
       bots: s.all<(typeof BotSnapshot.Type)["bots"][number]>(
-        "SELECT bot_id id,display_name name,slug,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed FROM bots ORDER BY updated_at DESC",
+        "SELECT bot_id id,display_name name,slug,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,coalesce(json_extract(budget_json,'$.fanout'),4) fanout FROM bots ORDER BY updated_at DESC",
       ),
       jobs: s.all<
         (typeof BotSnapshot.Type)["jobs"][number]
-      >(`SELECT j.job_id id,j.bot_id botId,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
+      >(`SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode workspaceMode,COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
      a.action_id actionId,a.attempt_count attempt,a.status execution,CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop' THEN 'manual' ELSE 'provider' END receipt
      FROM job_runs j LEFT JOIN action_executions a ON a.rowid=(SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)
      WHERE j.status IN ('running','queued','needs_approval','needs_verification','blocked')
@@ -461,6 +517,8 @@ export class BotEngine extends Executions {
     this.closing = true;
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();
+    this.sandbox.close();
+    this.cli?.close();
     try {
       this.s.checkpoint();
     } finally {

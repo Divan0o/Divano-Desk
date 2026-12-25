@@ -130,6 +130,12 @@ function sign(app) {
     identifier + ".notes",
     join(contents, "MacOS/DeskNotes"),
   ]);
+  run("/usr/bin/codesign", [
+    ...opts,
+    "--identifier",
+    identifier + ".sine",
+    join(contents, "MacOS/sine"),
+  ]);
   run("/usr/bin/codesign", [...opts, app]);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
   if (pin) {

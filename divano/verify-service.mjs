@@ -596,6 +596,59 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert(!delta.resync_required && delta.events.length > 0);
       assert.equal(inbox().tickets.length, 0);
       console.log("PASS routine ARM, draft, skill, approval, memory and cursor via packaged RPC");
+      const repo = NodeFS.mkdtempSync(join(work, "repository-"));
+      const git = (...args) =>
+        NodeChildProcess.execFileSync(
+          "/usr/bin/git",
+          [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Offline",
+            "-c",
+            "user.email=offline@localhost.invalid",
+            ...args,
+          ],
+          {
+            cwd: repo,
+            env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
+            stdio: "ignore",
+          },
+        );
+      git("init", "-b", "main");
+      NodeFS.writeFileSync(
+        join(repo, "build.mjs"),
+        'import {writeFileSync} from "node:fs";writeFileSync("output.txt","已构建\\n");',
+      );
+      git("add", "build.mjs");
+      git("commit", "-m", "fixture");
+      const coder = await bot("bots.create", {
+        name: "构建助手",
+        slug: "builder",
+        provider: "codex",
+        model: "gpt-test",
+        files: true,
+        sandbox: true,
+      });
+      const codeId = await bot("jobs.dispatchCode", {
+        botId: coder,
+        check: "build",
+        key: crypto.randomUUID(),
+        repo,
+      });
+      const code = () => inbox().jobs.find((j) => j.id === codeId);
+      await until(() => code()?.status !== "running", "workspace check");
+      assert.equal(code()?.status, "needs_approval");
+      const merge = inbox().tickets.find((t) => t.jobId === codeId);
+      assert.equal(merge.kind, "worktree.merge");
+      assert.match(merge.prompt, /\+已构建/u);
+      assert(!NodeFS.existsSync(join(repo, "output.txt")));
+      await bot("approvals.decide", { ticketId: merge.id, ref: merge.ref, decision: "approve" });
+      await until(() => code()?.status === "completed", "approved worktree merge");
+      assert.equal(read(join(repo, "output.txt")), "已构建\n");
+      console.log(
+        "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
+      );
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));

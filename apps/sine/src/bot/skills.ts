@@ -1,5 +1,5 @@
 import { NodeCrypto } from "./platform.ts";
-import { botFor, jobFor, type Bot } from "./domain.ts";
+import { botFor, jobFor, tier, type Bot } from "./domain.ts";
 import { readIsolated, writeIsolated } from "./files.ts";
 import { directory, hash, need, invalid, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
@@ -23,7 +23,7 @@ function dryRun(bot: Bot, tools: readonly string[]) {
   );
   for (const tool of tools)
     need(
-      tool === "provider.send" || (tool === "fs.read" && bot.autonomy_tier === "L1A_FILE_IO"),
+      tool === "provider.send" || (tool === "fs.read" && bot.autonomy_tier !== "L0_READONLY"),
       invalid,
     );
 }
@@ -40,7 +40,7 @@ function source(s: BotStore, id: string) {
       ),
     invalid,
   );
-  return { job, bot };
+  return { job, bot: { ...bot, autonomy_tier: tier(s, job) } };
 }
 export function extract(s: BotStore, jobId: string): Draft {
   const { job, bot } = source(s, jobId);

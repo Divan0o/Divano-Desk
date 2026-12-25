@@ -127,6 +127,19 @@ for (const file of [
   copy(NodePath.join(root, file), NodePath.join(resources, file));
 const contents = NodePath.dirname(resources);
 copy(process.execPath, NodePath.join(contents, "MacOS/node"));
+NodeChildProcess.execFileSync(
+  "/usr/bin/clang",
+  [
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    NodePath.join(root, "divano/macos/Packaging/sine.c"),
+    "-o",
+    NodePath.join(contents, "MacOS/sine"),
+  ],
+  { stdio: "ignore" },
+);
 copy(NodePath.resolve(process.execPath, "../../LICENSE"), NodePath.join(resources, "Node-LICENSE"));
 copy(NodePath.join(root, "divano/macos/deskctl"), NodePath.join(resources, "deskctl"));
 const plist = (key) =>
