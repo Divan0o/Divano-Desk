@@ -49,6 +49,7 @@ export function stageText(binary: string, j: Job): Worker {
     cwd: j.workspace_path,
     stdio: ["pipe", "pipe", "ignore"],
     shell: false,
+    detached: true,
     env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: process.env.LANG, NO_COLOR: "1" },
   });
   let sent = false;
@@ -56,7 +57,13 @@ export function stageText(binary: string, j: Job): Worker {
   let timeout: AbortSignal | undefined;
   const release = () => {
     timeout?.removeEventListener("abort", release);
-    if (child.exitCode === null && !child.killed) child.kill();
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        /* The staged process group is gone. */
+      }
+    }
   };
   const done = new Promise<Receipt | undefined>((resolve) => {
     child.once("error", () => resolve(undefined));
