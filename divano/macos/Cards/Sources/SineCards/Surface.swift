@@ -247,6 +247,18 @@ public struct ReplyCard: Sendable, Equatable {
   }
 
   public init?(_ source: String) {
+    self.init(source, surfaceID: "reply")
+  }
+
+  public static func approvalPreview(_ json: String) -> ReplyCard? {
+    guard json.utf8.count <= 8192,
+      let parsed = ReplyCard("```a2ui\n" + json + "\n```", surfaceID: "approval"),
+      parsed.kind == .Choice, parsed.items == ["批准一次", "拒绝"]
+    else { return nil }
+    return parsed
+  }
+
+  private init?(_ source: String, surfaceID: String) {
     guard source.utf8.count <= 16384, source.contains("```a2ui") else { return nil }
     let text = source.replacingOccurrences(of: "\r\n", with: "\n")
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -281,7 +293,7 @@ public struct ReplyCard: Sendable, Equatable {
       items = []
     }
     guard case .createSurface(let message) = try? MessageParser().decode(jsonData: data),
-      message.surfaceID == "reply", message.catalogID == "sine.cards.v1",
+      message.surfaceID == surfaceID, message.catalogID == "sine.cards.v1",
       message.components?.count == 1, !message.shouldSendDataModel
     else { return nil }
     let introText = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)

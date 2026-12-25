@@ -4569,6 +4569,49 @@ import SwiftUI
     print("PASS confirmation timeout keeps dispatched turns, blocks duplicates, ignores stale/cancelled nonces and revokes only failed dispatch tickets")
   }
 
+  static func checkBotInbox() {
+    let host = Workbench()
+    let model = host.session
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let job = UUID().uuidString.lowercased()
+    let card = #"{"version":"1.0","createSurface":{"surfaceId":"approval","catalogId":"sine.cards.v1","components":[{"id":"root","component":"Choice","title":"将本次任务发送至指定模型？","items":["批准一次","拒绝"]}]}}"#
+    var ticket: DeskObject = ["id":UUID().uuidString, "ref":UUID().uuidString,
+      "jobId":job, "title":"将本次任务发送至指定模型？", "prompt":"只发送此正文",
+      "model":"offline", "name":"示例", "card":card,
+      "expires":Date().addingTimeInterval(120).timeIntervalSince1970 * 1000]
+    let live = SineItem(ticket)
+    let hidden = SineItem(["private":true, "title":"不展示的标题"])
+    precondition(hidden.inboxTitle == "对话待处理 · 私密话题")
+    precondition(SineItem(["title":"公开示例"]).inboxTitle == "对话待处理 · 公开示例")
+    precondition(BotApprovalCard.preview(live) != nil)
+    precondition(ReplyCard("```a2ui\n" + card + "\n```") == nil)
+    ticket["card"] = card.replacingOccurrences(of:"批准一次",with:"立即执行")
+    precondition(BotApprovalCard.preview(SineItem(ticket)) == nil)
+    model.receive("botInbox", ["tickets":[live.raw]])
+    let bots = model.botSlice
+    precondition(bots.isAvailable(live))
+    host.botNotifications.route(job)
+    precondition(model.panel?.id == "botInbox" && bots.target == job)
+    precondition(posted.count == 1 && posted[0]["method"] == "refresh")
+    model.receive("botResult", ["requestId":bots.pending])
+    let view = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botInbox").frame(width:480))
+    precondition(view.fittingSize.height > 0)
+    ticket["expires"] = 0
+    bots.decide(model,SineItem(ticket),"approve")
+    precondition(posted.count == 1)
+    bots.decide(model,live,"approve")
+    bots.decide(model,live,"approve")
+    precondition(posted.count == 2 && posted.last?["method"] == "approvals.decide")
+    precondition(posted.last?["ref"] == live["ref"] && posted.last?.raw["token"] == nil)
+    model.receive("botResult", ["requestId":bots.pending])
+    model.receive("botInbox", ["tickets":[],"jobs":[["id":job,"status":"needs_verification"]]])
+    bots.decide(model,live,"approve")
+    precondition(posted.count == 2 && bots.waiting.first?.id == job)
+    print("PASS bot notification opens inbox only, native approval preview, expiry, stale card and double click")
+  }
+
   static func main() throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -4577,6 +4620,7 @@ import SwiftUI
     precondition(SineRules.shared.skills == Set(BuiltInSkill.allCases.map(\.id)))
     precondition(
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
+    checkBotInbox()
     checkSwitchAndReconnect(host)
     checkChoiceReceipts(host)
     checkRecoveryAndIdentity(host)

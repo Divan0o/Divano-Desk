@@ -1,0 +1,206 @@
+import SwiftUI
+
+@MainActor final class BotSlice: ObservableObject {
+  @Published private(set) var tickets = [SineItem]()
+  @Published private(set) var jobs = [SineItem]()
+  @Published private(set) var bots = [SineItem]()
+  @Published private(set) var pending = ""
+  @Published private(set) var issue = ""
+  @Published var target = ""
+  @Published var selectedBot = ""
+  @Published var prompt = ""
+  @Published var editor: SineItem?
+  private var method = ""
+  private var previousDispatch: (bot: String, prompt: String)?
+  private var dispatchKey = UUID().uuidString.lowercased()
+  var waiting: [SineItem] { jobs.filter { $0["status"] == "needs_verification" } }
+  var active: [SineItem] { jobs.filter { ["running","queued","blocked"].contains($0["status"]) } }
+  var busy: Bool { !pending.isEmpty }
+
+  func disconnected() {
+    pending = ""
+    tickets = []
+    jobs = []
+    bots = []
+    issue = ""
+  }
+  func receive(_ event: String, _ data: SineItem, model: SineSession) {
+    if event == "botResult" {
+      guard busy, data["requestId"] == pending else { return }
+      pending = ""
+      issue = data["issue"]
+      guard issue.isEmpty else { return }
+      if method == "bots.create" || method == "bots.update" {
+        selectedBot = data.id
+        editor = nil
+      } else if method == "jobs.dispatch" {
+        prompt = ""
+        dispatchKey = UUID().uuidString.lowercased()
+        target = data.id
+        model.show(tickets.contains(where: { $0["jobId"] == target }) ? "botInbox" : "botJobs")
+      }
+      return
+    }
+    if !data["issue"].isEmpty {
+      tickets = []
+      issue = data["issue"]
+      return
+    }
+    let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
+    jobs = data.items("jobs")
+    bots = data.items("bots")
+    tickets = data.items("tickets")
+    let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
+    model.app.botNotifications.update(before: previous, after: current)
+  }
+  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:]) {
+    guard !busy, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
+      !model.isAuthorizingOrConfirming else { return }
+    pending = UUID().uuidString.lowercased()
+    issue = ""
+    method = operation
+    var body = fields
+    body["method"] = operation
+    body["requestId"] = pending
+    if !model.send("bot", body) { pending = "" }
+  }
+  func dispatch(_ model: SineSession) {
+    guard !prompt.trimmed.isEmpty, bots.contains(where: { $0.id == selectedBot }) else { return }
+    if let old = previousDispatch, old.bot != selectedBot || old.prompt != prompt {
+      dispatchKey = UUID().uuidString.lowercased()
+    }
+    previousDispatch = (selectedBot, prompt)
+    send(model, "jobs.dispatch", ["botId": selectedBot, "prompt": prompt, "key": dispatchKey])
+  }
+  func isAvailable(_ ticket: SineItem) -> Bool {
+    !busy && !ticket["ref"].isEmpty && ticket.date("expires") > Date()
+      && tickets.contains { $0.id == ticket.id && $0["ref"] == ticket["ref"] }
+  }
+  func decide(_ model: SineSession, _ ticket: SineItem, _ decision: String) {
+    guard isAvailable(ticket), ["approve", "reject"].contains(decision) else { return }
+    send(model, "approvals.decide", ["ticketId":ticket.id, "ref":ticket["ref"], "decision":decision])
+  }
+}
+
+extension SineItem {
+  var inboxTitle: String { "对话待处理 · " + topicLabel.or("打开原话题") }
+}
+
+private extension TopicDirectory {
+  var inboxRooms: [SineItem] { attentionRooms.filter { $0.count("pending") > 0 } }
+}
+
+struct BotSidebar: View {
+  @ObservedObject var rooms: DirectorySlice
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  var body: some View {
+    VStack(spacing: 1) {
+      SidebarFooterLink(title: "Needs You", symbol: "tray", badge: bots.tickets.count + bots.waiting.count + rooms.directory.inboxRooms.count) {
+        bots.target = ""
+        model.show("botInbox")
+      }
+      SidebarFooterLink(title: "In Progress", symbol: "hourglass", badge: bots.active.count) {
+        model.show("botJobs")
+      }
+      SidebarFooterLink(title: "Bots", symbol: "cpu", badge: bots.bots.count) {
+        model.show("bots")
+      }
+      Divider().padding(.vertical, 6)
+    }.padding(.horizontal, 10)
+  }
+}
+
+struct BotPanel: View {
+  @ObservedObject private var rooms: DirectorySlice
+  init(model: SineSession, bots: BotSlice, mode: String) {
+    self.model = model
+    self.bots = bots
+    self.mode = mode
+    _rooms = ObservedObject(wrappedValue: model.directorySlice)
+  }
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let mode: String
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        if bots.busy { ProgressView().controlSize(.small) }
+        if !bots.issue.isEmpty { Text(verbatim: bots.issue).foregroundStyle(Ink.warning) }
+        Spacer()
+        Button("刷新") { bots.send(model, "refresh") }.buttonStyle(QuietButton())
+      }
+      if mode == "bots" {
+        BotEditor(model: model, bots: bots)
+      } else if mode == "botInbox" {
+        let conversations = rooms.directory.inboxRooms
+        if conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
+        if let selected = bots.tickets.first(where: { $0["jobId"] == bots.target }) {
+          BotApprovalCard(model: model, bots: bots, ticket: selected)
+        }
+        ForEach(bots.waiting.sorted { $0.id == bots.target && $1.id != bots.target }) { job in
+          VerificationCard(model: model, bots: bots, job: job)
+        }
+        ForEach(bots.tickets.filter { $0["jobId"] != bots.target }) { ticket in
+          BotApprovalCard(model: model, bots: bots, ticket: ticket)
+        }
+        ForEach(conversations) { room in
+          Button {
+            model.closePanel()
+            if room.id == model.state.id { model.focusAttention() }
+            else { model.navigateToAttention(room.id) }
+          } label: {
+            Label(room.inboxTitle, systemImage: "bubble.left")
+          }.buttonStyle(QuietButton())
+        }
+      } else {
+        if bots.jobs.isEmpty { Text("尚无任务。请在 Bots 中选择助手并手动派发。") }
+        ForEach(bots.jobs) { job in
+          VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: job["name"] + " · " + job["model"]).fontWeight(.medium)
+            Text(verbatim: job["prompt"]).lineLimit(3)
+            Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
+            if !job["receipt"].isEmpty {
+              Text(job["receipt"] == "manual" ? "已记录人工核对" : "已保存模型回执")
+            }
+            if !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
+            if ["needs_approval","needs_verification"].contains(job["status"]) {
+              Button("前往核对") { bots.target = job.id; model.show("botInbox") }
+            }
+            if ["queued","running","needs_approval","blocked"].contains(job["status"]) {
+              Button("取消任务") { bots.send(model, "jobs.cancel", ["jobId":job.id]) }
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+        }
+      }
+    }.disabled(bots.busy || !model.online)
+  }
+  private static let status = ["queued":"排队中","running":"正在执行","needs_approval":"等待批准",
+    "needs_verification":"外部结果待核对","blocked":"已暂停，请核对原账号、模型、会话和工作区。",
+    "failed":"任务未完成","cancelled":"已取消","expired":"审批已过期","completed":"已完成"]
+}
+
+private struct VerificationCard: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let job: SineItem
+  @SineState private var confirming = false
+  private func verify(_ choice: String) {
+    bots.send(model, "jobs.verifyUnknownAction",
+      ["jobId":job.id, "actionId":job["actionId"], "attempt":job.count("attempt"), "choice":choice])
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Label(job["name"] + " · " + job["model"], systemImage: "exclamationmark.triangle")
+        .foregroundStyle(Ink.warning)
+      Text(verbatim: job["prompt"]).textSelection(.enabled)
+      Text("未取得可靠回执。请先核对服务商记录，Sine 不会自动重发。")
+      Button("已确认外部完成") { verify("completed") }
+      Button("确认未发生并重发…") { confirming = true }
+        .confirmationDialog("重发可能重复执行或消耗额度", isPresented: $confirming, titleVisibility: .visible) {
+          Button("我已核对，重新发送一次", role: .destructive) { verify("resend") }
+        }
+      Button("中止任务") { verify("abort") }
+    }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+  }
+}

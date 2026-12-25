@@ -269,6 +269,7 @@ struct SineSidebar: View {
       SidebarSearchButton {
         model.show("search")
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 10)
+      BotSidebar(rooms: dir, model: model, bots: model.botSlice)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 3) {
           ForEach(groups) { section in
@@ -391,7 +392,7 @@ private struct SidebarSearchButton: View {
   }
 }
 
-private struct SidebarFooterLink: View {
+struct SidebarFooterLink: View {
   let title: String
   let symbol: String
   var badge: Int = 0

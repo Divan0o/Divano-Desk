@@ -4,6 +4,7 @@ import SwiftUI
 struct SinePanels: View {
   @ObservedObject var model: SineSession
   private let titles = [
+    "botInbox": "Needs You", "botJobs": "In Progress", "bots": "Bots",
     "context": "上下文", "skills": "内置技能",
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
@@ -63,6 +64,7 @@ struct SinePanels: View {
   }
   @ViewBuilder var content: some View {
     switch id {
+    case "botInbox", "botJobs", "bots": BotPanel(model: model, bots: model.botSlice, mode: id)
     case "tasks": TaskPanel(model: model)
     case "goal": GoalEditor(model: model)
     case "repair": RepairEditor(model: model)
