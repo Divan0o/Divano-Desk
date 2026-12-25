@@ -1,5 +1,5 @@
 // The signed desktop's only T3 transport. Credentials stay in this process.
-import { ORCHESTRATION_PROTOCOL_VERSION, WsRpcGroup } from "@t3tools/contracts";
+import { ORCHESTRATION_PROTOCOL_VERSION, WsRpcGroup, SineBotRpcGroup } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -83,7 +83,9 @@ export async function connect(link, port, lost) {
         ),
       ),
     );
-    const rpc = await run(RpcClient.make(WsRpcGroup).pipe(Effect.provideContext(context)));
+    const rpc = await run(
+      RpcClient.make(WsRpcGroup.merge(SineBotRpcGroup)).pipe(Effect.provideContext(context)),
+    );
     const request = (method, data = {}) => {
       if (closed) throw new Error("本机连接已结束。");
       return run(
@@ -109,7 +111,7 @@ export async function connect(link, port, lost) {
       );
       return () => controller.abort();
     };
-    return { close, request, subscribe };
+    return { close, request, subscribe, supportsBots: true };
   } catch (e) {
     await close();
     throw e;

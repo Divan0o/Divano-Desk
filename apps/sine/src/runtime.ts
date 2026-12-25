@@ -82,6 +82,7 @@ import * as VcsAutomaticFetchInterval from "../../server/src/vcs/VcsAutomaticFet
 import * as VcsProcess from "../../server/src/vcs/VcsProcess.ts";
 import * as LocalEnvironment from "./localEnvironment.ts";
 import * as NoTerminal from "./noTerminal.ts";
+import * as Bots from "./bot/rpc.ts";
 import * as SineRoutes from "./routes.ts";
 
 const layerLocalServerEnvironment = LocalEnvironment.layer;
@@ -306,6 +307,7 @@ const layerMakeLocalServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      Layer.provide(Bots.layer),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(Shared.layerMcpServices),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerLocalServerEnvironment))),

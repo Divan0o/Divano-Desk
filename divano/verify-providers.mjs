@@ -162,7 +162,19 @@ export function providerFixtures(work, team = false, options = {}) {
     );
     writeFileSync(
       fake,
-      '#!/bin/zsh\nif [[ "$1" == "--version" ]]; then echo "codex-cli 0.179.0";exit;fi\nexport T3_CODEX_COLLAB_SCRIPT="' +
+      "#!/bin/zsh\n" +
+        (options.bot
+          ? `if [[ "$1" == "exec" ]]; then
+  [[ "$*" == *"--sandbox read-only"* && "$*" == *"--disable shell_tool"* && "$*" == *"--disable computer_use"* && "$*" == *"--disable browser_use"* && "$*" == *"--model gpt-test"* ]] || exit 4
+  [[ "$(cat)" == "离线收件箱测试" ]] || exit 5
+  echo '{"type":"thread.started","thread_id":"offline"}'
+  echo '{"type":"item.completed","item":{"type":"agent_message","text":"离线任务已完成"}}'
+  echo '{"type":"turn.completed"}'
+  exit 0
+fi
+`
+          : "") +
+        'if [[ "$1" == "--version" ]]; then echo "codex-cli 0.179.0";exit;fi\nexport T3_CODEX_COLLAB_SCRIPT="' +
         script +
         '"\nexec "' +
         process.execPath +

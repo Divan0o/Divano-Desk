@@ -67,6 +67,8 @@ export function nextProbeState({ failures = 0, ready = false }, isLive) {
 
 const displayEvents = new Set([
   "state",
+  "botInbox",
+  "botResult",
   "oldDraft",
   "context",
   "memory",
