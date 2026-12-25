@@ -480,6 +480,7 @@ export function viewOf(
     stale = new Set(),
     verifiedAt = new Map(),
     hydrating = new Set(),
+    environment,
   } = {},
 ) {
   const rows = [];
@@ -670,7 +671,14 @@ export function viewOf(
         !cards.length &&
         !failure &&
         reply?.includes("```a2ui")
-          ? p.historical || room.imported || room.historyOnly || room.archived
+          ? p.historical ||
+            room.imported ||
+            room.historyOnly ||
+            room.archived ||
+            room.readonly ||
+            (typeof environment === "string" &&
+              environment.length > 0 &&
+              room.environmentId !== environment)
             ? { cardSummary: true }
             : { replyCard: true, previousCard: entry !== room.entries.at(-1) }
           : {}),

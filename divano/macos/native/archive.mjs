@@ -62,6 +62,9 @@ const contactKeyword =
   /(?:手机|电话)(?:号码?|[\s:=是为]*尾号|[\s:=是为#]+\d)|银行卡|身份证|(?<![A-Za-z0-9_])phone[\s:=是为#]+\d/iu;
 const otpKeyword =
   /验证码|动态码|安全码|(?:短信|登录|校验)\s*码|一次性(?:口令|密码)|(?<![A-Za-z])(?:OTP|TOTP|2FA)(?![A-Za-z])|(?<![A-Za-z0-9_])pin(?:[\s:=是为#]+\d|\s*(?:码|code(?![A-Za-z0-9_])))/iu;
+const separatedTwoFA = rules.privateLabelWords.includes("2fa")
+  ? /(?<![A-Za-z0-9])2[^\p{L}\p{N}]*f[^\p{L}\p{N}]*a(?![A-Za-z])/iu
+  : null;
 const standalonePin = /(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])/u;
 const querySecretSuffix = /(?:token|auth|key)$/iu;
 const longTokenPattern = /[A-Za-z0-9_-]{32,}/gu;
@@ -191,7 +194,10 @@ const privacyRules = [
   { reason: sensitiveReasons.localFile, test: (s) => localFilePattern.test(s) },
   { reason: sensitiveReasons.contact, test: (s) => contactKeyword.test(s) },
   { reason: sensitiveReasons.contact, test: hasEmail },
-  { reason: sensitiveReasons.code, test: (s) => otpKeyword.test(s) || standalonePin.test(s) },
+  {
+    reason: sensitiveReasons.code,
+    test: (s) => otpKeyword.test(s) || standalonePin.test(s) || Boolean(separatedTwoFA?.test(s)),
+  },
 ];
 
 const sharedLabels = ["credentials", "contact", "codes"].map((key) => ({

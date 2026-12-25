@@ -34,14 +34,18 @@ public struct ReplyCard: Sendable, Equatable {
     }
 
     public func error(for input: String) -> String? {
-      guard input.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+      if input.unicodeScalars.contains(where: ReplyCard.isForbiddenScalar) {
         return "请移除换行、制表符或隐藏控制字符"
       }
       let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
       if value.isEmpty { return required == false ? nil : "请填写这一项" }
-      if value.count > 240 { return "请缩短到 240 字以内" }
-      if value.utf8.count > 1200 { return "内容超过 1200 字节，请缩短" }
-      guard ReplyCard.clean(value, limit: 240) else { return "请移除隐藏字符" }
+      switch ReplyCard.validateText(value, limit: 240) {
+      case nil: break
+      case .chars: return "请缩短到 240 字以内"
+      case .bytes: return "内容超过 1200 字节，请缩短"
+      case .control: return "请移除换行、制表符或隐藏控制字符"
+      case .invisible, .empty: return "请移除隐藏字符"
+      }
       if type == .number {
         guard value.range(of: #"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$"#,
           options: .regularExpression) != nil, Double(value)?.isFinite == true
@@ -57,11 +61,78 @@ public struct ReplyCard: Sendable, Equatable {
   public let items: [String]
   public let fields: [Field]
 
+  private enum TextIssue { case empty, control, invisible, chars, bytes }
+
+  private static func isForbiddenScalar(_ scalar: Unicode.Scalar) -> Bool {
+    let value = scalar.value
+    if value == 0x200C || value == 0x200D { return false }
+    if value == 0x034F || value == 0x180E || value == 0x200B || value == 0xFEFF
+      || value == 0x200E || value == 0x200F
+      || (0x202A...0x202E).contains(value)
+      || (0x2060...0x2064).contains(value)
+      || (0x2066...0x2069).contains(value)
+      || (0x206A...0x206F).contains(value)
+      || value == 0x061C || value == 0x00AD
+    {
+      return true
+    }
+    if CharacterSet.newlines.contains(scalar) { return true }
+    switch scalar.properties.generalCategory {
+    case .control, .format, .lineSeparator, .paragraphSeparator:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isVisibleScalar(_ scalar: Unicode.Scalar) -> Bool {
+    if scalar.properties.isWhitespace
+      || scalar.properties.isDefaultIgnorableCodePoint
+      || scalar.properties.isVariationSelector
+    {
+      return false
+    }
+    switch scalar.properties.generalCategory {
+    case .control, .format, .spaceSeparator, .lineSeparator, .paragraphSeparator,
+      .nonspacingMark, .enclosingMark:
+      return false
+    default:
+      return true
+    }
+  }
+
+  private static func validateText(_ s: String, limit: Int) -> TextIssue? {
+    let scalars = Array(s.unicodeScalars)
+    var hasVisible = false
+    var hasBadJoiner = false
+    for i in scalars.indices {
+      let scalar = scalars[i]
+      if isForbiddenScalar(scalar) { return .control }
+      if scalar.value == 0x200C || scalar.value == 0x200D {
+        guard i > 0, i + 1 < scalars.count else {
+          hasBadJoiner = true
+          continue
+        }
+        let prev = scalars[i - 1], next = scalars[i + 1]
+        if prev.value == 0x200C || prev.value == 0x200D
+          || next.value == 0x200C || next.value == 0x200D
+          || prev.properties.isWhitespace || next.properties.isWhitespace
+        {
+          hasBadJoiner = true
+        }
+        continue
+      }
+      if isVisibleScalar(scalar) { hasVisible = true }
+    }
+    if s.isEmpty { return .empty }
+    if s.count > limit { return .chars }
+    if s.utf8.count > limit * 5 { return .bytes }
+    if hasBadJoiner || !hasVisible { return .invisible }
+    return nil
+  }
+
   private static func clean(_ s: String, limit: Int) -> Bool {
-    !s.isEmpty && s.count <= limit && s.utf8.count <= limit * 5
-      && s == s.trimmingCharacters(in: .whitespacesAndNewlines)
-      && s.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
-      && s.range(of: #"[\u202a-\u202e\u2066-\u2069]"#, options: .regularExpression) == nil
+    s == s.trimmingCharacters(in: .whitespacesAndNewlines) && validateText(s, limit: limit) == nil
   }
 
   private static func choices(_ items: [String], range: ClosedRange<Int>) -> Bool {

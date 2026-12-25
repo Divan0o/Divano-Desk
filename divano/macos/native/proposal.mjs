@@ -408,6 +408,19 @@ export function cardReplyId(a, saved) {
     : undefined;
 }
 
+function previewCardModel(replying) {
+  const raw = replying.chatModel || replying.model || "";
+  if (replying.to === "api") {
+    const slash = raw.indexOf("/");
+    if (slash > 0 && isUUID(raw.slice(0, slash))) {
+      const rest = raw.slice(slash + 1);
+      return rest && !isUUID(rest) ? rest : "原模型";
+    }
+    if (isUUID(raw)) return "原模型";
+  }
+  return raw || "原模型";
+}
+
 export function proposeRound(c, a, project, draftContext) {
   const room = a.id ? c.store.room(a.id) : freshRoom(c, a, project);
   need(room && room.environmentId === c.store.environment && room.projectId === project.id);
@@ -484,7 +497,14 @@ export function proposeRound(c, a, project, draftContext) {
       : cardReplyId(a, saved);
   let replying;
   let replyingRow;
+  const hasContexts =
+    a.contexts !== undefined &&
+    a.contexts !== null &&
+    (typeof a.contexts !== "object" ||
+      Array.isArray(a.contexts) ||
+      Object.keys(a.contexts).length > 0);
   if (replyID) {
+    need(!hasContexts, "卡片答复不能同时附带本轮上下文，请先取消交接或转为普通草稿。");
     const expectedMode = room.direct ? "direct" : "both";
     replying = packets(room).find((packet) => packet.messageId === replyID);
     replyingRow = c.view(room).rows.find((row) => row.id === replyID);
@@ -672,7 +692,7 @@ export function proposeRound(c, a, project, draftContext) {
                   "」 · " +
                   replying.to +
                   " / " +
-                  (replying.chatModel || replying.model || "原模型") +
+                  previewCardModel(replying) +
                   "。请核对下方实际接收人和模型。"
                 : "") +
               (jobs.some((j) => j.packet.replyCard) ? " 已请求交互卡片，只能填入草稿。" : ""),

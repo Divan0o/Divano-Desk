@@ -92,10 +92,41 @@ function rosterFaces(room) {
   });
 }
 
-export function directory(c, rooms) {
+export function roomContactMeta(c, room) {
+  const id = contactKey(c, room);
+  if (!id) return null;
+  if (room.direct) {
+    const p = room.agents[0];
+    // The saved assistant may have been removed. Keep its history accessible.
+    return {
+      id,
+      fields: {
+        assistant: p.id,
+        name: p.name,
+        removed: true,
+        members: [{ id: p.id, name: p.name, ...portrait(p) }],
+      },
+    };
+  }
+  const members = rosterFaces(room);
+  return {
+    id,
+    fields: {
+      group: true,
+      name:
+        room.groupName || room.playbook?.name || members.map((m) => m.name).join("、") + " 群聊",
+      members,
+    },
+  };
+}
+
+export function directory(c, rooms, options = {}) {
+  const readPrefs = options.readPrefs ?? ((id) => c.store.get("contact:" + id));
+  const assistants = options.assistants ?? c.assistants();
+  const unbound = options.unbound ?? c.store.get("unbound", []);
   const index = new Map();
   function add(id, fields) {
-    const prefs = c.store.get("contact:" + id);
+    const prefs = readPrefs(id);
     index.set(id, {
       id,
       ...fields,
@@ -107,29 +138,12 @@ export function directory(c, rooms) {
     });
   }
   add("person:" + primaryBotId, { assistant: primaryBotId, name: "小弦" });
-  for (const p of [...c.assistants(), ...c.store.get("unbound", [])])
+  for (const p of [...assistants, ...unbound])
     add("person:" + p.id, { assistant: p.id, name: p.name });
   for (const room of rooms) {
-    const id = contactKey(c, room);
-    if (!id || index.has(id)) continue;
-    if (room.direct) {
-      const p = room.agents[0];
-      // The saved assistant may have been removed. Keep its history accessible.
-      add(id, {
-        assistant: p.id,
-        name: p.name,
-        removed: true,
-        members: [{ id: p.id, name: p.name, ...portrait(p) }],
-      });
-    } else {
-      const members = rosterFaces(room);
-      add(id, {
-        group: true,
-        name:
-          room.groupName || room.playbook?.name || members.map((m) => m.name).join("、") + " 群聊",
-        members,
-      });
-    }
+    const meta = options.meta ? room : roomContactMeta(c, room);
+    if (!meta || index.has(meta.id)) continue;
+    add(meta.id, meta.fields);
   }
   return [...index.values()];
 }

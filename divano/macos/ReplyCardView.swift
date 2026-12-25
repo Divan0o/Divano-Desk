@@ -5,10 +5,12 @@ import SwiftUI
 @MainActor final class ReplyCache {
   final class Entry {
     let body: String
+    let bodyData: Data
     let card: ReplyCard?
     let blocked: Bool
     init(_ text: String) {
       body = text
+      bodyData = Data(text.utf8)
       let candidate = ReplyCard(text)
       let sensitive = candidate.map { card in
         !SineRules.isLoaded || (card.labels + [card.intro]).contains(where: SineRules.isPrivateLabel)
@@ -41,6 +43,7 @@ struct CardSource: Hashable {
   let room, message, owner, member, model, body, route, assistant: String
   let previous, group: Bool
   var identity: Identity { Identity(room: room, message: message, body: Data(body.utf8)) }
+  func identity(bodyData: Data) -> Identity { Identity(room: room, message: message, body: bodyData) }
   var redirect: Bool { !group && (owner != assistant || member + ":" + model != route) }
   @MainActor init?(_ session: SineSession, _ row: SineItem) {
     guard row.flag("replyCard"), row["role"] == "assistant", row["state"] == "completed",
@@ -68,7 +71,7 @@ extension SineSession {
     if !online { return "等待重新连接" }
     if hasCurrentOfflineConflict { return "请先核对离线草稿" }
     if staged != nil { return "请先处理暂存的技能草稿" }
-    if !state.flag("group") && !context.direct.empty { return "请先核对或取消本轮交接" }
+    if context.hasSelections { return "请先核对或取消本轮交接" }
     if !draft.isEmpty { return "请先处理输入框里的草稿" }
     if skillMenu != nil { return "请先收起技能菜单" }
     if !canBrowseSkills || app.pendingTerminate { return "请先完成当前操作" }
@@ -108,12 +111,19 @@ extension SineSession {
 }
 
 struct ReplyCardView: View {
-  @ObservedObject var model: SineSession
+  let model: SineSession
+  @ObservedObject private var cardState: CardSlice
   let source: CardSource
   let card: ReplyCard
   @SineState private var selected = Set<Int>()
   @SineState private var values = [Int: String]()
   @SineState private var confirming = false
+  init(model: SineSession, source: CardSource, card: ReplyCard) {
+    self.model = model
+    _cardState = ObservedObject(wrappedValue: model.cardSlice)
+    self.source = source
+    self.card = card
+  }
   private var heading: String {
     switch card.kind {
     case .Choice: return "选择方案"
@@ -183,7 +193,8 @@ struct ReplyCardView: View {
     }
   }
   var body: some View {
-    let issue = model.cardBlockReason
+    let issue = cardState.blockReason
+    let scale = cardState.scale
     let valid = card.answer(selected: selected, values: values) != nil
     let caption = source.previous ? "历史卡片 · 再次使用" :
       source.redirect ? "当前接收人或模型不同" : "仅填草稿，发送前核对"
@@ -200,7 +211,7 @@ struct ReplyCardView: View {
           }.buttonStyle(QuietButton())
         }
       }
-      Text(verbatim: card.title).font(.system(size: 18 * model.scale, weight: .semibold))
+      Text(verbatim: card.title).font(.system(size: 18 * scale, weight: .semibold))
         .fixedSize(horizontal: false, vertical: true)
       if card.kind == .Form {
         Text("只填普通参数。密码、手机号和验证码请用安全表单。")
@@ -229,7 +240,7 @@ struct ReplyCardView: View {
               (source.group ? "请在分工面板中指定接收人。" : "当前接收人为 \(targetSummary)"))
           }
       }
-    }.font(.system(size: 16 * model.scale)).padding(16)
+    }.font(.system(size: 16 * scale)).padding(16)
       .background(Ink.page, in: RoundedRectangle(cornerRadius: 16))
       .overlay(RoundedRectangle(cornerRadius: 16).stroke(Ink.border))
       .tint(Ink.green)

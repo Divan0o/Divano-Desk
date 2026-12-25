@@ -15,6 +15,7 @@ struct ContextSession {
   var loading = false
   var saving = false
   var group: Bool { slot != "direct" }
+  var hasSelections: Bool { choices.values.contains { !$0.empty } }
   var selection: SineItem { choices[slot] ?? SineItem() }
 
   mutating func resetEditor() {
@@ -33,7 +34,7 @@ struct ContextSession {
     guard ["both", "split"].contains(action["mode"]) else { return [:] }
     var result: DeskObject = [:]
     for id in action.strings("selected") {
-      if let choice = choices[id] { result[id] = choice.raw }
+      if let choice = choices[id], !choice.empty { result[id] = choice.raw }
     }
     return result
   }
@@ -44,19 +45,48 @@ extension SineSession {
     owner: String = "direct", fields: DeskObject = [:], seed: String = "", anchor: String = "",
     skill: BuiltInSkill? = nil
   ) {
-    guard online, nonce.isEmpty, !state.flag("archived"), !state.flag("readonly") else { return }
+    guard online, !isSwitching, !app.pendingTerminate, !context.saving,
+      !isAuthorizingOrConfirming, !isArchiveEditingOrPreparing,
+      !state.flag("archived"), !state.flag("readonly")
+    else { return }
+    if hasCurrentOfflineConflict {
+      note("当前对话有两个版本的草稿，请先核对。")
+      return
+    }
+    guard canEditDraft else { return }
+    if isDraftOverLimit {
+      note(draftOverLimitMessage)
+      return
+    }
+    if let text = staged?.text, isStagedOverLimit {
+      note(draftOverLimitMessage(for: text))
+      return
+    }
+    if !replyToCard.isEmpty {
+      note(Self.cardDraftBusyMessage, temporary: true)
+      return
+    }
     if owner == "direct" && staged != nil {
       note("请先核对或移除当前技能草稿。", temporary: true)
       return
     }
-    if owner == "direct" && !replyToCard.isEmpty {
-      note(Self.cardDraftBusyMessage, temporary: true)
+    if owner != "direct" && !context.direct.empty {
+      note("请先核对或移除这轮的上下文，避免把材料带给其他助手。", temporary: true)
       return
     }
     if owner == "direct" && state.flag("group") {
       round("both")
       return
     }
+    let priorContext = context
+    let priorMessage = message
+    show("context")
+    guard panel?.id == "context" else {
+      context = priorContext
+      message = priorMessage
+      return
+    }
+    message = ""
     context.resetEditor()
     context.slot = owner
     context.skill = skill
@@ -66,8 +96,6 @@ extension SineSession {
       "id": state.id, "assistant": assistant, "project": project, "route": route, "mode": "direct",
       "text": draft,
     ].merging(fields) { _, next in next }
-    message = ""
-    show("context")
     readContext(anchor: anchor)
   }
 

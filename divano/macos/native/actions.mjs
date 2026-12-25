@@ -476,6 +476,16 @@ export async function handle(c, a) {
       const draftRevision = hasRevision ? a.draftRevision : undefined;
       const flushToken = hasFlushToken ? a.flushToken : undefined;
       const room = id ? c.store.room(id) : undefined;
+      if (room) {
+        need(
+          !room.archived &&
+            !room.imported &&
+            !room.historyOnly &&
+            !room.readonly &&
+            room.environmentId === c.store.environment,
+          "这段对话仅供查阅，不能保存草稿。",
+        );
+      }
       const editableProject = canChangeProject(c, room);
       need(a.project == null || typeof a.project === "string", "请选择已连接的工作目录。");
       const validProject = c.projects.has(a.project) ? a.project : undefined;

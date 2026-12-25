@@ -2,6 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTest from "node:test";
 import { DesktopStore, localError, safeIssue, uuid, digest } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
@@ -327,6 +328,8 @@ test("natural card requests, negations, discussions, previous answers and /ui be
     "我不需要可勾选的任务清单",
     "给我发布参数表单，不要用交互卡片",
     "给我三种方案，不用卡片",
+    "请用交互卡片呈现的原理是什么",
+    "请用交互卡片呈现，不要用卡片",
     "讨论参数表单校验",
     "交互卡片的实现",
     "参数表单校验",
@@ -364,6 +367,17 @@ test("natural card requests, negations, discussions, previous answers and /ui be
     requestsCard({ mode: "direct", requestCard: true, text: rules.uiPrompt + " 三种方案" }, "a"),
     true,
   );
+  assert.equal(
+    requestsCard({ mode: "direct", requestCard: true, text: "请用交互卡片呈现三种选项" }, "a"),
+    true,
+  );
+  for (const text of ["请用交互卡片呈现的原理是什么", "请用交互卡片呈现，不要用卡片"]) {
+    const f = fixture(t);
+    assert.equal(requestsCard({ mode: "direct", requestCard: true, text }, "a"), false, text);
+    const batch = await plan(f, { text, requestCard: true });
+    assert.equal(batch.jobs[0].packet.replyCard, undefined, text);
+    assert.ok(!batch.jobs[0].text.includes("sine.cards.v1"), text);
+  }
   assert.equal(requestsCard({ mode: "direct", requestCard: false, text: "普通文本" }, "a"), false);
   assert.equal(
     requestsCard(
@@ -1798,12 +1812,13 @@ test("slash guard covers punctuation, aliases, paths and split assignments", asy
   assert(!f.calls.some(([op]) => op.includes("dispatch")));
 });
 
-function published(f) {
+function published(f, { publish = true } = {}) {
   f.c.summary = () => ({ status: "offline", groups: [] });
   f.c.cfg.settings = { providerInstances: {} };
   delete f.c.publish;
   f.c.watch = () => {};
   f.c.lastSent = "";
+  if (!publish) return;
   f.c.publish();
   return f.events.findLast(([name]) => name === "state")[1];
 }
@@ -3890,10 +3905,1014 @@ test("wire UUIDs accept Swift casing without widening persistent record keys", a
   const id = "ba0705cf-03e5-4cee-a198-55361c2271bd";
   assert.equal(protocolUUID, isUUID);
   assert.ok(isUUID(id) && recordId(id));
-  assert.ok(isUUID(id.toUpperCase()));
+  assert.equal(isUUID(id.toUpperCase()), true);
   assert.equal(recordId(id.toUpperCase()), false);
   for (const wrong of [0, null, {}, [id], id + "\n", id.slice(1), id.replace("a", "x")]) {
     assert.equal(isUUID(wrong), false);
     assert.equal(recordId(wrong), false);
   }
+});
+
+test("archive sensitivity avoids 2FA/OpenCV/mobile false positives while blocking fullwidth and separated 2FA", async () => {
+  const { sensitiveReason, sensitiveReasons } = await import("./macos/native/archive.mjs");
+  for (const allowed of [
+    "Step 2: Fast",
+    "Option 2: False",
+    "Stage 2 Fallback",
+    "OpenCV C++",
+    "OpenCV Version",
+    "手机端适配方案",
+  ]) {
+    assert.equal(sensitiveReason(allowed), "", allowed);
+  }
+  for (const blocked of [
+    "2FA",
+    "２ＦＡ",
+    "2-F-A",
+    "2 F A",
+    "2_F_A",
+    "2.F.A",
+    "2/F/A",
+    "2·F·A",
+    "2\u200DF\u200DA",
+    "2FA码",
+    "12FA",
+    "OTP",
+    "PIN",
+    "totp",
+  ]) {
+    assert.equal(sensitiveReason(blocked), sensitiveReasons.code, blocked);
+  }
+  assert.equal(sensitiveReason("手机号"), sensitiveReasons.contact);
+  assert.equal(sensitiveReason("手机: 13800138000"), sensitiveReasons.contact);
+  assert.equal(sensitiveReason("password"), sensitiveReasons.credential);
+});
+
+test("card replies reject non-empty contexts in direct and group chats", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  // Direct chat
+  {
+    const f = fixture(t);
+    const card = f.add(route, "说明\n```a2ui\n{}\n```");
+    const room = f.room();
+    room.entries[0].packets[0].replyCard = 1;
+    f.c.store.save(room);
+    const rev = uuid();
+    const d = { text: "回复卡片", replyToCard: card.messageId, draftRevision: rev };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const choice = await choose(f, {}, { mode: "empty" });
+    await assert.rejects(plan(f, d, choice), /卡片答复不能同时附带本轮上下文/u);
+    assert.throws(
+      () => proposeRound(f.c, f.input({ ...d, contexts: [] }), project),
+      /卡片答复不能同时附带本轮上下文/u,
+    );
+    assert.throws(
+      () => proposeRound(f.c, f.input({ ...d, contexts: "bad" }), project),
+      /卡片答复不能同时附带本轮上下文/u,
+    );
+    assert.equal(f.c.batch, null);
+    assert.equal(f.room().entries.length, 1);
+    assert.equal(f.c.store.get("draft:" + f.c.selected)?.replyToCard, card.messageId);
+    const okBatch = proposeRound(f.c, f.input({ ...d, contexts: {} }), project).batch;
+    assert.ok(okBatch?.cardDraft);
+  }
+  // Group chat (mode "both")
+  {
+    const f = fixture(t);
+    const card = f.add(route, "说明\n```a2ui\n{}\n```");
+    const room = f.room();
+    room.direct = false;
+    room.groupId = uuid();
+    room.groupMembers = ["codex", "antigravity"];
+    room.agents = [];
+    room.entries[0].packets[0].replyCard = 1;
+    delete room.entries[0].packets[0].agentId;
+    delete room.entries[0].packets[0].chatModel;
+    f.c.store.save(room);
+    const rev = uuid();
+    const d = { text: "群卡片回复", replyToCard: card.messageId, draftRevision: rev };
+    await handle(f.c, f.input({ op: "draft", ...d }));
+    const groupInput = { mode: "both", selected: ["codex"], ...d };
+    const report = await f.context({ mode: "both", selected: ["codex"] });
+    const choice = await choose(
+      f,
+      { mode: "both", selected: ["codex"] },
+      { mode: "empty" },
+      report,
+    );
+    await assert.rejects(
+      handle(f.c, f.input({ op: "begin", ...groupInput, contexts: { codex: choice } })),
+      /卡片答复不能同时附带本轮上下文/u,
+    );
+    assert.equal(f.c.batch, null);
+    assert.equal(f.room().entries.length, 1);
+    assert.equal(f.c.store.get("draft:" + f.c.selected)?.replyToCard, card.messageId);
+    const okBatch = proposeRound(f.c, f.input({ ...groupInput, contexts: {} }), project).batch;
+    assert.ok(okBatch?.cardDraft);
+  }
+});
+
+test("IPC draft rejects archived, imported, historyOnly, readonly and cross-environment rooms before unsavedDrafts", async (t) => {
+  const cases = [
+    ["archived", { archived: true }],
+    ["imported", { imported: true }],
+    ["historyOnly", { historyOnly: true }],
+    ["readonly", { readonly: true }],
+    ["cross-env", { environmentId: "other" }],
+  ];
+  for (const [label, patch] of cases) {
+    const f = fixture(t);
+    const r = f.room();
+    f.c.store.save({ ...r, ...patch });
+    const rev = uuid();
+    const flushToken = uuid();
+    for (const payload of [
+      { text: "不应写入", draftRevision: rev, flushToken },
+      { text: "", draftRevision: rev, flushToken },
+      { text: "", route: alternate, draftRevision: rev },
+    ]) {
+      await assert.rejects(
+        handle(f.c, f.input({ op: "draft", ...payload })),
+        /这段对话仅供查阅/u,
+        label,
+      );
+      assert.equal(f.c.unsavedDrafts.has(f.c.selected), false, label);
+      assert.equal(f.c.store.get("draft:" + f.c.selected), null, label);
+      assert.equal(f.c.store.get("route:" + f.c.selected), null, label);
+      assert.equal(
+        f.events.some(([name]) => name === "draftFlushed"),
+        false,
+        label,
+      );
+    }
+    // Existing unsavedDrafts barrier stays intact when rejected.
+    f.c.unsavedDrafts.add(f.c.selected);
+    await assert.rejects(
+      handle(f.c, f.input({ op: "draft", text: "不应清除屏障", draftRevision: uuid() })),
+      /这段对话仅供查阅/u,
+      label,
+    );
+    assert.equal(f.c.unsavedDrafts.has(f.c.selected), true, label);
+  }
+  // Legal new blank topic and provisional room remain writable.
+  {
+    const f = fixture(t);
+    f.c.selected = "";
+    const blankRev = uuid();
+    const blankFlush = uuid();
+    await handle(f.c, {
+      op: "draft",
+      id: "",
+      text: "新话题草稿",
+      draftRevision: blankRev,
+      flushToken: blankFlush,
+    });
+    assert.equal(f.c.store.get("draft:")?.text, "新话题草稿");
+    assert.equal(f.c.unsavedDrafts.has(""), false);
+    assert.equal(
+      f.events.findLast(([name]) => name === "draftFlushed")?.[1].flushToken,
+      blankFlush,
+    );
+  }
+  {
+    const f = fixture(t);
+    const r = f.room();
+    f.c.store.save({ ...r, provisional: true });
+    const rev = uuid();
+    const flushToken = uuid();
+    await handle(
+      f.c,
+      f.input({ op: "draft", text: "临时话题草稿", draftRevision: rev, flushToken }),
+    );
+    assert.equal(f.c.store.get("draft:" + f.c.selected)?.text, "临时话题草稿");
+    assert.equal(f.c.unsavedDrafts.has(f.c.selected), false);
+    assert.equal(
+      f.events.findLast(([name]) => name === "draftFlushed")?.[1].flushToken,
+      flushToken,
+    );
+  }
+});
+
+test("cross-environment completed requested cards surface only cardSummary", (t) => {
+  const f = fixture(t);
+  const p = f.add(route, "说明\n```a2ui\n{}\n```");
+  const room = f.room();
+  room.entries[0].packets[0].replyCard = 1;
+  room.environmentId = "other-env";
+  f.c.store.save(room);
+  const rowViaWorkspace = f.c.view(f.room()).rows.find((r) => r.id === p.messageId);
+  assert.equal(rowViaWorkspace.replyCard, undefined);
+  assert.equal(rowViaWorkspace.cardSummary, true);
+  const rowViaViewOf = viewOf(f.room(), f.c.projected, {
+    loaded: true,
+    environment: "local",
+  }).rows.find((r) => r.id === p.messageId);
+  assert.equal(rowViaViewOf.replyCard, undefined);
+  assert.equal(rowViaViewOf.cardSummary, true);
+  // Missing environmentId fails closed when workspace environment is specified.
+  const noEnvRoom = { ...f.room() };
+  delete noEnvRoom.environmentId;
+  const rowNoEnv = viewOf(noEnvRoom, f.c.projected, {
+    loaded: true,
+    environment: "local",
+  }).rows.find((r) => r.id === p.messageId);
+  assert.equal(rowNoEnv.replyCard, undefined);
+  assert.equal(rowNoEnv.cardSummary, true);
+  // Unrequested cross-environment reply remains plain text.
+  const plainRoom = structuredClone(f.room());
+  delete plainRoom.entries[0].packets[0].replyCard;
+  const plainRow = f.c.view(plainRoom).rows.find((r) => r.id === p.messageId);
+  assert.equal(plainRow.replyCard, undefined);
+  assert.equal(plainRow.cardSummary, undefined);
+});
+
+test("proposal preview hides API UUID prefix while preserving real cardDraft binding", async (t) => {
+  const cases = [
+    [profile.id + "/demo", "api / demo"],
+    [profile.id + "/org/model-x", "api / org/model-x"],
+    [profile.id + "/", "api / 原模型"],
+  ];
+  for (const [storedModel, expectedLabel] of cases) {
+    const localF = fixture(t);
+    const p = localF.add(api, "说明\n```a2ui\n{}\n```");
+    const room = localF.room();
+    const packet = room.entries[0].packets[0];
+    packet.replyCard = 1;
+    packet.model = storedModel;
+    packet.chatModel = storedModel;
+    localF.c.store.save(room);
+    const d = {
+      text: "回复 API 卡片",
+      replyToCard: p.messageId,
+      draftRevision: uuid(),
+      route,
+    };
+    await handle(localF.c, localF.input({ op: "draft", ...d }));
+    const batch = await plan(localF, { ...d, preview: false });
+    const preview = localF.events.findLast(([name]) => name === "preview")[1];
+    assert.ok(preview.explain.includes("卡片来自"), storedModel);
+    assert.ok(preview.explain.includes(expectedLabel), preview.explain);
+    assert.ok(!preview.explain.includes(profile.id), preview.explain);
+    assert.equal(batch.cardDraft.model, storedModel);
+    assert.equal(batch.cardDraft.replyToCard, p.messageId);
+  }
+});
+
+function seedPublishRooms(c, count, { historyEntries = 1, includeGoal = false } = {}) {
+  const created = 1710000000000;
+  const items = [];
+  c.store.transact(() => {
+    for (let i = 0; i < count; i++) {
+      const id = uuid();
+      const threadId = uuid();
+      const baseTime = created + i * 1000;
+      const entries = [];
+      const runs = [];
+      const turnItems = [];
+      for (let e = 0; e < historyEntries; e++) {
+        const messageId = uuid();
+        const runId = uuid();
+        const entryTime = baseTime + e * 500;
+        entries.push({
+          id: uuid(),
+          time: entryTime,
+          text: `问题 ${i}-${e}`,
+          kind: "follow",
+          packets: [
+            {
+              to: route.member,
+              from: "me",
+              threadId,
+              messageId,
+              agentId: primary.id,
+              model: route.model,
+              chatModel: route.model,
+              state: "sent",
+              completedAt: entryTime + 200,
+              body: `问题 ${i}-${e}`,
+              receipt: { id: runId, status: "completed" },
+            },
+          ],
+        });
+        runs.push({
+          id: runId,
+          userMessageId: messageId,
+          threadId,
+          providerInstanceId: route.member,
+          providerThreadId: "pt",
+          status: "completed",
+          completedAt: new Date(entryTime + 200).toISOString(),
+        });
+        turnItems.push({
+          id: uuid(),
+          runId,
+          type: "assistant_message",
+          phase: "final_answer",
+          providerThreadId: "pt",
+          text: `回复 ${i}-${e}`,
+          status: "completed",
+        });
+      }
+      const isGoalRoom = includeGoal && i === 0;
+      const pt = {
+        id: "pt",
+        appThreadId: threadId,
+        providerInstanceId: route.member,
+        contextUsage: { usedTokens: 120, maxTokens: 200 },
+        updatedAt: new Date(baseTime).toISOString(),
+        ...(isGoalRoom ? { goal: { objective: "持续核对", status: "paused" } } : {}),
+      };
+      if (isGoalRoom) {
+        const packet = entries.at(-1).packets[0];
+        packet.control = { type: "set", objective: "持续核对" };
+        packet.connection = connectionStamp(c.home, c.cfg.providers[0]);
+      }
+      const pr = {
+        thread: {
+          id: threadId,
+          projectId: project.id,
+          providerInstanceId: route.member,
+          worktreePath: null,
+          runtimeMode: "approval-required",
+          modelSelection: { instanceId: route.member, model: route.model },
+          activeProviderThreadId: "pt",
+        },
+        runs,
+        messages: [],
+        turnItems,
+        runtimeRequests: [],
+        providerThreads: [pt],
+      };
+      const room = {
+        id,
+        revision: uuid(),
+        environmentId: "local",
+        projectId: project.id,
+        workspace: project.workspaceRoot,
+        projectName: project.name,
+        scratch: false,
+        created: baseTime,
+        archived: false,
+        goal: `话题 ${i}`,
+        title: `话题 ${i}`,
+        direct: true,
+        agents: [primary],
+        entries,
+      };
+      c.store.set("room:" + id, room);
+      c.projected.set(threadId, pr);
+      items.push({
+        id,
+        threadId,
+        messageId: entries.at(-1).packets[0].messageId,
+        runId: runs.at(-1).id,
+        pr,
+      });
+    }
+  });
+  return items;
+}
+
+test("Workspace.publish reuses stable room summaries across 500 rooms and invalidates reliably", async (t) => {
+  const f = fixture(t);
+  const { c, events, home } = f;
+  published(f, { publish: false });
+  const seeded = seedPublishRooms(c, 499, { historyEntries: 1, includeGoal: true });
+  const initialRoomId = c.selected;
+  const targetA = seeded[100];
+  const targetB = seeded[200];
+  const goalItem = seeded[0];
+  const deleteLocal = seeded[300];
+  const deleteExternal = seeded[301];
+  const origView = c.view.bind(c);
+  const origList = c.store.list.bind(c.store);
+  const origRoom = c.store.room.bind(c.store);
+  const origGet = c.store.get.bind(c.store);
+  const counts = { view: 0, roomList: 0, roomGet: 0, draftGet: 0, contactGet: 0, viewIds: [] };
+  const resetCounts = () => {
+    counts.view = 0;
+    counts.roomList = 0;
+    counts.roomGet = 0;
+    counts.draftGet = 0;
+    counts.contactGet = 0;
+    counts.viewIds = [];
+  };
+  c.view = (room) => {
+    counts.view++;
+    counts.viewIds.push(room.id);
+    return origView(room);
+  };
+  c.store.list = (prefix) => {
+    if (prefix === "room:") counts.roomList++;
+    return origList(prefix);
+  };
+  c.store.room = (id) => {
+    counts.roomGet++;
+    return origRoom(id);
+  };
+  c.store.get = (key, fallback) => {
+    if (typeof key === "string" && key.startsWith("draft:")) counts.draftGet++;
+    if (typeof key === "string" && key.startsWith("contact:")) counts.contactGet++;
+    return origGet(key, fallback);
+  };
+  const lastState = () => events.findLast(([name]) => name === "state")?.[1];
+
+  // Cold publish reads all 500 rooms once.
+  resetCounts();
+  c.publish();
+  assert.equal(lastState().rooms.length, 500);
+  assert.equal(counts.view, 500);
+
+  // Switch select across 500 rooms: only selected + dynamic goal room recompute; no room table scan or 500 draft queries.
+  resetCounts();
+  c.select(targetA.id);
+  assert.equal(lastState().id, targetA.id);
+  assert.equal(lastState().rooms.length, 500);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2, `unexpected view count: ${counts.view}`);
+  assert.ok(counts.viewIds.includes(targetA.id));
+  assert.ok(counts.draftGet <= 2, `unexpected draft get count: ${counts.draftGet}`);
+  assert.ok(counts.contactGet <= 2, `unexpected contact get count: ${counts.contactGet}`);
+
+  resetCounts();
+  c.select(targetA.id);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2, `unexpected repeat select view count: ${counts.view}`);
+  assert.ok(counts.draftGet <= 2);
+
+  resetCounts();
+  c.select(targetB.id);
+  assert.equal(lastState().id, targetB.id);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2);
+  assert.ok(counts.viewIds.includes(targetB.id));
+  assert.ok(counts.draftGet <= 2);
+
+  // Single-room draft update and clear recompute only changed room.
+  resetCounts();
+  await handle(
+    c,
+    f.input({ op: "draft", id: targetB.id, text: "单房间草稿", draftRevision: uuid() }),
+  );
+  c.publish();
+  assert.equal(lastState().draft, "单房间草稿");
+  assert.equal(lastState().rooms.find((r) => r.id === targetB.id).draft, true);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2);
+  assert.ok(counts.draftGet <= 4, `unexpected draft get count on draft save: ${counts.draftGet}`);
+
+  resetCounts();
+  c.store.set("draft:" + targetA.id, { text: "后台草稿" });
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).draft, true);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2);
+  assert.ok(counts.draftGet <= 3);
+
+  resetCounts();
+  c.store.removeItem("draft:" + targetA.id);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).draft, false);
+  assert.equal(counts.roomList, 0);
+  assert.ok(counts.view <= 2);
+
+  // Mutating emitted snapshot must not pollute cached room or contact data.
+  const emitted = lastState();
+  const originalTitle = emitted.rooms.find((r) => r.id === targetA.id).title;
+  const originalContactName = emitted.contacts[0].name;
+  emitted.rooms.find((r) => r.id === targetA.id).title = "POLLUTED";
+  emitted.contacts[0].name = "POLLUTED";
+  c.lastSent = "";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).title, originalTitle);
+  assert.equal(lastState().contacts[0].name, originalContactName);
+
+  // Same revision updates: pinned flag, projected replacement, in-place projection mutation, active, stale, hydrating, verifiedAt, loaded, goal status.
+  const roomA = origRoom(targetA.id);
+  c.store.set("room:" + targetA.id, { ...roomA, pinned: true });
+  c.publish();
+  assert.equal(lastState().rooms[0].id, targetA.id);
+  assert.equal(lastState().rooms[0].pinned, true);
+
+  const replacedPr = structuredClone(targetA.pr);
+  replacedPr.runs[0].status = "failed";
+  c.projected.set(targetA.threadId, replacedPr);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).state, "failed");
+
+  replacedPr.runs[0].status = "interrupted";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).unresolved, 1);
+  replacedPr.runs[0].status = "completed";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).state, "idle");
+
+  c.active.add(targetA.messageId);
+  replacedPr.runs[0].status = "active";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).active, 1);
+  c.active.delete(targetA.messageId);
+  replacedPr.runs[0].status = "completed";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).active, 0);
+
+  c.stale.add(targetA.threadId);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).uncertain, true);
+  c.stale.delete(targetA.threadId);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).uncertain, false);
+
+  resetCounts();
+  c.hydrating.add(targetA.threadId);
+  c.publish();
+  assert.ok(counts.viewIds.includes(targetA.id));
+  resetCounts();
+  c.hydrating.delete(targetA.threadId);
+  c.publish();
+  assert.ok(counts.viewIds.includes(targetA.id));
+
+  resetCounts();
+  c.verifiedAt.set(targetA.threadId, 1710008888000);
+  c.publish();
+  assert.ok(counts.viewIds.includes(targetA.id));
+
+  const verifiedStamp = 1710009999000;
+  c.verifiedAt.set(targetB.threadId, verifiedStamp);
+  c.publish();
+  assert.equal(lastState().rows.find((r) => r.id === targetB.messageId).checkedAt, verifiedStamp);
+
+  const beforeUnload = events.length;
+  c.loaded = false;
+  c.publish();
+  assert.equal(events.length, beforeUnload);
+  c.loaded = true;
+  c.publish();
+  assert.equal(lastState().rooms.length, 500);
+
+  goalItem.pr.providerThreads[0].goal.status = "complete";
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === goalItem.id).openGoals, 0);
+
+  // Rolled-back transaction must not leak uncommitted room or draft changes into cache.
+  assert.throws(() =>
+    c.store.transact(() => {
+      c.store.set("room:" + targetA.id, { ...origRoom(targetA.id), title: "ROLLED_BACK" });
+      c.store.set("draft:" + targetA.id, { text: "rolled-back-draft" });
+      throw new Error("rollback");
+    }),
+  );
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).title, originalTitle);
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).draft, false);
+
+  // Same-connection raw SQLite write keeping identical revision must invalidate.
+  c.store.db
+    .prepare("UPDATE native SET data=? WHERE key=?")
+    .run(JSON.stringify({ ...origRoom(targetA.id), title: "RAW_SQL" }), "room:" + targetA.id);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).title, "RAW_SQL");
+
+  // External SQLite connection write and delete keeping identical revision must invalidate.
+  const dbPath = NodePath.join(home, "sine-native", "conversations.sqlite");
+  const ext = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    ext
+      .prepare("UPDATE native SET data=? WHERE key=?")
+      .run(JSON.stringify({ ...origRoom(targetA.id), title: "EXT_SQL" }), "room:" + targetA.id);
+    ext.prepare("DELETE FROM native WHERE key=?").run("room:" + deleteExternal.id);
+  } finally {
+    ext.close();
+  }
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === targetA.id).title, "EXT_SQL");
+  assert.equal(
+    lastState().rooms.some((r) => r.id === deleteExternal.id),
+    false,
+  );
+  assert.equal(lastState().rooms.length, 499);
+
+  // Contact preference update and cross-environment change must reflect.
+  const primaryContactKey = "person:" + primary.id;
+  c.store.set("contact:" + primaryContactKey, {
+    id: primaryContactKey,
+    pinned: true,
+    section: "重点",
+  });
+  c.publish();
+  assert.equal(lastState().contacts.find((item) => item.id === primaryContactKey).section, "重点");
+  c.store.set("room:" + initialRoomId, { ...origRoom(initialRoomId), environmentId: "other-env" });
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === initialRoomId).contact, "");
+
+  // In-process delete removes room from published snapshot and cache.
+  c.store.removeItem("room:" + deleteLocal.id);
+  c.publish();
+  assert.equal(
+    lastState().rooms.some((r) => r.id === deleteLocal.id),
+    false,
+  );
+  assert.equal(lastState().rooms.length, 498);
+
+  // Tie-breaking preserves SQLite rowid order after room rewrite.
+  const tieA = uuid();
+  const tieB = uuid();
+  const tieTime = 1720000000000;
+  const makeTieRoom = (id, title) => ({
+    id,
+    revision: uuid(),
+    environmentId: "local",
+    projectId: project.id,
+    workspace: project.workspaceRoot,
+    projectName: project.name,
+    scratch: false,
+    created: tieTime,
+    archived: false,
+    pinned: true,
+    goal: title,
+    title,
+    direct: true,
+    agents: [primary],
+    entries: [],
+  });
+  c.store.set("room:" + tieA, makeTieRoom(tieA, "Tie A"));
+  c.store.set("room:" + tieB, makeTieRoom(tieB, "Tie B"));
+  c.publish();
+  const tieIdsBefore = lastState()
+    .rooms.filter((r) => r.id === tieA || r.id === tieB)
+    .map((r) => r.id);
+  assert.deepEqual(tieIdsBefore, [tieA, tieB]);
+  c.store.save(origRoom(tieA));
+  c.publish();
+  const tieIdsAfter = lastState()
+    .rooms.filter((r) => r.id === tieA || r.id === tieB)
+    .map((r) => r.id);
+  assert.deepEqual(tieIdsAfter, [tieB, tieA]);
+
+  // Publish failure (mid-view or emit) must not advance cursor or poison cache.
+  const failRoom = seeded[400];
+  c.store.set("room:" + failRoom.id, { ...origRoom(failRoom.id), title: "AFTER_VIEW_ERROR" });
+  let failViewOnce = true;
+  c.view = (room) => {
+    if (failViewOnce && room.id === failRoom.id) {
+      failViewOnce = false;
+      throw new Error("synthetic view error");
+    }
+    counts.view++;
+    counts.viewIds.push(room.id);
+    return origView(room);
+  };
+  assert.throws(() => c.publish(), /synthetic view error/u);
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === failRoom.id).title, "AFTER_VIEW_ERROR");
+
+  const origEmit = c.emit;
+  let failEmitOnce = true;
+  c.store.set("room:" + failRoom.id, { ...origRoom(failRoom.id), title: "AFTER_EMIT_ERROR" });
+  c.emit = (name, data) => {
+    if (failEmitOnce && name === "state") {
+      failEmitOnce = false;
+      throw new Error("synthetic emit error");
+    }
+    return origEmit(name, data);
+  };
+  try {
+    assert.throws(() => c.publish(), /synthetic emit error/u);
+  } finally {
+    c.emit = origEmit;
+  }
+  c.publish();
+  assert.equal(lastState().rooms.find((r) => r.id === failRoom.id).title, "AFTER_EMIT_ERROR");
+
+  // Reordering a shared group contact by rowid rewrite updates contact metadata.
+  const sharedGroupId = uuid();
+  const groupBase = {
+    environmentId: "local",
+    projectId: project.id,
+    workspace: project.workspaceRoot,
+    projectName: project.name,
+    scratch: false,
+    created: tieTime,
+    archived: false,
+    direct: false,
+    groupId: sharedGroupId,
+    groupMembers: [route.member, alternate.member],
+    agents: [],
+    entries: [],
+  };
+  const groupFirstId = uuid();
+  const groupSecondId = uuid();
+  c.store.set("room:" + groupFirstId, {
+    ...groupBase,
+    id: groupFirstId,
+    revision: uuid(),
+    groupName: "群旧名",
+    goal: "群 1",
+  });
+  c.store.set("room:" + groupSecondId, {
+    ...groupBase,
+    id: groupSecondId,
+    revision: uuid(),
+    groupName: "群新名",
+    goal: "群 2",
+  });
+  c.publish();
+  assert.equal(
+    lastState().contacts.find((item) => item.id === "group:" + sharedGroupId)?.name,
+    "群旧名",
+  );
+  c.store.save(origRoom(groupFirstId));
+  c.publish();
+  assert.equal(
+    lastState().contacts.find((item) => item.id === "group:" + sharedGroupId)?.name,
+    "群新名",
+  );
+
+  // Deleting an uncached dynamic-goal room still removes its unique group contact.
+  const goalGroupId = uuid();
+  const goalGroupRoomId = uuid();
+  const goalGroupThreadId = uuid();
+  const goalGroupMsgId = uuid();
+  const goalGroupRunId = uuid();
+  c.store.set("room:" + goalGroupRoomId, {
+    ...groupBase,
+    id: goalGroupRoomId,
+    revision: uuid(),
+    groupId: goalGroupId,
+    groupName: "动态目标群",
+    goal: "目标群",
+    entries: [
+      {
+        id: uuid(),
+        time: tieTime,
+        text: "目标",
+        kind: "follow",
+        packets: [
+          {
+            to: route.member,
+            from: "me",
+            threadId: goalGroupThreadId,
+            messageId: goalGroupMsgId,
+            model: route.model,
+            state: "sent",
+            completedAt: tieTime + 200,
+            body: "目标",
+            receipt: { id: goalGroupRunId, status: "completed" },
+            control: { type: "set", objective: "目标" },
+            connection: connectionStamp(home, c.cfg.providers[0]),
+          },
+        ],
+      },
+    ],
+  });
+  c.projected.set(goalGroupThreadId, {
+    thread: {
+      id: goalGroupThreadId,
+      projectId: project.id,
+      providerInstanceId: route.member,
+      worktreePath: null,
+      runtimeMode: "approval-required",
+      modelSelection: { instanceId: route.member, model: route.model },
+      activeProviderThreadId: "pt",
+    },
+    runs: [
+      {
+        id: goalGroupRunId,
+        userMessageId: goalGroupMsgId,
+        threadId: goalGroupThreadId,
+        providerInstanceId: route.member,
+        providerThreadId: "pt",
+        status: "completed",
+        completedAt: new Date(tieTime + 200).toISOString(),
+      },
+    ],
+    messages: [],
+    turnItems: [],
+    runtimeRequests: [],
+    providerThreads: [
+      {
+        id: "pt",
+        appThreadId: goalGroupThreadId,
+        providerInstanceId: route.member,
+        updatedAt: new Date(tieTime).toISOString(),
+        goal: { objective: "目标", status: "paused" },
+      },
+    ],
+  });
+  c.publish();
+  assert.equal(
+    lastState().contacts.some((item) => item.id === "group:" + goalGroupId),
+    true,
+  );
+  c.store.removeItem("room:" + goalGroupRoomId);
+  c.publish();
+  assert.equal(
+    lastState().contacts.some((item) => item.id === "group:" + goalGroupId),
+    false,
+  );
+});
+
+test("archive preview matches normal publish output, disables reuse, and restores cache on exit", async (t) => {
+  const f = fixture(t);
+  const { c, events } = f;
+  published(f, { publish: false });
+  const lastState = () => events.findLast(([name]) => name === "state")?.[1];
+  const oldTime = 1710000000000;
+  f.add(route, "旧回复", "旧问题");
+  const eligibleId = c.selected;
+  const eligibleRoom = c.store.room(eligibleId);
+  c.store.save({ ...eligibleRoom, created: oldTime, title: "可归档对话" });
+
+  // Second primary room uses alternate route and drives primaryRoute via contactPrefs.
+  const altRoomId = uuid();
+  const altThreadId = uuid();
+  const altMsgId = uuid();
+  const altRunId = uuid();
+  c.store.set("room:" + altRoomId, {
+    id: altRoomId,
+    revision: uuid(),
+    environmentId: "local",
+    projectId: project.id,
+    workspace: project.workspaceRoot,
+    projectName: project.name,
+    scratch: false,
+    created: oldTime + 1000,
+    archived: false,
+    pinned: true,
+    goal: "备用小弦对话",
+    title: "备用小弦对话",
+    direct: true,
+    agents: [primary],
+    entries: [
+      {
+        id: uuid(),
+        time: oldTime + 1000,
+        text: "切换模型",
+        kind: "follow",
+        packets: [
+          {
+            to: alternate.member,
+            from: "me",
+            threadId: altThreadId,
+            messageId: altMsgId,
+            agentId: primary.id,
+            model: alternate.model,
+            chatModel: alternate.model,
+            state: "sent",
+            completedAt: oldTime + 1500,
+            body: "切换模型",
+            receipt: { id: altRunId, status: "completed" },
+          },
+        ],
+      },
+    ],
+  });
+  c.projected.set(altThreadId, {
+    thread: {
+      id: altThreadId,
+      projectId: project.id,
+      providerInstanceId: alternate.member,
+      worktreePath: null,
+      runtimeMode: "approval-required",
+      modelSelection: { instanceId: alternate.member, model: alternate.model },
+      activeProviderThreadId: "pt",
+    },
+    runs: [
+      {
+        id: altRunId,
+        userMessageId: altMsgId,
+        threadId: altThreadId,
+        providerInstanceId: alternate.member,
+        providerThreadId: "pt",
+        status: "completed",
+        completedAt: new Date(oldTime + 1500).toISOString(),
+      },
+    ],
+    messages: [],
+    turnItems: [],
+    runtimeRequests: [],
+    providerThreads: [
+      {
+        id: "pt",
+        appThreadId: altThreadId,
+        providerInstanceId: alternate.member,
+        updatedAt: new Date(oldTime + 1000).toISOString(),
+      },
+    ],
+  });
+  c.store.set("draft:" + altRoomId, { text: "待发草稿" });
+
+  // Readonly, private (with oldDraft) and cross-environment rooms.
+  const readonlyId = uuid();
+  c.store.set("room:" + readonlyId, {
+    id: readonlyId,
+    revision: uuid(),
+    environmentId: "local",
+    projectId: project.id,
+    workspace: project.workspaceRoot,
+    projectName: project.name,
+    scratch: false,
+    created: oldTime + 2000,
+    archived: false,
+    readonly: true,
+    private: true,
+    goal: "私密只读",
+    title: "私密只读",
+    direct: true,
+    agents: [primary],
+    entries: [],
+  });
+  const crossEnvId = uuid();
+  c.store.set("room:" + crossEnvId, {
+    id: crossEnvId,
+    revision: uuid(),
+    environmentId: "other-env",
+    projectId: project.id,
+    workspace: project.workspaceRoot,
+    projectName: project.name,
+    scratch: false,
+    created: oldTime + 3000,
+    archived: false,
+    goal: "异环境",
+    title: "异环境",
+    direct: true,
+    agents: [primary],
+    entries: [],
+  });
+  const linkedDraftId = uuid();
+  c.store.set("oldDraft:" + linkedDraftId, {
+    id: linkedDraftId,
+    room: readonlyId,
+    prompt: "private",
+    attachment: false,
+  });
+  const orphanDraftId = uuid();
+  c.store.set("oldDraft:" + orphanDraftId, {
+    id: orphanDraftId,
+    prompt: "orphan",
+    attachment: true,
+  });
+
+  const totalRooms = 4;
+  c.select(readonlyId);
+  assert.equal(lastState().readonly, true);
+
+  // Set contact preference after visiting readonlyId so primaryRoute points at altRoomId.
+  const primaryContactKey = "person:" + primary.id;
+  c.store.set("contact:" + primaryContactKey, {
+    id: primaryContactKey,
+    last: altRoomId,
+    visited: oldTime + 2000,
+    section: "常用",
+  });
+  c.select("");
+  const normal = lastState();
+  assert.equal(normal.readonly, false);
+  assert.deepEqual(normal.primaryRoute, alternate);
+  assert.deepEqual(normal.route, alternate);
+  assert.deepEqual(normal.candidates, []);
+  assert.equal(normal.rooms.length, totalRooms);
+  assert.equal(normal.rooms.find((r) => r.id === crossEnvId).contact, "");
+  assert.equal(normal.rooms.find((r) => r.id === altRoomId).draft, true);
+  assert.equal(normal.contacts.find((item) => item.id === primaryContactKey).section, "常用");
+  assert.ok(normal.oldDrafts.some((d) => d.title === "私密话题"));
+  assert.ok(normal.oldDrafts.some((d) => d.title === "旧版草稿"));
+
+  const origView = c.view.bind(c);
+  const origCandidates = c.queue.candidates.bind(c.queue);
+  const viewIds = [];
+  let candidateArgs = null;
+  c.view = (room) => {
+    viewIds.push(room.id);
+    return origView(room);
+  };
+  c.queue.candidates = (now, roomsArg, viewsArg) => {
+    candidateArgs = { roomsArg, viewsArg };
+    return origCandidates(now, roomsArg, viewsArg);
+  };
+
+  await handle(c, { op: "archivePreview", active: true, paused: true });
+  const preview = lastState();
+  assert.ok(candidateArgs, "archivePreview must invoke queue.candidates");
+  assert.equal(candidateArgs.roomsArg.length, totalRooms);
+  assert.ok(candidateArgs.viewsArg instanceof Map);
+  assert.equal(candidateArgs.viewsArg.size, totalRooms);
+  assert.equal(viewIds.length, totalRooms);
+  assert.ok(preview.candidates.some((item) => item.id === eligibleId));
+  assert.deepEqual({ ...preview, candidates: [] }, { ...normal, candidates: [] });
+
+  // Switch back to normal publish: exact match and cache reuse resumes.
+  viewIds.length = 0;
+  candidateArgs = null;
+  const beforeSwitchBack = events.length;
+  await handle(c, { op: "archivePreview", active: false, paused: false });
+  assert.ok(events.length > beforeSwitchBack);
+  assert.equal(candidateArgs, null);
+  const restored = lastState();
+  assert.deepEqual(restored, normal);
+
+  // Subsequent normal select recomputes only the newly selected room.
+  viewIds.length = 0;
+  c.select(eligibleId);
+  assert.deepEqual(viewIds, [eligibleId]);
 });

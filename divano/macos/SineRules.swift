@@ -16,9 +16,18 @@ struct SineRules: Decodable, Sendable {
     }
   }
 
+  struct CardGuards: Decodable, Sendable {
+    let previousAnswer: String
+    let negatedLead: String
+    let negatedCard: String
+    let metaGuard: String
+  }
+
   let uiPrompt: String
+  let cardGuards: CardGuards
   let privateLabels: [String: [String]]
   let privateLabelWords: [String]
+  let safeMobileSuffixes: [String]
   let safeTokenSuffixes: [String]
   let slashExamples: [String: Bool]
   let skills: Set<String>
@@ -31,7 +40,9 @@ struct SineRules: Decodable, Sendable {
   static let genericArchiveError = "写入或核对失败，原对话已保留。"
 
   private static let fallback = SineRules(
-    uiPrompt: "", privateLabels: [:], privateLabelWords: [], safeTokenSuffixes: [],
+    uiPrompt: "",
+    cardGuards: CardGuards(previousAnswer: "", negatedLead: "", negatedCard: "", metaGuard: ""),
+    privateLabels: [:], privateLabelWords: [], safeMobileSuffixes: [], safeTokenSuffixes: [],
     slashExamples: [:], skills: [],
     pathRoots: [],
     api: [:],
@@ -55,6 +66,57 @@ struct SineRules: Decodable, Sendable {
     }
     return (decoded, true)
   }()
+
+  private static let compiledCardGuards: (
+    previousAnswer: NSRegularExpression,
+    negatedLead: NSRegularExpression,
+    negatedCard: NSRegularExpression,
+    metaGuard: NSRegularExpression
+  )? = {
+    guard isLoaded else { return nil }
+    let g = shared.cardGuards
+    guard
+      let previous = try? NSRegularExpression(pattern: g.previousAnswer),
+      let lead = try? NSRegularExpression(pattern: g.negatedLead, options: [.caseInsensitive]),
+      let card = try? NSRegularExpression(pattern: g.negatedCard, options: [.caseInsensitive]),
+      let meta = try? NSRegularExpression(pattern: g.metaGuard, options: [.caseInsensitive])
+    else { return nil }
+    return (previous, lead, card, meta)
+  }()
+
+  private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+    regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+  }
+
+  static func isBlockedCardText(_ text: String) -> Bool {
+    guard let guards = compiledCardGuards else { return true }
+    let body = String(text.drop(while: { $0.isWhitespace || $0.isNewline }))
+    guard !body.isEmpty, !body.hasPrefix("/"), !body.hasPrefix(">"), !body.hasPrefix("```")
+    else { return true }
+    if matches(guards.previousAnswer, in: body) { return true }
+    let head = String(body.prefix { !"，,。！？!?；;\r\n".contains($0) })
+    guard !head.isEmpty else { return true }
+    return matches(guards.negatedLead, in: head)
+      || matches(guards.negatedCard, in: body)
+      || matches(guards.metaGuard, in: head)
+  }
+
+  static func requestsCardPrompt(_ text: String) -> Bool {
+    guard isLoaded, !shared.uiPrompt.isEmpty else { return false }
+    let body = String(text.drop(while: { $0.isWhitespace || $0.isNewline }))
+    guard body.hasPrefix(shared.uiPrompt) else { return false }
+    return !isBlockedCardText(body)
+  }
+
+  private static func isSafeMobileOccurrence(in words: String, range: Range<String.Index>) -> Bool {
+    guard words[range] == "手机" else { return false }
+    let tail = words[range.upperBound...]
+    return shared.safeMobileSuffixes.contains { suffix in
+      guard tail.hasPrefix(suffix) else { return false }
+      let after = tail[tail.index(tail.startIndex, offsetBy: suffix.count)...]
+      return !["号", "码", "尾号"].contains { after.hasPrefix($0) }
+    }
+  }
 
   private static func isSafeTokenOccurrence(in words: String, range: Range<String.Index>) -> Bool {
     guard words[range] == "token" else { return false }
@@ -108,7 +170,7 @@ struct SineRules: Decodable, Sendable {
     for word in shared.privateLabelWords where !word.isEmpty {
       let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
         .joined(separator: #"[\W_]*"#)
-      let pattern = "(?<![a-z])" + body + "(?![a-z])"
+      let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + "(?![a-z])" : body
       var searchStart = words.startIndex
       if word == "pin" {
         var count = 0
@@ -124,7 +186,10 @@ struct SineRules: Decodable, Sendable {
       while let range = words.range(
         of: pattern, options: .regularExpression, range: searchStart..<words.endIndex)
       {
-        if word != "token" || !isSafeTokenOccurrence(in: words, range: range) { return true }
+        let safe =
+          (word == "token" && isSafeTokenOccurrence(in: words, range: range))
+          || (word == "手机" && isSafeMobileOccurrence(in: words, range: range))
+        if !safe { return true }
         searchStart = range.upperBound
       }
     }

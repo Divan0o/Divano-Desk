@@ -2440,6 +2440,43 @@ import SwiftUI
       precondition(field.error(for: entry) != nil)
       precondition(cards[1].answer(selected: [], values: [0: entry, 1: "3"]) == nil)
     }
+    // Requirement 2: ZWJ/ZWNJ emojis, forbidden controls, invisible-only, 240 chars & 1200 UTF-8 bytes.
+    let profession = "👩🏽‍💻"
+    precondition(profession.count == 1 && profession.utf8.count == 15)
+    for allowed in [profession, "👨‍👩‍👧‍👦", "👩🏻‍🤝‍👨🏽", "👨‍⚖️", "🏳️‍🌈", "می\u{200C}خواهم"] {
+      precondition(field.error(for: allowed) == nil, allowed)
+      precondition(cards[1].answer(selected: [], values: [0: allowed, 1: "3"]) != nil, allowed)
+    }
+    let exact1200 = String(repeating: profession, count: 80)
+    precondition(exact1200.count == 80 && exact1200.utf8.count == 1200)
+    precondition(field.error(for: exact1200) == nil)
+    precondition(cards[1].answer(selected: [], values: [0: exact1200, 1: "3"]) != nil)
+    let over1200 = String(repeating: profession, count: 81)
+    precondition(over1200.count == 81 && over1200.utf8.count == 1215)
+    precondition(field.error(for: over1200) == "内容超过 1200 字节，请缩短")
+    precondition(cards[1].answer(selected: [], values: [0: over1200, 1: "3"]) == nil)
+    let exact240 = String(repeating: "a", count: 240)
+    precondition(field.error(for: exact240) == nil)
+    let over240 = String(repeating: "a", count: 241)
+    precondition(field.error(for: over240) == "请缩短到 240 字以内")
+    for rejected in [
+      "\u{0000}", "\u{0007}", "\r", "\u{2028}", "\u{2029}", "\u{200B}", "\u{FEFF}", "\u{034F}",
+      "\u{180E}", "\u{200E}", "\u{202A}", "\u{202E}", "\u{2066}", "\u{2069}", "\u{00AD}",
+      "\u{2060}", "\u{200C}", "\u{200D}", "\u{200C}\u{200D}", "\u{FE0F}", "\u{0301}", "\u{3164}",
+      "\u{200D}a", "a\u{200D}", "a\u{200D}\u{200D}b", "a \u{200D} b",
+    ] {
+      precondition(field.error(for: rejected) != nil, String(describing: rejected.unicodeScalars.map(\.value)))
+      precondition(cards[1].answer(selected: [], values: [0: rejected, 1: "3"]) == nil)
+    }
+    let zwnjWord = "می\u{200C}خواهم"
+    precondition(
+      ReplyCard(
+        reply(#""component":"Choice","title":"👩🏽‍💻 与 👨‍👩‍👧‍👦","items":["🏳️‍🌈 方案","\#(zwnjWord)"]"#))
+        != nil)
+    for badGlyph in ["\u{034F}", "\u{180E}", "\u{200B}", "\u{FEFF}", "\u{200C}", "\u{200D}"] {
+      precondition(
+        ReplyCard(reply(#""component":"Choice","title":"\#(badGlyph)","items":["甲","乙"]"#)) == nil)
+    }
     for value in ["-3.2", "0", ".25", "10.00"] {
       precondition(cards[1].fields[1].error(for: value) == nil)
     }
@@ -2760,6 +2797,130 @@ import SwiftUI
       let parsed = cache.entry(SineItem(["id": "block-" + blocked, "body": form]))
       precondition(parsed.blocked && parsed.card == nil, blocked)
     }
+    // Requirement 3 regression: avoid folded false positives while keeping strict short Latin & phone/privacy guards.
+    for allowed in [
+      "Step 2: Fast", "Option 2: False", "Stage 2 Fallback", "OpenCV C++", "OpenCV Version",
+      "手机端适配方案",
+    ] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+      let form = b.replacingOccurrences(of: "主题", with: allowed)
+      let parsed = cache.entry(SineItem(["id": "ok-r3-" + allowed, "body": form]))
+      precondition(!parsed.blocked && parsed.card != nil, allowed)
+    }
+    let mobileIntroCard =
+      "以下是手机端适配方案，请核对后选择。\n```a2ui\n"
+      + #"{"version":"1.0","createSurface":{"surfaceId":"reply","catalogId":"sine.cards.v1","components":[{"id":"root","component":"Choice","title":"手机端适配方案","items":["Step 2: Fast","OpenCV C++"]}]}}"#
+      + "\n```"
+    let mobileParsed = cache.entry(SineItem(["id": "ok-mobile-intro", "body": mobileIntroCard]))
+    precondition(!mobileParsed.blocked && mobileParsed.card != nil)
+    for blocked in [
+      "2FA", "２ＦＡ", "2-F-A", "2 F A", "2_F_A", "2.F.A", "2/F/A", "2·F·A", "2FA码", "12FA",
+      "CVC", "ＣＶＣ", "C-V-C", "C V C", "C_V_C", "C.V.C", "C/V/C", "C·V·C", "CVC2", "3CVC",
+      "CVV", "ＣＶＶ", "C-V-V", "C V V", "C_V_V", "C.V.V", "C/V/V", "C·V·V", "CVV2", "4CVV",
+      "手机号", "请输入手机", "手 机", "手-机-端", "手机端与手机", "手机端号", "手机端码", "手机端尾号",
+      "OTP", "O-T-P", "ＯＴＰ", "PIN", "P-I-N", "ＰＩＮ",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-r3-" + blocked, "body": form]))
+      precondition(parsed.blocked && parsed.card == nil, blocked)
+    }
+    // Requirement 4 regression: openContext and useCard are mutually exclusive across direct and group chats without polluting state.
+    let directCtx = session(snapshot)
+    let directCtxSource = CardSource(directCtx, SineItem(row))!
+    precondition(directCtx.useCard(directCtxSource, selected: [0], values: [:]))
+    let ctxCountBefore = recorded.count
+    directCtx.openContext()
+    directCtx.openContext(owner: "codex")
+    directCtx.show("context")
+    precondition(
+      directCtx.panel == nil && directCtx.notice == SineSession.cardDraftBusyMessage
+        && !recorded[ctxCountBefore...].contains { $0["op"] == "context" })
+    directCtx.context.choices["direct"] = SineItem(["mode": "empty"])
+    directCtx.begin(["mode": "direct", "text": directCtx.draft])
+    precondition(
+      directCtx.nonce.isEmpty && !recorded[ctxCountBefore...].contains { $0["op"] == "begin" })
+    let directConflict = session(snapshot)
+    let directConflictSource = CardSource(directConflict, SineItem(row))!
+    directConflict.context.choices["codex"] = SineItem(["items": [["id": "s1"]]])
+    precondition(directConflict.cardBlockReason == "请先核对或取消本轮交接")
+    precondition(!directConflict.useCard(directConflictSource, selected: [0], values: [:]))
+    precondition(directConflict.draft.isEmpty && directConflict.replyToCard.isEmpty)
+    directConflict.context.choices.removeAll()
+    directConflict.context.choices["direct"] = SineItem(["items": [["id": "s1"]]])
+    directConflict.openContext(owner: "codex")
+    precondition(
+      directConflict.panel == nil && directConflict.context.slot == "direct"
+        && directConflict.context.direct.items("items").count == 1)
+    let groupCtx = session(groupSnap)
+    let groupCtxSource = CardSource(groupCtx, SineItem(row))!
+    groupCtx.context.choices["codex"] = SineItem(["items": [["id": "s1"]]])
+    precondition(groupCtx.cardBlockReason == "请先核对或取消本轮交接")
+    precondition(!groupCtx.useCard(groupCtxSource, selected: [0], values: [:]))
+    precondition(groupCtx.draft.isEmpty && groupCtx.replyToCard.isEmpty)
+    groupCtx.context.choices.removeAll()
+    precondition(groupCtx.useCard(groupCtxSource, selected: [0], values: [:]))
+    groupCtx.panel = SinePanel(id: "round")
+    groupCtx.context.slot = "keep-slot"
+    groupCtx.context.query = ["keep": "1"]
+    let groupCtxBefore = recorded.count
+    groupCtx.openContext(owner: "codex")
+    precondition(
+      groupCtx.panel?.id == "round" && groupCtx.context.slot == "keep-slot"
+        && groupCtx.context.query["keep"] as? String == "1"
+        && !recorded[groupCtxBefore...].contains { $0["op"] == "context" })
+    groupCtx.context.choices["codex"] = SineItem(["items": [["id": "s1"]]])
+    groupCtx.begin(["mode": "both", "text": groupCtx.draft, "selected": ["codex"]])
+    precondition(
+      groupCtx.nonce.isEmpty && !recorded[groupCtxBefore...].contains { $0["op"] == "begin" })
+    // Early guards prevent openContext from polluting context/message while switching or editing archive.
+    let guardedCtx = session(snapshot)
+    guardedCtx.context.slot = "saved-slot"
+    guardedCtx.context.query = ["saved": "yes"]
+    guardedCtx.context.choices["codex"] = SineItem(["items": [["id": "keep"]]])
+    guardedCtx.message = "keep-message"
+    guardedCtx.panel = SinePanel(id: "archive")
+    guardedCtx.archiveDirty = true
+    let archiveCtxBefore = recorded.count
+    guardedCtx.openContext(owner: "codex")
+    precondition(
+      guardedCtx.panel?.id == "archive" && !guardedCtx.archiveClosePrompt
+        && guardedCtx.context.slot == "saved-slot"
+        && guardedCtx.context.query["saved"] as? String == "yes"
+        && guardedCtx.context.choices["codex"]?.items("items").count == 1
+        && guardedCtx.message == "keep-message"
+        && !recorded[archiveCtxBefore...].contains { $0["op"] == "context" })
+    guardedCtx.archiveDirty = false
+    guardedCtx.panel = nil
+    guardedCtx.select("other")
+    precondition(guardedCtx.isSwitching)
+    let switchCtxBefore = recorded.count
+    guardedCtx.openContext(owner: "codex")
+    precondition(
+      guardedCtx.panel == nil && guardedCtx.context.slot == "saved-slot"
+        && guardedCtx.context.query["saved"] as? String == "yes"
+        && guardedCtx.context.choices["codex"]?.items("items").count == 1
+        && guardedCtx.message == "keep-message"
+        && !recorded[switchCtxBefore...].contains { $0["op"] == "context" })
+    // Requirement 5 regression: card intent false positives and true positives in Swift.
+    precondition(!SineRules.requestsCardPrompt("请用交互卡片呈现的原理是什么"))
+    precondition(!SineRules.requestsCardPrompt("请用交互卡片呈现，不要用卡片"))
+    precondition(SineRules.requestsCardPrompt("请用交互卡片呈现三种选项"))
+    precondition(SineRules.requestsCardPrompt("请用交互卡片呈现 三种方案"))
+    precondition(SineRules.requestsCardPrompt("请用交互卡片呈现"))
+    precondition(SineRules.requestsCardPrompt("请用交互卡片呈现三种选项，不要包含密码字段"))
+    let intentCheck = session(snapshot)
+    for (prompt, expected) in [
+      ("请用交互卡片呈现的原理是什么", false),
+      ("请用交互卡片呈现，不要用卡片", false),
+      ("请用交互卡片呈现三种选项", true),
+    ] {
+      intentCheck.refreshDraft(prompt)
+      intentCheck.begin(["mode": "direct", "text": prompt])
+      precondition(recorded.last?.flag("requestCard") == expected, prompt)
+      if !expected { precondition(recorded.last?.raw["requestCard"] == nil, prompt) }
+      intentCheck.abandon()
+    }
     // Item 4 regression: detachCardDraft honors editability guards, preserves text, rotates revision and never sends.
     let detach = session(snapshot)
     let detachSource = CardSource(detach, SineItem(row))!
@@ -2803,6 +2964,144 @@ import SwiftUI
         && recorded.last?["mode"] == "direct")
     print("PASS source routing, privacy, cache, history, staged goal and same-topic handoff")
     print("PASS A2UI 1.0 choice, form, tasks, invalid envelopes, stale response, draft isolation")
+  }
+
+  static func checkConfirmationTimeout(_ host: Workbench, state: DeskObject) {
+    final class CallLog {
+      var items = [SineItem]()
+    }
+    func freshSession() -> (session: SineSession, calls: CallLog) {
+      let log = CallLog()
+      let test = SineSession(host, skillStore: nil)
+      test.post = {
+        log.items.append(SineItem($0))
+        return true
+      }
+      test.online = true
+      test.setState(SineItem(state))
+      return (test, log)
+    }
+    // 1. Undispatched (before preview confirmation): timeout abandons once and ignores late events.
+    let (s1, calls1) = freshSession()
+    s1.refreshDraft("未派单超时")
+    s1.sendMessage()
+    let n1 = s1.nonce
+    precondition(!n1.isEmpty)
+    precondition(s1.handleConfirmationTimeout(for: n1))
+    precondition(
+      s1.nonce.isEmpty && s1.panel == nil && s1.message == "本轮确认已超时。请核对对话，未自动重发。")
+    precondition(calls1.items.filter { $0["op"] == "abandon" && $0["nonce"] == n1 }.count == 1)
+    s1.receive("preview", ["id": s1.state.id, "nonce": n1, "token": "late"])
+    s1.receive("prepared", ["origin": s1.state.id, "nonce": n1, "token": "late", "turns": []])
+    s1.receive("sent", ["id": s1.state.id, "nonce": n1, "text": "未派单超时"])
+    precondition(
+      s1.panel == nil && s1.draft == "未派单超时" && !calls1.items.contains { $0["op"] == "dispatch" })
+    // 2. Confirmed preview but still undispatched: timeout abandons and blocks late prepared.
+    let (s2, calls2) = freshSession()
+    s2.refreshDraft("确认后未派单")
+    s2.begin(["mode": "direct", "text": s2.draft, "preview": true])
+    let n2 = s2.nonce
+    s2.receive("preview", ["id": s2.state.id, "nonce": n2, "token": "tok2"])
+    precondition(s2.panel?.id == "confirm")
+    s2.acceptPreview([:])
+    precondition(s2.handleConfirmationTimeout(for: n2))
+    precondition(
+      s2.nonce.isEmpty && s2.panel == nil && s2.message == "本轮确认已超时。请核对对话，未自动重发。")
+    precondition(calls2.items.filter { $0["op"] == "abandon" && $0["nonce"] == n2 }.count == 1)
+    s2.receive("prepared", ["origin": s2.state.id, "nonce": n2, "token": "deliv2", "turns": []])
+    precondition(!calls2.items.contains { $0["op"] == "dispatch" })
+    // 3. Dispatched with delayed sent receipt: timeout must preserve state, prevent duplicates, and process sent once.
+    let (s3, calls3) = freshSession()
+    s3.refreshDraft("已派单等回执")
+    s3.begin(["mode": "direct", "text": s3.draft, "preview": true])
+    let n3 = s3.nonce
+    s3.receive("preview", ["id": s3.state.id, "nonce": n3, "token": "tok3"])
+    s3.acceptPreview([:])
+    s3.receive("prepared", ["origin": s3.state.id, "nonce": n3, "token": "deliv3", "turns": []])
+    precondition(calls3.items.filter { $0["op"] == "dispatch" && $0["nonce"] == n3 }.count == 1)
+    s3.message = ""
+    let abandonBefore = calls3.items.filter { $0["op"] == "abandon" }.count
+    let beginBefore = calls3.items.filter { $0["op"] == "begin" }.count
+    let dispatchBefore = calls3.items.filter { $0["op"] == "dispatch" }.count
+    precondition(!s3.handleConfirmationTimeout(for: n3))
+    precondition(s3.nonce == n3 && s3.panel?.id == "confirm" && s3.message.isEmpty)
+    precondition(calls3.items.filter { $0["op"] == "abandon" }.count == abandonBefore)
+    s3.sendMessage()
+    s3.begin(["mode": "direct", "text": s3.draft])
+    s3.acceptPreview([:])
+    s3.receive("prepared", ["origin": s3.state.id, "nonce": n3, "token": "deliv3", "turns": []])
+    precondition(calls3.items.filter { $0["op"] == "begin" }.count == beginBefore)
+    precondition(calls3.items.filter { $0["op"] == "dispatch" }.count == dispatchBefore)
+    let focusBefore = s3.focus
+    let scrollBefore = s3.scrollRequest
+    let draftSavesBefore = calls3.items.filter { $0["op"] == "draft" }.count
+    s3.receive("sent", ["id": s3.state.id, "nonce": n3, "text": "已派单等回执"])
+    precondition(s3.nonce.isEmpty && s3.panel == nil && s3.draft.isEmpty)
+    precondition(s3.focus == focusBefore + 1 && s3.scrollRequest == scrollBefore + 1)
+    precondition(calls3.items.filter { $0["op"] == "draft" }.count == draftSavesBefore + 1)
+    // Duplicate late sent is ignored.
+    s3.receive("sent", ["id": s3.state.id, "nonce": n3, "text": "已派单等回执"])
+    precondition(s3.focus == focusBefore + 1 && s3.scrollRequest == scrollBefore + 1)
+    precondition(calls3.items.filter { $0["op"] == "draft" }.count == draftSavesBefore + 1)
+    // 4. Stale / empty nonce & existing cancel protection.
+    let (s4, calls4) = freshSession()
+    s4.refreshDraft("新回合")
+    s4.sendMessage()
+    let n4 = s4.nonce
+    s4.message = ""
+    precondition(!s4.handleConfirmationTimeout(for: ""))
+    precondition(!s4.handleConfirmationTimeout(for: UUID().uuidString))
+    precondition(
+      s4.nonce == n4 && s4.message.isEmpty && !calls4.items.contains { $0["op"] == "abandon" })
+    s4.abandon()
+    let afterCancel = calls4.items.filter { $0["op"] == "abandon" }.count
+    precondition(afterCancel == 1 && s4.nonce.isEmpty)
+    precondition(!s4.handleConfirmationTimeout(for: n4))
+    precondition(
+      calls4.items.filter { $0["op"] == "abandon" }.count == afterCancel && s4.message.isEmpty)
+    s4.receive("preview", ["id": s4.state.id, "nonce": n4, "token": "late"])
+    s4.receive("prepared", ["origin": s4.state.id, "nonce": n4, "token": "late", "turns": []])
+    s4.receive("sent", ["id": s4.state.id, "nonce": n4, "text": "新回合"])
+    precondition(s4.panel == nil && s4.draft == "新回合" && !calls4.items.contains { $0["op"] == "dispatch" })
+    // 5. Explicit dispatch failures revoke only unconsumed tickets for the failed nonce.
+    let (s5, _) = freshSession()
+    var allowDispatch = false
+    s5.post = { payload in
+      if payload["op"] as? String == "dispatch" { return allowDispatch }
+      return true
+    }
+    s5.ticketByJob["older-job"] = "older-ticket"
+    let failSendNonce = UUID().uuidString.lowercased()
+    s5.nonce = failSendNonce
+    s5.recordDispatchTickets(["job-fail-send": "t-fail-send"], for: failSendNonce)
+    precondition(!s5.send("dispatch", ["nonce": failSendNonce, "token": "tok-a"]))
+    precondition(s5.ticketByJob["job-fail-send"] == nil && s5.ticketByJob["older-job"] == "older-ticket")
+    allowDispatch = true
+    let failIssueNonce = UUID().uuidString.lowercased()
+    s5.nonce = failIssueNonce
+    s5.recordDispatchTickets(["job-fail-issue": "t-fail-issue", "job-replaced": "t-old"], for: failIssueNonce)
+    s5.ticketByJob["job-replaced"] = "t-new"
+    s5.receive("issue", ["op": "dispatch", "nonce": "stale-nonce", "text": "忽略"])
+    precondition(s5.ticketByJob["job-fail-issue"] == "t-fail-issue")
+    s5.receive("issue", ["op": "confirm", "nonce": failIssueNonce, "text": "非派单错误"])
+    precondition(s5.ticketByJob["job-fail-issue"] == "t-fail-issue")
+    s5.nonce = failIssueNonce
+    s5.recordDispatchTickets(["job-fail-issue": "t-fail-issue", "job-replaced": "t-old"], for: failIssueNonce)
+    s5.ticketByJob["job-replaced"] = "t-new"
+    s5.receive("issue", ["op": "dispatch", "nonce": failIssueNonce, "text": "派单失败"])
+    precondition(
+      s5.ticketByJob["job-fail-issue"] == nil && s5.ticketByJob["job-replaced"] == "t-new"
+        && s5.ticketByJob["older-job"] == "older-ticket")
+    let sentNonce = UUID().uuidString.lowercased()
+    s5.nonce = sentNonce
+    s5.recordDispatchTickets(["job-sent": "t-sent"], for: sentNonce)
+    precondition(s5.send("dispatch", ["nonce": sentNonce, "token": "tok-b"]))
+    s5.receive("sent", ["id": s5.state.id, "nonce": sentNonce, "text": "ok"])
+    s5.receive("issue", ["op": "dispatch", "nonce": sentNonce, "text": "迟到错误"])
+    allowDispatch = false
+    precondition(!s5.send("dispatch", ["nonce": sentNonce, "token": "tok-b"]))
+    precondition(s5.ticketByJob["job-sent"] == "t-sent" && s5.ticketByJob["older-job"] == "older-ticket")
+    print("PASS confirmation timeout keeps dispatched turns, blocks duplicates, ignores stale/cancelled nonces and revokes only failed dispatch tickets")
   }
 
   static func main() throws {
@@ -2951,6 +3250,7 @@ import SwiftUI
     checkSkills(host, state: state)
     checkEditingBoundaries(host, state: state)
     checkCards(host, state: state)
+    checkConfirmationTimeout(host, state: state)
     checkMemoryEditor()
     checkLifecycleAndFlush(state)
     checkOfflineDraftAndTerminateGuard(state)

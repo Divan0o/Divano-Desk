@@ -211,37 +211,70 @@ struct SinePanels: View {
   }
 }
 
+private final class ListFilterCache: ObservableObject {
+  private var contentVersion: UInt64 = 0
+  private var mode = ""
+  private var query = ""
+  private var entries: [SineItem] = []
+
+  @MainActor func resolve(directory: TopicDirectory, mode: String, query: String) -> [SineItem] {
+    if query.isEmpty { return directory.rooms(forMode: mode) }
+    if contentVersion == directory.contentVersion && self.mode == mode && self.query == query {
+      return entries
+    }
+    #if SINE_CHECKS
+      ConversationList.filterCount += 1
+    #endif
+    let filtered = directory.rooms(forMode: mode).filter { directory.matches($0, query: query) }
+    contentVersion = directory.contentVersion
+    self.mode = mode
+    self.query = query
+    entries = filtered
+    return filtered
+  }
+}
+
 struct ConversationList: View {
-  @ObservedObject var model: SineSession
+  #if SINE_CHECKS
+    @MainActor static var filterCount = 0
+  #endif
+  let model: SineSession
+  @ObservedObject private var dir: DirectorySlice
   let mode: String
   @SineState private var text = ""
+  @StateObject private var filterCache = ListFilterCache()
+  init(model: SineSession, mode: String) {
+    self.model = model
+    self.mode = mode
+    _dir = ObservedObject(wrappedValue: model.directorySlice)
+  }
   var body: some View {
+    let directory = dir.directory
+    let entries = filterCache.resolve(directory: directory, mode: mode, query: text.trimmed)
     VStack(alignment: .leading, spacing: 10) {
       TextField("搜索标题", text: $text).sineField()
-      let entries = model.directory.rooms.filter { room in
-        (mode == "running"
-          ? room.needsAttention
-          : room.flag("archived") == (mode == "archived"))
-          && model.directory.matches(room, query: text.trimmed)
-      }
       TopicScroller { native in
-      if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
-      if !entries.isEmpty { TopicRows(model: model, rooms: entries, current: model.state.id, scale: model.scale, native: native) }
-      if mode == "recent" {
-        let hidden = model.directory.all.filter { $0.hidden }
-        if !hidden.isEmpty {
-          Divider()
-          Text("已隐藏").foregroundStyle(Ink.sub)
-          ForEach(hidden) { contact in
-            HStack {
-              ContactFace(contact: contact, size: 30)
-              Text(verbatim: contact.name)
-              Spacer()
-              Button("恢复显示") { model.hideContact(contact) }.buttonStyle(QuietButton(hot: true))
+        if entries.isEmpty { Text("没有匹配的对话").foregroundStyle(Ink.sub).padding(.top, 20) }
+        if !entries.isEmpty {
+          TopicRows(
+            model: model, rooms: entries, current: dir.selectedID, scale: dir.scale, native: native,
+            directory: directory)
+        }
+        if mode == "recent" {
+          let hidden = directory.hidden
+          if !hidden.isEmpty {
+            Divider()
+            Text("已隐藏").foregroundStyle(Ink.sub)
+            ForEach(hidden) { contact in
+              HStack {
+                ContactFace(contact: contact, size: 30)
+                Text(verbatim: contact.name)
+                Spacer()
+                Button("恢复显示") { model.hideContact(contact) }.buttonStyle(QuietButton(hot: true))
+              }
             }
           }
         }
-      }
       }
     }
   }

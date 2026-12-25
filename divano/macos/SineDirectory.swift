@@ -1,7 +1,14 @@
+import Foundation
 import SwiftUI
 
 extension SineItem {
   var topicLabel: String { flag("private") ? "私密话题" : self["title"] }
+}
+
+struct ContactSection: Identifiable {
+  let id: String
+  let title: String
+  let contacts: [SineContact]
 }
 
 // The sidebar is an index over room summaries, never a second message store.
@@ -11,12 +18,31 @@ struct SineContact: Identifiable {
   let members, topics: [SineItem]
   let last, attention: SineItem?
   let recent: Double
+  private let defaultLast: SineItem?
 
   var subtitle: String {
     if members.first?.flag("unbound") == true { return "未连接" }
     guard let last else { return canCreate ? "开始聊天" : "已移除" }
     if last.flag("private") { return "私密话题" }
     return (last.flag("draft") ? "草稿 · " : "") + last["title"].or("新话题")
+  }
+
+  private init(copying other: SineContact, last: SineItem?) {
+    id = other.id
+    name = other.name
+    section = other.section
+    isGroup = other.isGroup
+    pinned = other.pinned
+    hidden = other.hidden
+    busy = other.busy
+    canCreate = other.canCreate
+    canHide = other.canHide
+    members = other.members
+    topics = other.topics
+    self.last = last
+    attention = other.attention
+    recent = other.recent
+    defaultLast = other.defaultLast
   }
 
   init(_ entry: SineItem, topics: [SineItem], person: SineItem?, selected: String) {
@@ -27,54 +53,507 @@ struct SineContact: Identifiable {
     section = entry["section"]
     members = person.map { [$0] } ?? entry.items("members")
     self.topics = topics
-    let available = topics.filter { !$0.flag("archived") }
-    let current = available.first { $0.id == selected }
     let lastID = entry["last"]
-    let realAvailable = available.filter { !$0.id.isEmpty }
-    last =
-      current
-      ?? (lastID.isEmpty ? nil : available.first { $0.id == lastID })
-      ?? realAvailable.max {
-        $0.number("time") < $1.number("time")
+    var firstAvailable: SineItem?
+    var current: SineItem?
+    var lastMatch: SineItem?
+    var bestReal: SineItem?
+    var bestRealTime: Double = -.infinity
+    var maxTime: Double = 0
+    var isBusy = false
+    var pendingAttn: SineItem?
+    var otherAttn: SineItem?
+    var hasNeedsAttention = false
+    for topic in topics {
+      if topic.flag("archived") { continue }
+      if firstAvailable == nil { firstAvailable = topic }
+      let tid = topic.id
+      let t = topic.number("time")
+      if t > maxTime { maxTime = t }
+      if current == nil && tid == selected { current = topic }
+      if !lastID.isEmpty && lastMatch == nil && tid == lastID { lastMatch = topic }
+      if !tid.isEmpty && (bestReal == nil || bestRealTime < t) {
+        bestReal = topic
+        bestRealTime = t
       }
-      ?? available.first
-    recent = max(entry.number("visited"), available.map { $0.number("time") }.max() ?? 0)
+      if !isBusy && (topic.count("active") > 0 || topic["state"] == "running") { isBusy = true }
+      if pendingAttn == nil && (topic.count("pending") > 0 || topic["state"] == "waiting") {
+        pendingAttn = topic
+      } else if otherAttn == nil && (topic.count("unresolved") > 0 || topic.flag("uncertain")) {
+        otherAttn = topic
+      }
+      if !hasNeedsAttention && topic.needsAttention { hasNeedsAttention = true }
+    }
+    defaultLast = lastMatch ?? bestReal ?? firstAvailable
+    last = current ?? defaultLast
+    recent = max(entry.number("visited"), maxTime)
     canCreate = isGroup ? !topics.isEmpty : person != nil
-    busy = available.contains { $0.count("active") > 0 || $0["state"] == "running" }
-    attention =
-      available.first { $0.count("pending") > 0 || $0["state"] == "waiting" }
-      ?? available.first { $0.count("unresolved") > 0 || $0.flag("uncertain") }
-    canHide = !busy && attention == nil && !available.contains(where: \.needsAttention)
+    busy = isBusy
+    attention = pendingAttn ?? otherAttn
+    canHide = !isBusy && attention == nil && !hasNeedsAttention
     hidden = entry.flag("hidden") && canHide
   }
+
+  func withSelected(_ selected: String) -> SineContact {
+    let current = topics.first { !$0.flag("archived") && $0.id == selected }
+    let nextLast = current ?? defaultLast
+    if nextLast?.id == last?.id { return self }
+    return SineContact(copying: self, last: nextLast)
+  }
 }
+
+final class DirectoryIdentity: Sendable {}
 
 struct TopicDirectory {
   let all: [SineContact]
   let visible: [SineContact]
+  let hidden: [SineContact]
+  let sections: [ContactSection]
   let byId: [String: SineContact]
   let activeID: String
+  let selectedID: String
+  let version: UInt64
+  let contentVersion: UInt64
+  let versionIdentity: DirectoryIdentity
+  let contentIdentity: DirectoryIdentity
   let rooms: [SineItem]
+  let rawRoomItems: [SineItem]
+  let rawRoomById: [String: SineItem]
+  let recentRooms: [SineItem]
+  let archivedRooms: [SineItem]
+  let attentionRooms: [SineItem]
+  let archivedCount: Int
+  let busyCount: Int
+  private let rawRooms: [DeskObject]?
+  private let rawContacts: [DeskObject]?
+  private let rawPeople: [DeskObject]?
+  private let rawUnbound: [DeskObject]?
+  private let roomGroups: [String: [SineItem]]
+  private let summariesHash: String?
+  private let contactsHash: String?
+  private let blankDraft: Bool
+  private let blankAssistant: String
+  private let rawPrimary: String
 
-  init(state: SineItem = SineItem(), people: [SineItem] = []) {
-    var topics = state.items("rooms")
-    if state.flag("blankDraft") {
-      let key = "person:" + state["blankAssistant"].or(state["primary"])
-      topics.insert(SineItem(["id": "", "contact": key, "title": "未发送的草稿", "draft": true]), at: 0)
+  private static func validToken(_ raw: Any?) -> String? {
+    guard let value = raw as? String, !value.isEmpty else { return nil }
+    return value
+  }
+
+  private static func isBoolNumber(_ n: NSNumber) -> Bool {
+    CFGetTypeID(n) == CFBooleanGetTypeID()
+  }
+
+  static func sameDeskValue(_ a: Any, _ b: Any) -> Bool {
+    switch (a, b) {
+    case let (sa as String, sb as String):
+      return sa.utf8.elementsEqual(sb.utf8)
+    case let (na as NSNumber, nb as NSNumber):
+      let ba = isBoolNumber(na)
+      let bb = isBoolNumber(nb)
+      if ba || bb { return ba && bb && na.boolValue == nb.boolValue }
+      let da = na.doubleValue
+      let db = nb.doubleValue
+      if da.isNaN || db.isNaN { return da.isNaN && db.isNaN }
+      return da == db && na.compare(nb) == .orderedSame
+    case let (da as DeskObject, db as DeskObject):
+      guard da.count == db.count else { return false }
+      for (k, va) in da {
+        guard let vb = db[k], sameDeskValue(va, vb) else { return false }
+      }
+      return true
+    case let (aa as [Any], ab as [Any]):
+      guard aa.count == ab.count else { return false }
+      for (va, vb) in zip(aa, ab) {
+        if !sameDeskValue(va, vb) { return false }
+      }
+      return true
+    case (_ as NSNull, _ as NSNull):
+      return true
+    default:
+      return false
     }
-    rooms = topics
-    let groups = Dictionary(grouping: topics, by: { $0["contact"] })
+  }
+
+  static func sameDeskArray(_ a: [DeskObject]?, _ b: [DeskObject]?) -> Bool {
+    guard let a, let b else { return a == nil && b == nil }
+    guard a.count == b.count else { return false }
+    if a.isEmpty { return true }
+    let sameStorage = a.withUnsafeBufferPointer { ap in
+      b.withUnsafeBufferPointer { bp in
+        ap.baseAddress != nil && ap.baseAddress == bp.baseAddress
+      }
+    }
+    if sameStorage { return true }
+    for (da, db) in zip(a, b) {
+      if !sameDeskValue(da, db) { return false }
+    }
+    return true
+  }
+
+  private struct BuiltRooms {
+    let rooms: [SineItem]
+    let rawRoomItems: [SineItem]
+    let rawRoomById: [String: SineItem]
+    let roomGroups: [String: [SineItem]]
+    let recentRooms: [SineItem]
+    let archivedRooms: [SineItem]
+    let attentionRooms: [SineItem]
+    let archivedCount: Int
+    let busyCount: Int
+  }
+
+  private struct BuiltContacts {
+    let all: [SineContact]
+    let visible: [SineContact]
+    let hidden: [SineContact]
+    let sections: [ContactSection]
+    let byId: [String: SineContact]
+  }
+
+  private static func buildRooms(
+    from rawRoomArray: [DeskObject]?,
+    blankDraft: Bool,
+    blankAssistant: String,
+    rawPrimary: String
+  ) -> BuiltRooms {
+    let baseRooms = (rawRoomArray ?? []).map(SineItem.init)
+    var topics = baseRooms
+    var recent: [SineItem] = []
+    var archived: [SineItem] = []
+    var attention: [SineItem] = []
+    var byRoomId = [String: SineItem](minimumCapacity: baseRooms.count)
+    var groups = [String: [SineItem]]()
+    var busy = 0
+    recent.reserveCapacity(baseRooms.count)
+    if blankDraft {
+      let key = "person:" + blankAssistant.or(rawPrimary)
+      let synthetic = SineItem([
+        "id": "", "contact": key, "title": "未发送的草稿", "draft": true,
+      ])
+      topics.insert(synthetic, at: 0)
+      recent.append(synthetic)
+      groups[key, default: []].append(synthetic)
+    }
+    for room in baseRooms {
+      let rid = room.id
+      if byRoomId[rid] == nil { byRoomId[rid] = room }
+      groups[room["contact"], default: []].append(room)
+      if room.flag("archived") {
+        archived.append(room)
+      } else {
+        recent.append(room)
+      }
+      if room.needsAttention { attention.append(room) }
+      busy += max(room.count("active"), room.count("pending"))
+    }
+    return BuiltRooms(
+      rooms: topics,
+      rawRoomItems: baseRooms,
+      rawRoomById: byRoomId,
+      roomGroups: groups,
+      recentRooms: recent,
+      archivedRooms: archived,
+      attentionRooms: attention,
+      archivedCount: archived.count,
+      busyCount: busy
+    )
+  }
+
+  private static func buildContacts(
+    from rawContactArray: [DeskObject]?,
+    groups: [String: [SineItem]],
+    people: [SineItem],
+    selectedID: String
+  ) -> BuiltContacts {
     let names = Dictionary(people.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    var list = state.items("contacts").map { entry in
-      SineContact(
-        entry, topics: groups[entry.id] ?? [], person: names[entry["assistant"]], selected: state.id
+    var list = (rawContactArray ?? []).map { raw in
+      let entry = SineItem(raw)
+      return SineContact(
+        entry, topics: groups[entry.id] ?? [], person: names[entry["assistant"]],
+        selected: selectedID
       )
     }
     list.sort { $0.recent > $1.recent }
-    all = list
-    visible = list.filter { !$0.hidden && ($0.canCreate || $0.last != nil) }
-    byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    activeID = topics.first(where: { $0.id == state.id })?["contact"] ?? ""
+    var visibleList: [SineContact] = []
+    var hiddenList: [SineContact] = []
+    var contactMap = [String: SineContact](minimumCapacity: list.count)
+    for contact in list {
+      if contactMap[contact.id] == nil { contactMap[contact.id] = contact }
+      if contact.hidden {
+        hiddenList.append(contact)
+      } else if contact.canCreate || contact.last != nil {
+        visibleList.append(contact)
+      }
+    }
+    return BuiltContacts(
+      all: list,
+      visible: visibleList,
+      hidden: hiddenList,
+      sections: buildSections(from: visibleList),
+      byId: contactMap
+    )
+  }
+
+  private static func activeContactID(
+    for selectedID: String,
+    blankDraft: Bool,
+    blankAssistant: String,
+    rawPrimary: String,
+    rawRoomById: [String: SineItem]
+  ) -> String {
+    if selectedID.isEmpty {
+      return blankDraft
+        ? "person:" + blankAssistant.or(rawPrimary) : (rawRoomById[""]?["contact"] ?? "")
+    }
+    return rawRoomById[selectedID]?["contact"] ?? ""
+  }
+
+  static func buildSections(from visible: [SineContact]) -> [ContactSection] {
+    var pinned: [SineContact] = []
+    var recent: [SineContact] = []
+    var customOrder: [String] = []
+    var customMap: [String: [SineContact]] = [:]
+    for contact in visible {
+      if contact.pinned {
+        pinned.append(contact)
+        continue
+      }
+      let key = contact.section.trimmingCharacters(in: .whitespacesAndNewlines)
+      if key.isEmpty || key == "最近" {
+        recent.append(contact)
+      } else {
+        if customMap[key] == nil {
+          customOrder.append(key)
+          customMap[key] = []
+        }
+        customMap[key]?.append(contact)
+      }
+    }
+    var result: [ContactSection] = []
+    if !pinned.isEmpty {
+      result.append(ContactSection(id: "pinned", title: "置顶", contacts: pinned))
+    }
+    if !recent.isEmpty {
+      result.append(ContactSection(id: "recent", title: "最近", contacts: recent))
+    }
+    for title in customOrder {
+      if let items = customMap[title], !items.isEmpty {
+        result.append(ContactSection(id: "custom:\(title)", title: title, contacts: items))
+      }
+    }
+    return result
+  }
+
+  init(state: SineItem = SineItem(), people: [SineItem] = []) {
+    self.init(fullState: state, people: people, version: 1, contentVersion: 1)
+  }
+
+  private init(
+    fullState state: SineItem, people: [SineItem], version: UInt64, contentVersion: UInt64
+  ) {
+    let rawRoomArray = state.raw["rooms"] as? [DeskObject]
+    let rawContactArray = state.raw["contacts"] as? [DeskObject]
+    rawRooms = rawRoomArray
+    rawContacts = rawContactArray
+    rawPeople = state.raw["people"] as? [DeskObject]
+    rawUnbound = state.raw["unbound"] as? [DeskObject]
+    summariesHash = Self.validToken(state.raw["summariesHash"])
+    contactsHash = Self.validToken(state.raw["contactsHash"])
+    blankDraft = state.flag("blankDraft")
+    blankAssistant = state["blankAssistant"]
+    rawPrimary = state["primary"]
+    selectedID = state.id
+    self.version = version
+    self.contentVersion = contentVersion
+    versionIdentity = DirectoryIdentity()
+    contentIdentity = DirectoryIdentity()
+
+    let builtRooms = Self.buildRooms(
+      from: rawRoomArray, blankDraft: blankDraft, blankAssistant: blankAssistant,
+      rawPrimary: rawPrimary)
+    rooms = builtRooms.rooms
+    rawRoomItems = builtRooms.rawRoomItems
+    rawRoomById = builtRooms.rawRoomById
+    roomGroups = builtRooms.roomGroups
+    recentRooms = builtRooms.recentRooms
+    archivedRooms = builtRooms.archivedRooms
+    attentionRooms = builtRooms.attentionRooms
+    archivedCount = builtRooms.archivedCount
+    busyCount = builtRooms.busyCount
+
+    let builtContacts = Self.buildContacts(
+      from: rawContactArray, groups: builtRooms.roomGroups, people: people, selectedID: state.id)
+    all = builtContacts.all
+    visible = builtContacts.visible
+    hidden = builtContacts.hidden
+    sections = builtContacts.sections
+    byId = builtContacts.byId
+    activeID = Self.activeContactID(
+      for: state.id, blankDraft: blankDraft, blankAssistant: blankAssistant,
+      rawPrimary: rawPrimary, rawRoomById: builtRooms.rawRoomById)
+  }
+
+  private init(
+    reusingRoomsFrom base: TopicDirectory,
+    contacts built: BuiltContacts,
+    rawContacts: [DeskObject]?,
+    rawPeople: [DeskObject]?,
+    rawUnbound: [DeskObject]?,
+    contactsHash: String?,
+    activeID: String,
+    selectedID: String,
+    version: UInt64,
+    contentVersion: UInt64
+  ) {
+    all = built.all
+    visible = built.visible
+    hidden = built.hidden
+    sections = built.sections
+    byId = built.byId
+    self.activeID = activeID
+    self.selectedID = selectedID
+    self.version = version
+    self.contentVersion = contentVersion
+    versionIdentity = DirectoryIdentity()
+    contentIdentity =
+      contentVersion == base.contentVersion ? base.contentIdentity : DirectoryIdentity()
+    rooms = base.rooms
+    rawRoomItems = base.rawRoomItems
+    rawRoomById = base.rawRoomById
+    roomGroups = base.roomGroups
+    recentRooms = base.recentRooms
+    archivedRooms = base.archivedRooms
+    attentionRooms = base.attentionRooms
+    archivedCount = base.archivedCount
+    busyCount = base.busyCount
+    rawRooms = base.rawRooms
+    self.rawContacts = rawContacts
+    self.rawPeople = rawPeople
+    self.rawUnbound = rawUnbound
+    summariesHash = base.summariesHash
+    self.contactsHash = contactsHash
+    blankDraft = base.blankDraft
+    blankAssistant = base.blankAssistant
+    rawPrimary = base.rawPrimary
+  }
+
+  func updating(state s: SineItem, people: [SineItem]) -> TopicDirectory {
+    let nextRooms = s.raw["rooms"] as? [DeskObject]
+    let nextContacts = s.raw["contacts"] as? [DeskObject]
+    let nextPeople = s.raw["people"] as? [DeskObject]
+    let nextUnbound = s.raw["unbound"] as? [DeskObject]
+    let nextBlankDraft = s.flag("blankDraft")
+    let nextBlankAssistant = s["blankAssistant"]
+    let nextPrimary = s["primary"]
+    let nextSummariesHash = Self.validToken(s.raw["summariesHash"])
+    let nextContactsHash = Self.validToken(s.raw["contactsHash"])
+    let nextSelected = s.id
+
+    let sameBlank =
+      blankDraft == nextBlankDraft
+      && blankAssistant == nextBlankAssistant
+      && rawPrimary == nextPrimary
+    let sameRooms: Bool = {
+      guard sameBlank else { return false }
+      if let nextSummariesHash, let summariesHash {
+        return nextSummariesHash == summariesHash
+      }
+      return Self.sameDeskArray(rawRooms, nextRooms)
+    }()
+    guard sameRooms else {
+      return TopicDirectory(
+        fullState: s, people: people, version: version &+ 1, contentVersion: contentVersion &+ 1)
+    }
+
+    let samePeople =
+      rawPrimary == nextPrimary
+      && Self.sameDeskArray(rawPeople, nextPeople)
+      && Self.sameDeskArray(rawUnbound, nextUnbound)
+    let sameContacts: Bool = {
+      guard samePeople else { return false }
+      if let nextContactsHash, let contactsHash {
+        return nextContactsHash == contactsHash
+      }
+      return Self.sameDeskArray(rawContacts, nextContacts)
+    }()
+    let nextActiveID = Self.activeContactID(
+      for: nextSelected, blankDraft: blankDraft, blankAssistant: blankAssistant,
+      rawPrimary: rawPrimary, rawRoomById: rawRoomById)
+    guard sameContacts else {
+      let built = Self.buildContacts(
+        from: nextContacts, groups: roomGroups, people: people, selectedID: nextSelected)
+      return TopicDirectory(
+        reusingRoomsFrom: self, contacts: built, rawContacts: nextContacts,
+        rawPeople: nextPeople, rawUnbound: nextUnbound, contactsHash: nextContactsHash,
+        activeID: nextActiveID, selectedID: nextSelected, version: version &+ 1,
+        contentVersion: contentVersion &+ 1)
+    }
+
+    guard nextSelected != selectedID else { return self }
+    var affected = Set<String>()
+    if !activeID.isEmpty { affected.insert(activeID) }
+    if !nextActiveID.isEmpty { affected.insert(nextActiveID) }
+    var replacements: [String: SineContact] = [:]
+    for cid in affected {
+      if let existing = byId[cid] {
+        let updated = existing.withSelected(nextSelected)
+        if updated.last?.id != existing.last?.id {
+          replacements[cid] = updated
+        }
+      }
+    }
+    if replacements.isEmpty {
+      return TopicDirectory(
+        reusingRoomsFrom: self,
+        contacts: BuiltContacts(
+          all: all, visible: visible, hidden: hidden, sections: sections, byId: byId),
+        rawContacts: rawContacts, rawPeople: rawPeople, rawUnbound: rawUnbound,
+        contactsHash: contactsHash, activeID: nextActiveID, selectedID: nextSelected,
+        version: version &+ 1, contentVersion: contentVersion)
+    }
+    var nextAll = all
+    for i in nextAll.indices {
+      if let updated = replacements[nextAll[i].id] { nextAll[i] = updated }
+    }
+    var nextVisible = visible
+    for i in nextVisible.indices {
+      if let updated = replacements[nextVisible[i].id] { nextVisible[i] = updated }
+    }
+    var nextHidden = hidden
+    for i in nextHidden.indices {
+      if let updated = replacements[nextHidden[i].id] { nextHidden[i] = updated }
+    }
+    var nextById = byId
+    for (cid, updated) in replacements { nextById[cid] = updated }
+    let nextSections = sections.map { section in
+      var items = section.contacts
+      var changed = false
+      for i in items.indices {
+        if let updated = replacements[items[i].id] {
+          items[i] = updated
+          changed = true
+        }
+      }
+      return changed
+        ? ContactSection(id: section.id, title: section.title, contacts: items) : section
+    }
+    return TopicDirectory(
+      reusingRoomsFrom: self,
+      contacts: BuiltContacts(
+        all: nextAll, visible: nextVisible, hidden: nextHidden, sections: nextSections,
+        byId: nextById),
+      rawContacts: rawContacts, rawPeople: rawPeople, rawUnbound: rawUnbound,
+      contactsHash: contactsHash, activeID: nextActiveID, selectedID: nextSelected,
+      version: version &+ 1, contentVersion: contentVersion)
+  }
+
+  func rooms(forMode mode: String) -> [SineItem] {
+    switch mode {
+    case "running": return attentionRooms
+    case "archived": return archivedRooms
+    default: return recentRooms
+    }
   }
 
   func matches(_ room: SineItem, query: String) -> Bool {
@@ -338,25 +817,80 @@ struct ContactSectionEditor: View {
   }
 }
 
+private final class TopicFilterCache: ObservableObject {
+  private var contentVersion: UInt64 = 0
+  private var selectionVersion: UInt64 = 0
+  private var scoped = false
+  private var contactID = ""
+  private var query = ""
+  private var contacts: [SineContact] = []
+  private var topics: [SineItem] = []
+
+  @MainActor func resolve(
+    directory: TopicDirectory, scoped: Bool, contactID: String, query: String
+  ) -> (contacts: [SineContact], topics: [SineItem]) {
+    let scopeKey = scoped ? contactID : ""
+    if query.isEmpty {
+      let c = scoped ? [] : directory.all
+      let t = scoped ? (directory.byId[contactID]?.topics ?? []) : directory.rooms
+      return (c, t)
+    }
+    if contentVersion == directory.contentVersion && self.scoped == scoped
+      && self.contactID == scopeKey && self.query == query
+    {
+      if selectionVersion != directory.version && !contacts.isEmpty {
+        contacts = contacts.map { directory.byId[$0.id] ?? $0 }
+        selectionVersion = directory.version
+      }
+      return (contacts, topics)
+    }
+    #if SINE_CHECKS
+      TopicBrowser.filterCount += 1
+    #endif
+    let sourceRooms = scoped ? (directory.byId[contactID]?.topics ?? []) : directory.rooms
+    let nextTopics = sourceRooms.filter { directory.matches($0, query: query) }
+    let nextContacts: [SineContact] =
+      scoped
+      ? []
+      : directory.all.filter {
+        $0.name.localizedCaseInsensitiveContains(query)
+          || $0.section.localizedCaseInsensitiveContains(query)
+      }
+    contentVersion = directory.contentVersion
+    selectionVersion = directory.version
+    self.scoped = scoped
+    self.contactID = scopeKey
+    self.query = query
+    contacts = nextContacts
+    topics = nextTopics
+    return (nextContacts, nextTopics)
+  }
+}
+
 struct TopicBrowser: View {
-  @ObservedObject var model: SineSession
+  #if SINE_CHECKS
+    @MainActor static var filterCount = 0
+  #endif
+  let model: SineSession
+  @ObservedObject private var dir: DirectorySlice
   let scoped: Bool
   @SineState private var text = ""
   @FocusState private var focused: Bool
-  private var results: [SineItem] {
-    let rooms = scoped ? model.topicContact?.topics ?? [] : model.directory.rooms
-    return rooms.filter { model.directory.matches($0, query: text.trimmed) }
-  }
-  private var people: [SineContact] {
-    guard !scoped else { return [] }
-    return model.directory.all.filter {
-      text.trimmed.isEmpty || $0.name.localizedCaseInsensitiveContains(text.trimmed)
-        || $0.section.localizedCaseInsensitiveContains(text.trimmed)
-    }
+  @StateObject private var filterCache = TopicFilterCache()
+  init(model: SineSession, scoped: Bool) {
+    self.model = model
+    self.scoped = scoped
+    _dir = ObservedObject(wrappedValue: model.directorySlice)
   }
   var body: some View {
+    let directory = dir.directory
+    let query = text.trimmed
+    let filtered = filterCache.resolve(
+      directory: directory, scoped: scoped, contactID: dir.contactSelection, query: query)
+    let contacts = filtered.contacts
+    let topics = filtered.topics
     VStack(alignment: .leading, spacing: 8) {
-      if scoped, let current = model.topicContact {
+      if scoped, let current = directory.byId[dir.contactSelection] {
         HStack {
           ContactFace(contact: current, size: 36)
           Text(verbatim: current.name).font(.system(size: 18, weight: .semibold))
@@ -369,37 +903,29 @@ struct TopicBrowser: View {
       }
       TextField(scoped ? "搜索当前话题标题" : "搜助手、群聊、分区或话题", text: $text)
         .sineField().focused($focused).onSubmit {
-          if let contact = people.first {
+          if let contact = contacts.first {
             model.openContact(contact)
-          } else if let room = results.first {
+          } else if let room = topics.first {
             model.select(room.id)
           }
         }
-      let contacts = people
-      let topics = results
       TopicScroller { native in
-      if !contacts.isEmpty {
-        Text("助手与群聊").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
-          .top, 12)
-        ForEach(contacts) { contact in
-          HStack {
-            ContactRow(model: model, contact: contact)
-            if contact.hidden {
-              Button("恢复显示") { model.hideContact(contact) }.buttonStyle(QuietButton(hot: true))
-            } else {
-              Button("话题 \(contact.topics.count)") { model.showTopics(contact) }.buttonStyle(
-                QuietButton(hot: true))
-            }
-          }
+        if !contacts.isEmpty {
+          Text("助手与群聊").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
+            .top, 12)
+          ContactRows(
+            model: model, contacts: contacts, native: native,
+            directory: directory, selectedID: dir.selectedID, scale: dir.scale)
         }
-      }
-      if !topics.isEmpty {
-        Text("话题").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
-          .top, 12)
-        TopicRows(model: model, rooms: topics, current: model.state.id, scale: model.scale, native: native, showContact: !scoped)
-      } else if contacts.isEmpty {
-        Text("没有匹配的话题").foregroundStyle(Ink.sub).padding(.top, 16)
-      }
+        if !topics.isEmpty {
+          Text("话题").font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.sub).padding(
+            .top, 12)
+          TopicRows(
+            model: model, rooms: topics, current: dir.selectedID, scale: dir.scale, native: native,
+            showContact: !scoped, directory: directory)
+        } else if contacts.isEmpty {
+          Text("没有匹配的话题").foregroundStyle(Ink.sub).padding(.top, 16)
+        }
       }
     }.onAppear { focused = true }
   }

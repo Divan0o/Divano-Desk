@@ -136,9 +136,7 @@ struct SineHome: View {
         }
       }
       Spacer(minLength: 8)
-      if model.showTail {
-        SineGlyph("arrow.down.to.line", "回到最新消息") { model.scrollRequest += 1 }
-      }
+      TailJumpButton(tail: model.tailSlice) { model.scrollRequest += 1 }
       if model.computer != "电脑" {
         Button {
           model.app.showComputer()
@@ -215,49 +213,26 @@ struct ConversationCommands: View {
   }
 }
 
+private struct TailJumpButton: View {
+  @ObservedObject var tail: TailSlice
+  let onJump: () -> Void
+  var body: some View {
+    if tail.showTail {
+      SineGlyph("arrow.down.to.line", "回到最新消息", action: onJump)
+    }
+  }
+}
+
 struct SineSidebar: View {
-  @ObservedObject var model: SineSession
-  private struct ContactSection: Identifiable {
-    let id: String
-    let title: String
-    let contacts: [SineContact]
-  }
-  private var sections: [ContactSection] {
-    var result: [ContactSection] = []
-    let pinned = model.contacts.filter { $0.pinned }
-    if !pinned.isEmpty {
-      result.append(ContactSection(id: "pinned", title: "置顶", contacts: pinned))
-    }
-    let unpinned = model.contacts.filter { !$0.pinned }
-    var recent: [SineContact] = []
-    var customOrder: [String] = []
-    var customMap: [String: [SineContact]] = [:]
-    for contact in unpinned {
-      let key = contact.section.trimmingCharacters(in: .whitespacesAndNewlines)
-      if key.isEmpty || key == "最近" {
-        recent.append(contact)
-      } else {
-        if customMap[key] == nil {
-          customOrder.append(key)
-          customMap[key] = []
-        }
-        customMap[key]?.append(contact)
-      }
-    }
-    if !recent.isEmpty {
-      result.append(ContactSection(id: "recent", title: "最近", contacts: recent))
-    }
-    for title in customOrder {
-      if let items = customMap[title], !items.isEmpty {
-        result.append(ContactSection(id: "custom:\(title)", title: title, contacts: items))
-      }
-    }
-    return result
-  }
-  private var archivedCount: Int {
-    model.rooms.filter { $0.flag("archived") }.count
+  let model: SineSession
+  @ObservedObject private var dir: DirectorySlice
+  init(model: SineSession) {
+    self.model = model
+    _dir = ObservedObject(wrappedValue: model.directorySlice)
   }
   var body: some View {
+    let directory = dir.directory
+    let groups = directory.sections
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
         if let logo = LocalIcons.brand {
@@ -283,7 +258,6 @@ struct SineSidebar: View {
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 10)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 3) {
-          let groups = sections
           ForEach(groups) { section in
             Text(verbatim: section.title)
               .font(.system(size: 14, weight: .medium))
@@ -311,13 +285,13 @@ struct SineSidebar: View {
         SidebarFooterLink(title: "全部话题", symbol: "bubble.left.and.bubble.right") {
           model.show("recent")
         }
-        SidebarFooterLink(title: "已归档", symbol: "archivebox", badge: archivedCount) {
+        SidebarFooterLink(title: "已归档", symbol: "archivebox", badge: directory.archivedCount) {
           model.show("archived")
         }
       }.padding(.horizontal, 10).padding(.vertical, 8)
       Rectangle().fill(Ink.hairline).frame(height: 1).padding(.horizontal, 16)
       HStack(spacing: 11) {
-        ForEach(model.state.items("quotas")) { q in QuotaButton(model: model, account: q) }
+        ForEach(dir.quotas) { q in QuotaButton(model: model, account: q) }
         Spacer(minLength: 4)
         SineGlyph("gearshape", "设置  ⌘,", size: 19) { model.show("settings") }
       }.padding(.horizontal, 17).padding(.vertical, 14)
