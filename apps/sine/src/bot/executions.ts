@@ -1,0 +1,224 @@
+import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
+import {
+  actionsFor,
+  authorized,
+  jobFor,
+  transition,
+  type Action,
+  type Job,
+  type Provider,
+  type Receipt,
+  type Worker,
+} from "./domain.ts";
+import { hash, invalid, need, stale, text } from "./guards.ts";
+import type { BotStore } from "./store.ts";
+
+function receiptData(receipt: Receipt | undefined) {
+  if (
+    !receipt ||
+    (receipt.outcome !== "success" && receipt.outcome !== "failed") ||
+    !/^[a-zA-Z0-9_-]{1,100}$/u.test(receipt.id)
+  )
+    return;
+  let reply: string | undefined;
+  if (receipt.reply) {
+    try {
+      reply = text(receipt.reply, 32768, true);
+    } catch {
+      reply = "回复包含敏感内容或无效字符，未保存正文。";
+    }
+  }
+  return JSON.stringify({ id: receipt.id, outcome: receipt.outcome, reply });
+}
+
+export class Executions {
+  readonly workers = new Map<string, Worker>();
+  readonly s: BotStore;
+  readonly provider: Provider;
+  readonly clock: () => number;
+  readonly active = new Map<string, Promise<void>>();
+  closing = false;
+  constructor(s: BotStore, provider: Provider, clock: () => number) {
+    this.s = s;
+    this.provider = provider;
+    this.clock = clock;
+  }
+  release(id: string) {
+    const worker = this.workers.get(id);
+    this.workers.delete(id);
+    worker?.release();
+  }
+  prepare(j: Job) {
+    let worker = this.workers.get(j.job_id);
+    if (!worker) {
+      worker = this.provider.prepare(j);
+      this.workers.set(j.job_id, worker);
+    }
+    return worker;
+  }
+  // Only release a still-pending worker after COMMIT, never on a failed save.
+  suspend(id: string) {
+    const s = this.s;
+    if (!this.workers.has(id)) return false;
+    const saved = s.tx(() => {
+      const j = jobFor(s, id);
+      if (
+        j.status !== "needs_approval" ||
+        this.clock() - j.updated_at <= 60_000 ||
+        !authorized(s, j, this.provider) ||
+        !validCheckpoint(s, j)
+      )
+        return false;
+      saveCheckpoint(s, j);
+      return true;
+    });
+    if (saved) this.release(id);
+    return saved;
+  }
+  claim(id: string) {
+    const s = this.s;
+    return s.tx(() => {
+      const j = jobFor(s, id);
+      if (j.status !== "running") return;
+      const a = actionsFor(s, id).find((row) => row.status !== "confirmed_success");
+      if (!a || a.status !== "pending_exec") return;
+      const now = this.clock();
+      if (
+        !authorized(s, j, this.provider) ||
+        !validCheckpoint(s, j) ||
+        hash(a.payload_json) !== a.payload_sha256 ||
+        j.auth_generation !== a.auth_generation ||
+        j.bot_id !== a.bot_id
+      ) {
+        transition(s, j, "blocked", now, "checkpoint");
+        return;
+      }
+      need(
+        s.run(
+          `UPDATE action_executions SET status='executing',attempt_count=attempt_count+1,updated_at=?
+       WHERE action_id=? AND status='pending_exec' AND action_kind='provider.send'
+       AND EXISTS(SELECT 1 FROM approval_tickets t WHERE t.ticket_id=action_executions.ticket_id AND t.status='approved'
+       AND t.job_id=action_executions.job_id AND t.payload_sha256=action_executions.payload_sha256 AND t.auth_generation=action_executions.auth_generation)`,
+          now,
+          a.action_id,
+        ) === 1,
+        invalid,
+      );
+      s.event("action", a.action_id, "executing", now);
+      saveCheckpoint(s, j);
+      return { ...a, status: "executing", attempt_count: a.attempt_count + 1 };
+    });
+  }
+  record(a: Action, receipt?: Receipt) {
+    const s = this.s;
+    return s.tx(() => {
+      need(a.status === "executing" || a.status === "outcome_unknown", stale);
+      const now = this.clock();
+      const j = jobFor(s, a.job_id);
+      const data = receiptData(receipt);
+      const next = !data
+        ? "outcome_unknown"
+        : receipt?.outcome === "success"
+          ? "confirmed_success"
+          : "confirmed_failed";
+      const valid = validCheckpoint(s, j);
+      const changed = s.run(
+        `UPDATE action_executions SET status=?,receipt_json=?,updated_at=?,unknown_reason=?
+       WHERE action_id=? AND status=? AND attempt_count=? AND job_id=? AND external_idem_key=?`,
+        next,
+        data ?? null,
+        now,
+        data ? null : "missing_receipt",
+        a.action_id,
+        a.status,
+        a.attempt_count,
+        j.job_id,
+        a.external_idem_key,
+      );
+      if (changed !== 1) return false;
+      s.event("action", a.action_id, next, now);
+      if (j.status === "running" || j.status === "blocked" || j.status === "needs_verification") {
+        if (!data && j.status !== "needs_verification")
+          transition(s, j, "needs_verification", now, "unknown");
+        if (data && j.status === "needs_verification") transition(s, j, "running", now);
+        if (valid) saveCheckpoint(s, j);
+      }
+      return true;
+    });
+  }
+  verify(id: string, actionId: string, attempt: number, choice: string) {
+    const s = this.s;
+    s.tx(() => {
+      const j = jobFor(s, id);
+      const a = actionsFor(s, id).find((x) => x.action_id === actionId);
+      need(
+        j.status === "needs_verification" &&
+          a?.status === "outcome_unknown" &&
+          a.attempt_count === attempt,
+        stale,
+      );
+      const now = this.clock();
+      const resume = choice === "resend";
+      need(resume || choice === "completed" || choice === "abort", invalid);
+      const valid = validCheckpoint(s, j);
+      if (resume) need(valid && authorized(s, j, this.provider), stale);
+      const status = resume
+        ? "pending_exec"
+        : choice === "completed"
+          ? "confirmed_success"
+          : "cancelled";
+      const receipt = resume
+        ? null
+        : JSON.stringify({
+            outcome: choice === "completed" ? "success" : "aborted",
+            id: "manual",
+            via: "desktop",
+            at: now,
+          });
+      need(
+        s.run(
+          "UPDATE action_executions SET status=?,updated_at=?,receipt_json=? WHERE action_id=? AND status='outcome_unknown' AND attempt_count=?",
+          status,
+          now,
+          receipt,
+          actionId,
+          attempt,
+        ) === 1,
+        stale,
+      );
+      s.event("action", actionId, "manual_" + choice, now);
+      transition(s, j, choice === "abort" ? "failed" : "running", now);
+      if (valid) saveCheckpoint(s, j);
+    });
+  }
+  async recoverAction(a: Action) {
+    if (a.status === "executing") this.record(a);
+    const j = jobFor(this.s, a.job_id);
+    if (
+      this.provider.lookup &&
+      validCheckpoint(this.s, j) &&
+      authorized(this.s, j, this.provider)
+    ) {
+      const receipt = await this.provider.lookup(a).catch(() => undefined);
+      if (!this.closing && receiptData(receipt))
+        this.record({ ...a, status: "outcome_unknown" }, receipt);
+    }
+  }
+  async execute(id: string) {
+    const j = jobFor(this.s, id);
+    const a = this.claim(id);
+    if (!a) {
+      this.release(id);
+      return;
+    }
+    let receipt: Receipt | undefined;
+    try {
+      receipt = await this.prepare(j).send(a);
+    } catch {
+      /* An exception cannot prove non-delivery. */
+    } finally {
+      this.release(id);
+    }
+    if (!this.closing) this.record(a, receipt);
+  }
+}
