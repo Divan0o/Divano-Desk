@@ -1,0 +1,127 @@
+import { need, invalid } from "./guards.ts";
+import type { BotStore } from "./store.ts";
+
+export type Binding = {
+  provider_id: string;
+  model_id: string;
+  connection_stamp: string;
+  account_stamp: string;
+};
+export type Bot = Binding & {
+  bot_id: string;
+  slug: string;
+  display_name: string;
+  status: string;
+  vault_dir_rel: string;
+  auth_generation: number;
+  autonomy_tier: string;
+};
+export type Job = Binding & {
+  job_id: string;
+  bot_id: string;
+  thread_id: string;
+  auth_generation: number;
+  input_prompt: string;
+  objective_digest: string;
+  workspace_path: string;
+  status: Status;
+  checkpoint_json: string | null;
+  updated_at: number;
+  created_at: number;
+  summary_md: string | null;
+  error_code: string | null;
+};
+export type Action = {
+  action_id: string;
+  action_kind: string;
+  ticket_id: string;
+  job_id: string;
+  bot_id: string;
+  payload_sha256: string;
+  payload_json: string;
+  external_idem_key: string;
+  status: string;
+  auth_generation: number;
+  receipt_json: string | null;
+  attempt_count: number;
+};
+export type Receipt = { outcome: "success" | "failed"; id: string; reply?: string };
+export type Worker = {
+  release: () => void;
+  send: (action: Action) => Promise<Receipt | undefined>;
+};
+export type Provider = {
+  binding: (provider: string, model: string) => Binding | undefined;
+  prepare: (job: Job) => Worker;
+  lookup?: (action: Action) => Promise<Receipt | undefined>;
+};
+const transitions = {
+  queued: ["running", "blocked", "failed", "cancelled"],
+  running: ["needs_approval", "needs_verification", "blocked", "completed", "failed", "cancelled"],
+  needs_approval: ["running", "blocked", "failed", "expired", "cancelled"],
+  needs_verification: ["running", "failed", "completed"],
+  blocked: ["running", "failed", "cancelled", "needs_verification"],
+  completed: [],
+  cancelled: [],
+  failed: [],
+  expired: [],
+} as const;
+export type Status = keyof typeof transitions;
+export const botFor = (s: BotStore, id: string) => {
+  const b = s.get<Bot>("SELECT * FROM bots WHERE bot_id=?", id);
+  need(b, invalid);
+  return b;
+};
+export const jobFor = (s: BotStore, id: string) => {
+  const j = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", id);
+  need(j, invalid);
+  return j;
+};
+export const actionsFor = (s: BotStore, id: string) =>
+  s.all<Action>("SELECT * FROM action_executions WHERE job_id=? ORDER BY created_at,rowid", id);
+export function transition(
+  s: BotStore,
+  j: Job,
+  next: Status,
+  now: number,
+  code: string | null = null,
+) {
+  const allowed: readonly Status[] = transitions[j.status];
+  need(allowed.includes(next), invalid);
+  const finished = transitions[next].length === 0;
+  need(
+    s.run(
+      "UPDATE job_runs SET status=?,updated_at=?,started_at=CASE WHEN ?='running' THEN coalesce(started_at,?) ELSE started_at END,finished_at=?,error_code=? WHERE job_id=? AND status=?",
+      next,
+      now,
+      next,
+      now,
+      finished ? now : null,
+      code,
+      j.job_id,
+      j.status,
+    ) === 1,
+    invalid,
+  );
+  s.event("job", j.job_id, next, now);
+}
+export function sameBinding(a: Binding, b: Binding | undefined) {
+  return (
+    !!b &&
+    !!a.connection_stamp &&
+    !!a.account_stamp &&
+    a.connection_stamp === b.connection_stamp &&
+    a.account_stamp === b.account_stamp &&
+    a.model_id === b.model_id &&
+    a.provider_id === b.provider_id
+  );
+}
+export function authorized(s: BotStore, j: Job, provider: Provider) {
+  const b = botFor(s, j.bot_id);
+  return (
+    b.status === "active" &&
+    b.auth_generation === j.auth_generation &&
+    sameBinding(j, b) &&
+    sameBinding(j, provider.binding(j.provider_id, j.model_id))
+  );
+}

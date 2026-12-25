@@ -104,6 +104,7 @@ for (const file of [
   "divano/native-recovery.test.mjs",
   "divano/native-context.test.mjs",
   "divano/native-contacts.test.mjs",
+  "divano/native-bot-bridge.test.mjs",
   "packages/client-runtime/src/divano/team.ts",
   "packages/client-runtime/src/divano/businessIssue.ts",
   "packages/client-runtime/src/divano/compose.ts",

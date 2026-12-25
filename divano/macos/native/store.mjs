@@ -204,7 +204,7 @@ export function migrationReport(items) {
   };
 }
 
-function assertSafeStoreFile(filePath, reason = "对话目录已更改。") {
+export function assertSafeStoreFile(filePath, reason = "对话目录已更改。") {
   const stat = NodeFS.lstatSync(filePath, { throwIfNoEntry: false });
   if (!stat) return null;
   need(

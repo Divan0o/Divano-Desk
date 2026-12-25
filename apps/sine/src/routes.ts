@@ -1,7 +1,7 @@
 // Derived from T3 Code (MIT License, see LICENSES/T3-Code-MIT.txt).
 // Dedicated HTTP/WS route set for the local Sine macOS service bundle.
 // Keeps real environment metadata, authentication, exact static identity files, and /ws RPC.
-import { EnvironmentHttpApi } from "@t3tools/contracts";
+import { SineBotRpcGroup, EnvironmentHttpApi } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -16,6 +16,7 @@ import * as AuthHttp from "../../server/src/auth/http.ts";
 import * as ServerConfig from "../../server/src/config.ts";
 import * as ServerHttp from "../../server/src/http.ts";
 import * as DefectReporter from "../../server/src/observability/DefectReporter.ts";
+import { BotService, botHandlers } from "./bot/rpc.ts";
 import * as Ws from "../../server/src/SessionRpc.ts";
 
 const SINE_INDEX_MAX_BYTES = 512 * 1024;
@@ -151,16 +152,19 @@ const SINE_LOCAL_WS_RPC_METHODS = [
   "orchestration.subscribeThread",
 ] as const;
 
-const SineSessionWsRpcGroup = Ws.pickServerWsRpcGroup(SINE_LOCAL_WS_RPC_METHODS);
+const SineSessionWsRpcGroup =
+  Ws.pickServerWsRpcGroup(SINE_LOCAL_WS_RPC_METHODS).merge(SineBotRpcGroup);
 
 const layerSineSessionWsRoute = Layer.unwrap(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const bots = yield* BotService;
     return Ws.makeWsRoute((connection) =>
       RpcServer.make(SineSessionWsRpcGroup, Ws.WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
-          Layer.merge(
+          Layer.mergeAll(
             connection.middleware,
+            botHandlers(bots, connection.session),
             Ws.layerSessionWsRpc(connection).pipe(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),

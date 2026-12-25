@@ -1,0 +1,184 @@
+export const migrationV1 = `
+CREATE TABLE IF NOT EXISTS bots (
+  bot_id               TEXT PRIMARY KEY,
+  slug                 TEXT NOT NULL UNIQUE,
+  display_name         TEXT NOT NULL,
+  status               TEXT NOT NULL CHECK (status IN ('active', 'paused', 'archived')),
+  auto_trigger_enabled INTEGER NOT NULL DEFAULT 0 CHECK (auto_trigger_enabled IN (0, 1)),
+  auto_trigger_meta    TEXT NOT NULL DEFAULT '{}',
+  vault_dir_rel        TEXT NOT NULL,
+  soul_sha256          TEXT,
+  memory_sha256        TEXT,
+  provider_id          TEXT NOT NULL,
+  model_id             TEXT NOT NULL,
+  connection_stamp     TEXT,
+  account_stamp        TEXT,
+  thinking_level       TEXT NOT NULL DEFAULT 'medium',
+  autonomy_tier        TEXT NOT NULL CHECK (autonomy_tier IN ('L0_READONLY', 'L1A_FILE_IO', 'L1B_SANDBOX_EXEC', 'L2_CONTROLLED')),
+  capability_json      TEXT NOT NULL,
+  budget_json          TEXT NOT NULL,
+  ui_synth_json        TEXT NOT NULL DEFAULT '{}',
+  auth_generation      INTEGER NOT NULL DEFAULT 1,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_skills (
+  skill_id             TEXT PRIMARY KEY,
+  bot_id               TEXT REFERENCES bots(bot_id) ON DELETE SET NULL,
+  slug                 TEXT NOT NULL UNIQUE,
+  title                TEXT NOT NULL,
+  file_path_rel        TEXT NOT NULL,
+  content_sha256       TEXT NOT NULL,
+  required_tools_json  TEXT NOT NULL,
+  max_risk_level       TEXT NOT NULL CHECK (max_risk_level IN ('L0', 'L1a', 'L1b', 'L2', 'L3')),
+  version              INTEGER NOT NULL DEFAULT 1,
+  created_from_job_id  TEXT,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_routines (
+  routine_id           TEXT PRIMARY KEY,
+  bot_id               TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+  skill_id             TEXT REFERENCES bot_skills(skill_id) ON DELETE SET NULL,
+  name                 TEXT NOT NULL,
+  enabled              INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  paused_reason        TEXT,
+  trigger_type         TEXT NOT NULL CHECK (trigger_type IN ('cron', 'fsevents', 'manual', 'handoff')),
+  trigger_config_json  TEXT NOT NULL,
+  missed_run_policy    TEXT NOT NULL DEFAULT 'coalesce' CHECK (missed_run_policy IN ('skip', 'coalesce', 'run_once')),
+  concurrency_policy   TEXT NOT NULL DEFAULT 'forbid' CHECK (concurrency_policy IN ('forbid', 'queue_one', 'replace')),
+  prompt_template      TEXT NOT NULL,
+  acceptance_template  TEXT,
+  last_fired_at        INTEGER,
+  next_fire_at         INTEGER,
+  auth_generation      INTEGER NOT NULL DEFAULT 1,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+  job_id               TEXT PRIMARY KEY,
+  bot_id               TEXT NOT NULL REFERENCES bots(bot_id),
+  routine_id           TEXT REFERENCES bot_routines(routine_id) ON DELETE SET NULL,
+  parent_job_id        TEXT REFERENCES job_runs(job_id) ON DELETE SET NULL,
+  root_job_id          TEXT NOT NULL,
+  depth                INTEGER NOT NULL DEFAULT 0 CHECK (typeof(depth) = 'integer' AND depth >= 0 AND depth <= 2),
+  thread_id            TEXT,
+  trigger_source       TEXT NOT NULL CHECK (trigger_source IN ('desktop_chat', 'routine_cron', 'routine_fsevents', 'cli', 'handoff', 'mobile_pwa')),
+  idempotency_key      TEXT UNIQUE,
+  status               TEXT NOT NULL CHECK (status IN (
+                         'queued', 'running', 'needs_approval', 'needs_verification',
+                         'blocked', 'completed', 'failed', 'cancelled', 'expired'
+                       )),
+  title                TEXT NOT NULL,
+  input_prompt         TEXT NOT NULL,
+  acceptance_criteria  TEXT,
+  objective_digest     TEXT NOT NULL,
+  workspace_mode       TEXT NOT NULL CHECK (workspace_mode IN ('none', 'task_folder', 'git_worktree')),
+  workspace_path       TEXT,
+  git_branch           TEXT,
+  checkpoint_json      TEXT,
+  auth_generation      INTEGER NOT NULL,
+  provider_id          TEXT NOT NULL,
+  model_id             TEXT NOT NULL,
+  connection_stamp     TEXT,
+  account_stamp        TEXT,
+  summary_md           TEXT,
+  artifacts_json       TEXT NOT NULL DEFAULT '[]',
+  error_code           TEXT,
+  started_at           INTEGER,
+  finished_at          INTEGER,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_runs_status_updated ON job_runs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_job_runs_bot_created ON job_runs(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_job_runs_root ON job_runs(root_job_id, depth);
+
+CREATE TABLE IF NOT EXISTS approval_tickets (
+  ticket_id            TEXT PRIMARY KEY,
+  job_id               TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  bot_id               TEXT NOT NULL REFERENCES bots(bot_id),
+  risk_level           TEXT NOT NULL CHECK (risk_level IN ('L2', 'L3')),
+  action_kind          TEXT NOT NULL,
+  title                TEXT NOT NULL,
+  rationale            TEXT NOT NULL,
+  payload_json         TEXT NOT NULL,
+  payload_sha256       TEXT NOT NULL,
+  base_file_sha256     TEXT,
+  preview_json         TEXT NOT NULL,
+  a2ui_card_json       TEXT,
+  options_json         TEXT NOT NULL,
+  status               TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'modified', 'expired', 'revoked', 'conflict')),
+  decision_token       TEXT NOT NULL UNIQUE,
+  decided_option_id    TEXT,
+  decided_note         TEXT,
+  decided_via          TEXT CHECK (decided_via IN ('desktop', 'mobile_pwa', 'cli', 'system_timeout', 'system_revoke')),
+  auth_generation      INTEGER NOT NULL,
+  expires_at           INTEGER NOT NULL,
+  decided_at           INTEGER,
+  created_at           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_tickets_status_created ON approval_tickets(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_approval_tickets_job ON approval_tickets(job_id, status);
+
+CREATE TABLE IF NOT EXISTS action_executions (
+  action_id            TEXT PRIMARY KEY,
+  job_id               TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  ticket_id            TEXT REFERENCES approval_tickets(ticket_id) ON DELETE SET NULL,
+  bot_id               TEXT NOT NULL REFERENCES bots(bot_id),
+  action_kind          TEXT NOT NULL,
+  target_summary       TEXT NOT NULL,
+  payload_json         TEXT NOT NULL,
+  payload_sha256       TEXT NOT NULL,
+  external_idem_key    TEXT NOT NULL UNIQUE,
+  auth_generation      INTEGER NOT NULL,
+  status               TEXT NOT NULL CHECK (status IN (
+                         'pending_exec', 'executing', 'confirmed_success',
+                         'confirmed_failed', 'outcome_unknown', 'cancelled'
+                       )),
+  receipt_json         TEXT,
+  unknown_reason       TEXT,
+  attempt_count        INTEGER NOT NULL DEFAULT 0,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_action_exec_job_status ON action_executions(job_id, status);
+
+CREATE TABLE IF NOT EXISTS handoff_edges (
+  handoff_id           TEXT PRIMARY KEY,
+  from_job_id          TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  to_job_id            TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  from_bot_id          TEXT NOT NULL REFERENCES bots(bot_id),
+  to_bot_id            TEXT NOT NULL REFERENCES bots(bot_id),
+  artifact_manifest    TEXT NOT NULL,
+  instructions         TEXT NOT NULL,
+  status               TEXT NOT NULL CHECK (status IN ('dispatched', 'accepted', 'completed', 'failed', 'cancelled')),
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daemon_events (
+  seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  daemon_epoch         TEXT NOT NULL,
+  entity_type          TEXT NOT NULL,
+  entity_id            TEXT NOT NULL,
+  event_kind           TEXT NOT NULL,
+  payload_json         TEXT NOT NULL,
+  created_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runlog_entries (
+  job_id               TEXT PRIMARY KEY REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  bot_id               TEXT NOT NULL REFERENCES bots(bot_id),
+  trigger_source       TEXT NOT NULL,
+  entry_sha256         TEXT NOT NULL,
+  written_at           INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX one_action_per_ticket ON action_executions(ticket_id) WHERE ticket_id IS NOT NULL;
+PRAGMA user_version=1;
+`;

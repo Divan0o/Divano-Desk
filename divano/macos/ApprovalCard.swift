@@ -1,3 +1,4 @@
+import SineCards
 import SwiftUI
 
 struct InstallCard: View {
@@ -134,10 +135,7 @@ struct ApprovalCard: View {
               $0.flag("required") && (answers[$0.id]?.count ?? 0) < max(1, $0.count("minimum"))
             })
       } else {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 6) { buttons }.fixedSize()
-          VStack(alignment: .leading, spacing: 4) { buttons }
-        }.disabled(disabled)
+        ApprovalButtons { buttons }.disabled(disabled)
       }
     }.font(.system(size: 16)).frame(maxWidth: .infinity, alignment: .leading).padding(18)
       .background(Ink.chip, in: RoundedRectangle(cornerRadius: 16))
@@ -176,5 +174,51 @@ struct ApprovalCard: View {
     a["request"] = request.id
     a["token"] = request["token"]
     model.send("response", a)
+  }
+}
+
+private struct ApprovalButtons<Content: View>: View {
+  @ViewBuilder let controls: () -> Content
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 6) { controls() }.fixedSize()
+      VStack(alignment: .leading, spacing: 4) { controls() }
+    }
+  }
+}
+
+// Only a current host ticket can construct this route. A model card has no action binding.
+struct BotApprovalCard: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let ticket: SineItem
+
+  static func preview(_ ticket: SineItem) -> ReplyCard? {
+    guard let card = ReplyCard.approvalPreview(ticket["card"]),
+      card.title == ticket["title"], !ReplyCardView.blockedLabels(card)
+    else { return nil }
+    return card
+  }
+
+  var body: some View {
+    let preview = Self.preview(ticket)
+    VStack(alignment: .leading, spacing: 12) {
+      Label("需要批准 · " + ticket["name"], systemImage: "shield")
+        .foregroundStyle(Ink.green)
+      ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
+      Text(verbatim: ReplyCardView.endpointSummary(
+        displayName: nil, member: "codex", model: ticket["model"],
+        route: "codex:" + ticket["model"], models: model.models))
+      Text(verbatim: ticket["rationale"]).foregroundStyle(Ink.sub)
+      Text(verbatim: ticket["prompt"]).textSelection(.enabled).card(Ink.page)
+      Text("有效期至 \(ticket.date("expires").formatted(date: .omitted, time: .standard))")
+        .font(.callout).foregroundStyle(Ink.sub)
+      ApprovalButtons {
+        Button(preview?.items.first ?? "批准一次") { bots.decide(model, ticket, "approve") }
+          .buttonStyle(QuietButton(prominent: true, pad: 12))
+        Button(preview?.items.last ?? "拒绝") { bots.decide(model, ticket, "reject") }
+          .buttonStyle(QuietButton())
+      }.disabled(!bots.isAvailable(ticket) || !model.online)
+    }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
   }
 }

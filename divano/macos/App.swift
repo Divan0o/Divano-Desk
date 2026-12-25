@@ -19,6 +19,7 @@ struct Launcher {
 
 @MainActor
 final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  lazy var botNotifications = BotNotifications(self)
   let service = DeskService()
   let tickets = APITickets()
   var apiTasks: [String: Task<String, Error>] = [:]
@@ -77,6 +78,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     "重新连接", symbol: "arrow.clockwise", target: self, action: #selector(refresh))
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
+    botNotifications.install()
     let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let rect = NSRect(
       x: 0, y: 0, width: min(screen.width - 48, 1280), height: min(screen.height - 85, 860))
@@ -246,6 +248,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
     overlay.isHidden = true
     spinner.stopAnimation(nil)
     updateGuide()
+    botNotifications.openIfReady()
   }
 
   func updateGuide() {

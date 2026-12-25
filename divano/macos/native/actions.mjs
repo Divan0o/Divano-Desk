@@ -9,6 +9,7 @@ import {
 } from "./contacts.mjs";
 export { validateLabelText };
 import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
+import { handleBot, openBots } from "./bots.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -430,6 +431,8 @@ async function quota(c, a) {
 export async function handle(c, a) {
   need(c.loaded && !c.closed);
   switch (a.op) {
+    case "bot":
+      return handleBot(c, a);
     case "hello":
       c.profiles = a.profiles ?? [];
       c.archivePreview = false;
@@ -437,6 +440,7 @@ export async function handle(c, a) {
       c.lastSent = "";
       c.editing = null;
       c.waitingForHello = false;
+      openBots(c);
       c.later("check", 500, () => c.queue.scan(true));
       break;
     case "profiles":

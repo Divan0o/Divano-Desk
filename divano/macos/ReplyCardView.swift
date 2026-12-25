@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Cache immutable presentation only. Re-evaluate route and permissions on every action.
 @MainActor final class ReplyCache {
-  final class Entry {
+  @MainActor final class Entry {
     let body: String
     let bodyData: Data
     let card: ReplyCard?
@@ -12,9 +12,7 @@ import SwiftUI
       body = text
       bodyData = Data(text.utf8)
       let candidate = ReplyCard(text)
-      let sensitive = candidate.map { card in
-        !SineRules.isLoaded || (card.labels + [card.intro]).contains(where: SineRules.isPrivateLabel)
-      } ?? false
+      let sensitive = candidate.map { ReplyCardView.blockedLabels($0) } ?? false
       blocked = sensitive
       card = sensitive ? nil : candidate
     }
@@ -136,6 +134,15 @@ struct ReplyCardView: View {
     case .Form: return "填写参数"
     case .Tasks: return "任务清单 · 已选 \(draft.selected.count)/\(card.items.count)"
     }
+  }
+
+  static func blockedLabels(_ card: ReplyCard) -> Bool {
+    !SineRules.isLoaded || (card.labels + [card.intro]).contains(where: SineRules.isPrivateLabel)
+  }
+
+  static func previewHeading(_ title: String, scale: CGFloat) -> some View {
+    Text(verbatim: title).font(.system(size: 18 * scale, weight: .semibold))
+      .fixedSize(horizontal: false, vertical: true)
   }
 
   static func sanitizeEndpoint(_ raw: String) -> String? {
@@ -308,8 +315,7 @@ struct ReplyCardView: View {
           }.buttonStyle(QuietButton())
         }
       }
-      Text(verbatim: card.title).font(.system(size: 18 * scale, weight: .semibold))
-        .fixedSize(horizontal: false, vertical: true)
+      Self.previewHeading(card.title, scale: scale)
       if card.kind == .Form {
         Text("只填普通参数。密码、手机号和验证码请用安全表单。")
           .foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)

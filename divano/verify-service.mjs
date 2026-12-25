@@ -428,7 +428,7 @@ async function verifyStartup(hasCodex, hasAgy) {
   const legacyStaging = join(home, "userdata/settings.json.new");
   NodeFS.mkdirSync(join(home, "userdata"), { recursive: true });
   NodeFS.writeFileSync(legacyStaging, "pre-existing");
-  const { fake, testAgy } = providerFixtures(home, both, { identityLog });
+  const { fake, testAgy } = providerFixtures(home, both, { identityLog, bot: both });
   if (!hasCodex) NodeFS.chmodSync(fake, 0o600);
   if (!hasAgy) NodeFS.unlinkSync(testAgy);
   let child, desk, rpc, state;
@@ -522,6 +522,39 @@ async function verifyStartup(hasCodex, hasAgy) {
         () => state.rows.length > size && state.rows.at(-1).state === "completed",
         "wire " + route.member,
       );
+    }
+    if (both) {
+      const bot = async (method, fields) => {
+        const requestId = crypto.randomUUID();
+        await act({ op: "bot", requestId, method, ...fields });
+        const result = events.find(
+          (e) => e.name === "botResult" && e.value.requestId === requestId,
+        )?.value;
+        assert(result, method);
+        assert.equal(result.issue, undefined, method + " failed");
+        return result.id;
+      };
+      const inbox = () => events.findLast((e) => e.name === "botInbox")?.value;
+      const botId = await bot("bots.create", {
+        name: "离线助手",
+        slug: "offline",
+        provider: "codex",
+        model: "gpt-test",
+        files: true,
+      });
+      const jobId = await bot("jobs.dispatch", {
+        botId,
+        prompt: "离线收件箱测试",
+        key: crypto.randomUUID(),
+      });
+      await until(() => inbox()?.tickets?.length === 1, "bot approval");
+      const ticket = inbox().tickets[0];
+      assert.equal(ticket.jobId, jobId);
+      assert(!("token" in ticket));
+      await bot("approvals.decide", { ticketId: ticket.id, ref: ticket.ref, decision: "approve" });
+      await until(() => inbox()?.jobs?.[0]?.status === "completed", "bot receipt");
+      assert.equal(inbox().jobs[0].reply, "离线任务已完成");
+      console.log("PASS local bot approval, pinned offline provider and receipt via packaged RPC");
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));

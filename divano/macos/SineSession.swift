@@ -128,6 +128,7 @@ struct CardDraft: Equatable {
 
 @MainActor final class SineSession: ObservableObject {
   unowned let app: Workbench
+  let botSlice = BotSlice()
   let tailSlice = TailSlice()
   let directorySlice = DirectorySlice()
   let streamSlice = StreamSlice()
@@ -1422,6 +1423,7 @@ struct CardDraft: Equatable {
     goalCommandRevision = ""
     oldDraft = SineItem()
     panel = nil
+    app.botNotifications.openIfReady()
   }
   private func validateDraft(allowConflict: Bool = false) -> Bool {
     if hasCurrentOfflineConflict && !allowConflict {
@@ -2265,6 +2267,7 @@ struct CardDraft: Equatable {
     send("dispatch", ["nonce": dispatchNonce, "token": s["token"]])
   }
   func disconnect() {
+    botSlice.disconnected()
     lastNotice?.cancel()
     lastNotice = nil
     online = false
@@ -2335,6 +2338,9 @@ struct CardDraft: Equatable {
   func receive(_ event: String, _ data: DeskObject) {
     let s = SineItem(data)
     switch event {
+    case "botInbox", "botResult":
+      guard online || app.waitingForView else { return }
+      botSlice.receive(event, s, model: self)
     case "state":
       // Ignore stale or premature snapshots while disconnected outside an active handshake.
       guard online || app.waitingForView else { return }

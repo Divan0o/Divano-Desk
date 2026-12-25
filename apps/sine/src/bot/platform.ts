@@ -1,0 +1,7 @@
+// Synchronous, descriptor-level IO during BEGIN IMMEDIATE cannot yield to other jobs.
+// The child is staged with a private stdin pipe that stays open until approval.
+export * as NodeChildProcess from "node:child_process";
+export * as NodeCrypto from "node:crypto";
+export * as NodeFS from "node:fs";
+export { default as NodePath } from "node:path";
+export * as NodeSqlite from "node:sqlite";

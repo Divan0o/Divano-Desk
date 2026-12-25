@@ -263,6 +263,7 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
   if (signal?.aborted) throw abortError(signal);
   const cli = serverEntryFor(root);
   configure(home, binaries);
+  const botCodex = binaries.codex ?? codexBinary();
   if (signal?.aborted) throw abortError(signal);
   const serverArgs = isBundledRoot(root) ? ["--max-semi-space-size=4", cli] : [cli];
   const child = spawn(
@@ -279,7 +280,7 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
     ],
     {
       cwd: join(home, "Workspace"),
-      env: envFor(home),
+      env: { ...envFor(home), SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "" },
       stdio: computer ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     },
   );
