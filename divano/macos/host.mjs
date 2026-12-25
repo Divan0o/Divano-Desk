@@ -5,7 +5,8 @@ import * as NodeNet from "node:net";
 import { base, live, localPort, origin, root, session, start, stopChild } from "../start.mjs";
 import { identityFor, probeRuntime } from "./runtime.mjs";
 import { Workspace } from "./native/workspace.mjs";
-import { safeIssue } from "./native/store.mjs";
+import { installResident, stopResident, resident, verifyResident } from "./native/resident.mjs";
+import { need, safeIssue } from "./native/store.mjs";
 
 function inUse(port, signal) {
   if (signal?.aborted) return Promise.resolve(false);
@@ -108,6 +109,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
     epoch = 0,
     closing = false,
     starting = false,
+    switching = false,
     watching = false,
     failures = 0,
     ready = false;
@@ -208,7 +210,14 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
       const abortedOrClosed = () => closing || signal.aborted;
       const isStale = () => abortedOrClosed() || myEpoch !== epoch;
       try {
+        const attached = resident(home, port);
+        if (attached) {
+          verifyResident();
+          for (let i = 0; i < 120 && !isStale() && !(await live(port, signal)); i++)
+            await NodeTimersPromises.setTimeout(350, undefined, { signal });
+        }
         if (!(await live(port, signal))) {
+          need(!attached, "常驻服务暂不可用。");
           // A slow health check is not proof that an owned runtime or its tasks have exited.
           if (isStale() || reattachOnly || owned?.connected) return;
           if (await inUse(port, signal))
@@ -227,7 +236,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
           }
         }
         // A browser launcher can own this port. Never pair on the icon alone.
-        const liveVersion = await probeRuntime(port, identityFor(root), false, signal);
+        const liveVersion = await probeRuntime(port, identityFor(root), attached, signal);
         if (isStale()) return;
         if (liveVersion !== "ok")
           throw new Error(
@@ -273,6 +282,30 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
               out({ type: "desktop", event, data });
             },
           });
+          createdDesktop.resident = attached;
+          createdDesktop.setResident = async (enabled) => {
+            need(
+              !switching && !isStale() && desktop === createdDesktop && enabled !== attached,
+              "服务状态已变化，请重新核对。",
+            );
+            switching = true;
+            try {
+              if (enabled) {
+                need(owned?.connected, "请先退出外部启动器，再启用常驻服务。");
+                await installResident(home, port, async () => {
+                  const previous = owned;
+                  owned = undefined;
+                  await stopChild(previous, 25000);
+                });
+              } else await stopResident(home, port);
+            } finally {
+              switching = false;
+              if (!closing && (!ready || !(await live(port, signal)))) {
+                lost(myEpoch, createdDesktop);
+                void connect();
+              }
+            }
+          };
           const previousDesktop = desktop;
           desktop = createdDesktop;
           if (previousDesktop && previousDesktop !== createdDesktop) void previousDesktop.close();
@@ -321,7 +354,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
   }
   // A separate browser launcher may own the service. Only take over after it exits.
   watch = setInterval(() => {
-    if (closing || starting || watching) return;
+    if (closing || starting || watching || switching) return;
     watching = true;
     void (async () => {
       try {
