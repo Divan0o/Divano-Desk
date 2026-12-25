@@ -494,6 +494,10 @@ export function viewOf(
     environment,
   } = {},
 ) {
+  const readOnly = isReadOnlyRoom(
+    room,
+    typeof environment === "string" && environment.length > 0 ? environment : undefined,
+  );
   const rows = [];
   const indexes = new Map();
   function indexOf(pr) {
@@ -541,7 +545,7 @@ export function viewOf(
       const resp = responseFor(p, slice);
       const stopped = !!p.stop && (api ? active.has(p.messageId) : !finished.has(run?.status));
       const cards =
-        stopped || stale.has(p.threadId)
+        readOnly || stopped || stale.has(p.threadId)
           ? []
           : requests(pr, p, run).map((card) => {
               const answer = p.answers?.[card.id];
@@ -578,9 +582,9 @@ export function viewOf(
         uncertain = true;
       }
       const isBusy = !finished.has(state) && state !== "loading" && state !== "unverified";
-      if (isBusy) activeCount++;
-      if (cards.length || state === "waiting") pending++;
-      if (isBusy)
+      if (!readOnly && isBusy) activeCount++;
+      if (!readOnly && (cards.length || state === "waiting")) pending++;
+      if (!readOnly && isBusy)
         owners.push({
           thread: p.threadId,
           product: p.to,
@@ -664,8 +668,9 @@ export function viewOf(
         ...(p.references ? { references: p.references } : {}),
         evidence: evidenceFor(slice, run),
         effort: p.effort,
-        resumable: !!p.connection && !staleRow && canContinue(p, pr, run),
+        resumable: !readOnly && !!p.connection && !staleRow && canContinue(p, pr, run),
         canRepair:
+          !readOnly &&
           !!issue.issueToken &&
           !staleRow &&
           finished.has(state) &&
@@ -682,12 +687,7 @@ export function viewOf(
         !cards.length &&
         !failure &&
         reply?.includes("```a2ui")
-          ? p.historical ||
-            room.archived ||
-            isReadOnlyRoom(
-              room,
-              typeof environment === "string" && environment.length > 0 ? environment : undefined,
-            )
+          ? p.historical || room.archived || readOnly
             ? { cardSummary: true }
             : { replyCard: true, previousCard: entry !== room.entries.at(-1) }
           : {}),
@@ -705,7 +705,7 @@ export function viewOf(
         task: p.chatModel ? "" : p.body,
         requests: cards,
         thread: p.threadId,
-        canStop: !stopped && isBusy && !!(api || run),
+        canStop: !readOnly && !stopped && isBusy && !!(api || run),
         stopToken: p.retryStop?.retryToken,
         runId: run?.id,
       });
@@ -713,9 +713,14 @@ export function viewOf(
     }
   }
   for (const row of room.local ?? []) {
-    rows.push(row);
-    if (row.localCheck) pending++;
-    if (row.localToken) activeCount++;
+    if (readOnly) {
+      const { localCheck: _, localToken: __, ...displayRow } = row;
+      rows.push(displayRow);
+    } else {
+      rows.push(row);
+      if (row.localCheck) pending++;
+      if (row.localToken) activeCount++;
+    }
     time = Math.max(time, row.time);
   }
   if (room.local?.length) rows.sort((a, b) => a.time - b.time);
@@ -731,12 +736,14 @@ export function viewOf(
         : unresolved > 0
           ? "failed"
           : "idle";
-  const activeEarlier = rows.filter(
-    (r) =>
-      r.role === "assistant" &&
-      !latest.includes(r) &&
-      (r.canStop || r.state === "waiting" || r.state === "stopping"),
-  );
+  const activeEarlier = readOnly
+    ? []
+    : rows.filter(
+        (r) =>
+          r.role === "assistant" &&
+          !latest.includes(r) &&
+          (r.canStop || r.state === "waiting" || r.state === "stopping"),
+      );
   const summary = [
     activeEarlier.length > 0 ||
     pending > 0 ||

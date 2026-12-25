@@ -758,6 +758,9 @@ export async function handle(c, a) {
       c.lastSent = "";
       if (typeof a.nonce === "string" && isUUID(a.nonce) && typeof a.origin === "string") {
         const receipt = c._lastDispatchReceipt;
+        const batchMatches = c.batch?.nonce === a.nonce;
+        const expiredIdleBatch =
+          batchMatches && !c.batch.delivery && !c.batch.confirming && c.batch.expires <= Date.now();
         if (receipt && receipt.nonce === a.nonce) {
           if (receipt.origin === a.origin) {
             c.emit("sent", {
@@ -767,7 +770,16 @@ export async function handle(c, a) {
               ...(receipt.draftCleared ? {} : { text: "" }),
             });
           }
-        } else if (c.batch?.nonce !== a.nonce && c.preparing?.nonce !== a.nonce) {
+        } else if (expiredIdleBatch) {
+          if (c.batch.origin === a.origin && c.preparing?.nonce !== a.nonce) {
+            c.batch = null;
+            c.emit("issue", {
+              op: "dispatch",
+              nonce: a.nonce,
+              text: "本次待确认的派单已过期或未提交，请核对对话，未自动重发。",
+            });
+          }
+        } else if (!batchMatches && c.preparing?.nonce !== a.nonce) {
           c.emit("issue", {
             op: "dispatch",
             nonce: a.nonce,

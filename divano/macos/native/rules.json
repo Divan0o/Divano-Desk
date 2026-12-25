@@ -61,7 +61,19 @@
       "backupcode",
       "securitycode",
       "creditcard",
-      "pin码"
+      "pin码",
+      "phonenumber",
+      "mobilephone",
+      "cellphone",
+      "authtoken",
+      "apitoken",
+      "sessiontoken",
+      "csrftoken",
+      "pincode",
+      "otpcode",
+      "2facode",
+      "cardcvv",
+      "cardcvc"
     ]
   },
   "privateLabelWords": ["token", "phone", "pin", "otp", "2fa", "cvc", "cvv", "手机"],

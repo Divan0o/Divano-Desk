@@ -191,7 +191,10 @@ struct CachedCard {
     didSet {
       pendingChoice = nil
       if panel?.id != "memory" { memoryRequest = nil }
-      if !updating && oldValue?.id != panel?.id { syncCardSlice() }
+      if !updating && oldValue?.id != panel?.id {
+        syncEditingState()
+        syncCardSlice()
+      }
     }
   }
   @Published var message = ""
@@ -242,7 +245,12 @@ struct CachedCard {
   @Published var teamID = ""
   @Published var intent = "both"
   @Published var nonce = "" {
-    didSet { if !updating && oldValue != nonce { syncCardSlice() } }
+    didSet {
+      if !updating && oldValue != nonce {
+        syncEditingState()
+        syncCardSlice()
+      }
+    }
   }
   @Published var locks = Set<String>()
   @Published var focus = 0
@@ -645,7 +653,15 @@ struct CachedCard {
   private var sentDraftRevision = ""
   private var sentOriginRoom = ""
   private var sentGoalCommand = false
+  private static let editingPanels: Set<String> = ["goal", "context", "round", "confirm"]
   private var reportedEditingRoom: String?
+  private var syncingEditing = false
+  private var shouldReportEditing: Bool {
+    online && !state.id.isEmpty && !state.flag("archived") && !state.flag("readonly")
+      && (staged != nil || skillMenu != nil
+        || (!nonce.isEmpty && (sentOriginRoom.isEmpty || sentOriginRoom == state.id))
+        || Self.editingPanels.contains(panel?.id ?? ""))
+  }
   func locate(_ row: SineItem) {
     closePanel()
     focusReply = row.id
@@ -921,19 +937,31 @@ struct CachedCard {
     }
   }
   private func syncEditingState() {
-    let active = online && !state.id.isEmpty && (staged != nil || skillMenu != nil)
-    if active {
-      if let oldRoom = reportedEditingRoom, oldRoom != state.id {
+    guard !syncingEditing else { return }
+    syncingEditing = true
+    defer { syncingEditing = false }
+    var steps = 0
+    while steps < 4 {
+      steps += 1
+      let active = shouldReportEditing
+      let currentRoom = state.id
+      if active {
+        if let oldRoom = reportedEditingRoom, oldRoom != currentRoom {
+          reportedEditingRoom = nil
+          if !send("editing", ["id": oldRoom, "active": false]) { break }
+          continue
+        }
+        if reportedEditingRoom != currentRoom {
+          reportedEditingRoom = currentRoom
+          if !send("editing", ["id": currentRoom, "active": true]) { break }
+          continue
+        }
+      } else if let oldRoom = reportedEditingRoom {
         reportedEditingRoom = nil
-        send("editing", ["id": oldRoom, "active": false])
+        if online, !send("editing", ["id": oldRoom, "active": false]) { break }
+        continue
       }
-      if reportedEditingRoom != state.id {
-        reportedEditingRoom = state.id
-        send("editing", ["id": state.id, "active": true])
-      }
-    } else if let oldRoom = reportedEditingRoom {
-      reportedEditingRoom = nil
-      if online { send("editing", ["id": oldRoom, "active": false]) }
+      break
     }
   }
   @discardableResult
@@ -986,19 +1014,32 @@ struct CachedCard {
       } else if op == "archiveAck" || op == "snapshot" {
         return false
       } else if ["context", "applyContext", "locateContext"].contains(op) {
-        context.saving = false
-        context.loading = false
-        context.locating = false
-        context.request = ""
-        message = "未连接本机服务，请重新连接。"
-      } else {
-        if op == "dispatch", let targetNonce = input["nonce"] as? String {
-          revokePendingDispatchTickets(for: targetNonce)
+        if let req = input["nonce"] as? String, !req.isEmpty, req == context.request {
+          context.saving = false
+          context.loading = false
+          context.locating = false
+          context.request = ""
         }
-        context.saving = false
-        context.loading = false
         message = "未连接本机服务，请重新连接。"
-        resetPendingTurn()
+      } else if ["response", "checkDecision"].contains(op) {
+        let sameRoom = (input["id"] as? String).map({ $0.isEmpty || $0 == state.id }) ?? true
+        if sameRoom, let token = input["token"] as? String, !token.isEmpty {
+          locks.remove(token)
+        }
+        message = "未连接本机服务，请重新连接。"
+      } else if ["begin", "confirm", "dispatch", "abandon"].contains(op) {
+        if let targetNonce = input["nonce"] as? String, !targetNonce.isEmpty,
+          targetNonce == nonce
+        {
+          if op == "dispatch" { revokePendingDispatchTickets(for: targetNonce) }
+          resetPendingTurn()
+          if panel?.id == "confirm" { panel = nil }
+        }
+        if op != "abandon" {
+          message = "未连接本机服务，请重新连接。"
+        }
+      } else {
+        message = "未连接本机服务，请重新连接。"
       }
     }
     return ok
@@ -1441,6 +1482,7 @@ struct CachedCard {
     show("round")
   }
   func setState(_ s: SineItem) {
+    let roomSwitched = state.flag("ready") && state.id != s.id
     let changed = state.id != s.id || !state.flag("ready") || choosing?.destination == s.id
     let reconnectingThisRoom = awaitingReconnectState && s.id == state.id
     let fromSend = !nonce.isEmpty && (dispatched || !prepared) && state.id != s.id
@@ -1480,7 +1522,9 @@ struct CachedCard {
       goalCommandDraft = ""
       goalCommandRevision = ""
       goalSeed = ""
-      if ["context", "round", "goal", "confirm"].contains(panel?.id) { panel = nil }
+      if Self.editingPanels.contains(panel?.id ?? "") { panel = nil }
+    } else if roomSwitched && !fromSend, Self.editingPanels.contains(panel?.id ?? "") {
+      panel = nil
     }
     if reloadDraft {
       awaitingReconnectState = false

@@ -5645,3 +5645,356 @@ test("ArchiveQueue scan isolates refreshRoom errors and receipt refresh failure 
   });
   assert.equal(publishCount, 1);
 });
+
+test("uppercase snapshot nonce preserves case convention and expired idle batch emits dispatch issue", async (t) => {
+  // Uppercase wire UUID recovers exact matching receipt without matching lowercase or writing DB/RPC.
+  {
+    const f = fixture(t);
+    const { c, events, calls } = f;
+    c.recover = () => {};
+    const upperNonce = uuid().toUpperCase();
+    const rev = uuid();
+    const d = { text: "大写 nonce 回执测试", route: api, draftRevision: rev };
+    await handle(c, f.input({ op: "draft", ...d }));
+    const batch = await plan(f, { ...d, nonce: upperNonce, preview: true });
+    assert.equal(batch.nonce, upperNonce);
+    await handle(c, { op: "confirm", nonce: upperNonce, token: batch.token, picks: {} });
+
+    const sentBeforePending = events.filter(([n]) => n === "sent").length;
+    const issuesBeforePending = events.filter(([n]) => n === "issue").length;
+    await handle(c, { op: "snapshot", nonce: upperNonce, origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "sent").length, sentBeforePending);
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesBeforePending);
+
+    await handle(c, { op: "dispatch", nonce: upperNonce, token: batch.delivery });
+    assert.equal(c._lastDispatchReceipt?.nonce, upperNonce);
+    const changesBefore = c.store.db.prepare("SELECT total_changes() AS n").get().n;
+    const callsBefore = calls.length;
+    const apiBefore = events.filter(([n]) => n === "api").length;
+    const sentBefore = events.filter(([n]) => n === "sent").length;
+
+    // Lowercase variant must not match the stored uppercase nonce.
+    await handle(c, { op: "snapshot", nonce: upperNonce.toLowerCase(), origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "sent").length, sentBefore);
+    assert.equal(events.findLast(([n]) => n === "issue")?.[1].op, "dispatch");
+    assert.equal(events.findLast(([n]) => n === "issue")?.[1].nonce, upperNonce.toLowerCase());
+
+    // Wrong origin with uppercase nonce emits neither sent nor issue.
+    const issuesAfterCase = events.filter(([n]) => n === "issue").length;
+    await handle(c, { op: "snapshot", nonce: upperNonce, origin: "other-origin" });
+    assert.equal(events.filter(([n]) => n === "sent").length, sentBefore);
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesAfterCase);
+
+    // Exact uppercase nonce recovers minimal sent proof with zero DB writes or API/RPC calls.
+    await handle(c, { op: "snapshot", nonce: upperNonce, origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "sent").length, sentBefore + 1);
+    assert.deepEqual(events.findLast(([n]) => n === "sent")[1], {
+      id: batch.room.id,
+      origin: batch.origin,
+      nonce: upperNonce,
+    });
+    assert.equal(events.filter(([n]) => n === "api").length, apiBefore);
+    assert.equal(calls.length, callsBefore);
+    assert.equal(c.store.db.prepare("SELECT total_changes() AS n").get().n, changesBefore);
+  }
+  // Expired idle batch emits explicit dispatch issue; confirming or delivered batch stays protected.
+  {
+    const f = fixture(t);
+    const { c, events, calls } = f;
+    const idleNonce = uuid().toUpperCase();
+    const batch = await plan(f, { text: "过期未确认批次", nonce: idleNonce, preview: true });
+    batch.expires = 1;
+    const issuesBefore = events.filter(([n]) => n === "issue").length;
+
+    batch.confirming = true;
+    await handle(c, { op: "snapshot", nonce: idleNonce, origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore);
+    assert.equal(c.batch, batch);
+
+    batch.confirming = false;
+    batch.delivery = uuid();
+    await handle(c, { op: "snapshot", nonce: idleNonce, origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore);
+    assert.equal(c.batch, batch);
+
+    delete batch.delivery;
+    // Lowercase nonce and mismatched origin must not clear the uppercase expired batch.
+    await handle(c, { op: "snapshot", nonce: idleNonce, origin: "other-origin" });
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore);
+    assert.equal(c.batch, batch);
+
+    await handle(c, { op: "snapshot", nonce: idleNonce.toLowerCase(), origin: batch.origin });
+    assert.equal(events.filter(([n]) => n === "issue").length, issuesBefore + 1);
+    assert.equal(c.batch, batch);
+
+    await handle(c, { op: "snapshot", nonce: idleNonce, origin: batch.origin });
+    assert.equal(c.batch, null);
+    const lastIssue = events.findLast(([n]) => n === "issue")[1];
+    assert.equal(lastIssue.op, "dispatch");
+    assert.equal(lastIssue.nonce, idleNonce);
+    assert.match(lastIssue.text, /过期|未提交/u);
+    assert.match(lastIssue.text, /未自动重发/u);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("group members allow intentional model change and archived prior thread on empty/fresh while continue and missing receipt stay blocked", async (t) => {
+  const { proposeRound } = await import("./macos/native/proposal.mjs");
+  const groupInput = (id, modelRoute, choice) => ({
+    mode: "both",
+    selected: [id],
+    routes: { [id]: modelRoute },
+    ...(choice ? { contexts: { [id]: choice } } : {}),
+  });
+  const planGroup = async (f, id, modelRoute, choice) => {
+    await handle(f.c, f.input({ op: "begin", ...groupInput(id, modelRoute, choice) }));
+    return f.c.batch;
+  };
+  const assertBranched = (f, batch, { old, id, model, branch, references }) => {
+    const [job] = batch.jobs;
+    assert.equal(job.prior, undefined);
+    assert.equal(job.fork?.messageId, old.messageId);
+    assert.equal(job.packet.branch, branch);
+    assert.equal(job.packet.to, id);
+    assert.equal(job.packet.model, model);
+    assert.equal(job.route.model, model);
+    assert.notEqual(job.packet.threadId, old.threadId);
+    if (references) assert.deepEqual(job.packet.references, references);
+    assert.equal(f.events.at(-1)[0], "preview");
+    recheckBatch(f.c, batch);
+  };
+
+  // Built-in group members (Codex and Antigravity): model switch rejects continue; empty/fresh fork cleanly.
+  for (const dest of [route, alternate]) {
+    const f = groupFixture(t);
+    const id = dest.member;
+    const old = f.complete(dest, "");
+    const provider = f.c.cfg.providers.find((p) => p.driver === id);
+    provider.models.push({ slug: "second", name: "second", options: [] });
+    const newModel = { ...dest, model: "second" };
+    const beforeEntries = f.room().entries.length;
+    const req = groupInput(id, newModel);
+
+    await assert.rejects(planGroup(f, id, newModel), /模型|授权|原会话/u);
+    assert.equal(f.c.batch, null);
+    const report = await f.context(req);
+    assert.equal(report.owner, id);
+    assert.equal(report.model, "second");
+    const cont = await choose(f, req, { mode: "continue" }, report);
+    await assert.rejects(planGroup(f, id, newModel, cont), /模型|授权|原会话/u);
+    assert.equal(f.c.batch, null);
+
+    const emptyChoice = await choose(f, req, { mode: "empty" }, report);
+    const emptyBatch = await planGroup(f, id, newModel, emptyChoice);
+    assertBranched(f, emptyBatch, { old, id, model: "second", branch: "empty" });
+
+    f.c.batch = null;
+    const replyItem = report.items.find((i) => i.kind === "reply");
+    assert.ok(replyItem);
+    const freshChoice = await choose(f, req, { mode: "fresh", items: [replyItem] }, report);
+    const freshBatch = await planGroup(f, id, newModel, freshChoice);
+    assertBranched(f, freshBatch, {
+      old,
+      id,
+      model: "second",
+      branch: "fresh",
+      references: [{ kind: "reply", anchor: replyItem.anchor }],
+    });
+    assert.equal(f.room().entries.length, beforeEntries);
+  }
+
+  // Archived prior thread: continue rejects; empty/fresh open a new thread; missing receipt blocks fork.
+  {
+    const f = groupFixture(t);
+    const id = route.member;
+    const handoff = f.complete(alternate, "");
+    const old = f.complete(route, "");
+    const pr = f.c.projected.get(old.threadId);
+    pr.thread.archivedAt = new Date(1710000005000).toISOString();
+    const beforeEntries = f.room().entries.length;
+    const req = groupInput(id, route);
+
+    await assert.rejects(planGroup(f, id, route), /模型|授权|原会话/u);
+    assert.equal(f.c.batch, null);
+    const report = await f.context(req);
+    assert.equal(report.owner, id);
+    const cont = await choose(f, req, { mode: "continue" }, report);
+    await assert.rejects(planGroup(f, id, route, cont), /模型|授权|原会话/u);
+    assert.equal(f.c.batch, null);
+
+    const emptyChoice = await choose(f, req, { mode: "empty" }, report);
+    const emptyBatch = await planGroup(f, id, route, emptyChoice);
+    assertBranched(f, emptyBatch, { old, id, model: route.model, branch: "empty" });
+
+    f.c.batch = null;
+    const replyItem = report.items.find((i) => i.anchor === handoff.messageId);
+    assert.ok(replyItem);
+    const freshChoice = await choose(f, req, { mode: "fresh", items: [replyItem] }, report);
+    const freshBatch = await planGroup(f, id, route, freshChoice);
+    assertBranched(f, freshBatch, {
+      old,
+      id,
+      model: route.model,
+      branch: "fresh",
+      references: [{ kind: "reply", anchor: handoff.messageId }],
+    });
+
+    f.c.batch = null;
+    pr.runs = [];
+    assert.throws(
+      () => proposeRound(f.c, f.input(groupInput(id, route, emptyChoice)), project),
+      /原任务|核对/u,
+    );
+    assert.equal(f.c.batch, null);
+    assert.equal(f.room().entries.length, beforeEntries);
+  }
+});
+
+test("readonly, imported, historyOnly and cross-env rooms render legacy pending/localCheck/localToken without counts, owners or actions", async (t) => {
+  const { eligible, retention } = await import("./macos/native/archive.mjs");
+  const baseTime = 1710000000000;
+  function populateLegacy(f, patch = {}) {
+    const activeMsg = f.add(route, "旧运行输出", "运行中任务");
+    const pr = f.c.projected.get(activeMsg.threadId);
+    const run = pr.runs[0];
+    run.status = "running";
+    delete run.completedAt;
+    const reqFields = {
+      id: "req-legacy",
+      threadId: activeMsg.threadId,
+      nodeId: "node-legacy",
+      providerTurnId: "turn-legacy",
+      runId: run.id,
+    };
+    pr.runtimeRequests = [
+      { ...reqFields, status: "pending", responseCapability: { type: "live" } },
+    ];
+    pr.turnItems.push({
+      ...reqFields,
+      id: "card-legacy",
+      requestId: reqFields.id,
+      status: "waiting",
+      type: "approval_request",
+      requestKind: "command",
+      prompt: "legacy-approval",
+    });
+    const pendingPacketId = uuid();
+    const room = f.room();
+    room.entries[0].packets[0].receipt.status = "active";
+    room.entries.push({
+      id: uuid(),
+      time: baseTime + 5000,
+      text: "遗留待发送",
+      kind: "follow",
+      packets: [
+        {
+          to: route.member,
+          from: "me",
+          threadId: uuid(),
+          messageId: pendingPacketId,
+          agentId: primary.id,
+          model: route.model,
+          chatModel: route.model,
+          state: "pending",
+          body: "遗留待发送",
+        },
+      ],
+    });
+    room.local = [
+      {
+        id: uuid(),
+        role: "assistant",
+        name: "小弦",
+        state: "waiting",
+        time: baseTime + 6000,
+        body: "历史安装检查",
+        localOnly: true,
+        localCheck: {
+          token: uuid(),
+          label: "Codex",
+          project: project.name,
+          scope: "fixed",
+          member: "codex",
+        },
+      },
+      {
+        id: uuid(),
+        role: "assistant",
+        name: "小弦",
+        state: "running",
+        time: baseTime + 7000,
+        body: "历史检查执行中",
+        localOnly: true,
+        localToken: uuid(),
+      },
+    ];
+    Object.assign(room, patch);
+    f.c.store.save(room);
+    f.c.active.add(pendingPacketId);
+    return { activeMsg, pendingPacketId };
+  }
+
+  for (const [label, patch] of [
+    ["readonly", { readonly: true }],
+    ["imported", { imported: true }],
+    ["historyOnly", { historyOnly: true }],
+    ["cross-env", { environmentId: "other-env" }],
+  ]) {
+    const f = fixture(t);
+    const { activeMsg, pendingPacketId } = populateLegacy(f, patch);
+    const id = f.c.selected;
+    const before = structuredClone(f.c.store.room(id));
+    const view = viewOf(f.c.store.room(id), f.c.projected, {
+      loaded: true,
+      active: f.c.active,
+      environment: "local",
+    });
+    assert.equal(view.activeCount, 0, label);
+    assert.equal(view.pending, 0, label);
+    assert.deepEqual(view.owners, [], label);
+    assert.ok(view.state !== "running" && view.state !== "waiting", label);
+    const activeRow = view.rows.find((r) => r.id === activeMsg.messageId);
+    assert.deepEqual(activeRow.requests, [], label);
+    assert.equal(activeRow.canStop, false, label);
+    assert.equal(activeRow.canRepair, false, label);
+    assert.equal(activeRow.resumable, false, label);
+    const pendingRow = view.rows.find((r) => r.id === pendingPacketId);
+    assert.equal(pendingRow.canStop, false, label);
+    const checkRow = view.rows.find((r) => r.body === "历史安装检查");
+    assert.ok(checkRow, label);
+    assert.equal(checkRow.localCheck, undefined, label);
+    const tokenRow = view.rows.find((r) => r.body === "历史检查执行中");
+    assert.ok(tokenRow, label);
+    assert.equal(tokenRow.localToken, undefined, label);
+
+    const state = published(f);
+    const summary = state.rooms.find((r) => r.id === id);
+    assert.equal(summary.readonly, true, label);
+    assert.equal(summary.active, 0, label);
+    assert.equal(summary.pending, 0, label);
+    assert.ok(summary.state !== "running" && summary.state !== "waiting", label);
+    assert.deepEqual(state.owners, [], label);
+    assert.equal(
+      eligible(f.c.store.room(id), view, baseTime + retention + 1, null, f.c),
+      false,
+      label,
+    );
+    assert.deepEqual(f.c.store.room(id), before, label);
+  }
+
+  // Real active room keeps its counts, owners, requests and actionable local check/stop flags.
+  {
+    const f = fixture(t);
+    const { activeMsg } = populateLegacy(f);
+    const view = f.c.view(f.room());
+    assert.ok(view.activeCount >= 2);
+    assert.ok(view.pending >= 2);
+    assert.ok(view.owners.length >= 1);
+    assert.equal(view.state, "waiting");
+    const activeRow = view.rows.find((r) => r.id === activeMsg.messageId);
+    assert.equal(activeRow.requests.length, 1);
+    assert.equal(activeRow.canStop, true);
+    assert.ok(view.rows.find((r) => r.body === "历史安装检查")?.localCheck);
+    assert.ok(view.rows.find((r) => r.body === "历史检查执行中")?.localToken);
+  }
+});

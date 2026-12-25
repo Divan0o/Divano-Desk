@@ -224,9 +224,14 @@ struct SineRules: Decodable, Sendable {
     let terms = shared.privateLabels.values.joined()
     if terms.contains(where: { folded.contains($0) }) { return true }
     for word in shared.privateLabelWords where !word.isEmpty {
+      let sep = #"[\W_\p{M}\p{Cf}\u034F\u180E\u200C\u200D]*"#
       let body = word.map { NSRegularExpression.escapedPattern(for: String($0)) }
-        .joined(separator: #"[\W_\p{M}\p{Cf}\u034F\u180E\u200C\u200D]*"#)
-      let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + "(?![a-z])" : body
+        .joined(separator: sep)
+      let plural =
+        ["token", "phone", "pin", "otp", "cvc", "cvv"].contains(word)
+        ? "(?:" + sep + "s)?"
+        : ""
+      let pattern = word.allSatisfy(\.isASCII) ? "(?<![a-z])" + body + plural + "(?![a-z])" : body
       let count = countMatches(of: pattern, in: key)
       if count == 0 { continue }
       if word == "pin" {

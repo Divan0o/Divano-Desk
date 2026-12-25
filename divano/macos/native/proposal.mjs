@@ -303,13 +303,7 @@ function job(c, room, a, m, reading = false) {
   if (!reading && prior) {
     need(!c.active.has(prior.messageId), "这位助手还在执行上一轮。");
     if (m.to === "api")
-      need(
-        prior.state === "sent" &&
-          prior.apiReply &&
-          route.model === (prior.chatModel ?? prior.model ?? person.model),
-        "上一条 API 消息尚未确认，请核对本轮模型。",
-      );
-    else if (a.mode !== "goal") checkResumption(room, prior, projection, route.model);
+      need(prior.state === "sent" && prior.apiReply, "上一条 API 消息尚未确认，请核对本轮模型。");
   }
   const stamp = connectionStamp(c.home, providerOf(c.cfg, m.to));
   const ownerIdentity = identity(c, route, model.profile);
@@ -355,6 +349,16 @@ function job(c, room, a, m, reading = false) {
   else if (m.to !== "api") packet.identityUnbound = true;
   if (!reading && !m.chairModel && !["goal", "resume"].includes(a.mode))
     prepareContext(c, room, j, a.id, a.contexts?.[id]);
+  if (!reading && j.prior) {
+    if (m.to === "api")
+      need(
+        j.prior.state === "sent" &&
+          j.prior.apiReply &&
+          route.model === (j.prior.chatModel ?? j.prior.model ?? person.model),
+        "上一条 API 消息尚未确认，请核对本轮模型。",
+      );
+    else if (a.mode !== "goal") checkResumption(room, j.prior, projection, route.model);
+  }
   if (!reading && m.to === "antigravity" && j.prior?.effort && !route.effort) {
     need(model.wire.options, "无法确认原会话的默认强度，请手动选择思考强度或新开话题。");
   }

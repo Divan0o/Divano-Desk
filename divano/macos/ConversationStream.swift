@@ -102,8 +102,9 @@ private struct ChatRow: View {
   @SineState private var copied = false
   private var size: CGFloat { 17 * scale }
   private var busy: Bool {
-    row.flag("canStop")
-      || ["running", "starting", "preparing", "sending", "queued"].contains(row["state"])
+    !readonly
+      && (row.flag("canStop")
+        || ["running", "starting", "preparing", "sending", "queued"].contains(row["state"]))
   }
   private var owner: String { row["owner"] }
   var body: some View {
@@ -125,7 +126,7 @@ private struct ChatRow: View {
         PersonFace(
           person: row, size: 35,
           active: (busy && row["state"] != "waiting")
-            || (computerBeat == row["thread"] && !computerBeat.isEmpty))
+            || (!readonly && computerBeat == row["thread"] && !computerBeat.isEmpty))
         VStack(alignment: .leading, spacing: 10) {
           HStack(spacing: 10) {
             Text(row["name"]).font(.system(size: 16 * min(scale, 1.2), weight: .semibold))
@@ -135,7 +136,7 @@ private struct ChatRow: View {
                 row["state"] == "waiting" ? Ink.warning : Ink.sub)
             }
             Spacer(minLength: 0)
-            if row.flag("canStop") {
+            if !readonly && row.flag("canStop") {
               Button {
                 model.send(
                   "stop",
@@ -192,11 +193,18 @@ private struct ChatRow: View {
           if !readonly && !archived {
             RowRecovery(model: model, row: row)
           }
-          if !row.child("localCheck").empty { InstallCard(model: model, row: row) }
-          ForEach(row.items("requests")) { req in
-            ApprovalCard(model: model, row: row, request: req).id(req["token"])
+          if !readonly && !row.child("localCheck").empty {
+            InstallCard(model: model, row: row)
+          } else if readonly && !row.child("localCheck").empty {
+            Label("仅供查看的历史检查记录", systemImage: "lock")
+              .font(.system(size: 14)).foregroundStyle(Ink.sub)
           }
-          if row["state"] == "waiting" && row.items("requests").isEmpty
+          if !readonly {
+            ForEach(row.items("requests")) { req in
+              ApprovalCard(model: model, row: row, request: req).id(req["token"])
+            }
+          }
+          if !readonly && row["state"] == "waiting" && row.items("requests").isEmpty
             && row.child("localCheck").empty
           {
             HStack {

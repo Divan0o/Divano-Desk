@@ -205,6 +205,164 @@ import SwiftUI
     precondition(model.skillMenu == nil && calls.count == disconnectStart)
     model.online = true
     model.setState(SineItem(idleRoom))
+    // Re-entrant editing panel reporting, archive room switch closing stale panels, and non-recursive sync.
+    for panelID in ["goal", "context", "round", "confirm"] {
+      let panelStart = calls.count
+      model.panel = SinePanel(id: panelID)
+      precondition(model.isEditing(idleID) && !model.canArchiveRoom(idleID))
+      precondition(calls.count == panelStart + 1)
+      precondition(
+        calls.last?["op"] == "editing" && calls.last?.id == idleID
+          && calls.last?.flag("active") == true && calls.last?.raw["text"] == nil)
+      // Toggling skillMenu or setting the same panel must not send duplicate editing events.
+      model.toggleSkills()
+      model.panel = SinePanel(id: panelID)
+      precondition(calls.count == panelStart + 1)
+      model.cancelSkills()
+      model.panel = nil
+      precondition(calls.count == panelStart + 2)
+      precondition(
+        calls.last?["op"] == "editing" && calls.last?.id == idleID
+          && calls.last?.flag("active") == false)
+      // Switching to another room or blank room (e.g. archive switch) closes the panel and releases old room editing state.
+      for destination in ["other", ""] {
+        model.setState(SineItem(idleRoom))
+        model.panel = SinePanel(id: panelID)
+        let beforeSwitch = calls.count
+        var target = idleRoom
+        target["id"] = destination
+        model.setState(SineItem(target))
+        precondition(model.panel == nil, panelID + "->" + destination)
+        precondition(calls.count == beforeSwitch + 1, panelID + "->" + destination)
+        precondition(
+          calls.last?["op"] == "editing" && calls.last?.id == idleID
+            && calls.last?.flag("active") == false, panelID + "->" + destination)
+      }
+      model.setState(SineItem(idleRoom))
+    }
+    // Switching away while a room-scoped nonce is in flight must not mark the new room as editing.
+    let originNonce = UUID().uuidString.lowercased()
+    model.refreshDraft("在途请求")
+    model.begin(["mode": "direct", "text": model.draft])
+    precondition(!model.nonce.isEmpty)
+    let beforeOriginSwitch = calls.count
+    var switchTarget = idleRoom
+    switchTarget["id"] = "other"
+    model.setState(SineItem(switchTarget))
+    precondition(model.panel == nil)
+    precondition(
+      calls.dropFirst(beforeOriginSwitch).filter { $0["op"] == "editing" }.allSatisfy {
+        $0.id == idleID && $0.flag("active") == false
+      })
+    precondition(
+      !calls.dropFirst(beforeOriginSwitch).contains {
+        $0["op"] == "editing" && $0.id == "other" && $0.flag("active") == true
+      })
+    model.abandon()
+    precondition(!originNonce.isEmpty)
+    model.setState(SineItem(idleRoom))
+    // Re-entrant post closing the panel during editing(true) must settle without recursion.
+    let savedPost = model.post
+    var reentered = false
+    var reentrantOps = [SineItem]()
+    model.post = { data in
+      let item = SineItem(data)
+      reentrantOps.append(item)
+      if !reentered && item["op"] == "editing" && item.flag("active") == true {
+        reentered = true
+        model.panel = nil
+      }
+      return true
+    }
+    model.panel = SinePanel(id: "goal")
+    model.post = savedPost
+    precondition(
+      reentered && model.panel == nil && reentrantOps.count == 2
+        && reentrantOps[0]["op"] == "editing" && reentrantOps[0].flag("active") == true
+        && reentrantOps[1]["op"] == "editing" && reentrantOps[1].flag("active") == false)
+    // Fallback write failures must not clear unrelated in-flight nonce/context; response/checkDecision release only matching lock.
+    let activeTurn = UUID().uuidString.lowercased()
+    let staleTurn = UUID().uuidString.lowercased()
+    let activeCtx = UUID().uuidString.lowercased()
+    let staleCtx = UUID().uuidString.lowercased()
+    model.nonce = activeTurn
+    model.preview = SineItem(["nonce": activeTurn, "token": "tok-preview"])
+    model.panel = SinePanel(id: "confirm")
+    model.recordDispatchTickets(["job-active": "ticket-active"], for: activeTurn)
+    model.ticketByJob["job-older"] = "ticket-older"
+    model.context.saving = true
+    model.context.loading = true
+    model.context.locating = true
+    model.context.request = activeCtx
+    model.locks = ["tok-a", "tok-b", "chk-a", "chk-b"]
+    var refuseOp = ""
+    model.post = { data in
+      let item = SineItem(data)
+      calls.append(item)
+      return item["op"] != refuseOp
+    }
+    for unrelated in ["rename", "flag", "stop", "resolve", "rebindGoal"] {
+      refuseOp = unrelated
+      precondition(!model.send(unrelated, ["id": idleID]))
+      precondition(
+        model.nonce == activeTurn && model.panel?.id == "confirm"
+          && model.context.saving && model.context.loading && model.context.locating
+          && model.context.request == activeCtx
+          && model.ticketByJob["job-active"] == "ticket-active"
+          && model.locks == ["tok-a", "tok-b", "chk-a", "chk-b"])
+    }
+    refuseOp = "context"
+    precondition(!model.send("context", ["id": idleID, "nonce": staleCtx]))
+    precondition(model.context.saving && model.context.request == activeCtx)
+    refuseOp = "abandon"
+    model.message = "keep-msg"
+    precondition(!model.send("abandon", ["nonce": staleTurn]))
+    precondition(model.nonce == activeTurn && model.panel?.id == "confirm" && model.message == "keep-msg")
+    refuseOp = "dispatch"
+    precondition(!model.send("dispatch", ["nonce": staleTurn, "token": "tok-stale"]))
+    precondition(
+      model.nonce == activeTurn && model.panel?.id == "confirm"
+        && model.ticketByJob["job-active"] == "ticket-active")
+    refuseOp = "response"
+    precondition(!model.send("response", ["id": "other-room", "token": "tok-b"]))
+    precondition(model.locks == ["tok-a", "tok-b", "chk-a", "chk-b"])
+    precondition(!model.send("response", ["id": idleID, "token": "tok-a"]))
+    precondition(
+      model.locks == ["tok-b", "chk-a", "chk-b"]
+        && model.nonce == activeTurn && model.context.saving && model.context.request == activeCtx)
+    refuseOp = "checkDecision"
+    precondition(!model.send("checkDecision", ["id": idleID, "token": "chk-a"]))
+    precondition(
+      model.locks == ["tok-b", "chk-b"]
+        && model.nonce == activeTurn && model.context.saving && model.context.request == activeCtx)
+    // Matching dispatch failure closes only the matching pending turn and revokes only its tickets.
+    refuseOp = "dispatch"
+    precondition(!model.send("dispatch", ["nonce": activeTurn, "token": "tok-deliv"]))
+    precondition(
+      model.nonce.isEmpty && model.panel == nil
+        && model.ticketByJob["job-active"] == nil && model.ticketByJob["job-older"] == "ticket-older"
+        && model.context.saving && model.context.request == activeCtx)
+    // Matching confirm failure clears only the matching pending turn and closes confirm panel.
+    let confirmTurn = UUID().uuidString.lowercased()
+    model.nonce = confirmTurn
+    model.preview = SineItem(["nonce": confirmTurn, "token": "tok-c"])
+    model.panel = SinePanel(id: "confirm")
+    refuseOp = "confirm"
+    precondition(!model.send("confirm", ["nonce": confirmTurn, "token": "tok-c"]))
+    precondition(
+      model.nonce.isEmpty && model.panel == nil
+        && model.context.saving && model.context.request == activeCtx)
+    // Matching abandon failure clears matching turn without overwriting message.
+    let abandonTurn = UUID().uuidString.lowercased()
+    model.nonce = abandonTurn
+    model.panel = SinePanel(id: "confirm")
+    model.message = "保留提示"
+    refuseOp = "abandon"
+    precondition(!model.send("abandon", ["nonce": abandonTurn]))
+    precondition(model.nonce.isEmpty && model.panel == nil && model.message == "保留提示")
+    model.context = ContextSession()
+    model.locks = []
+    model.post = savedPost
     // ArchivePanel display whitelist supports current and legacy messages without 0600/0400 directory guidance.
     for failure in ArchiveFailure.allCases {
       precondition(ArchivePanel.displayError(failure.rawValue) == failure.message)
@@ -1613,12 +1771,24 @@ import SwiftUI
       locked.newRoom()
       locked.show("settings")
       locked.closePanel()
-      precondition(locked.panel?.id == "context" && !locked.isSwitching && sent.isEmpty)
+      precondition(locked.panel?.id == "context" && !locked.isSwitching)
+      if room.isEmpty {
+        precondition(sent.isEmpty)
+      } else {
+        precondition(
+          sent.count == 1 && sent[0]["op"] == "editing" && sent[0].id == room
+            && sent[0].flag("active") == true && sent[0].raw["text"] == nil)
+      }
       locked.context.request = "stale"
       locked.receive("snapshotLost", [:])
       precondition(!locked.context.saving && locked.context.request.isEmpty)
       locked.receive("contextApplied", ["id": room, "nonce": "stale"])
-      precondition(locked.panel?.id == "context" && sent.map { $0["op"] } == ["snapshot"])
+      precondition(locked.panel?.id == "context")
+      if room.isEmpty {
+        precondition(sent.map { $0["op"] } == ["snapshot"])
+      } else {
+        precondition(sent.map { $0["op"] } == ["editing", "snapshot"])
+      }
       sent.removeAll()
       locked.panel = nil
       let nonce = UUID().uuidString.lowercased()
@@ -1630,7 +1800,14 @@ import SwiftUI
       locked.newRoom()
       locked.receive("snapshotLost", [:])
       precondition(locked.panel?.id == "confirm" && !locked.isSwitching && locked.nonce == nonce)
-      precondition(sent.map { $0["op"] } == ["snapshot"])
+      if room.isEmpty {
+        precondition(sent.map { $0["op"] } == ["snapshot"])
+      } else {
+        precondition(
+          sent.map { $0["op"] } == ["editing", "editing", "snapshot"]
+            && sent[0].id == room && sent[0].flag("active") == false
+            && sent[1].id == room && sent[1].flag("active") == true)
+      }
       locked.closePanel()
       precondition(locked.nonce.isEmpty && locked.panel == nil)
       let delayed = start()
@@ -2886,6 +3063,34 @@ import SwiftUI
     }
     for blocked in ["API\u{034F}Token 预算", "手机\u{034F}端适配方案", "API\u{180E}Token 预算"] {
       precondition(SineRules.isPrivateLabel(blocked), blocked)
+    }
+    // Requirement 1 regression: high-confidence English compound and plural fields stay blocked; safe terms stay allowed.
+    for blocked in [
+      "phoneNumber", "mobilePhone", "cellPhone", "authToken", "apiToken", "sessionToken",
+      "csrfToken", "accessToken", "pinCode", "otpCode", "2faCode", "cardCVV", "cardCVC",
+      "API Tokens", "Tokens", "Phones", "PINs", "OTPs", "CVCs", "CVVs", "phoneNumbers",
+      "mobile_phone", "cell-phone", "auth_tokens", "session_token", "csrf-token",
+      "pin_code", "otp_code", "2fa_code", "card_cvv", "card_cvc",
+      "API\u{034F}Tokens", "ph\u{0301}one\u{200D}Number", "t\u{200D}o\u{200D}k\u{200D}e\u{200D}n\u{200D}s",
+      "card\u{0301}CVV", "2\u{200D}fa\u{0301}Code", "P\u{0130}NCode", "cell\u{200C}Phones",
+    ] {
+      precondition(SineRules.isPrivateLabel(blocked), blocked)
+      let form = b.replacingOccurrences(of: "主题", with: blocked)
+      let parsed = cache.entry(SineItem(["id": "block-r1-" + blocked, "body": form]))
+      if blocked == "API\u{034F}Tokens" {
+        precondition(ReplyCard(form) == nil && parsed.card == nil, blocked)
+      } else {
+        precondition(parsed.blocked && parsed.card == nil, blocked)
+      }
+    }
+    for allowed in [
+      "OpenCV C++", "OpenCV Version", "Step 2: Fast", "手机端适配", "每轮 Token 预算",
+      "/pin", "pin 依赖", "iPhones", "headphones", "Token 预算",
+    ] {
+      precondition(!SineRules.isPrivateLabel(allowed), allowed)
+      let form = b.replacingOccurrences(of: "主题", with: allowed)
+      let parsed = cache.entry(SineItem(["id": "ok-r1-" + allowed, "body": form]))
+      precondition(!parsed.blocked && parsed.card != nil, allowed)
     }
     // Requirement 4 regression: openContext and useCard are mutually exclusive across direct and group chats without polluting state.
     let directCtx = session(snapshot)
