@@ -1,3 +1,7 @@
+import { Routines } from "./scheduler.ts";
+import { skills } from "./skills.ts";
+import { vault, propose, applyMemory } from "./memory.ts";
+import { VaultWriters } from "./files.ts";
 import { NodeCrypto, NodePath } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
@@ -28,8 +32,10 @@ export type Settings = {
 export type Dispatch = { botId: string; prompt: string; key: string; depth?: number };
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
 export class BotEngine extends Executions {
-  constructor(home: string, provider: Provider, clock = Date.now) {
-    super(new BotStore(home, clock), provider, clock);
+  readonly routines = new Routines(this);
+  private writers = new VaultWriters();
+  constructor(home: string, provider: Provider, clock = Date.now, build = "") {
+    super(new BotStore(home, clock, build), provider, clock);
   }
   configure(input: Settings, id?: string, generation?: number) {
     const s = this.s;
@@ -62,6 +68,17 @@ export class BotEngine extends Executions {
         const revoke =
           b.vault_dir_rel !== slug || b.autonomy_tier !== tier || !sameBinding(b, binding);
         if (revoke) {
+          s.run(
+            "UPDATE bots SET auto_trigger_enabled=0,auto_trigger_meta=? WHERE bot_id=?",
+            JSON.stringify({
+              operator: "system_revoke",
+              scope: id,
+              effective_at: now,
+              queued_job_policy: "cancel_queued",
+            }),
+            id,
+          );
+          s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
           for (const { job_id } of s.all<Job>(
             "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
             id,
@@ -106,6 +123,7 @@ export class BotEngine extends Executions {
       s.event("bot", botId, id ? "updated" : "created", now);
     });
     for (const job of release) this.release(job);
+    this.routines.sync();
     return botId;
   }
   dispatch(input: Dispatch) {
@@ -113,44 +131,65 @@ export class BotEngine extends Executions {
     const depth = input.depth ?? 0;
     need(Number.isInteger(depth) && depth >= 0 && depth <= 2, "任务层级超出限制。");
     need(depth === 0 && /^[a-f0-9-]{36}$/iu.test(input.key), invalid);
-    const prompt = text(input.prompt, 4096, true);
-    const jobId = s.tx(() => {
-      const old = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", input.key);
-      if (old) {
-        need(old.bot_id === input.botId && old.input_prompt === prompt, invalid);
-        return old.job_id;
-      }
-      const b = botFor(s, input.botId);
-      need(b.status === "active", invalid);
-      const now = this.clock(),
-        id = NodeCrypto.randomUUID();
-      const path = directory(s.root, b.vault_dir_rel, id);
-      s.run(
-        `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
-       VALUES(?,?,NULL,?,?,?,'desktop_chat',?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?)`,
-        id,
-        b.bot_id,
-        id,
-        depth,
-        NodeCrypto.randomUUID(),
-        input.key,
-        b.display_name,
-        prompt,
-        hash(prompt),
-        path,
-        b.auth_generation,
-        b.provider_id,
-        b.model_id,
-        b.connection_stamp,
-        b.account_stamp,
-        now,
-        now,
-      );
-      s.event("job", id, "queued", now);
+    const id = s.tx(() => this.enqueue(input));
+    this.begin(id);
+    return id;
+  }
+  proposeMemory(jobId: string, addition: string) {
+    const s = this.s;
+    return s.tx(() => {
+      const source = jobFor(s, jobId);
+      need(source.status === "completed" && authorized(s, source, this.provider), invalid);
+      const id = this.enqueue({
+        botId: source.bot_id,
+        prompt: addition,
+        key: NodeCrypto.randomUUID(),
+      });
+      transition(s, jobFor(s, id), "running", this.clock());
+      propose(s, jobFor(s, id), this.clock());
       return id;
     });
-    this.begin(jobId);
-    return jobId;
+  }
+  enqueue(input: Dispatch, routineId: string | null = null, source = "desktop_chat") {
+    const s = this.s;
+    need(s.db.isTransaction, invalid);
+    const prompt = text(input.prompt, 4096, true);
+
+    const old = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", input.key);
+    if (old) {
+      need(old.bot_id === input.botId && old.input_prompt === prompt, invalid);
+      return old.job_id;
+    }
+    const b = botFor(s, input.botId);
+    need(b.status === "active", invalid);
+    const now = this.clock(),
+      id = NodeCrypto.randomUUID();
+    const path = directory(s.root, b.vault_dir_rel, id);
+    s.run(
+      `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?)`,
+      id,
+      b.bot_id,
+      routineId,
+      id,
+      0,
+      NodeCrypto.randomUUID(),
+      source,
+      input.key,
+      b.display_name,
+      prompt,
+      hash(prompt),
+      path,
+      b.auth_generation,
+      b.provider_id,
+      b.model_id,
+      b.connection_stamp,
+      b.account_stamp,
+      now,
+      now,
+    );
+    s.event("job", id, "queued", now);
+    return id;
   }
   begin(id: string) {
     const s = this.s;
@@ -228,7 +267,7 @@ export class BotEngine extends Executions {
   }
   finish(j: Job) {
     const s = this.s;
-    const actions = actionsFor(s, j.job_id);
+    const actions = actionsFor(s, j.job_id).filter((a) => a.status !== "cancelled");
     if (
       !actions.length ||
       !actions.every((a) => a.status === "confirmed_success" || a.status === "confirmed_failed")
@@ -247,12 +286,22 @@ export class BotEngine extends Executions {
         artifacts.push({ name: "result.md", digest });
       }
       if (!s.get("SELECT 1 FROM runlog_entries WHERE job_id=?", j.job_id)) {
-        const entry = nowISO(j.created_at) + " desktop_chat " + (reply ? "result.md" : "已核对");
+        const entry =
+          nowISO(j.created_at) +
+          " " +
+          j.trigger_source +
+          " " +
+          (reply
+            ? "result.md"
+            : actions.at(-1)?.action_kind === "memory.append"
+              ? "MEMORY.md"
+              : "已核对");
         const digest = appendRunlog(NodePath.join(s.root, b.vault_dir_rel), j.job_id, entry);
         s.run(
-          "INSERT INTO runlog_entries VALUES(?,?,'desktop_chat',?,?)",
+          "INSERT INTO runlog_entries VALUES(?,?,?,?,?)",
           j.job_id,
           j.bot_id,
+          j.trigger_source,
           digest,
           this.clock(),
         );
@@ -268,6 +317,20 @@ export class BotEngine extends Executions {
   }
   async drive(id: string) {
     const s = this.s;
+    const job = jobFor(s, id);
+    const last = actionsFor(s, id).at(-1);
+    if (last?.action_kind === "memory.append") {
+      if (job.status !== "running") return;
+      await this.writers.write(vault(s, job), () => {
+        if (this.closing || jobFor(s, id).status !== "running") return;
+        if (
+          last.status === "confirmed_success" ||
+          applyMemory(s, this.provider, last, this.clock())
+        )
+          this.complete(id);
+      });
+      return;
+    }
     for (const a of actionsFor(s, id)) {
       if (a.status === "executing" || a.status === "outcome_unknown") await this.recoverAction(a);
       if (this.closing) return;
@@ -286,6 +349,12 @@ export class BotEngine extends Executions {
       }
       if (current?.status !== "confirmed_success") return;
     }
+    await this.writers.write(vault(s, job), () => {
+      if (!this.closing) this.complete(id);
+    });
+  }
+  private complete(id: string) {
+    const s = this.s;
     s.tx(() => {
       const j = jobFor(s, id);
       if (j.status !== "running") return;
@@ -356,22 +425,32 @@ export class BotEngine extends Executions {
       } else this.schedule(j.job_id);
     }
   }
+  trackSnapshot() {
+    return this.s.tx(() => ({ ...this.s.cursor(), data: this.snapshot() }));
+  }
   snapshot(): typeof BotSnapshot.Type {
     const s = this.s;
     return {
+      routines: this.routines.list(),
+      skills: skills(s).map(({ id, botId, title }) => ({ id, botId, title })),
+      loggedThreads: s
+        .all<{ id: string }>(
+          "SELECT thread_id id FROM job_runs JOIN runlog_entries USING(job_id) WHERE thread_id IS NOT NULL",
+        )
+        .map((r) => r.id),
       bots: s.all<(typeof BotSnapshot.Type)["bots"][number]>(
-        "SELECT bot_id id,display_name name,slug,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier FROM bots ORDER BY updated_at DESC",
+        "SELECT bot_id id,display_name name,slug,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed FROM bots ORDER BY updated_at DESC",
       ),
       jobs: s.all<
         (typeof BotSnapshot.Type)["jobs"][number]
-      >(`SELECT j.job_id id,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
+      >(`SELECT j.job_id id,j.bot_id botId,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
      a.action_id actionId,a.attempt_count attempt,a.status execution,CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop' THEN 'manual' ELSE 'provider' END receipt
      FROM job_runs j LEFT JOIN action_executions a ON a.rowid=(SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)
      WHERE j.status IN ('running','queued','needs_approval','needs_verification','blocked')
      OR j.job_id IN (SELECT job_id FROM job_runs ORDER BY updated_at DESC LIMIT 32)
      ORDER BY j.updated_at DESC`),
       tickets: s.all<(typeof BotSnapshot.Type)["tickets"][number]>(
-        `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,j.input_prompt prompt,j.model_id model,j.title name
+        `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
      FROM approval_tickets t JOIN job_runs j ON j.job_id=t.job_id JOIN bots b ON b.bot_id=t.bot_id
      WHERE t.status='pending' AND t.expires_at>? AND t.auth_generation=b.auth_generation AND j.status='needs_approval' ORDER BY t.created_at`,
         this.clock(),
@@ -381,6 +460,11 @@ export class BotEngine extends Executions {
   close() {
     this.closing = true;
     for (const id of this.workers.keys()) this.release(id);
-    this.s.db.close();
+    this.routines.close();
+    try {
+      this.s.checkpoint();
+    } finally {
+      this.s.db.close();
+    }
   }
 }

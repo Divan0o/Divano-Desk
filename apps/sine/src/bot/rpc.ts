@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
+import { extract, saveSkill, skills } from "./skills.ts";
 import { BotEngine } from "./orchestrator.ts";
 import { TextProvider } from "./provider.ts";
 import { badCheckpoint, invalid, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
@@ -31,6 +32,10 @@ export const layer = Layer.effect(
       Config.withDefault(""),
       Effect.orElseSucceed(() => ""),
     );
+    const build = yield* Config.String("SINE_BOT_BUILD").pipe(
+      Config.withDefault(""),
+      Config.orElse(() => Config.succeed("")),
+    );
     const provider = new TextProvider(config.baseDir, binary);
     const refresh = Effect.gen(function* () {
       provider.providers = yield* registry.refresh(ProviderDriverKind.make("codex"));
@@ -38,7 +43,7 @@ export const layer = Layer.effect(
     const engine = yield* Effect.acquireRelease(
       Effect.sync(() => {
         try {
-          return new BotEngine(config.baseDir, provider);
+          return new BotEngine(config.baseDir, provider, Date.now, build);
         } catch {
           return null;
         }
@@ -67,6 +72,18 @@ export const layer = Layer.effect(
       Effect.repeat(Schedule.spaced("5 seconds")),
       Effect.forkScoped,
     );
+    yield* Effect.gen(function* () {
+      const queued = yield* Effect.try({ try: () => engine.routines.collect(), catch: safeIssue });
+      if (queued.length) {
+        yield* refresh;
+        yield* Effect.try({
+          try: () => {
+            for (const row of queued) engine.begin(row.job_id);
+          },
+          catch: safeIssue,
+        });
+      }
+    }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("1 second")), Effect.forkScoped);
     return { engine, refresh };
   }),
 );
@@ -91,6 +108,10 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
       }),
     );
   });
+  const read = <A>(fn: (e: BotEngine) => A) =>
+    Effect.try({ try: () => (engine ? fn(engine) : null), catch: safeIssue }).pipe(
+      Effect.orElseSucceed(() => null),
+    );
   return SineBotRpcGroup.toLayer(
     SineBotRpcGroup.of({
       "bots.create": (input) => run((e) => e.configure(input)),
@@ -103,23 +124,33 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
           e.verify(input.jobId, input.actionId, input.attempt, input.choice);
           e.schedule(input.jobId);
         }, input.choice === "resend"),
-      "jobs.getTrackSnapshot": () =>
-        Effect.sync(() => {
-          try {
-            return engine?.snapshot() ?? null;
-          } catch {
-            return null;
-          }
-        }),
-      "jobs.watch": () =>
+      "bots.setAutoTrigger": (input) => run((e) => e.routines.arm(input), false),
+      "routines.upsert": (input) => run((e) => e.routines.upsert(input), false),
+      "routines.list": () => read((e) => e.routines.list()),
+      "routines.setEnabled": (input) =>
+        run((e) => e.routines.setEnabled(input.id, input.enabled), false),
+      "routines.triggerNow": (input) => run((e) => e.routines.triggerNow(input.id, input.key)),
+      "memory.propose": (input) => run((e) => e.proposeMemory(input.jobId, input.addition)),
+      "skills.list": () =>
+        read((e) => skills(e.s).map(({ id, botId, title }) => ({ id, botId, title }))),
+      "skills.extractFromJob": (input) => read((e) => extract(e.s, input.jobId)),
+      "skills.save": (input) => run((e) => saveSkill(e.s, input, e.clock())),
+      "jobs.getTrackSnapshot": () => read((e) => e.trackSnapshot()),
+      "jobs.listEventsSince": (input) => read((e) => e.s.events(input)),
+      "jobs.subscribeDelta": (input) =>
         engine
-          ? Stream.callback<boolean>(
+          ? Stream.callback<ReturnType<typeof engine.s.events>>(
               (queue) =>
                 Effect.acquireRelease(
                   Effect.sync(() => {
-                    const changed = () => Queue.offerUnsafe(queue, true);
-                    engine.s.listeners.add(changed);
+                    let cursor = input;
+                    const changed = () => {
+                      const batch = engine.s.events(cursor);
+                      cursor = { daemon_epoch: batch.daemon_epoch, after_seq: batch.cursor_seq };
+                      Queue.offerUnsafe(queue, batch);
+                    };
                     changed();
+                    engine.s.listeners.add(changed);
                     return changed;
                   }),
                   (changed) =>
