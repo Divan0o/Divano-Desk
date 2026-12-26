@@ -1,6 +1,7 @@
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import {
   actionsFor,
+  isTrialJob,
   authorized,
   jobFor,
   transition,
@@ -50,6 +51,7 @@ export class Executions {
     worker?.release();
   }
   prepare(j: Job) {
+    need(!isTrialJob(j), invalid);
     let worker = this.workers.get(j.job_id);
     if (!worker) {
       worker = this.provider.prepare(j);
@@ -128,6 +130,7 @@ export class Executions {
       const resume = choice === "resend";
       // A merge is provable locally. A manual assertion is never sufficient.
       need(a.action_kind !== "worktree.merge" || choice !== "completed", stale);
+      need(!isTrialJob(j) || choice === "abort", stale);
       need(resume || choice === "completed" || choice === "abort", invalid);
       const valid = validCheckpoint(s, j);
       if (resume) need(valid && authorized(s, j, this.provider), stale);
@@ -161,6 +164,7 @@ export class Executions {
     });
   }
   async recoverAction(a: Action) {
+    need(a.action_kind === "provider.send", invalid);
     if (a.status === "executing") this.record(a);
     const j = jobFor(this.s, a.job_id);
     if (

@@ -9,6 +9,13 @@ import { decodeTrial, decodeEvo } from "../apps/sine/src/bot/harnessInput.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
 import { safeIssue } from "./macos/native/store.mjs";
 
+import { fixture, approveLive, settings, plan } from "./bot-fixture.mjs";
+import { startTrial, cancelTrial, setEvoEnabled } from "../apps/sine/src/bot/harness.ts";
+import { delegate } from "../apps/sine/src/bot/handoff.ts";
+import { actionsFor, botFor } from "../apps/sine/src/bot/domain.ts";
+import { readIsolated, writeIsolated, memory } from "../apps/sine/src/bot/files.ts";
+import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
+
 const draft = "- 提交报告\n- 提交报告\n- 核查时间";
 const material = "- 已核对发布范围和回退步骤\n- 已核对回退步骤";
 const checks = ["发布范围", "回退步骤"];
@@ -129,5 +136,441 @@ NodeTest.test(
     const empty = { ...source, material: checks.join("\n") };
     NodeAssert.equal(probeText(prepareProbe(empty, "domain", 1)), ref);
     NodeAssert.deepEqual(NodeFS.readdirSync(root), []);
+  },
+);
+
+const evo = (f, enabled = true, generation = 1) =>
+  setEvoEnabled(f.engine(), { enabled, botId: f.botId, generation });
+function trial(f, id) {
+  const row = f.engine().s.get("SELECT * FROM harness_trials WHERE trial_id=?", id);
+  return { ...row, children: [row.ref_job_id, ...JSON.parse(row.candidate_ids_json)] };
+}
+function vault(f) {
+  const s = f.engine().s;
+  return s.vault(botFor(s, f.botId));
+}
+async function compare(f, changes = {}) {
+  const e = f.engine(),
+    id = startTrial(e, options(f, { once: true, ...changes }));
+  const root = trial(f, id).root_job_id;
+  await e.active.get(root);
+  return trial(f, id);
+}
+
+NodeTest.test(
+  "EVO starts disabled, rejects appearance writes and never starts on ordinary jobs",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const p = options(f);
+    NodeAssert.throws(() => startTrial(e, p));
+    for (const key of ["evo", "evo_enabled", "evoEnabled"])
+      NodeAssert.throws(() => e.updateUiSynth({ botId: f.botId, [key]: true }));
+    const id = f.run(),
+      ticket = f.ticket();
+    evo(f);
+    NodeAssert.equal(botFor(s, f.botId).auth_generation, 1);
+    NodeAssert.equal(f.ticket().token, ticket.token);
+    await approveLive(e, id);
+    NodeAssert.equal(s.get("SELECT count(*) n FROM harness_trials").n, 0);
+    await f.restart();
+    NodeAssert.equal(botFor(f.engine().s, f.botId).evo_enabled, 1);
+    evo(f, false);
+    NodeAssert.throws(() => startTrial(f.engine(), p));
+    const once = await compare(f);
+    NodeAssert.equal(once.status, "completed");
+    NodeAssert.equal(botFor(f.engine().s, f.botId).evo_enabled, 0);
+    NodeAssert.equal(f.sent.length, 1);
+  },
+);
+
+NodeTest.test(
+  "k=1 binds Ref, general and domain to separate read-only jobs and only records dry runs",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    evo(f);
+    const p = options(f, {
+      actions: ["provider.send", "worktree.merge", "file.delete", "computer.use", "external.send"],
+    });
+    const id = startTrial(e, p),
+      row = trial(f, id);
+    NodeAssert.equal(startTrial(e, p), id);
+    NodeAssert.throws(() => startTrial(e, { ...p, adopt: "general" }));
+    NodeAssert.equal(row.mode, "parallel");
+    NodeAssert.equal(row.budget_k, 1);
+    NodeAssert.equal(new Set(row.children.map((c) => f.job(c).workspace_path)).size, 3);
+    const other = e.configure({ ...settings, slug: "worker" });
+    for (const child of [row.root_job_id, ...row.children]) {
+      NodeAssert.throws(() =>
+        delegate(e, {
+          parentId: child,
+          botId: other,
+          key: NodeCrypto.randomUUID(),
+          prompt: "派单",
+        }),
+      );
+      NodeAssert.throws(() => e.prepare(f.job(child)));
+      e.begin(child);
+    }
+    await e.active.get(row.root_job_id);
+    const done = trial(f, id);
+    NodeAssert.equal(done.status, "completed");
+    NodeAssert.equal(done.adopted_variant, "combined");
+    NodeAssert.match(done.contrast_summary_md, /仅干跑（已拦截 5 项）/u);
+    NodeAssert.match(
+      done.contrast_summary_md,
+      /模型发送、工作树合并、文件删除、电脑操作、外部发送/u,
+    );
+    NodeAssert.deepEqual(
+      row.children.map((c) => JSON.parse(f.job(c).scope_json).role),
+      ["reference", "general", "domain"],
+    );
+    for (const child of row.children) {
+      const j = f.job(child);
+      NodeAssert.equal(j.status, "completed");
+      NodeAssert.equal(j.depth, 1);
+      NodeAssert.equal(j.root_job_id, row.root_job_id);
+      NodeAssert.equal(j.parent_job_id, row.root_job_id);
+      NodeAssert.equal(JSON.parse(j.scope_json).effective, "L0_READONLY");
+      NodeAssert.equal(actionsFor(s, child).length, 1);
+      const a = f.action(child);
+      NodeAssert.equal(a.action_kind, "harness.probe");
+      NodeAssert.equal(a.status, "confirmed_success");
+      NodeAssert.equal(a.attempt_count, 1);
+      NodeAssert.equal(a.ticket_id, null);
+    }
+    NodeAssert.equal(f.prepared, 0);
+    NodeAssert.equal(f.sent.length, 0);
+    NodeAssert.equal(s.get("SELECT count(*) n FROM action_executions").n, 3);
+    NodeAssert.equal(s.get("SELECT count(*) n FROM runlog_entries").n, 0);
+    NodeAssert.equal(f.ticket().kind, "experience.append");
+    NodeAssert.equal(f.ticket().id, done.proposal_ticket_id);
+    NodeAssert.match(f.ticket().prompt, /Ref → 组合/u);
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), []);
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(vault(f), "EXPERIENCE.md")), false);
+    const before = f.approval();
+    await approveLive(e, row.root_job_id);
+    NodeAssert.throws(() => e.decide(before));
+    NodeAssert.equal(f.job(row.root_job_id).status, "completed");
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId).sort(), ["coverage", "dedupe"]);
+    const file = NodePath.join(vault(f), "EXPERIENCE.md");
+    const saved = NodeFS.readFileSync(file, "utf8");
+    NodeAssert.equal(NodeFS.statSync(file).mode & 0o777, 0o600);
+    NodeAssert.match(saved, /重复 1→0，命中 0\/2→2\/2/u);
+    NodeAssert.throws(() => readIsolated(vault(f), "EXPERIENCE.md"));
+    NodeAssert.throws(() => writeIsolated(vault(f), "experience.md", "改写"));
+    NodeAssert.throws(() => memory(vault(f), "SOUL.md"));
+    await f.restart();
+    const another = await compare(f);
+    NodeAssert.equal(another.adopted_variant, "reference");
+    NodeAssert.equal(f.job(another.ref_job_id).summary_md, done.composed_md);
+    NodeAssert.equal(another.proposal_ticket_id, null);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), saved);
+    NodeAssert.equal(f.prepared, 0);
+  },
+);
+
+NodeTest.test(
+  "Both schedule modes respect one root budget, operator preferences and no-evidence veto",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    e.configure({ ...settings, fanout: 2 }, f.botId, 1);
+    NodeAssert.throws(() => startTrial(e, options(f, { once: true, generation: 2 })));
+    NodeAssert.equal(s.get("SELECT count(*) n FROM job_runs").n, 0);
+    e.configure({ ...settings, fanout: 3 }, f.botId, 2);
+    const original = e.sandbox.contrast.bind(e.sandbox);
+    let active = 0,
+      peak = 0;
+    t.mock.method(e.sandbox, "contrast", async (...args) => {
+      peak = Math.max(peak, ++active);
+      try {
+        return await original(...args);
+      } finally {
+        active--;
+      }
+    });
+    const seq = await compare(f, { generation: 3, mode: "sequential", k: 2, adopt: "domain" });
+    NodeAssert.equal(seq.status, "completed");
+    NodeAssert.equal(seq.adopted_variant, "domain");
+    NodeAssert.equal(peak, 1);
+    NodeAssert.equal(f.job(seq.children[2]).summary_md, seq.composed_md);
+    const stale = f.approval();
+    evo(f, false, 3);
+    NodeAssert.throws(() => e.decide(stale));
+    const steady = await compare(f, {
+      generation: 3,
+      draft: "无重复项",
+      checks: ["缺少的检查"],
+      material: "缺少的检查",
+    });
+    NodeAssert.equal(peak, 3);
+    NodeAssert.equal(steady.status, "completed");
+    NodeAssert.equal(steady.adopted_variant, "reference");
+    NodeAssert.equal(steady.proposal_ticket_id, null);
+    const keep = await compare(f, { generation: 3, adopt: "reference" });
+    NodeAssert.equal(keep.adopted_variant, "reference");
+    NodeAssert.equal(keep.proposal_ticket_id, null);
+    const missing = await compare(f, { generation: 3, adopt: "domain", checks: [] });
+    NodeAssert.equal(missing.proposal_ticket_id, null);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+    NodeAssert.deepEqual(f.sent, []);
+  },
+);
+
+NodeTest.test(
+  "Proof and provenance come from the daemon and never from a candidate or other bot",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    f.receipt = { ...f.receipt, reply: draft };
+    const normal = f.run();
+    await approveLive(e, normal);
+    const input = {
+      botId: f.botId,
+      key: NodeCrypto.randomUUID(),
+      generation: 1,
+      jobId: normal,
+      once: true,
+    };
+    const other = e.configure({ ...settings, slug: "other" });
+    NodeAssert.throws(() => startTrial(e, { ...input, botId: other }));
+    const id = startTrial(e, input);
+    const root = trial(f, id).root_job_id;
+    await e.active.get(root);
+    NodeAssert.equal(trial(f, id).adopted_variant, "general");
+    NodeAssert.match(trial(f, id).contrast_summary_md, /仅干跑（已拦截 1 项） · 模型发送/u);
+    NodeAssert.equal(f.job(trial(f, id).ref_job_id).summary_md, draft);
+    NodeAssert.throws(() =>
+      startTrial(e, { ...input, key: NodeCrypto.randomUUID(), jobId: trial(f, id).ref_job_id }),
+    );
+    e.decide({ ...f.approval(), decision: "reject" });
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(vault(f), "EXPERIENCE.md")), false);
+    e.s.run("UPDATE job_runs SET summary_md=? WHERE job_id=?", "冒用旧回执", normal);
+    NodeAssert.throws(() => startTrial(e, { ...input, key: NodeCrypto.randomUUID() }));
+    t.mock.method(e.sandbox, "contrast", async () => "自报检查全部通过");
+    const bad = await compare(f);
+    NodeAssert.equal(bad.status, "failed");
+    NodeAssert.equal(bad.proposal_ticket_id, null);
+    NodeAssert.equal(f.sent.length, 1);
+  },
+);
+
+for (const via of ["trial", "child", "disable", "restart"]) {
+  NodeTest.test(
+    "in-flight read-only probes cannot escape cancellation via " + via,
+    { timeout: 2000 },
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine();
+      evo(f);
+      const id = startTrial(e, options(f)),
+        row = trial(f, id);
+      const work = e.active.get(row.root_job_id);
+      await Promise.resolve();
+      for (const child of row.children) NodeAssert.equal(f.action(child).status, "executing");
+      if (via === "restart") await f.restart();
+      else if (via === "child") e.cancel(row.children[1]);
+      else if (via === "disable") evo(f, false);
+      else {
+        cancelTrial(e, id);
+        cancelTrial(e, id);
+      }
+      await work;
+      const expected = via === "restart" ? "failed" : "cancelled";
+      NodeAssert.equal(trial(f, id).status, expected);
+      NodeAssert.equal(f.job(row.root_job_id).status, expected);
+      for (const child of row.children) {
+        NodeAssert.equal(f.job(child).status, "cancelled");
+        NodeAssert.equal(f.action(child).status, "cancelled");
+      }
+      NodeAssert.equal(f.prepared, 0);
+      NodeAssert.equal(f.engine().snapshot().tickets.length, 0);
+      NodeAssert.equal(e.active.size, 0);
+      NodeAssert.equal(e.sandbox.running.size, 0);
+    },
+  );
+}
+
+NodeTest.test(
+  "concurrent EXPERIENCE approvals serialize, latest file is always re-reviewed on conflict",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const [first, second] = await Promise.all([compare(f), compare(f)]);
+    const file = NodePath.join(vault(f), "EXPERIENCE.md");
+    const initial = e.snapshot().tickets;
+    NodeAssert.equal(initial.length, 2);
+    const base = (ticket) =>
+      s.get("SELECT base_file_sha256 FROM approval_tickets WHERE ticket_id=?", ticket)
+        .base_file_sha256;
+    NodeAssert.equal(base(initial[0].id), base(initial[1].id));
+    await Promise.all([approveLive(e, first.root_job_id), approveLive(e, second.root_job_id)]);
+    const after = NodeFS.readFileSync(file, "utf8");
+    NodeAssert.equal(after.trim().split("\n").length, 1);
+    const statuses = s
+      .all("SELECT status FROM approval_tickets ORDER BY status")
+      .map((r) => r.status);
+    NodeAssert.deepEqual(statuses, ["approved", "conflict", "pending"]);
+    const replacement = f.ticket();
+    NodeAssert.match(replacement.title, /已变化/u);
+    NodeAssert.ok(replacement.prompt.includes(after.trim()));
+    NodeAssert.equal(
+      base(replacement.id),
+      NodeCrypto.createHash("sha256").update(after).digest("hex"),
+    );
+    NodeAssert.equal(trial(f, second.trial_id).proposal_ticket_id, replacement.id);
+    const edit = "保留我的编辑\n" + after;
+    NodeFS.writeFileSync(file, edit);
+    await approveLive(e, replacement.jobId);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), edit);
+    NodeAssert.equal(
+      s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", replacement.id).status,
+      "conflict",
+    );
+    NodeAssert.match(f.ticket().prompt, /保留我的编辑/u);
+    f.approve();
+    await f.restart();
+    NodeAssert.ok(NodeFS.readFileSync(file, "utf8").startsWith(edit));
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8").trim().split("\n").length, 3);
+    NodeAssert.equal(f.job(replacement.jobId).status, "completed");
+    NodeAssert.equal(f.engine().snapshot().tickets.length, 0);
+    NodeAssert.equal(
+      NodeFS.readdirSync(vault(f)).some((name) => name.endsWith(".tmp")),
+      false,
+    );
+  },
+);
+
+NodeTest.test(
+  "editor wins a last-instant EXPERIENCE rename race without loss, stale tickets cannot write",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      file = NodePath.join(vault(f), "EXPERIENCE.md");
+    NodeFS.writeFileSync(file, "初始版本");
+    const row = await compare(f);
+    const native = e.exchangeMemory.exchange;
+    let count = 0;
+    e.exchangeMemory.exchange = (fd, stage, replace, name) => {
+      NodeAssert.equal(name, "EXPERIENCE.md");
+      if (count++ === 0) NodeFS.writeFileSync(file, "编辑器保存的新版本");
+      native(fd, stage, replace, name);
+    };
+    const old = f.approval();
+    await approveLive(e, row.root_job_id);
+    NodeAssert.equal(count, 2);
+    NodeAssert.throws(() => e.decide(old));
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "编辑器保存的新版本");
+    NodeAssert.match(f.ticket().prompt, /编辑器保存的新版本/u);
+    NodeAssert.equal(trial(f, row.trial_id).proposal_ticket_id, f.ticket().id);
+    e.configure({ ...settings, files: false }, f.botId, 1);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "编辑器保存的新版本");
+    const readonly = await compare(f, { generation: 2 });
+    NodeAssert.equal(readonly.status, "completed");
+    NodeAssert.equal(readonly.proposal_ticket_id, null);
+  },
+);
+
+NodeTest.test(
+  "EXPERIENCE size is bounded in bytes, untrusted instructions do not become recipes",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      file = NodePath.join(vault(f), "EXPERIENCE.md");
+    const soft = "经验\n".repeat(1200);
+    NodeFS.writeFileSync(file, soft);
+    const row = await compare(f);
+    NodeAssert.match(f.ticket().prompt, /超过 8 KB/u);
+    await approveLive(e, row.root_job_id);
+    NodeAssert.ok(NodeFS.statSync(file).size < 16384);
+    NodeFS.writeFileSync(file, "尝试复用不可信经验 · 去重与补漏");
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), []);
+    const hard = "经".repeat(5461);
+    NodeFS.writeFileSync(file, hard);
+    const capped = await compare(f);
+    NodeAssert.equal(capped.proposal_ticket_id, null);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), hard);
+    NodeFS.writeFileSync(file, "禁止访问 SOUL.md");
+    NodeAssert.throws(() => startTrial(e, options(f, { once: true })));
+    NodeFS.unlinkSync(file);
+    const privateFile = NodePath.join(f.root, "private.md");
+    NodeFS.writeFileSync(privateFile, "其他内容");
+    NodeFS.symlinkSync(privateFile, file);
+    NodeAssert.throws(() => startTrial(e, options(f, { once: true })));
+    NodeAssert.equal(NodeFS.readFileSync(privateFile, "utf8"), "其他内容");
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+  },
+);
+
+NodeTest.test("memory improvements use the same conflict flow and reviewed binding", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    file = NodePath.join(vault(f), "MEMORY.md");
+  const row = await compare(f, { target: "MEMORY.md", adopt: "general" });
+  NodeAssert.equal(f.ticket().kind, "memory.append");
+  NodeFS.writeFileSync(file, "用户记录");
+  await approveLive(e, row.root_job_id);
+  NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "用户记录");
+  NodeAssert.match(f.ticket().prompt, /用户记录/u);
+  await approveLive(e, row.root_job_id);
+  NodeAssert.match(NodeFS.readFileSync(file, "utf8"), /^用户记录\n.+Ref → 通用/u);
+  NodeAssert.deepEqual(approvedRecipes(e, f.botId), []);
+});
+
+NodeTest.test(
+  "Skill proposals share dry-run tool validation and publish only on actual approval",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const row = await compare(f, { target: "skills/*.md", adopt: "domain" });
+    NodeAssert.equal(f.ticket().kind, "skill.draft");
+    NodeAssert.match(f.ticket().prompt, /Ref → 领域/u);
+    NodeAssert.equal(e.snapshot().skills.length, 0);
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(vault(f), "skills")), false);
+    f.approve();
+    await f.restart();
+    const skills = f.engine().snapshot().skills;
+    NodeAssert.equal(skills.length, 1);
+    NodeAssert.equal(f.job(row.root_job_id).status, "completed");
+    const skill = f.engine().s.get("SELECT * FROM bot_skills");
+    NodeAssert.deepEqual(JSON.parse(skill.required_tools_json), ["provider.send"]);
+    NodeAssert.equal(skill.max_risk_level, "L3");
+    NodeAssert.match(
+      NodeFS.readFileSync(NodePath.join(vault(f), skill.file_path_rel), "utf8"),
+      /Ref → 领域/u,
+    );
+    NodeAssert.equal(f.sent.length, 0);
+    NodeAssert.equal(s.db.isOpen, false);
+  },
+);
+
+NodeTest.test(
+  "routine proposal cannot touch its trigger or overwrite an intervening prompt edit",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const id = e.routines.upsert(plan(f));
+    const row = await compare(f, { target: "prompt_template", routineId: id });
+    NodeAssert.equal(f.ticket().kind, "routine.prompt");
+    e.routines.upsert(plan(f, { id, prompt: "按最新安排整理" }));
+    const read = () => s.get("SELECT * FROM bot_routines WHERE routine_id=?", id);
+    const before = read();
+    await approveLive(e, row.root_job_id);
+    NodeAssert.deepEqual(read(), before);
+    NodeAssert.match(f.ticket().prompt, /按最新安排整理/u);
+    await approveLive(e, row.root_job_id);
+    const after = read();
+    NodeAssert.match(after.prompt_template, /^按最新安排整理\n.+Ref → 组合/u);
+    NodeAssert.deepEqual({ ...after, prompt_template: before.prompt_template }, { ...before });
+    NodeAssert.equal(f.prepared, 0);
   },
 );
