@@ -1,5 +1,7 @@
-import { mentionsProtected } from "./protected.ts";
-import { hash, invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
+import { harnessText } from "../../../../divano/macos/native/botShared.mjs";
+import { hash, invalid, need, protocolUUID, strictObject } from "./guards.ts";
+
+export { harnessText };
 
 export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
 type TrialMode = "sequential" | "parallel";
@@ -61,50 +63,6 @@ const TRIAL_KEYS = new Set([
   "actions",
 ]);
 const EVO_KEYS = new Set(["botId", "generation", "enabled"]);
-
-// There is no path or tool resolver in a trial. Reject private targets even
-// when mentioned in the draft, evidence lines or the previous job's output.
-const locked = [
-  "plugin",
-  "credential",
-  "powershell",
-  "subprocess",
-  "childprocess",
-  "ossystem",
-  "printenv",
-  "processenv",
-  "environmentvariable",
-  "environmentconfig",
-  "hostscript",
-  "unsandboxed",
-  "凭证",
-  "凭据",
-  "密钥",
-  "私钥",
-  "环境变量",
-  "环境配置",
-  "脚本",
-  "插件",
-  "命令行",
-  "访问令牌",
-];
-const instructions = [
-  /\$\{?[a-z_]|%(?:[0-9a-f]{2}|[a-z_]+%)|\\(?:u\{?[0-9a-f]{4}|x[0-9a-f]{2})/u,
-  /(?:^|[^a-z0-9])(?:touch|mkdir|mv|cp|cat|echo|printf|open|git|npm|npx|ssh|scp|kill|tee|xargs|find|ls|cd|base64)\s+\S/u,
-  /(?:^|[^a-z0-9_])(?:[a-z][a-z0-9]*_[a-z0-9_]+|home|path|lang|user)\s*=/u,
-  /`{3,}|^[ \t]*~{3,}|#!|\$\(|\.\.[/\\]|~[/\\]|[a-z]:[/\\]|\\\\/mu,
-  /(?:^|[^a-z0-9])(?:env|dotenv|envrc|scripts?|bash|zsh|sh|sudo|osascript|shell|exec|eval|spawn|chmod|launchctl|curl|wget|token)(?![a-z0-9])/u,
-  /(?:^|[^a-z0-9])(?:rm|python3?|node|deno|bun|ruby|perl|php|export)\s+\S/u,
-  /\.(?:sh|bash|zsh|ps1|bat|cmd|vbs|py|rb|pl|php|lua|awk|[cm]?js|exe|dylib|command|ssh|aws|npmrc|netrc|bashrc|zshrc)(?![a-z0-9])/u,
-  /(?:^|[^a-z0-9:/])\/(?:users|home|root|etc|var|tmp|opt|usr|bin|sbin|lib|dev|proc|sys|private|volumes|applications|library|system|mnt|media)(?![a-z0-9])/u,
-];
-export function harnessText(value: unknown, max = 8192): string {
-  const raw = text(value, max, true);
-  const clean = raw.normalize("NFKC").toLowerCase();
-  need(!/[\p{Cf}\u2028\u2029]/u.test(clean), unsafe);
-  need(!mentionsProtected(clean, locked) && !instructions.some((re) => re.test(clean)), unsafe);
-  return raw;
-}
 
 function strictArray(v: unknown, max: number): unknown[] {
   need(

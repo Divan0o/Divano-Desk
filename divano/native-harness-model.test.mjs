@@ -5,6 +5,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { botFor, actionsFor } from "../apps/sine/src/bot/domain.ts";
 import { stageText } from "../apps/sine/src/bot/provider.ts";
+import { desktopPacket } from "./macos/host.mjs";
+import { handleBot, openBots } from "./macos/native/bots.mjs";
 import { inbox } from "../apps/sine/src/remote/projection.ts";
 import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
 import { startTrial, cancelTrial, setEvoEnabled } from "../apps/sine/src/bot/harness.ts";
@@ -900,6 +902,123 @@ NodeTest.test(
       await approveLive(e, row.root_job_id);
       NodeAssert.equal(getTrial(e.s, id).adopted, loss ? "reference" : "general");
       NodeAssert.equal(!!f.ticket(), !loss);
+    }
+  },
+);
+
+NodeTest.test(
+  "reports and live approvals share the cursor but no scopes, credentials or raw provider payloads reach Swift",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      events = [],
+      secret = NodeCrypto.randomUUID();
+    const hidden = {
+      decision_token: secret,
+      scope_json: secret,
+      account_stamp: secret,
+      workspace_path: "/Users/fixture/private",
+    };
+    let notify,
+      cursor,
+      bad = false;
+    fake(f);
+    const desk = {
+      extra: new Set(),
+      emit: (name, data) => events.push(JSON.parse(desktopPacket({ name, data }))),
+      rpc: {
+        supportsBots: true,
+        subscribe: (_method, from, next) => {
+          cursor = from;
+          notify = next;
+          return () => {};
+        },
+        request: async (method, p) => {
+          if (method === "jobs.getTrackSnapshot") {
+            const snap = e.trackSnapshot();
+            for (const list of ["tickets", "trials", "jobs"])
+              snap.data[list] = snap.data[list].map((row) => ({ ...row, ...hidden }));
+            Object.assign(snap.data, hidden);
+            return snap;
+          }
+          if (method === "jobs.listEventsSince") return e.s.events(p);
+          if (method === "harness.getTrial") {
+            const report = getTrial(e.s, p.trialId);
+            return {
+              ...report,
+              ...hidden,
+              rounds: report.rounds.map((r) => ({
+                ...r,
+                ...hidden,
+                general: bad ? hidden.workspace_path : r.general,
+                rationale: r.rationale + "\ud800",
+                variants: r.variants.map((v) => ({ ...v, ...hidden })),
+              })),
+            };
+          }
+          if (method === "jobs.get")
+            return {
+              job: { ...e.snapshot().jobs.find((j) => j.id === p.jobId), ...hidden },
+              actions: [{ kind: "harness.model", ...hidden }],
+            };
+          if (method === "approvals.decide") return { ok: true, id: e.decide(p).jobId };
+          NodeAssert.fail(method);
+        },
+      },
+    };
+    const request = async (method, fields) => {
+      await handleBot(desk, { op: "bot", method, requestId: NodeCrypto.randomUUID(), ...fields });
+      return events.at(-1).data;
+    };
+    const current = () => events.findLast((ev) => ev.name === "botInbox").data;
+    const approve = async () => {
+      const ticket = current().tickets[0];
+      NodeAssert.ok(ticket.ref && !ticket.token);
+      const result = await request("approvals.decide", {
+        ticketId: ticket.id,
+        ref: ticket.ref,
+        decision: "approve",
+      });
+      NodeAssert.equal(result.issue, undefined);
+      await Promise.all(e.active.values());
+      await notify(e.s.events(cursor));
+    };
+    const r = start(f);
+    const grant = f.ticket().token;
+    await openBots(desk);
+    NodeAssert.equal(current().trials[0].engine, "model");
+    NodeAssert.equal(current().trials[0].authorizationStatus, "pending");
+    await approve();
+    const proposal = f.ticket().token;
+    NodeAssert.equal(current().trials[0].authorizationStatus, "approved");
+    NodeAssert.equal(current().trials[0].proposalStatus, "pending");
+    NodeAssert.equal(current().trials[0].proposalKind, "experience.append");
+    const read = () => request("harness.getTrial", { trialId: r.trial_id });
+    const { trial: report } = await read();
+    NodeAssert.equal(report.rounds[0].general, patches.general);
+    NodeAssert.ok(report.rounds[0].rationale.endsWith("\ufffd"));
+    NodeAssert.equal(report.rounds[0].variants[2].output, domain);
+    NodeAssert.equal(report.lesson, lesson);
+    await request("jobs.get", { jobId: r.ref_job_id });
+    bad = true;
+    NodeAssert.ok((await read()).issue);
+    bad = false;
+    await approve();
+    NodeAssert.equal(current().tickets.length, 0);
+    NodeAssert.equal(current().trials[0].proposalStatus, "applied");
+    for (const v of [
+      grant,
+      proposal,
+      secret,
+      hidden.workspace_path,
+      "decision_token",
+      "scope_json",
+      "account_stamp",
+      "workspace_path",
+      "modelPlan",
+      "payload_json",
+    ]) {
+      NodeAssert.ok(!JSON.stringify(events).includes(v));
     }
   },
 );
