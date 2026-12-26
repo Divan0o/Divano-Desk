@@ -55,30 +55,73 @@ function response(input) {
 
 export { check, quote, goal, reference, domain, patches, lesson, modelRequest, response };
 
-if (import.meta.main) {
-  const args = process.argv.slice(2);
+// The signed-package peer and process-group tests both check the real argv.
+export function assertTextCommand(args, model) {
+  NodeAssert.equal(args[0], "exec");
+  NodeAssert.equal(args.at(-1), "-");
+  NodeAssert.equal(args.filter((x) => x === "--sandbox").length, 1);
+  NodeAssert.equal(args.filter((x) => x === "--model").length, 1);
+  NodeAssert.ok(!args.some((x) => x.startsWith("--enable") || x.startsWith("--dangerously")));
   const pair = (flag, value) =>
     NodeAssert.ok(args.some((a, i) => a === flag && args[i + 1] === value));
-  pair("--model", "gpt-test");
+  pair("--model", model);
   pair("--sandbox", "read-only");
-  for (const flag of ["--ignore-user-config", "--ignore-rules", "--ephemeral", "--no-subagents"])
+  for (const flag of [
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--ephemeral",
+    "--no-subagents",
+    "--json",
+    "--skip-git-repo-check",
+  ])
     NodeAssert.ok(args.includes(flag));
   for (const config of [
+    'model_provider="openai"',
+    "project_doc_max_bytes=0",
     "mcp_servers={}",
+    "include_environment_context=false",
+    "include_apps_instructions=false",
+    "skills.include_instructions=false",
+    "memories.use_memories=false",
+    "memories.generate_memories=false",
+    "tools.experimental_request_user_input.enabled=false",
+    "tools.update_plan.enabled=false",
     'web_search="disabled"',
     "sandbox_workspace_write.network_access=false",
   ])
     pair("-c", config);
   for (const tool of [
     "computer_use",
+    "browser_use_external",
+    "image_generation",
+    "apps",
+    "code_mode",
+    "js_repl",
+    "request_permissions_tool",
+    "external_agent_memory_import",
+    "shell_snapshot",
     "shell_tool",
     "browser_use",
     "unified_exec",
+    "view_image",
+    "goals",
+    "sleep_tool",
+    "default_mode_request_user_input",
+    "send_message_to_user_async",
+    "skill_mcp_dependency_install",
+    "remote_plugin",
+    "mcp_connection_sharing",
+    "unbounded_connection_retries",
+    "unified_exec_tty",
     "hooks",
     "multi_agent",
     "plugins",
   ])
     pair("--disable", tool);
+}
+
+if (import.meta.main) {
+  assertTextCommand(process.argv.slice(2), "gpt-test");
   const raw = NodeFS.readFileSync(0, "utf8");
   let text;
   if (raw === "离线收件箱测试") text = "离线任务已完成";

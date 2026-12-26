@@ -24,6 +24,7 @@ import {
   lesson,
   modelRequest,
   response,
+  assertTextCommand,
 } from "./harness-fixture.mjs";
 import { fixture, approveLive, settings, plan } from "./bot-fixture.mjs";
 
@@ -807,34 +808,7 @@ NodeTest.test(
     ]);
     const pids = dirs.flatMap((dir) => {
       const args = NodeFS.readFileSync(NodePath.join(dir, "arguments"), "utf8").trim().split("\n");
-      for (const x of [
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--ephemeral",
-        "--no-subagents",
-        "--skip-git-repo-check",
-        "mcp_servers={}",
-        "sandbox_workspace_write.network_access=false",
-        'web_search="disabled"',
-        "project_doc_max_bytes=0",
-      ])
-        NodeAssert.ok(args.includes(x), x);
-      NodeAssert.equal(args[args.indexOf("--sandbox") + 1], "read-only");
-      NodeAssert.equal(args[args.indexOf("--model") + 1], "test");
-      for (const tool of [
-        "computer_use",
-        "browser_use",
-        "shell_tool",
-        "unified_exec",
-        "hooks",
-        "plugins",
-        "apps",
-        "multi_agent",
-        "image_generation",
-        "js_repl",
-        "request_permissions_tool",
-      ])
-        NodeAssert.equal(args[args.indexOf(tool) - 1], "--disable");
+      assertTextCommand(args, "test");
       return NodeFS.readFileSync(NodePath.join(dir, "process-ids"), "utf8")
         .trim()
         .split(" ")

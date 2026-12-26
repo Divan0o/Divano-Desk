@@ -2462,3 +2462,37 @@ NodeTest.test(
     }
   },
 );
+
+NodeTest.test(
+  "stageText interrupts an open stream on the first retry or tool frame without waiting for process exit",
+  { timeout: 4000 },
+  async (t) => {
+    const f = fixture(t);
+    const stub = NodePath.join(f.home, "interrupt-text");
+    f.provider.prepare = (j) => stageText(stub, j);
+    for (const bad of [
+      { type: "error", message: "reconnecting" },
+      { type: "item.completed", item: { type: "tool_call" } },
+    ]) {
+      NodeFS.writeFileSync(
+        stub,
+        [
+          "#!/bin/zsh -f",
+          "cat >/dev/null",
+          'print -r -- \'{"type":"thread.started","thread_id":"offline"}\'',
+          'print -r -- \'{"type":"turn.started"}\'',
+          "print -r -- '" + JSON.stringify(bad) + "'",
+          // Keep the pipe open. Only an active process-group kill can end it.
+          "kill -STOP $$",
+        ].join("\n") + "\n",
+        { mode: 0o700 },
+      );
+      const id = f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+      await approveLive(f.engine(), id);
+      NodeAssert.equal(f.action(id).status, "outcome_unknown");
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      NodeAssert.equal(f.action(id).attempt_count, 1);
+      f.engine().verify(id, f.action(id).action_id, 1, "abort");
+    }
+  },
+);
