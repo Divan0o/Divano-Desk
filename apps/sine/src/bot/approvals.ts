@@ -1,4 +1,4 @@
-import { sameExperience, withExperience } from "./experience.ts";
+import { partialContext, sameExperience, withExperience } from "./experience.ts";
 import { validAuthorization } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
@@ -42,6 +42,12 @@ export function requestApproval(
 ) {
   const id = NodeCrypto.randomUUID();
   const send = !change && !op ? withExperience(j) : j;
+  const contextNotice =
+    (!op || op.kind === "harness.authorize") &&
+    !change &&
+    JSON.parse(j.scope_json).omittedExperience
+      ? partialContext
+      : "";
   const payload = JSON.stringify({
     ...(send !== j ? { scope: hash(j.scope_json), preview: send.objective_digest } : {}),
     ...(op
@@ -80,14 +86,14 @@ export function requestApproval(
     op ? op.kind : change ? "memory.append" : "provider.send",
     title,
     op?.kind === "harness.authorize"
-      ? "仅授权本次模型对照，预计每轮消耗普通任务 3–4 倍额度。超出本轮须重新确认。"
+      ? "仅授权本次模型对照，预计每轮消耗普通任务 3–4 倍额度。超出本轮须重新确认。" + contextNotice
       : op
         ? op.kind === "sandbox.run"
           ? "当前不能静默执行。批准后仍须通过系统隔离检查。"
           : "仅批准下方操作。本次授权不会改变助手的默认权限。"
         : change
           ? "只在本机写入。加号表示新增行。"
-          : "仅发送下方文字，可能消耗模型额度。",
+          : "仅发送下方文字，可能消耗模型额度。" + contextNotice,
     payload,
     hash(payload),
     change?.base ?? null,

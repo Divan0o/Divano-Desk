@@ -306,10 +306,12 @@ export function startTrial(e: BotEngine, raw: unknown): string {
     const source = p.jobId ? sourceDraft(e, b.bot_id, b.auth_generation, p.jobId, model) : p.draft;
     let prior: ProbeInput["prior"] = [],
       experience: Experience | null = null,
+      omittedExperience = false,
       overCapacity = false;
     if (b.autonomy_tier !== "L0_READONLY") {
       try {
-        const approved = library(e.s, b.bot_id);
+        const approved = library(e.s, b.bot_id, !model);
+        omittedExperience = approved.omitted;
         prior = approved.recipes;
         experience = approved.prior;
       } catch (error) {
@@ -326,6 +328,7 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       effective: "L0_READONLY",
       request: req,
       target: p.target,
+      ...(omittedExperience ? { omittedExperience } : {}),
       ...(!model && prior.length ? { experienceDigest: experience?.fileSha256 } : {}),
     };
     const child = (role: Role, title: string, proof: { round: number } | { plan: string }) => {

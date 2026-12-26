@@ -10,6 +10,7 @@ import { stageText } from "../apps/sine/src/bot/provider.ts";
 import { desktopPacket } from "./macos/host.mjs";
 import { handleBot, openBots } from "./macos/native/bots.mjs";
 import { inbox } from "../apps/sine/src/remote/projection.ts";
+import { library, selectContextRows } from "../apps/sine/src/bot/experience.ts";
 import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
 import { startTrial, cancelTrial, setEvoEnabled } from "../apps/sine/src/bot/harness.ts";
 import { migrationV2 } from "../apps/sine/src/bot/migration.ts";
@@ -1412,3 +1413,114 @@ NodeTest.test(
       }
   },
 );
+
+NodeTest.test(
+  "unsafe manual notes cannot disable verified context, leak to prompts or poison either report",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      calls = fake(f),
+      r = start(f);
+    await approveLive(e, r.root_job_id);
+    await approveLive(e, r.root_job_id);
+    const file = experience(f);
+    NodeFS.appendFileSync(file, "本机脚本的人工备注\n");
+    const before = NodeFS.readFileSync(file, "utf8");
+    const plain = f.run();
+    NodeAssert.ok(f.ticket().prompt.includes(lesson));
+    await approveLive(e, plain);
+    const model = start(f);
+    NodeAssert.ok(f.ticket().prompt.includes(lesson));
+    await approveLive(e, model.root_job_id);
+    const offline = startTrial(e, {
+      botId: f.botId,
+      generation: 1,
+      once: true,
+      key: NodeCrypto.randomUUID(),
+      draft: "- 发布\n- 发布",
+    });
+    await Promise.all(e.active.values());
+    for (const id of [model.trial_id, offline]) {
+      const report = getTrial(e.s, id);
+      NodeAssert.equal(report.status, "completed");
+      NodeAssert.match(report.summary, /未生成写入提案/u);
+      NodeAssert.ok(!trial(f, id).proposal_ticket_id);
+      NodeAssert.doesNotMatch(JSON.stringify(report), /人工备注|SOUL/u);
+    }
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), before);
+    NodeAssert.equal(calls.length, 13);
+    for (const { job } of calls.slice(6)) {
+      NodeAssert.ok(job.input_prompt.includes(lesson));
+      NodeAssert.doesNotMatch(job.input_prompt, /人工备注|SOUL/u);
+    }
+  },
+);
+
+NodeTest.test(
+  "context counts whole UTF-8 rows and separators and validates the assembled boundary",
+  () => {
+    const wide = (n) => "中".repeat(Math.floor(n / 3)) + "x".repeat(n % 3);
+    const row = (line, rules = []) => ({ line, rules });
+    for (const n of [2047, 2048, 2049]) {
+      const line = wide(n);
+      let verified = 0;
+      const { entries } = selectContextRows([row(line)], () => ++verified);
+      NodeAssert.equal(Buffer.byteLength(line), n);
+      NodeAssert.deepEqual(entries, n <= 2048 ? [line] : []);
+      NodeAssert.equal(verified, entries.length);
+    }
+    NodeAssert.deepEqual(
+      selectContextRows([row(wide(2046)), row("汉"), row("x")], () => true).entries,
+      [wide(2046), "x"],
+    );
+    NodeAssert.deepEqual(
+      selectContextRows([row("检查 git"), row("造成跨行误读")], () => true).entries,
+      ["检查 git"],
+    );
+    NodeAssert.deepEqual(
+      selectContextRows([row("含脚本", ["coverage"]), row("可用")], () => true),
+      { entries: ["可用"], recipes: [] },
+    );
+  },
+);
+
+NodeTest.test("skip only rows that cannot contribute text or a new verified offline rule", () => {
+  const rows = Array.from({ length: 64 }, (_, i) => ({
+    line: String(i).padStart(2, "0") + "例".repeat(55),
+    rules: [],
+  }));
+  const seen = [];
+  const full = rows.slice(0, 12).map((row) => row.line);
+  const bad = { ...rows[0], fault: true },
+    dup = { ...rows[1], rules: ["coverage"] },
+    rule = { ...rows[61], rules: ["dedupe"] };
+  const result = selectContextRows([bad, ...rows, dup, dup, rule, rule], (row) => {
+    seen.push(row);
+    return !row.fault;
+  });
+  NodeAssert.deepEqual(result, { entries: full, recipes: ["coverage", "dedupe"] });
+  NodeAssert.deepEqual(seen, [bad, ...rows.slice(0, 12), dup, rule]);
+  NodeAssert.deepEqual(selectContextRows([dup, rule], () => true, false).recipes, []);
+});
+
+NodeTest.test("dropping a single receipt removes only its entry on the next read", async (t) => {
+  const f = fixture(t),
+    e = f.engine();
+  fake(f);
+  const roots = [];
+  for (let i = 0; i < 2; i++) {
+    f.now += 5;
+    const r = start(f);
+    await approveLive(e, r.root_job_id);
+    await approveLive(e, r.root_job_id);
+    roots.push(r.root_job_id);
+  }
+  const read = () => library(e.s, f.botId).prior?.entries;
+  const before = read();
+  NodeAssert.equal(before.length, 2);
+  e.s.run(
+    "UPDATE action_executions SET receipt_json='{}' WHERE job_id=? AND action_kind='experience.append'",
+    roots[1],
+  );
+  NodeAssert.deepEqual(read(), [before[1]]);
+});

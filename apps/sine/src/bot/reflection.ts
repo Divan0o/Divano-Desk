@@ -3,7 +3,7 @@ import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
 import { botFor, jobFor, transition, type Job, type Action } from "./domain.ts";
-import { library } from "./experience.ts";
+import { library, contextBudget, partialContext } from "./experience.ts";
 import {
   hash,
   invalid,
@@ -13,6 +13,7 @@ import {
   text,
   unsafe,
   routineUnavailable,
+  localError,
   libraryFull,
   experienceFull,
 } from "./guards.ts";
@@ -164,13 +165,19 @@ export function publishTrial(
   let file: ReturnType<typeof previewAppend> | undefined;
   let draft: ReturnType<typeof prompt>;
   let notice = overCapacity ? experienceFull : readonly ? "当前为只读档位，不生成写入提案。" : "";
+  if (offer?.kind === "experience.append" && Buffer.byteLength(offer.addition) > contextBudget) {
+    notice = safeIssue(localError("本条经验超过 2,048 字节，无法整条复用，未生成写入提案。"));
+    offer = undefined;
+  }
   if (offer && (p.target === "EXPERIENCE.md" || p.target === "MEMORY.md")) {
     try {
       file = previewAppend(s, j, p.target, offer.addition);
     } catch (error) {
       const issue = safeIssue(error);
-      if (issue !== libraryFull && issue !== experienceFull) throw error;
-      notice = issue;
+      if (p.target === "EXPERIENCE.md" && issue === unsafe)
+        notice = safeIssue(localError("经验库未通过写入检查，已保留对照报告，未生成写入提案。"));
+      else if (issue === libraryFull || issue === experienceFull) notice = issue;
+      else throw error;
       offer = undefined;
     }
   }
@@ -181,7 +188,11 @@ export function publishTrial(
       offer = undefined;
     }
   }
-  const summary = text([result.summary, notice].filter(Boolean).join("\n"), 1200, true);
+  const summary = text(
+    [result.summary, scope.omittedExperience && partialContext, notice].filter(Boolean).join("\n"),
+    1200,
+    true,
+  );
   need(
     s.run(
       `UPDATE harness_trials SET status='completed',contrast_summary_md=?,adopted_variant=?,composed_md=?,updated_at=?
