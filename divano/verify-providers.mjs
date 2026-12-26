@@ -166,6 +166,7 @@ export function providerFixtures(work, team = false, options = {}) {
         (options.bot
           ? `if [[ "$1" == "exec" ]]; then
   [[ "$*" == *"--sandbox read-only"* && "$*" == *"--disable shell_tool"* && "$*" == *"--disable computer_use"* && "$*" == *"--disable browser_use"* && "$*" == *"--model gpt-test"* ]] || exit 4
+  print -r -- "$$" > .fixture-pid
   [[ "$(cat)" == "离线收件箱测试" ]] || exit 5
   echo '{"type":"thread.started","thread_id":"offline"}'
   echo '{"type":"item.completed","item":{"type":"agent_message","text":"离线任务已完成"}}'

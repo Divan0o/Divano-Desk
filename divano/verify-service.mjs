@@ -650,7 +650,8 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert(!delta.resync_required && delta.events.length > 0);
       assert.equal(inbox().tickets.length, 0);
       console.log("PASS routine ARM, draft, skill, approval, memory and cursor via packaged RPC");
-      const repo = NodeFS.mkdtempSync(join(work, "repository-"));
+      const repo = join(NodeFS.mkdtempSync(join(work, "repository-")), "fixture");
+      NodeFS.mkdirSync(repo, { mode: 0o700 });
       const git = (...args) =>
         NodeChildProcess.execFileSync(
           "/usr/bin/git",
@@ -674,7 +675,11 @@ async function verifyStartup(hasCodex, hasAgy) {
         join(repo, "build.mjs"),
         'import {writeFileSync} from "node:fs";writeFileSync("output.txt","已构建\\n");',
       );
-      git("add", "build.mjs");
+      NodeFS.writeFileSync(
+        join(repo, "test.mjs"),
+        'import {writeFileSync} from "node:fs";writeFileSync(".fixture-pid",String(process.pid));Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);',
+      );
+      git("add", "build.mjs", "test.mjs");
       git("commit", "-m", "fixture");
       // A harmless sentinel covers the shared checkpoint driver as well as
       // checkout / review / merge plumbing, including reference transactions.
@@ -729,6 +734,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );
+      await verifyBotCascade({ bot, home, repo, coder, botId, inbox });
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));
@@ -799,6 +805,72 @@ async function verifyStartup(hasCodex, hasAgy) {
     assert.equal(NodeFS.lstatSync(db + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
     console.log("PASS graceful daemon shutdown with empty WAL");
   }
+}
+// Measure from a real desktop cancellation through the packaged RPC to
+// process exit, revoked child tickets and the final atomic inbox replacement.
+async function verifyBotCascade({ bot, home, repo, coder, botId, inbox }) {
+  const leaf = await bot("bots.create", {
+    name: "复核助手",
+    slug: "leaf",
+    provider: "codex",
+    model: "gpt-test",
+    files: false,
+  });
+  const parent = await bot("jobs.dispatchCode", {
+    botId: coder,
+    repo,
+    key: crypto.randomUUID(),
+    check: "test",
+  });
+  const pid = (slug, id) => join(home, "sine-daemon", slug, id, ".fixture-pid");
+  await until(() => NodeFS.existsSync(pid("builder", parent)), "live sandbox");
+  const give = (parentId, botId) =>
+    bot("jobs.handoff", { parentId, botId, key: crypto.randomUUID(), prompt: "等待确认" });
+  const worker = await give(parent, botId),
+    grandchild = await give(worker, leaf);
+  const files = [pid("builder", parent), pid("offline", worker), pid("leaf", grandchild)];
+  await until(() => files.every((file) => NodeFS.existsSync(file)), "three staged workers");
+  const pids = files.map((file) => Number(read(file)));
+  const alive = (id) => {
+    try {
+      process.kill(id, 0);
+      return true;
+    } catch (error) {
+      if (error.code === "ESRCH") return false;
+      throw error;
+    }
+  };
+  assert.equal(new Set(pids).size, 3);
+  assert(pids.every((id) => Number.isSafeInteger(id) && id > 1 && alive(id)));
+  assert.equal(inbox().tickets.length, 2);
+  const start = performance.now();
+  await bot("jobs.cancel", { jobId: parent });
+  const row = (id) => inbox().jobs.find((j) => j.id === id);
+  await until(
+    () =>
+      !pids.some(alive) &&
+      inbox().tickets.length === 0 &&
+      [worker, grandchild].every((id) => row(id)?.status === "cancelled") &&
+      row(parent)?.status === "needs_verification",
+    "worker retirement and revocation",
+  );
+  const elapsed = performance.now() - start;
+  assert(elapsed <= 2000, "cancellation exceeded two seconds");
+  assert.equal(row(parent).execution, "outcome_unknown");
+  assert.equal(row(parent).actionKind, "sandbox.run");
+  assert.equal(row(parent).attempt, 1);
+  await bot("jobs.verifyUnknownAction", {
+    jobId: parent,
+    actionId: row(parent).actionId,
+    attempt: 1,
+    choice: "abort",
+  });
+  assert.equal(row(parent).status, "failed");
+  console.log(
+    "PASS three live processes stopped and two approvals revoked via packaged RPC in",
+    elapsed.toFixed(2),
+    "ms",
+  );
 }
 function verifyLicenseCollector() {
   const dir = join(work, "node_modules/fixture");
