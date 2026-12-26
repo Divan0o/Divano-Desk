@@ -4,6 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import * as NodeURL from "node:url";
+import { sdkRequire } from "./macos/Packaging/bundle-agent.mjs";
 import { prepareProbe, probeText, observe, improves } from "../apps/sine/src/bot/contrast.ts";
 import { decodeTrial, decodeEvo } from "../apps/sine/src/bot/harnessInput.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
@@ -17,6 +19,7 @@ import { startTrial, cancelTrial, setEvoEnabled } from "../apps/sine/src/bot/har
 import { delegate } from "../apps/sine/src/bot/handoff.ts";
 import { actionsFor, botFor } from "../apps/sine/src/bot/domain.ts";
 import { readIsolated, writeIsolated, memory } from "../apps/sine/src/bot/files.ts";
+import { claimAction } from "../apps/sine/src/bot/ledger.ts";
 import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
 
 const draft = "- 提交报告\n- 提交报告\n- 核查时间";
@@ -713,5 +716,141 @@ NodeTest.test(
     await e.active.get(trial(f, next.id).root_job_id);
     NodeAssert.equal(inbox().trials.find((x) => x.id === next.id).status, "cancelled");
     NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+for (const point of ["pre-swap", "post-swap", "edit-before-swap", "independent-edits"]) {
+  NodeTest.test(
+    "EXPERIENCE crash at " + point + " never loses a human edit or duplicates evidence",
+    async (t) => {
+      const f = fixture(t);
+      const e = f.engine(),
+        dir = vault(f);
+      const base = "用户原有经验\n",
+        file = NodePath.join(dir, "EXPERIENCE.md");
+      NodeFS.writeFileSync(file, base, { mode: 0o600 });
+      const row = await compare(f),
+        id = row.root_job_id;
+      const target = base + JSON.parse(f.job(id).scope_json).offer.addition + "\n";
+      f.approve();
+      const a = e.s.tx(() =>
+        claimAction(e.s, f.job(id), f.provider, f.action(id), "experience.append", f.now),
+      );
+      const stage = NodePath.join(dir, ".memory-" + a.action_id + ".tmp");
+      const staged = point === "pre-swap",
+        displaced = point === "edit-before-swap",
+        ambiguous = point === "independent-edits";
+      NodeFS.writeFileSync(stage, staged ? target : displaced || ambiguous ? "编辑一" : base, {
+        mode: 0o600,
+      });
+      if (!staged) NodeFS.writeFileSync(file, ambiguous ? "编辑二" : target);
+      for (let i = 0; i < 2; i++) {
+        await f.restart();
+        NodeAssert.equal(
+          NodeFS.readFileSync(file, "utf8"),
+          ambiguous ? "编辑二" : displaced ? "编辑一" : target,
+        );
+        NodeAssert.equal(
+          f.job(id).status,
+          ambiguous ? "needs_verification" : displaced ? "needs_approval" : "completed",
+        );
+        NodeAssert.equal(f.action(id).attempt_count, 1);
+        NodeAssert.equal(f.sent.length, 0);
+        if (ambiguous) {
+          NodeAssert.equal(NodeFS.readFileSync(stage, "utf8"), "编辑一");
+          NodeAssert.equal(f.action(id).status, "outcome_unknown");
+          NodeAssert.deepEqual(approvedRecipes(f.engine(), f.botId), []);
+          NodeAssert.throws(() => f.engine().verify(id, a.action_id, 1, "resend"));
+        } else {
+          NodeAssert.equal(NodeFS.existsSync(stage), false);
+          if (displaced) {
+            NodeAssert.equal(
+              f.engine().s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", a.ticket_id)
+                .status,
+              "conflict",
+            );
+            NodeAssert.notEqual(f.ticket().id, a.ticket_id);
+            NodeAssert.match(f.ticket().prompt, /编辑一\n\+ 对照/u);
+          } else {
+            NodeAssert.equal(f.action(id).status, "confirmed_success");
+            NodeAssert.deepEqual(approvedRecipes(f.engine(), f.botId).sort(), [
+              "coverage",
+              "dedupe",
+            ]);
+          }
+        }
+      }
+    },
+  );
+}
+
+NodeTest.test(
+  "read-only probes preserve the full bounded multiline input over the sandbox pipe",
+  async (t) => {
+    const f = fixture(t);
+    const draft = "- 甲\n".repeat(1024),
+      material = "- 乙已核实。\n".repeat(512);
+    const row = await compare(f, { draft, material, checks: ["乙"] });
+    NodeAssert.equal(row.status, "completed");
+    NodeAssert.equal(f.job(row.ref_job_id).summary_md, draft);
+    NodeAssert.equal(row.adopted_variant, "combined");
+    NodeAssert.equal(row.composed_md, "- 甲\n- 乙已核实。\n");
+    NodeAssert.match(f.ticket().prompt, /重复 1,023→0/u);
+    NodeAssert.match(row.contrast_summary_md, /1,024 行/u);
+    NodeAssert.throws(() => startTrial(f.engine(), options(f, { once: true, draft: "原稿 1023" })));
+    NodeAssert.equal(f.prepared, 0);
+  },
+);
+
+NodeTest.test(
+  "the production-minified worker is self-contained under Seatbelt for both rounds",
+  async (t) => {
+    const f = fixture(t),
+      file = NodePath.join(f.root, "worker.mjs");
+    const { build } = sdkRequire(process.cwd())("esbuild");
+    await build({
+      entryPoints: ["apps/sine/src/bot/sandbox.ts"],
+      outfile: file,
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node26",
+      minify: true,
+      keepNames: true,
+    });
+    const { Seatbelt: Packed } = await import(NodeURL.pathToFileURL(file).href);
+    const sandbox = new Packed();
+    t.after(() => sandbox.close());
+    const source = { draft, material, checks, prior: [] };
+    const root = vault(f);
+    for (const [variant, k, prior] of [
+      ["reference", 1, []],
+      ["general", 1, []],
+      ["domain", 1, []],
+      ["domain", 2, []],
+      ["reference", 1, ["coverage", "dedupe"]],
+    ]) {
+      const plan = prepareProbe({ ...source, prior }, variant, k);
+      NodeAssert.equal(
+        await sandbox.contrast(root, NodeCrypto.randomUUID(), plan),
+        probeText(plan),
+      );
+    }
+    NodeAssert.deepEqual(NodeFS.readdirSync(root), []);
+  },
+);
+
+NodeTest.test(
+  "labels alone do not substantiate a missing check even with a checklist marker",
+  async (t) => {
+    const f = fixture(t);
+    const row = await compare(f, {
+      draft: "清单",
+      material: "- 范围\n1. 回退\n[ ] 检验\n- [x] 发布",
+      checks: ["范围", "回退", "检验", "发布"],
+    });
+    NodeAssert.equal(row.adopted_variant, "reference");
+    NodeAssert.equal(row.proposal_ticket_id, null);
+    NodeAssert.equal(f.engine().snapshot().tickets.length, 0);
   },
 );

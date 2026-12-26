@@ -126,42 +126,58 @@ export type ProbePlan = ReturnType<typeof prepareProbe>;
 
 // This closed, deterministic transform also runs in a read-only child. It
 // receives data via stdin, never interpolated in its program or arguments.
+// Keep all operations inline. The release bundler injects external name
+// helpers into nested function declarations, which a worker cannot import.
 export function probeText(plan: ProbePlan): string {
-  const { variant, prior, checks, material } = plan;
-  let lines = plan.draft;
-  let length = lines.reduce((n, row) => n + row.raw.length + 1, 0);
-  const ending = plan.newline ? "\n" : "";
-  function dedupe() {
-    const seen = new Set<string>();
-    lines = lines.filter((row) => {
-      if (row.kind !== "list") return true;
-      if (seen.has(row.key)) {
-        length -= row.raw.length + 1;
-        return false;
+  const ops: Recipe[] = [];
+  if (plan.prior.includes("dedupe")) ops.push("dedupe");
+  if (plan.prior.includes("coverage")) ops.push("coverage");
+  if (plan.variant === "general") {
+    ops.push("dedupe");
+    if (plan.k === 2) ops.push("coverage");
+  } else if (plan.variant === "domain") {
+    ops.push("coverage");
+    if (plan.k === 2) ops.push("dedupe");
+  } else if (plan.variant === "combined") ops.push("dedupe", "coverage");
+  let lines = plan.draft.slice();
+  for (const op of ops) {
+    if (op === "dedupe") {
+      const seen = new Set<string>();
+      const next: LineInfo[] = [];
+      for (const line of lines) {
+        if (line.kind === "list") {
+          if (seen.has(line.key)) continue;
+          seen.add(line.key);
+        }
+        next.push(line);
       }
-      seen.add(row.key);
-      return true;
-    });
-  }
-  function cover() {
+      lines = next;
+      continue;
+    }
     // At most 16 checks. Greedily use the shortest complete supporting
     // line with the largest gain. Never synthesize a fact from a check.
-    let missing = checks.filter(
+    let missing = plan.checks.filter(
       (c) =>
         !lines.some(
           (row) => row.kind !== "diffCtrl" && row.kind !== "fence" && row.raw.includes(c),
         ),
     );
+    if (!missing.length) continue;
+    const ending = plan.newline ? 1 : 0;
+    let length = lines.reduce((n, row) => n + row.raw.length + 1, 0);
+    const material = plan.material.filter((line) => {
+      const bare = line.trimmed.replace(
+        /^(?:(?:[-*+]|\d+[.)])\s+|(?:•|\d+、)\s*)?(?:\[[ xX]\]\s+)?/u,
+        "",
+      );
+      return !plan.checks.includes(line.trimmed) && !plan.checks.includes(bare);
+    });
     while (missing.length) {
       const separate = lines.at(-1)?.kind === "diffBody" || lines.at(-1)?.kind === "diffCtrl";
       let best: LineInfo | undefined;
       let gain = 0;
       for (const item of material) {
-        if (
-          length + item.raw.length + ending.length + Number(separate) > 8192 ||
-          checks.includes(item.trimmed)
-        )
-          continue;
+        if (length + item.raw.length + ending + Number(separate) > 8192) continue;
         const matches = missing.filter((c) => item.raw.includes(c)).length;
         if (matches > gain || (matches === gain && best && item.raw.length < best.raw.length)) {
           best = item;
@@ -171,24 +187,15 @@ export function probeText(plan: ProbePlan): string {
       if (!best) break;
       const selected = best;
       if (separate) {
-        lines = [...lines, { kind: "empty", raw: "", key: "", trimmed: "" }];
+        lines.push({ kind: "empty", raw: "", key: "", trimmed: "" });
         length++;
       }
-      lines = [...lines, selected];
+      lines.push(selected);
       length += selected.raw.length + 1;
       missing = missing.filter((c) => !selected.raw.includes(c));
     }
   }
-  if (prior.includes("dedupe")) dedupe();
-  if (prior.includes("coverage")) cover();
-  if (variant === "general" || variant === "combined") dedupe();
-  if (variant === "domain" || variant === "combined") cover();
-  // A second pass revises the first candidate, never the reference.
-  if (plan.k === 2 && variant !== "reference") {
-    if (variant === "general") cover();
-    if (variant === "domain") dedupe();
-  }
-  return lines.map((line) => line.raw).join("\n") + ending;
+  return lines.map((line) => line.raw).join("\n") + (plan.newline ? "\n" : "");
 }
 
 export function observe(input: ProbeInput, output: string): Metrics {

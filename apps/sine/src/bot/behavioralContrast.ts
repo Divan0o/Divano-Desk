@@ -20,6 +20,9 @@ const LABEL: Record<Variant, string> = {
 };
 const RANK: Record<Variant, number> = { reference: 0, general: 1, domain: 2, combined: 3 };
 const RECIPE_LABEL: Record<Recipe, string> = { dedupe: "去重", coverage: "补漏" };
+// Group only measured counters. Raw drafts, material and outputs always
+// pass the unchanged privacy checks, including the four-digit code rule.
+const count = new Intl.NumberFormat("zh-CN", { useGrouping: true }).format;
 const ACTION_LABEL: Record<TrialInput["actions"][number], string> = {
   "provider.send": "模型发送",
   "external.send": "外部发送",
@@ -96,7 +99,7 @@ export function behavioralContrast(
     if (win.duplicates < base.duplicates && !prior.has("dedupe")) recipes.push("dedupe");
     if (win.covered > base.covered && !prior.has("coverage")) recipes.push("coverage");
     evidence = text(
-      `Ref → ${LABEL[adopted]} · 重复 ${base.duplicates}→${win.duplicates}，命中 ${base.covered}/${base.total}→${win.covered}/${win.total}，补丁 ${base.patchLines}/${base.patchTotal}→${win.patchLines}/${win.patchTotal}`,
+      `Ref → ${LABEL[adopted]} · 重复 ${count(base.duplicates)}→${count(win.duplicates)}，命中 ${base.covered}/${base.total}→${win.covered}/${win.total}，补丁 ${count(base.patchLines)}/${count(base.patchTotal)}→${count(win.patchLines)}/${count(win.patchTotal)}`,
       200,
       true,
     );
@@ -134,7 +137,7 @@ export function behavioralContrast(
     `${p.mode === "parallel" ? "并行" : "串行"}，k=${p.k} · 复用已批准经验 ${priorText}`,
     ...VARIANTS.map((v) => {
       const m = metrics[v];
-      return `${LABEL[v]}（${steps[v]}） · 命中 ${m.covered}/${m.total}，重复 ${m.duplicates}，补丁 ${m.patchLines}/${m.patchTotal}，原文${m.preserved ? "保留" : "未保留"}，${m.lines} 行`;
+      return `${LABEL[v]}（${steps[v]}） · 命中 ${m.covered}/${m.total}，重复 ${count(m.duplicates)}，补丁 ${count(m.patchLines)}/${count(m.patchTotal)}，原文${m.preserved ? "保留" : "未保留"}，${count(m.lines)} 行`;
     }),
     reason,
     ...(actionLabels.length
