@@ -151,6 +151,7 @@ class Inbox {
           missed_run_policy: a.missed_run_policy,
           prompt: a.prompt,
           skillId: a.skillId,
+          supersedes: a.supersedes,
           id: a.id,
         };
         break;

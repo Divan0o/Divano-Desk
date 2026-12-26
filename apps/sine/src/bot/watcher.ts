@@ -26,9 +26,21 @@ export class StableFiles {
     if (!/^[^./\\][^/\\]*\.(?:md|txt)$/iu.test(name)) return;
     this.pending.set(name, { due: this.clock() + 3000 });
   }
-  poll(ready: (digest: string, body: string) => void) {
+  restore(pending: Set<string>) {
+    if (!pending.size) return;
+    need(privateDirectoryId(this.root) === this.identity, invalid);
+    for (const leaf of NodeFS.readdirSync(this.root)) {
+      if (pending.delete(hash(leaf))) this.changed(leaf);
+      if (!pending.size) break;
+    }
+  }
+  poll(
+    ready: (digest: string, body: string, key: string) => boolean,
+    rejected: (key: string) => void,
+  ) {
     for (const [name, sample] of this.pending) {
       if (this.clock() < sample.due) continue;
+      const key = hash(name);
       try {
         const path = NodePath.join(this.root, name);
         need(privateDirectoryId(this.root) === this.identity, invalid);
@@ -44,10 +56,11 @@ export class StableFiles {
         }
         const body = readIsolated(this.root, name);
         need(privateDirectoryId(this.root) === this.identity, invalid);
-        this.pending.delete(name);
-        ready(hash(body), body);
+        if (ready(hash(body), body, key)) this.pending.delete(name);
+        else sample.due = this.clock() + 1000;
       } catch {
         this.pending.delete(name);
+        rejected(key);
       }
     }
   }

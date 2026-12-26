@@ -49,6 +49,8 @@ const routines = Schema.Array(
     ...plan,
     id: Schema.String,
     skillId: Schema.String,
+    paused_reason: optionalText,
+    last_outcome: optionalText,
     next: Schema.NullOr(Schema.Int),
   }),
 );
@@ -219,6 +221,7 @@ export const SineBotRpcGroup = RpcGroup.make(
       ...plan,
       id: Schema.optional(Schema.String),
       skillId: Schema.optional(Schema.String),
+      supersedes: Schema.optional(Schema.Int),
     }),
     success: result,
   }),

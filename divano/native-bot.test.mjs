@@ -519,6 +519,7 @@ for (const policy of ["skip", "coalesce", "run_once"]) {
       f.now = due + 3 * 86400000 + 120000;
       const queued = r.collect();
       NodeAssert.equal(queued.length, policy === "skip" ? 0 : 1);
+      NodeAssert.equal(r.list()[0].last_outcome, policy === "skip" ? "skipped" : "fired");
       if (queued.length) {
         const job = f.job(queued[0].job_id);
         NodeAssert.equal(
@@ -538,6 +539,9 @@ for (const policy of ["skip", "coalesce", "run_once"]) {
       NodeAssert.deepEqual(e.routines.collect(), []);
       f.now = e.routines.list()[0].next;
       NodeAssert.equal(e.routines.collect().length, 1);
+      f.now = e.routines.list()[0].next;
+      NodeAssert.equal(e.routines.collect().length, 1);
+      NodeAssert.equal(e.routines.list()[0].last_outcome, "busy");
       NodeAssert.equal(
         e.s.get("SELECT concurrency_policy FROM bot_routines").concurrency_policy,
         "forbid",
@@ -2001,5 +2005,100 @@ NodeTest.test(
     await e.cleanup.pending.get(empty);
     NodeAssert.equal(f.job(empty).workspace_release, "released");
     NodeAssert.equal(NodeFS.existsSync(f.job(empty).workspace_path), false);
+  },
+);
+
+NodeTest.test(
+  "revoked routines require the current and the revoked generation, with a new skill choice",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      r = e.routines,
+      source = f.run();
+    await approveLive(e, source);
+    const skillId = saveSkill(e.s, extract(e.s, source), f.now);
+    const id = r.upsert(plan(f, { skillId }));
+    e.configure({ ...settings, thinking_level: "high" }, f.botId, 1);
+    const old = r.list()[0];
+    NodeAssert.equal(old.paused_reason, "revoked");
+    NodeAssert.throws(() => r.setEnabled(id, true));
+    const updated = { ...old, generation: 2, enabled: true, skillId: "" };
+    NodeAssert.throws(() => r.upsert(updated));
+    NodeAssert.throws(() => r.upsert({ ...updated, supersedes: 1, skillId }));
+    NodeAssert.equal(r.upsert({ ...updated, supersedes: 1 }), id);
+    NodeAssert.equal(r.list().length, 1);
+    NodeAssert.equal(r.list()[0].paused_reason, null);
+    NodeAssert.equal(e.snapshot().bots[0].armed, 0);
+    NodeAssert.throws(() => r.upsert({ ...updated, supersedes: 1 }));
+    NodeAssert.throws(() => r.triggerNow(id, NodeCrypto.randomUUID()));
+    r.arm({ botId: f.botId, generation: 2, enabled: true, queued_job_policy: "drain" });
+    NodeAssert.equal(f.job(r.triggerNow(id, NodeCrypto.randomUUID())).status, "needs_approval");
+  },
+);
+
+NodeTest.test(
+  "combined UTF-16 budget is enforced before saving a template and skill",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      source = f.run();
+    await approveLive(e, source);
+    const skillId = saveSkill(e.s, { ...extract(e.s, source), steps: "字".repeat(1800) }, f.now);
+    const r = e.routines;
+    NodeAssert.throws(() => r.upsert(plan(f, { prompt: "😀".repeat(1148), skillId })));
+    NodeAssert.equal(r.list().length, 0);
+    const exact = { prompt: "字".repeat(2295), skillId };
+    NodeAssert.throws(() => r.upsert(plan(f, { ...exact, trigger_type: "fsevents" })));
+    const id = r.upsert(plan(f, exact));
+    arm(f);
+    NodeAssert.equal(f.job(r.triggerNow(id, NodeCrypto.randomUUID())).input_prompt.length, 4096);
+  },
+);
+
+NodeTest.test(
+  "stable files defer on forbid and survive restart without duplicating the first task",
+  async (t) => {
+    let watch;
+    t.mock.method(StableFiles.prototype, "start", function () {
+      watch = this;
+    });
+    const f = fixture(t),
+      e = f.engine();
+    const id = e.routines.upsert(plan(f, { trigger_type: "fsevents" }));
+    arm(f);
+    const inbox = NodePath.join(e.s.root, "demo", "inbox");
+    const add = (name, body) => {
+      NodeFS.writeFileSync(NodePath.join(inbox, name), body);
+      watch.changed(name);
+    };
+    const poll = () => {
+      f.now += 3000;
+      f.engine().routines.collect();
+      f.now += 500;
+      return f.engine().routines.collect();
+    };
+    add("a.txt", "第一份");
+    add("b.md", "第二份");
+    const [{ job_id }] = poll();
+    NodeAssert.equal(f.job(job_id).input_prompt, "整理摘要\n第一份");
+    NodeAssert.equal(e.routines.list()[0].last_outcome, "deferred");
+    e.begin(job_id);
+    await f.restart();
+    f.engine().routines.sync();
+    f.engine().cancel(job_id);
+    const rows = poll();
+    NodeAssert.equal(rows.length, 1);
+    const next = rows[0].job_id;
+    NodeAssert.equal(f.job(next).input_prompt, "整理摘要\n第二份");
+    NodeAssert.equal(f.job(next).routine_id, id);
+    f.engine().cancel(next);
+    add("huge.md", "x".repeat(4096));
+    NodeAssert.deepEqual(poll(), []);
+    NodeAssert.equal(f.engine().routines.list()[0].last_outcome, "rejected");
+    NodeAssert.equal(f.engine().routines.list()[0].enabled, true);
+    add("private.md", "token=fixture");
+    NodeAssert.deepEqual(poll(), []);
+    NodeAssert.doesNotMatch(JSON.stringify(f.engine().snapshot()), /fixture|huge\.md|private\.md/u);
+    NodeAssert.equal(f.sent.length, 0);
   },
 );

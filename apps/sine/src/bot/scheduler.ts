@@ -1,9 +1,8 @@
-import * as Cron from "effect/Cron";
 import { NodeCrypto } from "./platform.ts";
 import { botFor, type Bot } from "./domain.ts";
 import { directory, protocolUUID, invalid, need, stale, text } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { schedule, slots } from "./slots.ts";
+import { schedule, slots, nextSlot } from "./slots.ts";
 import { skillPrompt } from "./skills.ts";
 import { StableFiles } from "./watcher.ts";
 
@@ -18,6 +17,7 @@ type Plan = {
   botId: string;
   generation: number;
   id?: string | undefined;
+  supersedes?: number | undefined;
   name: string;
   enabled: boolean;
   trigger_type: "cron" | "fsevents";
@@ -27,15 +27,21 @@ type Plan = {
   prompt: string;
   skillId?: string | undefined;
 };
-type Rule = Plan & { id: string; skillId: string; next: number | null };
-const select = `SELECT routine_id id,bot_id botId,name,enabled,auth_generation generation,trigger_type,
+type Outcome = "skipped" | "busy" | "deferred" | "rejected" | "fired";
+type Rule = Plan & {
+  id: string;
+  skillId: string;
+  next: number | null;
+  paused_reason: string | null;
+  last_outcome: Outcome | null;
+};
+const select = `SELECT routine_id id,bot_id botId,name,enabled,auth_generation generation,trigger_type,paused_reason,
+ json_extract(trigger_config_json,'$.last_outcome') last_outcome,
  json_extract(trigger_config_json,'$.expression') expression,json_extract(trigger_config_json,'$.timezone') timezone,
  missed_run_policy,prompt_template prompt,coalesce(skill_id,'') skillId,next_fire_at AS "next" FROM bot_routines`;
 function next(p: Plan, now: number) {
   if (p.trigger_type === "fsevents") return null;
-  const t = Cron.next(schedule(p.expression, p.timezone), now).getTime();
-  need(Number.isSafeInteger(t) && t > now, invalid);
-  return t;
+  return nextSlot(schedule(p.expression, p.timezone), now);
 }
 export class Routines {
   private engine: BotEngine;
@@ -78,6 +84,7 @@ export class Routines {
         now,
         botId,
       );
+      if (!enabled) this.clearWaiting(botId);
       if (!enabled && queued_job_policy === "cancel_queued") {
         for (const j of s.all<{ job_id: string }>(
           "SELECT job_id FROM job_runs WHERE bot_id=? AND routine_id IS NOT NULL AND status='queued'",
@@ -96,12 +103,20 @@ export class Routines {
     s.tx(() => {
       const b = botFor(s, p.botId);
       need(b.status === "active" && b.auth_generation === p.generation, stale);
-      if (p.id !== undefined) need(this.rule(id).botId === b.bot_id, invalid);
+      if (p.id !== undefined) {
+        const previous = this.rule(id);
+        need(previous.botId === b.bot_id, invalid);
+        need(
+          previous.generation === p.generation
+            ? p.supersedes === undefined
+            : previous.generation === p.supersedes && previous.paused_reason === "revoked",
+          stale,
+        );
+      } else need(p.supersedes === undefined, invalid);
       const files = p.trigger_type === "fsevents";
       need(files || p.trigger_type === "cron", invalid);
       if (files) {
         need(b.autonomy_tier !== "L0_READONLY", invalid);
-        directory(s.vault(b), "inbox");
       }
       const now = clock(),
         due = next(p, now);
@@ -110,8 +125,10 @@ export class Routines {
           ? { expression: "", timezone: "", directory: "inbox" }
           : { expression: p.expression, timezone: p.timezone },
       );
-      if (p.skillId) skillPrompt(s, b, p.skillId, files);
       const prompt = p.skillId && !p.prompt ? "" : text(p.prompt, 3600, true);
+      // Reserve the newline and at least one UTF-16 code unit for a file.
+      this.compose({ ...p, prompt }, b, files ? "文" : undefined);
+      if (files) directory(s.vault(b), "inbox");
       s.run(
         `INSERT INTO bot_routines(routine_id,bot_id,skill_id,name,enabled,trigger_type,trigger_config_json,missed_run_policy,prompt_template,next_fire_at,auth_generation,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(routine_id) DO UPDATE SET
@@ -157,6 +174,48 @@ export class Routines {
       b.auth_generation === r.generation
     );
   }
+  private compose(p: Plan, b: Bot, body?: string) {
+    const skill = p.skillId
+      ? skillPrompt(this.engine.s, b, p.skillId, p.trigger_type === "fsevents")
+      : "";
+    return text([p.prompt, skill, body].filter(Boolean).join("\n"), 4096, true);
+  }
+  clearWaiting(botId: string) {
+    this.engine.s.run(
+      "UPDATE bot_routines SET trigger_config_json=json_remove(trigger_config_json,'$.waiting','$.last_outcome') WHERE bot_id=?",
+      botId,
+    );
+  }
+  private waiting(id: string): Set<string> {
+    const row = this.engine.s.get<{ names: string }>(
+      "SELECT coalesce(json_extract(trigger_config_json,'$.waiting'),'[]') names FROM bot_routines WHERE routine_id=?",
+      id,
+    );
+    return new Set(JSON.parse(row?.names ?? "[]"));
+  }
+  private report(id: string, outcome: Outcome, key?: string) {
+    const { s, clock } = this.engine;
+    // Persist only a digest of a deferred leaf. File contents are re-read
+    // through the same two stable samples and confinement policy on restart.
+    const names = this.waiting(id);
+    if (key) {
+      if (outcome === "deferred") names.add(key);
+      else names.delete(key);
+    }
+    const list = JSON.stringify([...names]);
+    if (
+      s.run(
+        `UPDATE bot_routines SET trigger_config_json=json_set(trigger_config_json,'$.last_outcome',?,'$.waiting',json(?))
+        WHERE routine_id=? AND (json_extract(trigger_config_json,'$.last_outcome') IS NOT ? OR coalesce(json_extract(trigger_config_json,'$.waiting'),'[]')!=?)`,
+        outcome,
+        list,
+        id,
+        outcome,
+        list,
+      )
+    )
+      s.event("routine", id, outcome, clock());
+  }
   private enqueue(r: Rule, slot: string, body?: string) {
     const { s, clock } = this.engine;
     const b = botFor(s, r.botId);
@@ -167,6 +226,7 @@ export class Routines {
       key,
     );
     if (prior) return prior.job_id;
+    const prompt = this.compose(r, b, body);
     if (
       s.get(
         "SELECT 1 FROM job_runs WHERE routine_id=? AND status IN ('queued','running','needs_approval','needs_verification','blocked')",
@@ -174,20 +234,13 @@ export class Routines {
       )
     )
       return;
-    const prompt = [
-      r.prompt,
-      r.skillId ? skillPrompt(s, b, r.skillId, r.trigger_type === "fsevents") : "",
-      body,
-    ]
-      .filter(Boolean)
-      .join("\n");
     const id = this.engine.enqueue(
       { botId: r.botId, prompt, key },
       r.id,
       slot.startsWith("manual:") ? "desktop_chat" : body ? "routine_fsevents" : "routine_cron",
     );
     s.run("UPDATE bot_routines SET last_fired_at=? WHERE routine_id=?", clock(), r.id);
-    s.event("routine", r.id, "fired", clock());
+    if (body === undefined) this.report(r.id, "fired");
     return id;
   }
   triggerNow(id: string, key: string) {
@@ -219,8 +272,17 @@ export class Routines {
       if (this.watchers.has(r.id)) continue;
       try {
         const w = new StableFiles(directory(s.vault(b), "inbox"), clock);
-        w.start(() => this.drop(r.id));
+        w.start(() => {
+          try {
+            this.pause(r.id);
+          } catch {
+            this.drop(r.id);
+          }
+        });
         this.watchers.set(r.id, w);
+        const pending = this.waiting(r.id);
+        w.restore(pending);
+        for (const key of pending) s.tx(() => this.report(r.id, "rejected", key));
       } catch {
         this.pause(r.id);
       }
@@ -238,9 +300,15 @@ export class Routines {
     const { s, clock } = this.engine;
     this.sync();
     for (const [id, w] of this.watchers)
-      w.poll((digest, body) => {
-        s.tx(() => this.enqueue(this.rule(id), "file:" + digest, body));
-      });
+      w.poll(
+        (digest, body, key) =>
+          s.tx(() => {
+            const job = this.enqueue(this.rule(id), "file:" + digest, body);
+            this.report(id, job ? "fired" : "deferred", key);
+            return !!job;
+          }),
+        (key) => s.tx(() => this.report(id, "rejected", key)),
+      );
     const now = clock();
     for (const item of this.list()) {
       if (!item.enabled || item.next === null || item.next > now) continue;
@@ -251,7 +319,8 @@ export class Routines {
           const slot = slots(schedule(r.expression, r.timezone), r.next, now, r.missed_run_policy);
           s.run("UPDATE bot_routines SET next_fire_at=? WHERE routine_id=?", slot.next, r.id);
           s.event("routine", r.id, "advanced", now);
-          if (slot.fire !== null) this.enqueue(r, "cron:" + slot.fire);
+          if (slot.fire === null) this.report(r.id, "skipped");
+          else if (!this.enqueue(r, "cron:" + slot.fire)) this.report(r.id, "busy");
         });
       } catch {
         this.pause(item.id);

@@ -101,6 +101,7 @@ export class BotEngine extends Executions {
       const now = this.clock();
       if (status === "archived") this.stopBot(botId, now);
       if (status === "active") this.routines.resetSlots(botId, now);
+      else this.routines.clearWaiting(botId);
       this.s.run("UPDATE bots SET status=?,updated_at=? WHERE bot_id=?", status, now, botId);
       this.s.event("bot", botId, status, now);
     });
@@ -167,6 +168,7 @@ export class BotEngine extends Executions {
             id,
           );
           s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
+          this.routines.clearWaiting(id);
           this.stopBot(id, now);
         }
         s.run(

@@ -148,11 +148,10 @@ private struct RoutineControls: View {
     ForEach(bots.routines.filter { $0["botId"] == bot.id }) { rule in
       VStack(alignment: .leading, spacing: 6) {
         Text(verbatim: rule["name"])
+        if !rule.routineNotice.isEmpty { Text(verbatim: rule.routineNotice).font(.caption).foregroundStyle(Ink.warning) }
         Text(verbatim: rule["trigger_type"] == "cron" ? rule["expression"] + " · " + rule["timezone"] : "隔离目录 · inbox")
         HStack {
-          Button(rule.flag("enabled") ? "暂停" : "启用") {
-            bots.send(model, "routines.setEnabled", ["id":rule.id,"enabled":!rule.flag("enabled")])
-          }
+          RoutineSwitch(model:model, bots:bots, bot:bot, rule:rule)
           Button("立即触发") {
             bots.send(model, "routines.triggerNow", ["id":rule.id,"key":UUID().uuidString.lowercased()])
           }.disabled(!armed || !rule.flag("enabled"))
