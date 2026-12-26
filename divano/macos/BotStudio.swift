@@ -2,13 +2,20 @@ import AppKit
 import SwiftUI
 
 enum StudioInk {
-  static let desk = Color(red: 0.063, green: 0.079, blue: 0.094)
-  static let panel = Color(red: 0.104, green: 0.122, blue: 0.139)
-  static let line = Color.white.opacity(0.11)
-  static let sub = Color(red: 0.66, green: 0.72, blue: 0.74)
-  static let accent = Color(red: 0.43, green: 0.91, blue: 0.74)
-  static let alert = Color(red: 1, green: 0.42, blue: 0.45)
-  static let amber = Color(red: 1, green: 0.71, blue: 0.33)
+  static let desk = Ink.sidebar
+  static let panel = Ink.page
+  static let line = Ink.border
+  static let sub = Ink.sub
+  static let accent = Ink.green
+  static let alert = Ink.green
+  static let amber = Ink.warning
+
+  // Preserve the six stored color IDs. Only the displayed tones change.
+  static let swatches: [(id: String, tone: Color)] = [
+    ("#58D6AB", accent), ("#7CB4FF", Ink.color(0x0F0F0F, 0xF4F4F4)),
+    ("#C7A1FA", Ink.color(0x1D1D1D, 0xE9E9E9)), ("#FEB863", Ink.color(0x2A2A2A, 0xDEDEDE)),
+    ("#FA829E", Ink.color(0x373737, 0xD3D3D3)), ("#75DBE6", Ink.color(0x444444, 0xC8C8C8)),
+  ]
   static let label = Font.system(size: 11, weight: .semibold, design: .monospaced)
 }
 
@@ -128,8 +135,8 @@ struct BotStudio: View {
         }.disabled(!model.online || bots.busy)
       }
     }
-    .foregroundStyle(Color.white).font(.system(size: 13)).background(StudioInk.desk)
-    .environment(\.colorScheme, .dark).tint(StudioInk.accent)
+    .foregroundStyle(Ink.text).font(.system(size: 13)).background(StudioInk.desk)
+    .tint(StudioInk.accent)
     .onAppear { visibility() }
     .onDisappear { visible = false }
     .onReceive(
@@ -298,7 +305,7 @@ private struct MasterBus: View {
           Text(verbatim: title).font(.system(size: 12)).foregroundStyle(StudioInk.sub).lineLimit(2)
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .background(StudioInk.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
     }.buttonStyle(.plain)
   }
 }

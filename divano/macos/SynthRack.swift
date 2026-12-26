@@ -105,16 +105,17 @@ struct SynthRack: View {
         Text("UNISON  ·  " + String(bot.count("fanout")) + " 路").font(StudioInk.label)
       }.help("同一根任务的 Worker 总预算，包含二级委派")
       HStack(spacing: 8) {
-        ForEach(["#58D6AB", "#7CB4FF", "#C7A1FA", "#FEB863", "#FA829E", "#75DBE6"], id: \.self) {
-          color in
-          let sample = SineItem(["ui_synth_json": ["color": color]])
+        ForEach(StudioInk.swatches.indices, id: \.self) { index in
+          let swatch = StudioInk.swatches[index]
+          let color = swatch.id
           Button {
             bots.paint(model, bot, "color", color)
           } label: {
-            Circle().fill(sample.trackColor).frame(width: 13, height: 13)
+            Circle().fill(swatch.tone).frame(width: 13, height: 13)
               .padding(2).overlay(
-                Circle().stroke(color == synth["color"] ? Color.white : Color.clear))
-          }.buttonStyle(.plain).accessibilityLabel("轨道颜色 " + color)
+                Circle().stroke(
+                  color == synth["color"].uppercased() ? StudioInk.accent : Color.clear))
+          }.buttonStyle(.plain).accessibilityLabel("轨道灰阶 " + String(index + 1))
         }
       }
       Stepper(
@@ -173,7 +174,7 @@ struct SynthRack: View {
           if !selected { change = RackChange(bot, gate: gate) }
         } label: {
           Label(gate.title, systemImage: selected ? "checkmark.circle.fill" : "circle")
-            .foregroundStyle(selected ? bot.trackColor : Color.white)
+            .foregroundStyle(selected ? bot.trackColor : StudioInk.sub)
             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).help(gate.detail)
       }

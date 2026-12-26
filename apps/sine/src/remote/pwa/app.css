@@ -3,15 +3,16 @@
 }
 :root {
   color-scheme: light;
-  --bg: #f4f6f3;
+  accent-color: var(--green);
+  --bg: #f6f6f6;
   --paper: #fff;
-  --ink: #172822;
-  --sub: #5a6c63;
-  --green: #006249;
-  --line: #dce4de;
-  --tint: #dff1e7;
-  --warm: #8d420b;
-  --amber: #fff0dc;
+  --ink: #171717;
+  --sub: #505050;
+  --green: #000;
+  --line: #cecece;
+  --tint: #e6e6e6;
+  --warm: #fff;
+  --amber: #202020;
   font:
     16px/1.55 system-ui,
     -apple-system,
@@ -134,7 +135,7 @@ dialog,
   background: var(--paper);
   padding: 20px;
   min-width: 0;
-  box-shadow: 0 3px 8px #092b1b04;
+  box-shadow: 0 3px 8px #00000008;
 }
 article {
   overflow: hidden;
@@ -196,6 +197,7 @@ article {
 .blocked {
   color: var(--warm);
   background: var(--amber);
+  font-weight: 700;
 }
 pre {
   white-space: pre-wrap;
@@ -227,6 +229,11 @@ select {
   width: 100%;
   min-width: 0;
   resize: vertical;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--sub);
+  opacity: 1;
 }
 textarea {
   line-height: 1.7;
@@ -261,7 +268,7 @@ button.primary {
   flex: 1.8;
 }
 :focus-visible {
-  outline: 3px solid #5fb692;
+  outline: 3px solid var(--green);
   outline-offset: 3px;
 }
 .actions {
@@ -330,7 +337,7 @@ dialog h2 {
   margin-bottom: 12px;
 }
 dialog::backdrop {
-  background: #071c1691;
+  background: #00000091;
 }
 #notice {
   background: var(--tint);
@@ -342,7 +349,7 @@ dialog::backdrop {
 }
 .illustration {
   color: #fff;
-  background: linear-gradient(115deg, #00533f, #10775a);
+  background: linear-gradient(115deg, #111, #383838);
   border-radius: 22px;
   display: grid;
   place-items: center;
@@ -389,17 +396,17 @@ dialog::backdrop {
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --bg: #141b18;
-    --paper: #202c27;
-    --line: #35463e;
-    --ink: #eff7f1;
-    --sub: #b1c2ba;
-    --green: #8ae2bb;
-    --tint: #254638;
-    --warm: #ffcc90;
-    --amber: #50351d;
+    --bg: #101010;
+    --paper: #1d1d1d;
+    --line: #484848;
+    --ink: #f2f2f2;
+    --sub: #c6c6c6;
+    --green: #fff;
+    --tint: #343434;
+    --warm: #000;
+    --amber: #e2e2e2;
   }
   button.primary {
-    color: #062319;
+    color: #000;
   }
 }

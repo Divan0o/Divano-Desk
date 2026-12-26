@@ -194,7 +194,7 @@ private struct PrivateForm: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack(spacing: 10) {
-        Image(systemName: "lock.shield.fill").font(.system(size: 25)).foregroundStyle(.green)
+        Image(systemName: "lock.shield.fill").font(.system(size: 25)).foregroundStyle(Ink.green)
         Text("安全表单").font(.system(size: 23, weight: .semibold))
         Spacer()
         Button("关闭") {
@@ -236,7 +236,7 @@ private struct PrivateForm: View {
           ProgressView("正在核对输入框…")
         }
       case .done:
-        Label("已填写一次", systemImage: "checkmark.circle.fill").font(.title2).foregroundStyle(.green)
+        Label("已填写一次", systemImage: "checkmark.circle.fill").font(.title2).foregroundStyle(Ink.green)
         Text("电脑操作已暂停。请先清理或关闭含隐私资料的页面，再从「电脑」恢复询问。")
         Button("完成") {
           session.reset()
@@ -251,7 +251,7 @@ private struct PrivateForm: View {
     .font(.system(size: 15))
     .controlSize(.large)
     .padding(.horizontal, 28).padding(.vertical, 22)
-    .frame(width: 550)
+    .frame(width: 550).tint(Ink.green)
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification))
     { _ in session.loseFocus() }
     .onReceive(

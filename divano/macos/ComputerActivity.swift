@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 // This is a display-only projection. The controller owns permission, the
 // observed window, the request, and all input. None of those enter this model.
@@ -146,7 +147,7 @@ enum ProtectedComputerStep: Error { case requiresOwner }
     state.setContentCompressionResistancePriority(.required, for: .horizontal)
     dismiss.isBordered = false
     dismiss.toolTip = "关闭最近一步"
-    takeover.contentTintColor = .systemRed
+    takeover.contentTintColor = .labelColor
     takeover.toolTip = "暂停所有助手的电脑操作，撤销持续授权"
     NSLayoutConstraint.activate([
       height, bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
@@ -161,8 +162,8 @@ enum ProtectedComputerStep: Error { case requiresOwner }
       displayed?.phase == .asking || displayed?.phase == .protected || displayed?.phase == .denied
     let tint =
       urgent
-      ? NSColor.systemOrange
-      : displayed?.phase == .stopped ? NSColor.secondaryLabelColor : NSColor.systemGreen
+      ? NSColor(Ink.green)
+      : displayed?.phase == .stopped ? NSColor.secondaryLabelColor : NSColor(Ink.sub)
     dot.contentTintColor = tint
     layer?.backgroundColor =
       NSColor.windowBackgroundColor.blended(withFraction: 0.08, of: tint)?.cgColor

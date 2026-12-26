@@ -77,11 +77,7 @@ private struct MaintenanceView: View {
   private var report: DeskHealth? { model.report }
   private var checking: Bool { model.checking }
   private var notice: String { model.notice }
-  @Environment(\.colorScheme) private var theme
-  private var mint: Color {
-    theme == .dark
-      ? Color(red: 0.46, green: 0.88, blue: 0.73) : Color(red: 0, green: 0.38, blue: 0.28)
-  }
+  private let accent = Ink.green
   private var version: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
   }
@@ -94,7 +90,7 @@ private struct MaintenanceView: View {
       + date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().second())
   }
   private func tone(_ status: String) -> Color {
-    status == "ok" ? mint : status == "warn" ? .orange : .red
+    status == "ok" ? Ink.sub : status == "warn" ? Ink.warning : accent
   }
   private func check() async {
     model.notice = ""
@@ -142,9 +138,9 @@ private struct MaintenanceView: View {
   @ViewBuilder private var header: some View {
     HStack(spacing: 13) {
       Image(systemName: "waveform.path.ecg")
-        .font(.system(size: 21, weight: .semibold)).foregroundStyle(mint)
+        .font(.system(size: 21, weight: .semibold)).foregroundStyle(accent)
         .frame(width: 42, height: 42).background(
-          mint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+          accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
       VStack(alignment: .leading, spacing: 5) {
         Text("应用体检与升级").font(.system(size: 20, weight: .semibold))
         Text("Sine \(version)   ·   \(checked)").font(.system(size: 12)).foregroundStyle(
@@ -199,7 +195,7 @@ private struct MaintenanceView: View {
         ProgressView("正在进行本机体检").frame(maxWidth: .infinity, minHeight: 250)
       } else {
         VStack(spacing: 8) {
-          Image(systemName: "exclamationmark.triangle").font(.title).foregroundStyle(.orange)
+          Image(systemName: "exclamationmark.triangle").font(.title).foregroundStyle(Ink.warning)
           Text("维护入口未能返回结果").font(.headline)
           Text("请检查安装包是否完整。已有会话和任务不会被修改。").foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, minHeight: 210)
@@ -216,7 +212,7 @@ private struct MaintenanceView: View {
         Text("复制维护指令交给本机助手，由它定位问题、修复并验证新版。只读接口仅支持体检和离线回放，不读取聊天或凭证，也不会自动派单。")
           .font(.system(size: 12)).foregroundStyle(.secondary).lineSpacing(3)
           .fixedSize(horizontal: false, vertical: true)
-      }.padding(15).background(mint.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
+      }.padding(15).background(accent.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
     }
   }
   var body: some View {
@@ -231,14 +227,14 @@ private struct MaintenanceView: View {
           Button("复制体检结果") { if let report { copyResults(report) } }.disabled(
             checking || report == nil)
         } else {
-          Text(notice).font(.system(size: 12)).foregroundStyle(mint).lineLimit(2)
+          Text(notice).font(.system(size: 12)).foregroundStyle(accent).lineLimit(2)
         }
         Spacer()
         Button("重新检查") { Task { await check() } }.disabled(checking)
         Button("完成", action: close).keyboardShortcut(.defaultAction)
-          .buttonStyle(.borderedProminent).tint(mint)
+          .buttonStyle(QuietButton(prominent: true, pad: 14))
       }.padding(.horizontal, 24).padding(.vertical, 15)
-    }.frame(width: 604).task { await check() }.onExitCommand(perform: close)
+    }.frame(width: 604).tint(accent).task { await check() }.onExitCommand(perform: close)
       .task(id: notice) {
         guard !notice.isEmpty else { return }
         try? await Task.sleep(for: .seconds(4))

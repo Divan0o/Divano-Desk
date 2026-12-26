@@ -181,8 +181,8 @@ struct Composer: View {
           ).font(
             .system(size: 18, weight: .semibold)
           )
-          .frame(width: 36, height: 36).foregroundStyle(Color.white)
-          .background(ready ? Ink.onGreen : Ink.onGreen.opacity(0.42), in: Circle())
+          .frame(width: 36, height: 36).foregroundStyle(Ink.inverse)
+          .background(ready ? Ink.green : Ink.green.opacity(0.42), in: Circle())
         }.buttonStyle(.plain).disabled(!ready)
           .help(sendTitle + "  ↩︎").accessibilityLabel(sendTitle)
       }

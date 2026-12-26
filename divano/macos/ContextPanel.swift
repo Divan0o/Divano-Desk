@@ -26,7 +26,7 @@ struct ContextButton: View {
     let value =
       ["empty", "fresh"].contains(model.context.direct["mode"]) ? "本轮准备新开 · 跳过旧历史" : previous
     let label = "上下文 · " + value + (pinned ? " · 已固定 \(badge.count("count")) 条" : "")
-    let tint = model.skillPreferences.warns(usage) ? Ink.warning : Ink.green
+    let tint = model.skillPreferences.warns(usage) ? Ink.green : Ink.shortMeter
     Button {
       model.openContext()
     } label: {
@@ -421,13 +421,14 @@ private struct ContextStatus: View {
           1)
         Spacer()
         if usage["kind"] == "service" {
-          Text(shortUsage(usage)).font(.system(size: 18, weight: .semibold)).monospacedDigit()
+          Text(shortUsage(usage)).font(.system(size: 18, weight: warning ? .bold : .semibold))
+            .monospacedDigit()
             .foregroundStyle(Ink.green)
         }
       }
       if usage.raw["percent"] is NSNumber {
         ProgressView(value: min(1, usage.number("percent") / 100)).tint(
-          warning ? Ink.warning : Ink.green)
+          warning ? Ink.green : Ink.shortMeter)
       }
       HStack {
         Text(status)

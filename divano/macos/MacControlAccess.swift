@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import SwiftUI
 
 /// System permissions and the owner's Sine preference are independent.
 /// On macOS 27.3 a positive legacy query can describe just one permitted app.
@@ -50,12 +51,7 @@ enum MacControlAccess: Equatable {
 // return, or on explicit refresh. Neither path requests new system permissions.
 @MainActor final class MacAccessView: NSView {
   private weak var enable: NSButton?
-  private static let granted = NSColor(name: nil) { appearance in
-    if appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua {
-      return NSColor(srgbRed: 0.32, green: 0.87, blue: 0.63, alpha: 1)
-    }
-    return NSColor(srgbRed: 0.02, green: 0.42, blue: 0.27, alpha: 1)
-  }
+  private static let granted = NSColor(Ink.green)
   private let control = label("", size: 14, weight: .medium)
   private let screen = label("", size: 14, weight: .medium)
   private let guide = NSTextField(wrappingLabelWithString: "")

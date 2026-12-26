@@ -15,23 +15,23 @@ enum SineStyle {
             blue: CGFloat(n & 255) / 255, alpha: 1)
         }))
   }
-  static let green = color(0x00674D, 0x65D7B0)
-  static let onGreen = color(0x006249, 0x12654F)
-  static let wave = color(0xBDF67B, 0xC1F784)
-  static let sidebar = color(0xF4F6F4, 0x1B1D1E)
-  static let page = color(0xFFFFFF, 0x232526)
-  static let chip = color(0xF1F4F2, 0x323637)
-  static let selected = color(0xDFEEE6, 0x274139)
-  static let hairline = color(0xE4E8E5, 0x3A3D3C)
-  static let border = color(0xD9DEDB, 0x505352)
-  static let sub = color(0x676E6A, 0xB0B7B2)
-  static let text = color(0x1E2320, 0xEDF1EF)
-  static let warning = color(0x9C530E, 0xFFBE75)
-  static let blue = color(0x4282EE, 0x73A7FF)
+  // Keep the shared accent used by legacy rows adaptive in both appearances.
+  static let green = color(0x000000, 0xFFFFFF)
+  static let inverse = color(0xFFFFFF, 0x000000)
+  static let sidebar = color(0xF6F6F6, 0x161616)
+  static let page = color(0xFFFFFF, 0x101010)
+  static let chip = color(0xEFEFEF, 0x262626)
+  static let selected = color(0xDFDFDF, 0x383838)
+  static let hairline = color(0xE0E0E0, 0x353535)
+  static let border = color(0xC8C8C8, 0x545454)
+  static let sub = color(0x505050, 0xC6C6C6)
+  static let text = color(0x171717, 0xF2F2F2)
+  static let warning = color(0x282828, 0xE2E2E2)
+  static let shortMeter = color(0x626262, 0xABABAB)
   static let letters = ["codex": "Codex", "antigravity": "Antigravity", "api": "API"]
   static let faces = [
-    ("fern", "松绿"), ("tide", "湖蓝"), ("ember", "橘红"), ("iris", "紫罗兰"), ("honey", "琥珀"),
-    ("berry", "莓果"),
+    ("fern", "主色"), ("tide", "灰阶 1"), ("ember", "灰阶 2"), ("iris", "灰阶 3"),
+    ("honey", "灰阶 4"), ("berry", "灰阶 5"),
   ]
   static let waves = [
     ("sine", "正弦"), ("rounded", "圆角方波"), ("triangle", "三角"), ("saw", "锯齿"), ("square", "方波"),
@@ -39,12 +39,12 @@ enum SineStyle {
   ]
   static func pair(_ name: String) -> (Color, Color) {
     switch name {
-    case "tide": return (color(0x254E85, 0x2B558D), color(0xBBECFF, 0xBCEAFF))
-    case "ember": return (color(0xA9442C, 0xAD4A32), color(0xFFE2BA, 0xFFE2BA))
-    case "iris": return (color(0x61469A, 0x6552A0), color(0xF3D7FF, 0xECD2FF))
-    case "honey": return (color(0x945A12, 0x945A12), color(0xFFED99, 0xFFED99))
-    case "berry": return (color(0x962F62, 0x962F62), color(0xFFD6ED, 0xFFD6ED))
-    default: return (onGreen, wave)
+    case "tide": return (color(0x252525, 0xDADADA), inverse)
+    case "ember": return (color(0x414141, 0xBEBEBE), inverse)
+    case "iris": return (color(0x626262, 0x9D9D9D), inverse)
+    case "honey": return (color(0x969696, 0x696969), green)
+    case "berry": return (color(0xB8B8B8, 0x474747), green)
+    default: return (green, inverse)
     }
   }
   static func status(_ key: String) -> String {
@@ -128,13 +128,14 @@ struct QuietButton: ButtonStyle {
     @Environment(\.isEnabled) var enabled
     var body: some View {
       config.label.font(.system(size: 14, weight: .medium)).lineLimit(1)
-        .foregroundStyle(prominent ? Color.white : hot ? Ink.green : Ink.sub)
+        .foregroundStyle(prominent ? Ink.inverse : hot ? Ink.green : Ink.sub)
         .padding(.vertical, 6).padding(.horizontal, pad)
         .background(
-          prominent ? Ink.onGreen : hover ? Color.primary.opacity(0.06) : Color.clear,
+          prominent ? Ink.green : hover ? Color.primary.opacity(0.06) : Color.clear,
           in: RoundedRectangle(cornerRadius: 8)
         )
-        .contentShape(Rectangle()).opacity(enabled ? config.isPressed ? 0.58 : 1 : 0.4)
+        .contentShape(Rectangle())
+        .opacity(enabled ? (config.isPressed ? 0.58 : 1) : (prominent ? 0.56 : 0.4))
         .onHover { hover = $0 }
     }
   }
@@ -176,7 +177,7 @@ struct NoticeBar: View {
         .buttonStyle(.plain).accessibilityLabel("关闭提示")
       }.font(.system(size: 14)).foregroundStyle(warning ? Ink.warning : Ink.green)
         .padding(12).background(
-          (warning ? Color.orange : Ink.green).opacity(0.08), in: RoundedRectangle(cornerRadius: 12)
+          (warning ? Ink.warning : Ink.green).opacity(0.08), in: RoundedRectangle(cornerRadius: 12)
         )
     }
   }

@@ -96,7 +96,7 @@ struct EvoRack: View {
         Text("离线零额度 · 模型外发与写入分开审批").fixedSize()
         Text("模型外发需审批").fixedSize()
         Text("需审批").fixedSize()
-      }.foregroundStyle(StudioInk.sub)
+      }.fontWeight(.medium).foregroundStyle(StudioInk.sub)
       Spacer(minLength: 6)
       Button(action: open) {
         HStack(spacing: 4) {

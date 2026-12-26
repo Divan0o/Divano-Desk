@@ -102,7 +102,7 @@ struct HarnessSheet: View {
         Divider()
         reportColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-    }.frame(width: 836, height: 604).background(StudioInk.desk).preferredColorScheme(.dark)
+    }.frame(width: 836, height: 604).background(StudioInk.desk).tint(StudioInk.accent)
       .onChange(of: eligibleJobs.map(\.id)) { _, ids in
         if !jobId.isEmpty && !ids.contains(jobId) { jobId = "" }
       }
@@ -150,7 +150,8 @@ struct HarnessSheet: View {
           engine.cost(k, readOnly: bot?["tier"] == "L0_READONLY"),
           systemImage: engine == .model ? "lock.shield" : "desktopcomputer"
         )
-        .font(.caption).foregroundStyle(engine == .model ? StudioInk.amber : StudioInk.sub)
+        .font(.caption.weight(engine == .model ? .semibold : .regular))
+        .foregroundStyle(engine == .model ? StudioInk.accent : StudioInk.sub)
         HStack {
           if evoEnabled {
             Text("已启用 · 手动启动").font(.caption).foregroundStyle(StudioInk.accent)
@@ -158,10 +159,8 @@ struct HarnessSheet: View {
             Toggle("仅本次启用", isOn: $once).toggleStyle(.checkbox).font(.caption)
           }
           Spacer()
-          Button(engine.start) { startTrial() }.buttonStyle(.borderedProminent).tint(
-            StudioInk.accent
-          )
-          .disabled(!canStart)
+          Button(engine.start) { startTrial() }.buttonStyle(QuietButton(prominent: true))
+            .disabled(!canStart)
         }
       }.padding(12).background(StudioInk.panel)
     }

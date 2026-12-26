@@ -47,7 +47,7 @@ enum BotGate: String, CaseIterable {
 struct LockedDelivery: View {
   var body: some View {
     HStack(spacing: 6) {
-      Circle().fill(Color.red).frame(width: 8, height: 8)
+      Circle().fill(StudioInk.alert).frame(width: 8, height: 8)
       Text("L3 GATE").font(.system(size: 11, weight: .bold, design: .monospaced))
       Text("外发必审")
       Image(systemName: "lock.fill")
@@ -59,10 +59,8 @@ extension SineItem {
   var trackGate: BotGate { BotGate(rawValue: self["tier"]) ?? .read }
   var synth: SineItem { child("ui_synth_json") }
   var trackColor: Color {
-    let hex = Int(synth["color"].dropFirst(), radix: 16) ?? 0x58D6AB
-    return Color(
-      red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-      blue: Double(hex & 255) / 255)
+    let id = synth["color"].uppercased()
+    return StudioInk.swatches.first { $0.id == id }?.tone ?? StudioInk.accent
   }
   var ownerFields: DeskObject { ["botId": id, "generation": count("generation")] }
   func trackSettings(gate: BotGate, thinking: String, fanout: Int) -> DeskObject {
@@ -129,10 +127,10 @@ struct TrackArm: View {
     } label: {
       Text(compact ? "ARM" : (armed ? "关闭 ARM…" : "开启 ARM…"))
         .font(.system(size: compact ? 11 : 13, weight: .bold, design: .monospaced))
-        .foregroundStyle(armed ? Color.white : Color.secondary)
+        .foregroundStyle(armed ? Ink.inverse : Ink.sub)
         .padding(.horizontal, 8).frame(height: 24)
         .background(
-          armed ? Color(red: 0.76, green: 0.19, blue: 0.25) : Color.secondary.opacity(0.15),
+          armed ? StudioInk.accent : StudioInk.accent.opacity(0.07),
           in: RoundedRectangle(cornerRadius: 5))
     }.buttonStyle(.plain).disabled(bot["status"] != "active")
       .accessibilityLabel(armed ? "关闭自动触发" : "开启自动触发")

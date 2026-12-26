@@ -86,11 +86,7 @@ private struct KnowledgeReader: View {
   @ReaderState private var connectError = ""
   @ReaderState private var notice = ""
   @FocusState private var editing: Bool
-  @Environment(\.colorScheme) private var theme
-  private var tint: Color {
-    theme == .dark
-      ? Color(red: 0.46, green: 0.88, blue: 0.73) : Color(red: 0, green: 0.38, blue: 0.28)
-  }
+  private let tint = Ink.green
   private let limit = 12
   private var searchKey: SearchKey {
     SearchKey(id: connecting ? nil : store?.id, query: query, offset: offset, change: revision)
@@ -526,7 +522,7 @@ private struct KnowledgeReader: View {
         Spacer()
         Button("完成", action: close).keyboardShortcut(.cancelAction).disabled(adding)
       }.padding(.horizontal, 20).padding(.vertical, 13)
-    }.frame(width: size.width, height: size.height)
+    }.frame(width: size.width, height: size.height).tint(tint)
       .background(Color(nsColor: .windowBackgroundColor))
       .task(id: request) { await connect(request) }
       .task(id: searchKey) { await find(searchKey) }

@@ -44,7 +44,8 @@ struct GoalCard: View {
             + (goal.count("budget") > 0 ? " · 提醒值 \(goal.count("budget"))" : "")
             + (goal.count("limit") > 0 ? " · 服务上限 \(goal.count("limit"))" : "")
         )
-        .font(.system(size: 15)).foregroundStyle(Ink.sub)
+        .font(.system(size: 15, weight: goal.overBudget ? .semibold : .regular))
+        .foregroundStyle(goal.overBudget ? Ink.green : Ink.sub)
       }
       if goal["status"] == "changed" {
         Text("服务中的目标与原记录不一致。请到原服务核对，Sine 已停用控制。").foregroundStyle(Ink.warning)
@@ -130,7 +131,8 @@ struct GoalEditor: View {
         if route["member"] == "codex" {
           TextField("用量提醒，单位为 token，可留空", text: $budget).sineField()
           Text(validBudget ? "按服务实际返回的用量提醒，达到提醒值后仍可继续执行。" : "请填写 1 到 100000000 之间的整数。")
-            .font(.system(size: 15)).foregroundStyle(validBudget ? Ink.sub : Ink.warning)
+            .font(.system(size: 15, weight: validBudget ? .regular : .semibold))
+            .foregroundStyle(validBudget ? Ink.sub : Ink.warning)
         }
         if model.staged?.needsRecheck == true {
           Text("接收人、模型、职责或工作目录已变化，编辑文字已保留。请核对后重新放入草稿。")

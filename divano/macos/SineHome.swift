@@ -261,7 +261,7 @@ struct SineSidebar: View {
           Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(
             width: 31, height: 31)
         } else {
-          Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 34, height: 34)
+          Image(systemName: "waveform.circle.fill").font(.system(size: 34)).foregroundStyle(Ink.green)
         }
         Text("Sine").font(.system(size: 23, weight: .semibold, design: .rounded))
         Spacer()
@@ -345,12 +345,12 @@ private struct SidebarActionButton: View {
         Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
         Text(title).font(.system(size: 15, weight: .medium)).lineLimit(1)
       }
-      .foregroundStyle(accent ? Color.white : Ink.text)
+      .foregroundStyle(accent ? Ink.inverse : Ink.text)
       .frame(maxWidth: .infinity)
       .frame(height: 34)
       .background(
         accent
-          ? Ink.onGreen.opacity(hover ? 0.9 : 1)
+          ? Ink.green.opacity(hover ? 0.9 : 1)
           : Ink.border.opacity(hover ? 0.42 : 0.24),
         in: RoundedRectangle(cornerRadius: 9, style: .continuous)
       )
@@ -450,7 +450,7 @@ struct ConversationLink: View {
           .system(size: 16 * min(1.14, scale), weight: selected ? .medium : .regular))
         Spacer(minLength: 0)
         if room.count("pending") > 0 || room.count("unresolved") > 0 {
-          Circle().fill(Color.orange).frame(width: 8, height: 8).help("等待你确认")
+          Circle().fill(Ink.warning).frame(width: 8, height: 8).help("等待你确认")
         } else if room.count("active") > 0 {
           ProgressView().controlSize(.small)
         } else if room.count("openGoals") > 0 {
@@ -539,7 +539,7 @@ struct OfflineDraftBar: View {
       .font(.system(size: 15))
       .foregroundStyle(Ink.warning)
       .padding(12)
-      .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .background(Ink.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
       .accessibilityElement(children: .contain)
     }
   }

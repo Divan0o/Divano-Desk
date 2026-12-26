@@ -167,8 +167,8 @@ struct StudioTrack: View {
   ) -> some View {
     Button(action: action) {
       Text(title).font(StudioInk.label).frame(width: 27, height: 24)
-        .foregroundStyle(on ? StudioInk.desk : StudioInk.sub)
-        .background(on ? accent : Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+        .foregroundStyle(on ? Ink.inverse : StudioInk.sub)
+        .background(on ? accent : StudioInk.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
     }.buttonStyle(.plain).help(help).accessibilityLabel(help).accessibilityValue(on ? "开启" : "关闭")
   }
 }

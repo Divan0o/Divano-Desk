@@ -133,7 +133,7 @@ struct ContactRow: View {
             .foregroundStyle(Ink.warning)
             .padding(.horizontal, 5)
             .padding(.vertical, 3)
-            .background(Color.orange.opacity(0.14), in: Capsule())
+            .background(Ink.warning.opacity(0.14), in: Capsule())
         }
         .buttonStyle(.plain)
         .help(
@@ -382,7 +382,7 @@ struct QuickPersonPanel: View {
             .foregroundStyle(Ink.warning)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Color.orange.opacity(0.12), in: Capsule())
+            .background(Ink.warning.opacity(0.12), in: Capsule())
           }
         }
         .padding(.horizontal, 12)
@@ -648,7 +648,7 @@ private struct GroupChoiceRow: View {
             .foregroundStyle(Ink.warning)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(Color.orange.opacity(0.12), in: Capsule())
+            .background(Ink.warning.opacity(0.12), in: Capsule())
         }
       }
       .padding(.horizontal, 10)
