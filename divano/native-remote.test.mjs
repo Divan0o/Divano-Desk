@@ -1020,3 +1020,42 @@ NodeTest.test(
     NodeAssert.equal((await get("inbox", {})).status, 200);
   },
 );
+
+NodeTest.test(
+  "a valid 91st request backs off without losing the device, disclosing a token or spending writes",
+  async (t) => {
+    const r = rig(t);
+    await r.pair();
+    const used = nonce(r.f.now);
+    const inbox = (value) => r.call("inbox", null, { headers: { "x-sine-nonce": value } });
+    const mark = t.mock.method(r.auth, "mark");
+    NodeAssert.equal((await inbox(used)).status, 200);
+    for (let i = 1; i < 90; i++) NodeAssert.equal((await r.call("inbox")).status, 200);
+    const limited = nonce(r.f.now);
+    const response = await inbox(limited);
+    NodeAssert.equal(response.status, 429);
+    privateHeaders(response);
+    NodeAssert.equal(response.headers["retry-after"], "60");
+    NodeAssert.match(response.body.issue, /频繁/u);
+    NodeAssert.ok(!JSON.stringify(response.body).includes(r.token));
+    NodeAssert.equal((await inbox(used)).status, 401);
+    NodeAssert.equal((await inbox(limited)).status, 401);
+    NodeAssert.equal((await inbox("")).status, 401);
+    NodeAssert.equal(
+      (await r.call("inbox", null, { headers: { authorization: "Bearer bad" } })).status,
+      401,
+    );
+    NodeAssert.equal((await r.call("jobs", r.f.input)).status, 429);
+    NodeAssert.equal((await r.call("remote.listDevices", {})).status, 403);
+    NodeAssert.equal(r.f.engine().snapshot().jobs.length, 0);
+    NodeAssert.equal(mark.mock.callCount(), 90);
+    const device = (await r.manage("listDevices")).devices[0];
+    await r.advance(59999);
+    NodeAssert.equal((await r.call("inbox")).headers["retry-after"], "1");
+    await r.advance(1);
+    NodeAssert.equal((await r.call("inbox")).status, 200);
+    NodeAssert.equal((await r.manage("listDevices")).devices[0].id, device.id);
+    await r.manage("revokeDevice", { deviceId: device.id });
+    NodeAssert.equal((await r.call("inbox")).status, 401);
+  },
+);

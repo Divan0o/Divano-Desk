@@ -133,7 +133,23 @@ NodeTest.test(
     await find("[data-page=dispatch]").click();
     await find("#bot").selectOption(botId);
     await find("#prompt").fill("为下一次例会准备三个讨论提纲。");
+    const backoff = (route) =>
+      route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "1", "Cache-Control": "no-store" },
+        json: { issue: "请求过于频繁。" },
+      });
     await capture("Dispatch");
+    await page.route("**/v1/jobs", backoff, { times: 1 });
+    const began = performance.now();
+    await find("#job-form button").click();
+    await page.getByText("请求频繁", { exact: false }).first().waitFor();
+    NodeAssert.ok(await find("#job-form button").isDisabled());
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(() => !document.querySelector("#job-form button").disabled);
+    NodeAssert.ok(performance.now() - began >= 980);
+    NodeAssert.equal(await find("#prompt").inputValue(), "为下一次例会准备三个讨论提纲。");
+    NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 1);
     await find("#job-form button").click();
     await find(".reject").waitFor();
     await find(".reject").click();
@@ -160,6 +176,27 @@ NodeTest.test(
     await capture("Revoked");
     r.f.binding = binding;
     r.refresh = async () => {};
+    // Force the first submission and next read to back off in the real UI.
+    // The independent HTTPS test drives the actual per-device quota.
+    const limited = send();
+    await find(".approve").click();
+    await page.route("**/approvals/*/decide", backoff, { times: 1 });
+    await find("#commit").click();
+    await page.getByText("请求频繁", { exact: false }).first().waitFor();
+    NodeAssert.equal(await find(".approve").count(), 0);
+    NodeAssert.equal(await find("#pairing").isVisible(), false);
+    NodeAssert.equal(r.f.job(limited).status, "needs_approval");
+    await capture("Backoff");
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await find(".approve").waitFor();
+    NodeAssert.equal(r.f.sent.length, 1);
+    NodeAssert.equal(r.f.job(limited).status, "needs_approval");
+    await page.route("**/v1/inbox", backoff, { times: 1 });
+    e.cancel(limited);
+    await page.getByText("请求频繁", { exact: false }).first().waitFor();
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(await find("#pairing").isVisible(), false);
+    NodeAssert.equal(r.f.sent.length, 1);
     const compact = await context.browser().newPage({
       viewport: { width: 320, height: 640 },
       deviceScaleFactor: 2,
@@ -189,9 +226,9 @@ NodeTest.test(
     NodeAssert.equal(await find("#code").inputValue(), "");
     NodeAssert.equal(
       routes.filter(([method, path]) => method === "POST" && path.endsWith("/decide")).length,
-      3,
+      4,
     );
-    NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 1);
+    NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 2);
     NodeAssert.deepEqual(errors, []);
   },
 );

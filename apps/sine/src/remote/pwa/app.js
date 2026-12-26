@@ -15,6 +15,7 @@ if ("serviceWorker" in navigator)
   void navigator.serviceWorker.register("/worker.js").catch(() => {});
 
 let grant, sync, retry, expiry, ticketExpiry, pending, lastJob;
+let retryAt = 0;
 let sending = false,
   online = false;
 const states = {
@@ -72,6 +73,7 @@ function invalidate(label) {
 }
 function pause(label) {
   sync?.abort();
+  sync = undefined;
   clearTimeout(retry);
   invalidate(label);
 }
@@ -79,12 +81,21 @@ function forget() {
   pause("尚未配对");
   clearTimeout(expiry);
   grant = lastJob = undefined;
+  retryAt = 0;
   workspace.hidden = true;
   pairing.hidden = false;
   prompt.value = code.value = "";
   bot.replaceChildren();
   $("#length").textContent = "0 / 2048";
   notice("授权已失效，请在 Mac 上生成新的配对码。");
+}
+function retryDelay(raw) {
+  const value = raw?.trim() ?? "";
+  const seconds = /^\d+$/u.test(value) ? Number(value) : 0;
+  return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 60 ? seconds * 1000 : 60000;
+}
+function defer(error) {
+  retryAt = Math.max(retryAt, performance.now() + error.retryDelay);
 }
 async function request(path, body, signal, stream = false) {
   const headers = {};
@@ -105,6 +116,10 @@ async function request(path, body, signal, stream = false) {
   });
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new Error("denied");
+    if (response.status === 429)
+      throw Object.assign(new Error("limited"), {
+        retryDelay: retryDelay(response.headers.get("Retry-After")),
+      });
     throw new Error("refused");
   }
   return stream ? response.body.getReader() : response.json();
@@ -247,14 +262,24 @@ async function follow(controller) {
 function reconnect() {
   if (!grant || document.hidden) return;
   if (grant.expiresAt <= Date.now()) return forget();
+  const remaining = retryAt - performance.now();
+  if (remaining > 0) {
+    pause("请求频繁 · 稍后自动刷新");
+    retry = setTimeout(reconnect, Math.ceil(remaining));
+    return;
+  }
+  retryAt = 0;
   pause("正在同步");
   const controller = (sync = new AbortController());
   void follow(controller)
     .catch((error) => {
-      if (controller === sync && error.message === "denied") forget();
+      if (controller !== sync) return;
+      if (error.message === "denied") forget();
+      if (error.message === "limited") defer(error);
     })
     .finally(() => {
       if (!grant || controller !== sync || document.hidden) return;
+      if (retryAt > 0) return reconnect();
       pause("已断线 · 正在重连");
       retry = setTimeout(reconnect, 2500);
     });
@@ -332,6 +357,10 @@ async function submit(path, body) {
   } catch (error) {
     if (session !== grant) return;
     if (error.message === "denied") return forget();
+    if (error.message === "limited") {
+      defer(error);
+      return notice("本次请求未受理，不会自动重发。恢复后请先核对任务动态。");
+    }
     notice(
       error.message === "refused"
         ? "请求无效或状态已变化，请核对最新内容。"

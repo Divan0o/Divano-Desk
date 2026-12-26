@@ -25,6 +25,7 @@ export type Access = {
   abort: AbortController;
   stream?: { close: () => void; send: () => void; at: number };
   requests: number[];
+  seen: Set<string>;
   deadline: number;
 };
 
@@ -33,8 +34,9 @@ function fresh(now: number, issued: number) {
 }
 function spend(times: number[], now: number, max: number) {
   while (times.length && times[0]! <= now - 60_000) times.shift();
-  need(times.length < max, denied);
+  if (times.length >= max) return Math.ceil((times[0]! + 60000 - now) / 1000);
   times.push(now);
+  return 0;
 }
 
 // No general server session is minted. Only digests live beyond the exchange.
@@ -95,7 +97,7 @@ export class RemoteSessions {
     this.sweep();
     const p = this.current;
     need(p && !this.closed && this.devices.size < 8, denied);
-    spend(this.attempts, this.elapsed(), 24);
+    need(!spend(this.attempts, this.elapsed(), 24), denied);
     need(typeof value === "string" && /^[A-Za-z2-9 -]{12,16}$/u.test(value), denied);
     const code = value.replace(/[ -]/gu, "").toUpperCase();
     need(NodeCrypto.timingSafeEqual(Buffer.from(hash(code)), Buffer.from(p.digest)), denied);
@@ -134,6 +136,7 @@ export class RemoteSessions {
       digest,
       abort: new AbortController(),
       requests: [],
+      seen: new Set(),
       deadline: this.elapsed() + deviceLifetime,
     });
     return { token, device: device.id.slice(0, 6), expiresAt: device.expiresAt };
@@ -164,12 +167,19 @@ export class RemoteSessions {
     const access = this.devices.get(hash(token));
     need(access && peer === access.peer, denied);
     this.check(access);
-    spend(access.requests, this.elapsed(), 90);
-    // Key by the random component, not by the user-controlled wall clock.
-    need(await this.auth.mark(hash(`${access.device.id}:${match[2]}`)), denied);
+    // Reserve by random component before yielding, even when two requests
+    // race for the last slot. Over-quota traffic must not create disk files.
+    const key = hash(`${access.device.id}:${match[2]}`);
+    need(!access.seen.has(key), denied);
+    const retryAfter = spend(access.requests, this.elapsed(), 90);
+    // The bearer lasts 15 minutes. Accepted reservations are bounded by the
+    // rolling budget. Bound additional refusal records under flooding too.
+    if (!retryAfter || access.seen.size < 2048) access.seen.add(key);
+    if (retryAfter) return { access, retryAfter };
+    need(await this.auth.mark(key), denied);
     this.check(access);
     need(fresh(this.clock(), Number(match[1])), denied);
-    return access;
+    return { access, retryAfter };
   }
   private drop(access: Access) {
     this.devices.delete(access.digest);

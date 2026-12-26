@@ -160,7 +160,14 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
       json(res, 200, device);
       return;
     }
-    const access = await sessions.authenticate(
+    const stream = get && /^events\?daemon_epoch=([a-f0-9-]+)&after_seq=([0-9]{1,16})$/u.exec(path);
+    const decision = post && /^approvals\/([a-f0-9-]+)\/decide$/u.exec(path);
+    if (
+      !(get && (path === "inbox" || path === "events" || stream)) &&
+      !(post && (path === "jobs" || decision))
+    )
+      return refuse(res);
+    const { access, retryAfter } = await sessions.authenticate(
       header(req, "authorization"),
       header(req, "x-sine-nonce"),
       peer,
@@ -170,16 +177,17 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
       sessions.check(access);
     };
     check();
+    if (retryAfter) {
+      res.setHeader("Retry-After", String(retryAfter));
+      return json(res, 429, { issue: safeIssue(localError("请求过于频繁，请稍后重试。")) });
+    }
     status = 400;
     if (get && path === "inbox") return json(res, 200, inbox(engine, access, check));
     if (get && path === "events") {
       const cursor = engine.s.cursor();
       return events(ctx, res, access, cursor.daemon_epoch, cursor.cursor_seq);
     }
-    const stream = /^events\?daemon_epoch=([a-f0-9-]+)&after_seq=([0-9]{1,16})$/u.exec(path);
-    if (get && stream) return events(ctx, res, access, stream[1]!, Number(stream[2]));
-    const decision = /^approvals\/([a-f0-9-]+)\/decide$/u.exec(path);
-    if (!post || (path !== "jobs" && !decision)) return refuse(res);
+    if (stream) return events(ctx, res, access, stream[1]!, Number(stream[2]));
     // Reply immediately on revocation, even if a client pauses an upload
     // or provider refresh cannot be interrupted. No subsequent write can commit.
     const expired = () => json(res, 401, { issue: safeIssue(localError(denied)) });
