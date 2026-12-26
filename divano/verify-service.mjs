@@ -449,6 +449,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       { codex: fake, agy: testAgy },
       both ? probe.fakeDesktop : undefined,
     );
+    assert.equal(child.spawnfile, join(app, "Contents/MacOS/node"));
     const settingsFile = join(home, "userdata/settings.json");
     const cfg = JSON.parse(read(settingsFile));
     assert.equal(NodeFS.statSync(settingsFile).mode & 0o777, 0o600);
@@ -551,6 +552,23 @@ async function verifyStartup(hasCodex, hasAgy) {
       const ticket = inbox().tickets[0];
       assert.equal(ticket.jobId, jobId);
       assert(!("token" in ticket));
+      const pending = await rpc.request("approvals.listPending");
+      assert.equal(pending.data[0].id, ticket.id);
+      const current = await rpc.request("jobs.getTrackSnapshot");
+      assert.equal(current.daemon_epoch, pending.daemon_epoch);
+      assert.equal(current.cursor_seq, pending.cursor_seq);
+      assert.equal((await rpc.request("bots.get", { botId })).id, botId);
+      assert.equal((await rpc.request("bots.list"))[0].id, botId);
+      assert.equal(
+        (await rpc.request("bots.syncMarkdownFiles", { botId, generation: 1 })).ok,
+        true,
+      );
+      assert.equal((await rpc.request("jobs.get", { jobId })).job.status, "needs_approval");
+      assert.equal((await rpc.request("jobs.list", { botId, limit: 1 })).jobs[0].id, jobId);
+      assert.equal(
+        (await rpc.request("approvals.revokeByJob", { jobId, ticketId: crypto.randomUUID() })).ok,
+        false,
+      );
       const appearance = { waveform: "noise", color: "#72D9AF", track_order: 3 };
       await bot("bots.updateUiSynth", { botId, ...appearance });
       assert.deepEqual(inbox().bots[0].ui_synth_json, appearance);
@@ -600,7 +618,19 @@ async function verifyStartup(hasCodex, hasAgy) {
       await bot("bots.setAutoTrigger", { ...owner, enabled: true, queued_job_policy: "drain" });
       const staged = await bot("routines.triggerNow", { id: rule, key: crypto.randomUUID() });
       assert.equal(inbox().tickets[0].jobId, staged);
-      await bot("jobs.cancel", { jobId: staged });
+      const stagedTicket = inbox().tickets[0].id;
+      assert.equal(
+        (await rpc.request("approvals.revokeByJob", { jobId: staged, ticketId: stagedTicket })).ok,
+        true,
+      );
+      await until(
+        () => !inbox().tickets.some((item) => item.id === stagedTicket),
+        "revocation delta",
+      );
+      assert.equal((await rpc.request("jobs.get", { jobId: staged })).job.status, "cancelled");
+      console.log(
+        "PASS local bot and job reads, digest sync, cursor-aligned approvals and ticket-bound revocation",
+      );
       await bot("bots.setAutoTrigger", {
         ...owner,
         enabled: false,
@@ -614,6 +644,23 @@ async function verifyStartup(hasCodex, hasAgy) {
         () => inbox().jobs.some((j) => j.id === proposal && j.status === "completed"),
         "memory receipt",
       );
+      const memoryPath = join(home, "sine-daemon", "offline", "MEMORY.md");
+      assert.equal(read(memoryPath), "偏好简体中文\n");
+      const update = await bot("memory.propose", { jobId, addition: "先给出摘要" });
+      const second = inbox().tickets.find((item) => item.jobId === update);
+      assert.equal(second.kind, "memory.append");
+      await bot("approvals.decide", { ticketId: second.id, ref: second.ref, decision: "approve" });
+      await until(
+        () => inbox().jobs.some((j) => j.id === update && j.status === "completed"),
+        "second memory receipt",
+      );
+      assert.equal(read(memoryPath), "偏好简体中文\n先给出摘要\n");
+      assert.equal(NodeFS.statSync(memoryPath).mode & 0o777, 0o600);
+      assert.equal(
+        NodeFS.readdirSync(NodePath.dirname(memoryPath)).some((p) => p.startsWith(".memory-")),
+        false,
+      );
+      console.log("PASS bundled Node paired with the signed exclusive-create and exchange helper");
       const delta = await rpc.request("jobs.listEventsSince", {
         daemon_epoch: head.daemon_epoch,
         after_seq: head.cursor_seq,
@@ -621,7 +668,8 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert(!delta.resync_required && delta.events.length > 0);
       assert.equal(inbox().tickets.length, 0);
       console.log("PASS routine ARM, draft, skill, approval, memory and cursor via packaged RPC");
-      const repo = NodeFS.mkdtempSync(join(work, "repository-"));
+      const repo = join(NodeFS.mkdtempSync(join(work, "repository-")), "fixture");
+      NodeFS.mkdirSync(repo, { mode: 0o700 });
       const git = (...args) =>
         NodeChildProcess.execFileSync(
           "/usr/bin/git",
@@ -645,8 +693,20 @@ async function verifyStartup(hasCodex, hasAgy) {
         join(repo, "build.mjs"),
         'import {writeFileSync} from "node:fs";writeFileSync("output.txt","已构建\\n");',
       );
-      git("add", "build.mjs");
+      NodeFS.writeFileSync(
+        join(repo, "test.mjs"),
+        'import {writeFileSync} from "node:fs";writeFileSync(".fixture-pid",String(process.pid));Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);',
+      );
+      git("add", "build.mjs", "test.mjs");
       git("commit", "-m", "fixture");
+      // A harmless sentinel covers the shared checkpoint driver as well as
+      // checkout / review / merge plumbing, including reference transactions.
+      const sentinel = join(repo, ".git", "unexpected-hook");
+      const hook = join(repo, ".git/hooks/reference-transaction");
+      NodeFS.mkdirSync(join(repo, ".git/hooks"), { recursive: true });
+      NodeFS.writeFileSync(hook, "#!/bin/sh\n: > '" + sentinel.replaceAll("'", "'\\''") + "'\n", {
+        mode: 0o700,
+      });
       const coder = await bot("bots.create", {
         name: "构建助手",
         slug: "builder",
@@ -668,12 +728,31 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(merge.kind, "worktree.merge");
       assert.match(merge.prompt, /\+已构建/u);
       assert(!NodeFS.existsSync(join(repo, "output.txt")));
+      assert(NodeFS.existsSync(join(repo, ".git/refs/sine/checkpoints", codeId, "before")));
+      assert(NodeFS.existsSync(join(repo, ".git/refs/sine/checkpoints", codeId, "after")));
       await bot("approvals.decide", { ticketId: merge.id, ref: merge.ref, decision: "approve" });
       await until(() => code()?.status === "completed", "approved worktree merge");
       assert.equal(read(join(repo, "output.txt")), "已构建\n");
+      await until(() => {
+        const ref = (name) => NodeFS.existsSync(join(repo, ".git", name));
+        return (
+          !ref("worktrees/" + codeId) &&
+          !ref("refs/heads/sine/" + codeId) &&
+          !ref("refs/sine/checkpoints/" + codeId + "/before") &&
+          !ref("refs/sine/checkpoints/" + codeId + "/after")
+        );
+      }, "owned temporary refs and worktree reclaimed");
+      assert(!NodeFS.existsSync(sentinel), "no hooks from checkpoint or merge");
+      const detail = await rpc.request("jobs.get", { jobId: codeId });
+      assert.equal(detail.actions.at(-1).preview, merge.prompt);
+      assert.equal(detail.job.receipt, "local");
+      assert(!JSON.stringify(detail).includes(repo));
+      const logged = await rpc.request("jobs.list", { threadIds: [detail.job.threadId] });
+      assert.deepEqual(logged.loggedThreads, [detail.job.threadId]);
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );
+      await verifyBotCascade({ bot, home, repo, coder, botId, inbox });
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));
@@ -744,6 +823,72 @@ async function verifyStartup(hasCodex, hasAgy) {
     assert.equal(NodeFS.lstatSync(db + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
     console.log("PASS graceful daemon shutdown with empty WAL");
   }
+}
+// Measure from a real desktop cancellation through the packaged RPC to
+// process exit, revoked child tickets and the final atomic inbox replacement.
+async function verifyBotCascade({ bot, home, repo, coder, botId, inbox }) {
+  const leaf = await bot("bots.create", {
+    name: "复核助手",
+    slug: "leaf",
+    provider: "codex",
+    model: "gpt-test",
+    files: false,
+  });
+  const parent = await bot("jobs.dispatchCode", {
+    botId: coder,
+    repo,
+    key: crypto.randomUUID(),
+    check: "test",
+  });
+  const pid = (slug, id) => join(home, "sine-daemon", slug, id, ".fixture-pid");
+  await until(() => NodeFS.existsSync(pid("builder", parent)), "live sandbox");
+  const give = (parentId, botId) =>
+    bot("jobs.handoff", { parentId, botId, key: crypto.randomUUID(), prompt: "等待确认" });
+  const worker = await give(parent, botId),
+    grandchild = await give(worker, leaf);
+  const files = [pid("builder", parent), pid("offline", worker), pid("leaf", grandchild)];
+  await until(() => files.every((file) => NodeFS.existsSync(file)), "three staged workers");
+  const pids = files.map((file) => Number(read(file)));
+  const alive = (id) => {
+    try {
+      process.kill(id, 0);
+      return true;
+    } catch (error) {
+      if (error.code === "ESRCH") return false;
+      throw error;
+    }
+  };
+  assert.equal(new Set(pids).size, 3);
+  assert(pids.every((id) => Number.isSafeInteger(id) && id > 1 && alive(id)));
+  assert.equal(inbox().tickets.length, 2);
+  const start = performance.now();
+  await bot("jobs.cancel", { jobId: parent });
+  const row = (id) => inbox().jobs.find((j) => j.id === id);
+  await until(
+    () =>
+      !pids.some(alive) &&
+      inbox().tickets.length === 0 &&
+      [worker, grandchild].every((id) => row(id)?.status === "cancelled") &&
+      row(parent)?.status === "needs_verification",
+    "worker retirement and revocation",
+  );
+  const elapsed = performance.now() - start;
+  assert(elapsed <= 2000, "cancellation exceeded two seconds");
+  assert.equal(row(parent).execution, "outcome_unknown");
+  assert.equal(row(parent).actionKind, "sandbox.run");
+  assert.equal(row(parent).attempt, 1);
+  await bot("jobs.verifyUnknownAction", {
+    jobId: parent,
+    actionId: row(parent).actionId,
+    attempt: 1,
+    choice: "abort",
+  });
+  assert.equal(row(parent).status, "failed");
+  console.log(
+    "PASS three live processes stopped and two approvals revoked via packaged RPC in",
+    elapsed.toFixed(2),
+    "ms",
+  );
 }
 function verifyLicenseCollector() {
   const dir = join(work, "node_modules/fixture");

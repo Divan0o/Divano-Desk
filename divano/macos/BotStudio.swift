@@ -210,8 +210,7 @@ private struct MasterBus: View {
         VStack(alignment: .leading, spacing: 10) {
           Button {
             bots.target = ""
-            model.switchStudio(false)
-            model.show("botInbox")
+            model.showBotReader("botInbox")
           } label: {
             HStack {
               Text("Needs You").font(.headline)
@@ -233,12 +232,7 @@ private struct MasterBus: View {
           }
           ForEach(rooms.directory.inboxRooms) { room in
             Button {
-              model.switchStudio(false)
-              if room.id == model.state.id {
-                model.focusAttention()
-              } else {
-                model.navigateToAttention(room.id)
-              }
+              model.openOriginal(room.id, attention: true)
             } label: {
               Label(room.inboxTitle, systemImage: "bubble.left")
             }.buttonStyle(.plain)

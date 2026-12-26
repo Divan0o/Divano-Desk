@@ -27,6 +27,7 @@ import { presets } from "../../../packages/client-runtime/src/divano/presets.ts"
 import { examples } from "../../../packages/client-runtime/src/divano/playbooks.ts";
 import { contextBadges, memberRouteSnapshots } from "./context.mjs";
 import { ArchiveQueue } from "./archive.mjs";
+import { checkRunlog } from "./bots.mjs";
 import { finishCheck } from "./checks.mjs";
 import { goalActors, goalsFor, rememberGoalAccount } from "./goals.mjs";
 import { handle } from "./actions.mjs";
@@ -608,6 +609,9 @@ export class Workspace {
       (r, i) => r.status === "rejected" && rows.some((row) => row.thread === ids[i] && row.stale),
     );
     if (problem) throw problem.reason;
+    // ArchiveQueue rechecks immediately after a fresh thread read. An
+    // unverified ledger defers this room without changing seven-day policy.
+    if (this.queue.busy && this.archive.enabled) await checkRunlog(this, [room]);
   }
   async reconcile(id) {
     const room = this.store.room(id);

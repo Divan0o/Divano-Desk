@@ -4,6 +4,18 @@ import Combine
 import Foundation
 import SwiftUI
 
+// Exercise the actual studio and its visibility notifications without
+// bringing a test window over the user's foreground application.
+@MainActor private final class StudioWindow: NSWindow {
+  var visibleForCheck = false
+  override var isVisible: Bool { visibleForCheck }
+  override var occlusionState: NSWindow.OcclusionState { visibleForCheck ? [.visible] : [] }
+  func setVisibility(_ value: Bool) {
+    visibleForCheck = value
+    NotificationCenter.default.post(name:NSWindow.didChangeOcclusionStateNotification, object:self)
+  }
+}
+
 // A real AppKit hosting surface with synthetic values. No live data or service launches.
 @main @MainActor struct CheckNative {
 
@@ -4626,6 +4638,79 @@ import SwiftUI
     print("PASS bot notification opens inbox only, native approval preview, expiry, stale card and double click")
   }
 
+  static func checkBotReader() {
+    let host = Workbench()
+    let model = host.session
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let bots = model.botSlice
+    let row: DeskObject = ["id":"attention","state":"waiting","role":"assistant"]
+    model.state = SineItem(["id":"here","ready":true,"rows":[row]])
+    model.switchStudio(true)
+    model.show("botInbox")
+    precondition(model.studioOpen)
+    model.openOriginal("here",attention:true)
+    precondition(!model.studioOpen && model.panel == nil && model.focusReply == "attention")
+    model.switchStudio(true)
+    model.show("botInbox")
+    host.botNotifications.route("live")
+    precondition(!model.studioOpen && model.panel?.id == "botInbox" && bots.target == "live")
+    model.receive("botResult",["requestId":bots.pending])
+    let current: DeskObject = ["id":"live","status":"needs_verification","actionKind":"worktree.merge",
+      "actionId":"action","execution":"outcome_unknown","attempt":2,"updatedAt":30]
+    model.receive("botInbox",["jobs":[current],"blockedCount":56])
+    let job = bots.waiting[0]
+    precondition(bots.activeCount == 56 && job.completionLabel == "核验目标分支")
+    precondition(job.verificationNotice.contains("目标分支") && !job.verificationNotice.contains("服务商"))
+    precondition(SineItem(["actionKind":"sandbox.run"]).verificationNotice.contains("工作树"))
+    precondition(SineItem(["actionKind":"provider.send"]).verificationNotice.contains("不会自动重发"))
+    var old = current
+    old["attempt"] = 1
+    let count = posted.count
+    bots.verify(model,SineItem(old),"resend")
+    precondition(posted.count == count)
+    bots.verify(model,job,"completed")
+    precondition(posted.last?["method"] == "jobs.verifyUnknownAction" && posted.last?.count("attempt") == 2)
+    precondition(posted.last?.raw["token"] == nil)
+    model.receive("botResult",["requestId":bots.pending])
+    bots.loadPage(model,blocked:true)
+    precondition(posted.last?["method"] == "jobs.list" && posted.last?.flag("blocked") == true)
+    let oldPage: DeskObject = ["id":"old","status":"blocked"]
+    model.receive("botResult",["requestId":bots.pending,"page":["jobs":[oldPage],"beforeId":"old"]])
+    precondition(bots.displayedJobs.map(\.id) == ["old"] && bots.waiting.count == 1)
+    bots.readJob(model,SineItem(oldPage))
+    let pending = bots.pending
+    model.receive("botInbox",["reset":true,"jobs":[current]])
+    model.receive("botResult",["requestId":pending,"detail":["job":oldPage,"roomId":"other"]])
+    precondition(bots.page == nil && bots.detail == nil)
+    model.closePanel()
+    model.switchStudio(true)
+    model.show("botInbox")
+    model.openOriginal("other",attention:true)
+    precondition(!model.studioOpen && model.panel == nil && posted.last?["op"] == "select" && posted.last?["id"] == "other")
+    print("PASS same-room, cross-room and notification routing, paged history, stale detail and action-attempt guards")
+  }
+
+  static func checkRoutineRenewal() {
+    let bot = SineItem(["id":"current","status":"active","generation":3,"tier":"L1A_FILE_IO"])
+    let revoked = SineItem(["id":"rule","generation":2,"botId":"current","paused_reason":"revoked",
+                            "trigger_type":"fsevents","skillId":"old"])
+    precondition(revoked.routineNotice.contains("授权"))
+    precondition(revoked.renewedPlan(for:bot,skill:"old",prompt:"") == nil)
+    precondition(revoked.renewedPlan(for:bot,skill:"",prompt:"") == nil)
+    let plan = SineItem(revoked.renewedPlan(for:bot,skill:"fresh",prompt:"")!)
+    precondition(plan.id == "rule" && plan.count("supersedes") == 2 && plan.count("generation") == 3)
+    precondition(plan.raw["armed"] == nil && plan.raw["auto_trigger_enabled"] == nil)
+    var readonly = bot.raw
+    readonly["tier"] = "L0_READONLY"
+    precondition(revoked.renewedPlan(for:SineItem(readonly),skill:"",prompt:"本机任务") == nil)
+    for state in ["skipped","busy","deferred","rejected"] {
+      precondition(!SineItem(["last_outcome":state]).routineNotice.isEmpty)
+    }
+    print("PASS explicit routine renewal, stale Skill rejection, immutable ARM choice and trigger notices")
+  }
+
   static func studioFixture() -> DeskObject {
     let names = ["发布协调", "代码检查", "设计搭档", "知识整理", "研究助手", "周报助手"]
     let colors = ["#58D6AB","#7CB4FF","#C7A1FA","#FEB863","#FA829E","#75DBE6"]
@@ -4682,7 +4767,7 @@ import SwiftUI
       let values = (0..<100).map { ScopeSignal.sample(name,at:Double($0)/100) }
       precondition(Set(values).count >= 2 && values.allSatisfy { (-1...1).contains($0) })
     }
-    let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1340,height:900),
+    let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:1340,height:900),
                           styleMask:[.borderless],backing:.buffered,defer:false)
     host.window = window
     let view = NSHostingView(rootView:BotStudio(model:model,bots:bots).frame(width:1340,height:900))
@@ -4711,6 +4796,19 @@ import SwiftUI
     ScopeView.frames = 0
     draw()
     precondition(ScopeView.frames == 0 && !bots.isAvailable(pending))
+    window.setVisibility(true)
+    draw()
+    precondition(ScopeView.frames > 0)
+    let visibleFrames = ScopeView.frames
+    window.setVisibility(false)
+    draw()
+    ScopeView.frames = 0
+    draw()
+    precondition(ScopeView.frames == 0)
+    window.setVisibility(true)
+    draw()
+    precondition(ScopeView.frames > 0)
+    print("PASS six live tracks render, stop on occlusion and resume", visibleFrames, ScopeView.frames)
     data["jobs"] = six.map { task -> DeskObject in
       var raw = task
       raw["status"] = "completed"
@@ -4718,6 +4816,8 @@ import SwiftUI
     }
     model.receive("botInbox",data)
     precondition(!BotStudio.animate(visible:true,reduceMotion:false,jobs:bots.jobs))
+    draw()
+    ScopeView.frames = 0
     for row in bots.bots {
       bots.selectedBot = row.id
       draw()
@@ -4747,19 +4847,19 @@ import SwiftUI
     model.closePanel()
     model.switchStudio(true)
     bots.openClip(model,"j2-0")
-    precondition(model.panel?.id == "botJobs" && bots.target == "j2-0" && posted.count == 3)
+    precondition(model.panel?.id == "botJobs" && bots.target == "j2-0" && posted.count == 4)
+    precondition(posted.last?["method"] == "jobs.get" && posted.last?["jobId"] == "j2-0")
+    let mergePreview: DeskObject = ["kind":"worktree.merge", "status":"confirmed_success",
+      "attempt":2,"receipt":"local","preview":"+ 附加行"]
+    let picked = bots.jobs.first { $0.id == "j2-0" }!
+    model.receive("botResult", ["requestId":bots.pending, "detail":["job":picked.raw,"actions":[mergePreview]]])
+    precondition(bots.detail?.items("actions").first?["preview"] == "+ 附加行")
     let detail = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botJobs").frame(width:540))
     precondition(detail.fittingSize.height > 0)
     model.receive("botInbox",["issue":"无法连接任务库，请核对本机服务。"])
     precondition(bots.jobs.isEmpty && bots.handoffs.isEmpty && !bots.needsAttention("j1-0"))
-    let activeScope = NSHostingView(rootView:ScopeView(waveform:"sine",tint:.green,animate:true).frame(width:150,height:60))
-    window.contentView = activeScope
-    RunLoop.main.run(until:Date().addingTimeInterval(0.1))
-    activeScope.layoutSubtreeIfNeeded()
-    let positive = activeScope.bitmapImageRepForCachingDisplay(in:activeScope.bounds)!
-    activeScope.cacheDisplay(in:activeScope.bounds,to:positive)
-    precondition(ScopeView.frames > 0)
-    print("PASS live Canvas positive control frames", ScopeView.frames)
+    precondition(bots.detail == nil && bots.page == nil)
+    window.setVisibility(false)
     window.contentView = nil
     print("PASS Solo, mute, ARM policy, gate comparison, locked L3, shared Needs You and artifact routing")
   }
@@ -4772,6 +4872,8 @@ import SwiftUI
     precondition(
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
     checkBotInbox()
+    checkBotReader()
+    checkRoutineRenewal()
     checkStudio()
     checkSwitchAndReconnect(host)
     checkChoiceReceipts(host)

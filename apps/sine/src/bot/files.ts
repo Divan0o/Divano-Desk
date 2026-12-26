@@ -1,5 +1,5 @@
-import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
-import { localError, need, text as checkedText } from "./guards.ts";
+import { NodeCrypto, NodeFS, NodePath, NodeChildProcess } from "./platform.ts";
+import { localError, protocolUUID, recordId, need, text as checkedText } from "./guards.ts";
 
 type Pin = { readonly dev: bigint; readonly ino: bigint };
 
@@ -32,7 +32,6 @@ const BLOCKED_DIR_EXTS = new Set([
 ]);
 const BAD_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
 const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPEN_READ =
   NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const OPEN_DIR =
@@ -119,6 +118,18 @@ function pinRoot(root: string): Pin {
   need(typeof root === "string" && root.length > 0 && !BAD_CHAR_RE.test(root), "根目录参数无效");
   need(NodePath.isAbsolute(root) && root !== NodePath.sep, "根目录必须为非根绝对路径");
   return pinDir(root);
+}
+
+export function privateDirectoryId(root: string): string {
+  const pin = pinRoot(root);
+  const st = NodeFS.lstatSync(root, { bigint: true });
+  need(
+    samePin(pin, st) &&
+      st.uid === BigInt(process.getuid?.() ?? -1) &&
+      (st.mode & 0o7777n) === 0o700n,
+    "隔离目录身份或权限已变更。",
+  );
+  return pin.dev + "-" + pin.ino;
 }
 
 function pinParents(
@@ -234,6 +245,120 @@ function cleanupTmp(tmpPath: string, expected: Pin): void {
   }
 }
 
+export type MemoryExchange = (fd: number, stage: string, replace: boolean) => void;
+
+export function nativeExchange(tool?: string) {
+  const issue = "无法核实文件交换组件。";
+  const resolve = () =>
+    fsRun(() => {
+      // Only use the helper alongside this app's signed Node. Standalone
+      // deployments must explicitly supply their own trusted binary.
+      if (!tool) need(process.execPath.endsWith(".app/Contents/MacOS/node"), issue);
+      const binary = tool ?? NodePath.join(NodePath.dirname(process.execPath), "SineRename");
+      const st = NodeFS.lstatSync(binary);
+      need(
+        NodePath.isAbsolute(binary) &&
+          NodeFS.realpathSync.native(binary) === binary &&
+          st.isFile() &&
+          st.nlink === 1 &&
+          (st.mode & 0o022) === 0,
+        issue,
+      );
+      return { binary, identity: [st.dev, st.ino, st.size, st.ctimeMs].join("/") };
+    }, issue);
+  // macOS may assess a newly installed executable on first launch. Never
+  // wait for that assessment inside a SQLite write transaction.
+  let ready: string | undefined;
+  async function prepare() {
+    const { binary, identity } = resolve();
+    if (ready === identity) return;
+    await new Promise<void>((done, fail) => {
+      NodeChildProcess.execFile(binary, ["probe"], { env: {}, timeout: 10000 }, (error) =>
+        error ? fail(localError(issue)) : done(),
+      );
+    });
+    ready = identity;
+  }
+  const exchange: MemoryExchange = (fd, stage, replace) => {
+    const { binary, identity } = resolve();
+    need(identity === ready, issue);
+    NodeChildProcess.execFileSync(
+      binary,
+      [replace ? "exchange" : "exclusive", stage, "MEMORY.md"],
+      {
+        stdio: ["ignore", "ignore", "ignore", fd, fd],
+        env: {},
+        timeout: 1000,
+      },
+    );
+  };
+  return { prepare, exchange };
+}
+
+type Publication = { action: string; exchange: MemoryExchange };
+function stagedName(action: string) {
+  need(recordId(action), "无效的执行记录。");
+  return ".memory-" + action + ".tmp";
+}
+
+function publish(root: string, pin: Pin, publication: Publication, replace: boolean) {
+  const fd = fsRun(() => NodeFS.openSync(root, OPEN_DIR), "目录打开失败");
+  try {
+    need(samePin(pin, NodeFS.fstatSync(fd, { bigint: true })), "目录已变化");
+    fsRun(
+      () => publication.exchange(fd, stagedName(publication.action), replace),
+      "原子交换文件失败",
+    );
+  } finally {
+    safeClose(fd);
+  }
+}
+
+// RENAME_SWAP leaves the exact displaced inode under the action's staging
+// name. The durable executing row also identifies this file after a crash.
+export function reconcileMemory(
+  root: string,
+  publication: Publication,
+  base: string,
+  target: string,
+) {
+  const current = memory(root);
+  const path = NodePath.join(root, stagedName(publication.action));
+  const staged = checkTarget(root, path);
+  if (!staged) return current;
+  const digest = sha256(readVerified(root, path, staged));
+  if (digest === target && current.digest !== target) {
+    // Interrupted between temp fsync and publication.
+    cleanupTmp(path, staged);
+  } else if (current.digest === target && digest === base) {
+    // The approved base was replaced. The staged target is already durable.
+    fsyncDir(root, current.pin);
+    cleanupTmp(path, staged);
+  } else if (current.digest === target && current.prior && digest !== target) {
+    // The editor saved after the final check. Put its version back without
+    // deleting either inode. Discard only our own exact staged bytes.
+    publish(root, current.pin, publication, true);
+    const restored = memory(root);
+    const displaced = checkTarget(root, path);
+    need(
+      restored.prior &&
+        samePin(restored.prior, staged) &&
+        restored.digest === digest &&
+        displaced &&
+        samePin(displaced, current.prior) &&
+        sha256(readVerified(root, path, displaced)) === target,
+      "恢复时文件再次变化，请核对。",
+    );
+    fsyncDir(root, current.pin);
+    cleanupTmp(path, displaced);
+  } else {
+    // A second independent writer or an unrecognized staging file. Keep both.
+    throw localError("恢复时文件再次变化，请核对。");
+  }
+  fsyncDir(root, current.pin);
+  return memory(root);
+}
+
 function atomicWrite(
   root: string,
   rootPin: Pin,
@@ -242,6 +367,7 @@ function atomicWrite(
   bytes: Buffer,
   expectedPrior?: Pin | null,
   expectedDigest?: string,
+  publication?: Publication,
 ): string {
   const digest = sha256(bytes);
   const dir = parents.length === 0 ? root : NodePath.join(root, ...parents);
@@ -255,7 +381,12 @@ function atomicWrite(
       "目标文件已变化",
     );
   }
-  const tmpPath = NodePath.join(dir, `.${NodeCrypto.randomBytes(12).toString("hex")}.tmp`);
+  const tmpPath = NodePath.join(
+    dir,
+    publication
+      ? stagedName(publication.action)
+      : `.${NodeCrypto.randomBytes(12).toString("hex")}.tmp`,
+  );
   let tmpFd = -1;
   let tmpPin: Pin | null = null;
   let renamed = false;
@@ -287,7 +418,17 @@ function atomicWrite(
         sha256(current ? readVerified(root, target, current) : Buffer.alloc(0)) === expectedDigest,
         "目标文件已变化",
       );
-    fsRun(() => NodeFS.renameSync(tmpPath, target), "原子替换文件失败");
+    if (publication) {
+      need(leaf === "MEMORY.md" && root === dir && expectedDigest !== undefined, "目标文件无效");
+      try {
+        publish(root, rootPin, publication, prior !== null);
+      } catch (error) {
+        // A lost process exit acknowledgement is not proof of a failed
+        // exchange. Only accept our own inode then reconcile the displaced one.
+        const result = checkTarget(root, target);
+        if (!result || !samePin(result, tmpPin)) throw error;
+      }
+    } else fsRun(() => NodeFS.renameSync(tmpPath, target), "原子替换文件失败");
     renamed = true;
     verifyPins(root, rootPin, pins);
     const result = checkTarget(root, target);
@@ -320,7 +461,7 @@ export function writeIsolated(root: string, relative: string, text: string): str
 }
 
 export function appendRunlog(root: string, jobId: string, entry: string): string {
-  need(typeof jobId === "string" && UUID_RE.test(jobId), "任务编号格式无效");
+  need(protocolUUID(jobId), "任务编号格式无效");
   need(
     typeof entry === "string" &&
       entry.length > 0 &&
@@ -372,7 +513,7 @@ export function appendRunlog(root: string, jobId: string, entry: string): string
 // poison the next writer. The operation itself also owns BEGIN IMMEDIATE.
 export class VaultWriters {
   private tails = new Map<string, Promise<void>>();
-  async write(root: string, operation: () => void) {
+  async write(root: string, operation: () => void | Promise<void>) {
     pinRoot(root);
     const key = NodeFS.realpathSync.native(root).normalize("NFC");
     const prior = this.tails.get(key) ?? Promise.resolve();
@@ -385,6 +526,22 @@ export class VaultWriters {
     }
   }
 }
+// This operation only refreshes the two local digests. The daemon never
+// creates SOUL.md or republishes a user's source text as configuration.
+export function markdownDigests(root: string) {
+  const pin = pinRoot(root);
+  const digest = (name: string) => {
+    const path = NodePath.join(root, name);
+    const prior = checkTarget(root, path);
+    if (!prior) return null;
+    const bytes = readVerified(root, path, prior);
+    if (bytes.length) checkedText(decodeUtf8(bytes), 32768, true);
+    return sha256(bytes);
+  };
+  const result = { soul: digest("SOUL.md"), memory: digest("MEMORY.md") };
+  verifyPins(root, pin, []);
+  return result;
+}
 export function memory(root: string) {
   const pin = pinRoot(root);
   const path = NodePath.join(root, "MEMORY.md");
@@ -393,8 +550,23 @@ export function memory(root: string) {
   verifyPins(root, pin, []);
   return { pin, prior, digest: sha256(bytes), body: decodeUtf8(bytes) };
 }
-export function commitMemory(root: string, base: ReturnType<typeof memory>, body: string) {
+export function commitMemory(
+  root: string,
+  base: ReturnType<typeof memory>,
+  body: string,
+  publication: Publication,
+) {
   checkedText(body, 16384, true);
   need(Buffer.byteLength(body) <= 16384, "记忆已达容量上限。");
-  return atomicWrite(root, base.pin, [], "MEMORY.md", Buffer.from(body), base.prior, base.digest);
+  const target = atomicWrite(
+    root,
+    base.pin,
+    [],
+    "MEMORY.md",
+    Buffer.from(body),
+    base.prior,
+    base.digest,
+    publication,
+  );
+  return reconcileMemory(root, publication, base.digest, target).digest;
 }

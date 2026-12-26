@@ -1,5 +1,6 @@
 import { need, safeIssue, localError, uuid } from "./store.mjs";
 import { isUUID } from "./proposal.mjs";
+import { isReadOnlyRoom } from "./timeline.mjs";
 
 const messages = {
   0: "任务内容或授权已变化，请重新核对。",
@@ -11,8 +12,66 @@ const messages = {
 };
 const failed = "操作未确认，请刷新核对。没有自动重发。";
 const connections = new WeakMap();
+function roomThreads(room) {
+  return [
+    room.id,
+    room.threadId,
+    ...(room.entries ?? []).flatMap((entry) =>
+      (entry.packets ?? []).map((packet) => packet.threadId),
+    ),
+  ].filter(isUUID);
+}
+function existingRoom(c, job) {
+  if (!c.store || !c.rooms) return;
+  const keys = new Set([job.threadId, job.providerThreadId].filter(isUUID));
+  const matching = c
+    .rooms()
+    .filter(
+      (room) =>
+        !room.archived &&
+        !isReadOnlyRoom(room, c.store.environment) &&
+        roomThreads(room).some((id) => keys.has(id)),
+    );
+  // An ambiguous match must not navigate to an unrelated room.
+  return matching.length === 1 ? matching[0].id : undefined;
+}
+function displayJob({ providerThreadId: _thread, ...job }) {
+  return job;
+}
+
+// Resolve only actual desktop conversation keys, including those older than
+// the track window. No daemon access to the desktop database.
+export async function checkRunlog(c, rooms) {
+  if (!c.rpc?.supportsBots || !rooms.length) return;
+  const ids = [
+    ...new Set(rooms.filter((r) => !isReadOnlyRoom(r, c.store.environment)).flatMap(roomThreads)),
+  ];
+  if (!ids.length) return;
+  const inbox = connections.get(c);
+  need(inbox && !c.closed, messages.unavailable);
+  await inbox.queue(async () => {
+    const matches = new Set();
+    for (let i = 0; i < ids.length; i += 128) {
+      const threadIds = ids.slice(i, i + 128);
+      const page = await c.rpc.request("jobs.list", { threadIds }).catch(() => null);
+      need(
+        Array.isArray(page?.loggedThreads) &&
+          page.loggedThreads.every((id) => threadIds.includes(id)),
+        messages.unavailable,
+      );
+      for (const id of page.loggedThreads) matches.add(id);
+    }
+    for (const id of ids) {
+      if (matches.has(id)) inbox.linked.add(id);
+      else inbox.linked.delete(id);
+    }
+    c.loggedThreads = new Set([...inbox.linked, ...inbox.recent]);
+  }, false);
+}
 class Inbox {
   tickets = new Map();
+  linked = new Set();
+  recent = [];
   tail = Promise.resolve();
   constructor(c) {
     this.c = c;
@@ -32,20 +91,30 @@ class Inbox {
       messages.unavailable,
     );
     const snapshot = result.data;
+    const replace = reset || result.daemon_epoch !== this.cursor?.daemon_epoch;
     const next = new Map();
     const tickets = snapshot.tickets.map(({ token, ...ticket }) => {
       need(isUUID(ticket.id) && isUUID(token));
-      const old = reset ? null : this.tickets.get(ticket.id);
+      const old = replace ? null : this.tickets.get(ticket.id);
       const ref = old?.token === token ? old.ref : uuid();
       next.set(ticket.id, { ref, token });
       return { ...ticket, ref };
     });
     const cursor = { daemon_epoch: result.daemon_epoch, after_seq: result.cursor_seq };
-    const subscribe = !this.stop || reset || cursor.daemon_epoch !== this.cursor?.daemon_epoch;
+    const subscribe = !this.stop || replace;
+    if (replace) this.linked.clear();
     this.cursor = cursor;
-    this.c.loggedThreads = new Set(snapshot.loggedThreads);
+    this.recent = snapshot.loggedThreads ?? [];
+    this.c.loggedThreads = new Set([...this.linked, ...this.recent]);
     this.tickets = next;
-    this.c.emit("botInbox", { ...snapshot, tickets, resident: this.c.resident === true });
+    this.c.emit("botInbox", {
+      ...snapshot,
+      reset: replace,
+      jobs: snapshot.jobs?.map(displayJob),
+      tickets,
+      resident: this.c.resident === true,
+      residentRepair: this.c.residentRepair === true,
+    });
     if (subscribe) {
       this.stop?.();
       const source = {};
@@ -89,6 +158,9 @@ class Inbox {
     this.stop = undefined;
     this.source = undefined;
     this.tickets.clear();
+    this.linked.clear();
+    this.recent = [];
+    this.c.loggedThreads = new Set();
     if (!this.c.closed) this.c.emit("botInbox", { issue: safeIssue(error) });
   }
   async act(a) {
@@ -146,6 +218,7 @@ class Inbox {
           missed_run_policy: a.missed_run_policy,
           prompt: a.prompt,
           skillId: a.skillId,
+          supersedes: a.supersedes,
           id: a.id,
         };
         break;
@@ -175,6 +248,28 @@ class Inbox {
         need(typeof a.enabled === "boolean" && this.c.setResident, messages.unavailable);
         await this.c.setResident(a.enabled);
         return;
+      case "jobs.get": {
+        need(isUUID(a.jobId), messages[0]);
+        const detail = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        need(detail?.job?.id === a.jobId && Array.isArray(detail.actions), messages[0]);
+        return {
+          detail: {
+            job: displayJob(detail.job),
+            actions: detail.actions,
+            roomId: existingRoom(this.c, detail.job),
+          },
+        };
+      }
+      case "jobs.list": {
+        need(a.beforeId === undefined || isUUID(a.beforeId), messages[0]);
+        const page = await this.c.rpc.request(a.method, {
+          beforeId: a.beforeId,
+          blocked: a.blocked === true,
+          limit: 32,
+        });
+        need(Array.isArray(page?.jobs), messages[0]);
+        return { page: { jobs: page.jobs.map(displayJob), beforeId: page.beforeId } };
+      }
       case "jobs.dispatchCode":
         payload = { botId: a.botId, repo: a.repo, key: a.key, check: a.check };
         break;
@@ -236,10 +331,17 @@ export async function handleBot(c, a) {
   } catch (error) {
     issue = safeIssue(error);
   }
-  try {
-    await inbox?.queue(() => inbox.snapshot());
-  } catch (error) {
-    issue ??= safeIssue(error);
+  // Historical reads do not mutate or refresh the live approval projection.
+  if (!["jobs.get", "jobs.list", "skills.extractFromJob"].includes(a.method)) {
+    try {
+      await inbox?.queue(() => inbox.snapshot());
+    } catch (error) {
+      issue ??= safeIssue(error);
+    }
   }
-  c.emit("botResult", { requestId: a.requestId, ...(id?.draft ? id : { id }), issue });
+  c.emit("botResult", {
+    requestId: a.requestId,
+    ...(id?.draft || id?.detail || id?.page ? id : { id }),
+    issue,
+  });
 }

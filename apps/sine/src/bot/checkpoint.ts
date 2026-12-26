@@ -7,7 +7,7 @@ import type { BotStore } from "./store.ts";
 // staged input. Once sent, the provider's thread ID comes from its receipt only.
 function checkpoint(s: BotStore, j: Job) {
   const b = botFor(s, j.bot_id);
-  const path = NodePath.join(s.root, b.vault_dir_rel, j.job_id);
+  const path = NodePath.join(s.vault(b), j.job_id);
   const stat = NodeFS.lstatSync(path, { bigint: true });
   need(
     j.thread_id &&
@@ -17,6 +17,7 @@ function checkpoint(s: BotStore, j: Job) {
       j.workspace_path === path &&
       NodeFS.realpathSync.native(path) === path &&
       stat.isDirectory() &&
+      (!j.workspace_pin || j.workspace_pin === stat.dev + "-" + stat.ino) &&
       stat.uid === BigInt(process.getuid?.() ?? -1) &&
       (stat.mode & 0o7777n) === 0o700n &&
       hash(j.input_prompt) === j.objective_digest,

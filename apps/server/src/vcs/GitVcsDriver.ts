@@ -3206,6 +3206,33 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       function* (input) {
         if (input.checkpointRefs.length === 0) return;
         const uniqueRefs = [...new Set(input.checkpointRefs)];
+        if (input.expected) {
+          // A single ref transaction, with no unconditional or submodule fallback.
+          const commands = [];
+          for (const ref of uniqueRefs) {
+            const expected = input.expected.get(ref);
+            if (
+              !expected ||
+              !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(expected) ||
+              ref.includes("\0")
+            )
+              return yield* new VcsProcessExitError({
+                operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
+                command: "git update-ref",
+                cwd: input.cwd,
+                exitCode: 1,
+                detail: "检查点引用已变化。",
+              });
+            commands.push("delete " + ref + "\0" + expected + "\0");
+          }
+          yield* execute({
+            operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
+            cwd: input.cwd,
+            args: ["update-ref", "--no-deref", "--stdin", "-z"],
+            stdin: commands.join(""),
+          });
+          return;
+        }
         const batchSize = 4_096;
         for (let start = 0; start < uniqueRefs.length; start += batchSize) {
           const chunk = uniqueRefs.slice(start, start + batchSize);

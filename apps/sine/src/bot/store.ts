@@ -1,8 +1,15 @@
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
+import { privateDirectoryId } from "./files.ts";
 import { migrationV1 } from "./migration.ts";
 
 export class BotStore {
+  onEnd?: (id: string, status: string, now: number) => void;
+  private committed: Array<() => void> = [];
+  afterCommit(callback: () => void) {
+    need(this.db.isTransaction, invalid);
+    this.committed.push(callback);
+  }
   readonly listeners = new Set<() => void>();
   private dirty = false;
   readonly db: NodeSqlite.DatabaseSync;
@@ -39,6 +46,22 @@ export class BotStore {
         need(version === 0 || version === 1, "任务库版本不兼容，已停止写入。");
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
           db.exec("ALTER TABLE job_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'");
+        if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='workspace_pin'"))
+          db.exec(
+            "ALTER TABLE job_runs ADD COLUMN workspace_pin TEXT; ALTER TABLE job_runs ADD COLUMN workspace_release TEXT;",
+          );
+        if (!this.get("SELECT 1 FROM pragma_table_info('bots') WHERE name='vault_identity'"))
+          db.exec("ALTER TABLE bots ADD COLUMN vault_identity TEXT");
+        db.exec(`CREATE INDEX IF NOT EXISTS job_children ON job_runs(parent_job_id);
+          CREATE INDEX IF NOT EXISTS job_recent ON job_runs(updated_at);
+          CREATE INDEX IF NOT EXISTS job_thread ON job_runs(thread_id);
+          CREATE INDEX IF NOT EXISTS receipt_thread ON action_executions(json_extract(receipt_json,'$.id'))
+            WHERE action_kind='provider.send' AND status='confirmed_success' AND json_extract(receipt_json,'$.via') IS NULL;
+          CREATE INDEX IF NOT EXISTS handoff_recent ON handoff_edges(updated_at);
+          CREATE INDEX IF NOT EXISTS handoff_status ON handoff_edges(status);
+          CREATE UNIQUE INDEX IF NOT EXISTS bot_vault_owner ON bots(vault_dir_rel COLLATE NOCASE);
+          CREATE TRIGGER IF NOT EXISTS immutable_bot_vault BEFORE UPDATE OF vault_dir_rel ON bots
+          WHEN OLD.vault_dir_rel != NEW.vault_dir_rel BEGIN SELECT RAISE(ABORT,'vault'); END;`);
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;
@@ -65,6 +88,50 @@ export class BotStore {
       throw error;
     }
   }
+  createVault(id: string, slug: string) {
+    need(this.db.isTransaction && !this.get("SELECT 1 FROM bots WHERE slug=?", slug), invalid);
+    // An existing directory (including an orphan left by a legacy rename) is
+    // never evidence that the new bot owns it, even under the same system UID.
+    const reserved =
+      this.get("SELECT 1 FROM bots WHERE vault_dir_rel=? COLLATE NOCASE", slug) ||
+      NodeFS.lstatSync(NodePath.join(this.root, slug), { throwIfNoEntry: false });
+    const name = reserved ? id : slug;
+    const root = NodePath.join(this.root, name);
+    NodeFS.mkdirSync(root, { mode: 0o700 });
+    return { name, identity: privateDirectoryId(root) };
+  }
+  vault(b: { bot_id: string; vault_dir_rel: string; vault_identity: string | null }) {
+    need(/^[a-z0-9][a-z0-9_-]*$/u.test(b.vault_dir_rel), badFolder);
+    const root = NodePath.join(this.root, b.vault_dir_rel);
+    if (!b.vault_identity) {
+      const adopt = () => {
+        // Existing v1 stores did not pin the directory. Refuse mixed legacy histories.
+        need(
+          !this.get(
+            "SELECT 1 FROM job_runs WHERE bot_id<>? AND workspace_path=?||'/'||job_id LIMIT 1",
+            b.bot_id,
+            root,
+          ),
+          badFolder,
+        );
+        if (!NodeFS.lstatSync(root, { throwIfNoEntry: false }))
+          NodeFS.mkdirSync(root, { mode: 0o700 });
+        const identity = privateDirectoryId(root);
+        this.run(
+          "UPDATE bots SET vault_identity=? WHERE bot_id=? AND vault_identity IS NULL",
+          identity,
+          b.bot_id,
+        );
+        need(
+          this.get("SELECT 1 FROM bots WHERE bot_id=? AND vault_identity=?", b.bot_id, identity),
+          badFolder,
+        );
+      };
+      if (this.db.isTransaction) adopt();
+      else this.tx(adopt);
+    } else need(privateDirectoryId(root) === b.vault_identity, badFolder);
+    return root;
+  }
   tx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     this.dirty = false;
@@ -74,11 +141,20 @@ export class BotStore {
       need(!(result instanceof Promise), invalid);
       this.db.exec("COMMIT");
     } catch (error) {
+      this.committed = [];
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
     // Notification failure after commit cannot roll back a durable approval.
-    if (this.dirty)
+    const dirty = this.dirty;
+    for (const action of this.committed.splice(0)) {
+      try {
+        action();
+      } catch {
+        /* Durable state wins; remaining workers must still be released. */
+      }
+    }
+    if (dirty)
       for (const listener of this.listeners) {
         try {
           listener();

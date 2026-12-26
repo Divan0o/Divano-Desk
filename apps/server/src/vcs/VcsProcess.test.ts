@@ -53,6 +53,59 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect("isolates unattended checkpoint queues without changing interactive Git", () =>
+    Effect.gen(function* () {
+      const calls: ProcessRunner.ProcessRunInput[] = [];
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: (input) =>
+            Effect.sync(() => {
+              calls.push(input);
+              return {
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        }),
+      );
+      const operation = service.run({
+        ...baseInput,
+        args: ["update-ref", "refs/sine/test", "HEAD"],
+        env: {
+          GIT_INDEX_FILE: "isolated-index",
+          GIT_CONFIG_GLOBAL: "unexpected",
+          OTHER: "unrelated",
+        },
+      });
+      yield* operation.pipe(Effect.provideService(VcsProcess.IsolatedGit, true));
+      yield* operation;
+      expect(calls[0]).toMatchObject({
+        command: "/usr/bin/git",
+        extendEnv: false,
+        env: {
+          GIT_INDEX_FILE: "isolated-index",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_ALLOW_PROTOCOL: "",
+        },
+      });
+      expect(calls[0]?.env).not.toHaveProperty("OTHER");
+      expect(calls[0]?.args).toContain("core.hooksPath=/dev/null");
+      expect(calls[1]?.command).toBe("git");
+      expect(calls[1]?.args).not.toContain("core.hooksPath=/dev/null");
+      const rejected = yield* service
+        .run({ ...baseInput, command: "other" })
+        .pipe(Effect.provideService(VcsProcess.IsolatedGit, true), Effect.exit);
+      assert.isTrue(Exit.isFailure(rejected));
+      expect(calls).toHaveLength(2);
+    }),
+  );
   it.effect("explains a locked Git index and allows restore after the lock is released", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

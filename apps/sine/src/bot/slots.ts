@@ -69,6 +69,16 @@ export function schedule(expr: string, zone: string): Cron.Cron {
   return cron;
 }
 
+export function nextSlot(cron: Cron.Cron, now: number) {
+  let next = NaN;
+  try {
+    next = Cron.next(cron, now).getTime();
+  } catch {
+    need(false, "调度时间无效。");
+  }
+  need(Number.isSafeInteger(next) && next > now, "无法计算触发时间");
+  return next;
+}
 export function slots(
   cron: Cron.Cron,
   due: number,
@@ -85,18 +95,14 @@ export function slots(
   );
   need(policy === "skip" || policy === "coalesce" || policy === "run_once", "调度策略无效");
   if (now < due) return { next: due, fire: null };
-  let next = NaN;
+  const next = nextSlot(cron, now);
   let latest = NaN;
   try {
-    next = Cron.next(cron, now).getTime();
     latest = Cron.prev(cron, now + 1).getTime();
   } catch {
     need(false, "调度时间无效。");
   }
-  need(
-    Number.isSafeInteger(next) && next > now && Number.isSafeInteger(latest) && latest <= now,
-    "无法计算触发时间",
-  );
+  need(Number.isSafeInteger(latest) && latest <= now, "无法计算触发时间");
   if (latest < due) return { next, fire: null };
   if (policy === "run_once") return { next, fire: due };
   if (policy === "coalesce") return { next, fire: latest };

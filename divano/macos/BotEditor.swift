@@ -37,7 +37,9 @@ struct BotEditor: View {
         Button("手动派发") { bots.dispatch(model) }
           .buttonStyle(QuietButton(prominent: true, pad: 14))
           .disabled(bots.prompt.trimmed.isEmpty || bots.prompt.utf16.count > 4096)
-        CodeJobControl(model: model, bots: bots, bot: selected).id(selected.id)
+        if selected.trackGate != .read {
+          CodeJobControl(model: model, bots: bots, bot: selected).id(selected.id)
+        }
         RoutineControls(model: model, bots: bots, bot: selected).id(selected.id)
       } else if !bots.bots.isEmpty {
         Text("选择一个 Bot 即可派发任务。").foregroundStyle(Ink.sub)
@@ -60,7 +62,7 @@ private struct BotSettings: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       TextField("Bot 名称", text: $name).sineField()
-      TextField("隔离目录名，小写字母、数字、下划线或短横线", text: $slug).sineField()
+      TextField("助手标识，小写字母、数字、下划线或短横线", text: $slug).sineField()
       Picker("Codex 模型", selection: $selection) {
         Text("请选择").tag("")
         ForEach(choices) { item in Text(verbatim: item["name"]).tag(item["model"]) }
@@ -73,7 +75,7 @@ private struct BotSettings: View {
       LockedDelivery()
       Stepper("每个根任务最多委派 "+String(fanout)+" 次", value: $fanout, in: 1...8)
       if !current.id.isEmpty {
-        Text("更改目录、权限、预算、账号或模型会停止在途任务、撤销审批并关闭自动触发。").foregroundStyle(Ink.warning)
+        Text("修改标识会保留原隔离目录。更改标识、权限、预算、账号或模型会停止在途任务、撤销审批并关闭自动触发。").foregroundStyle(Ink.warning)
       }
       HStack {
         Button("取消") { bots.editor = nil }.buttonStyle(QuietButton())
@@ -106,10 +108,18 @@ private struct ResidentControl: View {
   @ObservedObject var bots: BotSlice
   @SineState private var confirm = false
   var body: some View {
-    Button(bots.resident ? "停用常驻服务…" : "启用常驻服务…") { confirm = true }
+    if bots.residentRepair {
+      Text(bots.resident ? "登录项指向旧位置。请先停用，再用当前位置启用。" : "登录项未加载。当前服务随应用退出，可重新启用或移除旧记录。").foregroundStyle(Ink.warning)
+    }
+    Button(bots.resident ? "停用常驻服务…" : bots.residentRepair ? "修复登录项…" : "启用常驻服务…") { confirm = true }
       .confirmationDialog("服务会重启，请先保存工作并等待任务结束。", isPresented: $confirm, titleVisibility: .visible) {
         Button(bots.resident ? "卸载登录项，随应用退出" : "添加登录项，退出应用后继续运行") {
           bots.send(model, "daemon.setResident", ["enabled": !bots.resident])
+        }
+        if bots.residentRepair && !bots.resident {
+          Button("移除未加载的登录项", role: .destructive) {
+            bots.send(model, "daemon.setResident", ["enabled": false])
+          }
         }
       }
   }
@@ -138,11 +148,10 @@ private struct RoutineControls: View {
     ForEach(bots.routines.filter { $0["botId"] == bot.id }) { rule in
       VStack(alignment: .leading, spacing: 6) {
         Text(verbatim: rule["name"])
+        if !rule.routineNotice.isEmpty { Text(verbatim: rule.routineNotice).font(.caption).foregroundStyle(Ink.warning) }
         Text(verbatim: rule["trigger_type"] == "cron" ? rule["expression"] + " · " + rule["timezone"] : "隔离目录 · inbox")
         HStack {
-          Button(rule.flag("enabled") ? "暂停" : "启用") {
-            bots.send(model, "routines.setEnabled", ["id":rule.id,"enabled":!rule.flag("enabled")])
-          }
+          RoutineSwitch(model:model, bots:bots, bot:bot, rule:rule)
           Button("立即触发") {
             bots.send(model, "routines.triggerNow", ["id":rule.id,"key":UUID().uuidString.lowercased()])
           }.disabled(!armed || !rule.flag("enabled"))

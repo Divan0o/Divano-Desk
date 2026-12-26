@@ -67,6 +67,8 @@ export interface ListAuthoredPathsInput {
 export interface DeleteCheckpointRefsInput {
   readonly cwd: string;
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  /** Delete only exact locally owned revisions, without recursive or force fallback. */
+  readonly expected?: ReadonlyMap<CheckpointRef, string>;
 }
 
 export class CheckpointStore extends Context.Service<

@@ -15,7 +15,8 @@ import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
 import { extract, saveSkill, skills } from "./skills.ts";
-import { JobCli } from "./cli.ts";
+import { botViews, listJobs, jobDetail, pending } from "./projections.ts";
+import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
@@ -56,36 +57,23 @@ export const layer = Layer.effect(
     );
     if (!engine) return null;
     const projects = yield* projectLayers(engine.s.root).pipe(Effect.orElseSucceed(() => null));
-    if (!projects) return null;
-    engine.projects = projects;
     const cliTool = yield* Config.String("SINE_BOT_CLI").pipe(
       Config.withDefault(""),
       Effect.orElseSucceed(() => ""),
     );
-    if (cliTool) {
-      const cli = new JobCli(engine, cliTool);
-      if (
-        yield* Effect.tryPromise({ try: () => cli.listen(), catch: safeIssue }).pipe(
-          Effect.isSuccess,
-        )
-      )
-        engine.cli = cli;
-    }
-    const pending = yield* Effect.try({
-      try: () =>
-        engine.s.get(
-          "SELECT 1 FROM job_runs WHERE status IN ('queued','running','needs_approval','needs_verification')",
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+    const ready = yield* Effect.tryPromise({
+      try: (signal) =>
+        initialize(
+          engine,
+          projects,
+          cliTool,
+          (abort) => runPromise(refresh, { signal: abort }),
+          signal,
         ),
       catch: safeIssue,
-    }).pipe(Effect.orElseSucceed(() => null));
-    if (pending === null) return null;
-    if (pending) {
-      yield* refresh;
-      const recovered = yield* Effect.try({ try: () => engine.recover(), catch: safeIssue }).pipe(
-        Effect.isSuccess,
-      );
-      if (!recovered) return null;
-    }
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!ready) return null;
     // Failed checkpoint saves must leave the worker alive until expiry.
     yield* Effect.try({ try: () => engine.tick(), catch: safeIssue }).pipe(
       Effect.ignore,
@@ -116,12 +104,15 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     session.scopes.includes(AuthFilesystemWriteScope);
   const engine = allowed ? service?.engine : undefined;
   const run = Effect.fn("BotService.run")(function* (
-    fn: (e: BotEngine) => string | void,
+    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void>,
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
     if (check) yield* service.refresh;
-    return yield* Effect.try({ try: () => fn(engine), catch: (error) => safeIssue(error) }).pipe(
+    return yield* Effect.tryPromise({
+      try: async (signal) => fn(engine, signal),
+      catch: (error) => safeIssue(error),
+    }).pipe(
       Effect.match({
         onSuccess: (id) => (id ? { ok: true, id } : { ok: true }),
         onFailure: (message) => ({ ok: false, issue: String(known.indexOf(message)) }),
@@ -134,6 +125,15 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     );
   return SineBotRpcGroup.toLayer(
     SineBotRpcGroup.of({
+      "bots.list": () => read((e) => botViews(e.s)),
+      "bots.get": ({ botId }) => read((e) => botViews(e.s, botId)[0] ?? null),
+      "bots.syncMarkdownFiles": (p) =>
+        run((e) => e.syncMarkdownFiles(p.botId, p.generation), false),
+      "jobs.list": (p) => read((e) => listJobs(e.s, p)),
+      "jobs.get": ({ jobId }) => read((e) => jobDetail(e.s, jobId)),
+      "approvals.listPending": () =>
+        read((e) => e.s.tx(() => ({ ...e.s.cursor(), data: pending(e.s, e.clock()) }))),
+      "approvals.revokeByJob": (p) => run((e) => e.revokeByJob(p.jobId, p.ticketId), false),
       "bots.create": (input) => run((e) => e.configure(input)),
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
       "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
@@ -145,10 +145,11 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
       "jobs.cancel": (input) => run((e) => e.cancel(input.jobId), false),
       "approvals.decide": (input) => run((e) => e.decide(input), input.decision === "approve"),
       "jobs.verifyUnknownAction": (input) =>
-        run((e) => {
-          e.verify(input.jobId, input.actionId, input.attempt, input.choice);
-          e.schedule(input.jobId);
-        }, input.choice === "resend"),
+        run(
+          (e, signal) =>
+            e.verifyJob(input.jobId, input.actionId, input.attempt, input.choice, signal),
+          input.choice !== "abort",
+        ),
       "bots.setAutoTrigger": (input) => run((e) => e.routines.arm(input), false),
       "routines.upsert": (input) => run((e) => e.routines.upsert(input), false),
       "routines.list": () => read((e) => e.routines.list()),

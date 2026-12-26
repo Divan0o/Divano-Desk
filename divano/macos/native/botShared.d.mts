@@ -4,7 +4,7 @@ export function safeIssue(error: unknown): string;
 export function assertSafeStoreFile(
   filePath: string,
   reason?: string,
-): { uid: number; mode: number } | undefined;
+): { uid: number; mode: number; size: number } | null;
 export function validateLabelText(text: string, options: { max: number; name: string }): string;
 export function sensitive(text: string): boolean;
 export function connectionStamp(home: string, provider: unknown): string;

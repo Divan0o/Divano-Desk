@@ -123,11 +123,9 @@ struct SynthRack: View {
       HStack {
         Text(verbatim: rule["name"]).lineLimit(1)
         Spacer(minLength: 0)
-        Button(rule.flag("enabled") ? "暂停" : "启用") {
-          bots.send(
-            model, "routines.setEnabled", ["id": rule.id, "enabled": !rule.flag("enabled")])
-        }.controlSize(.small).disabled(bot["status"] != "active")
+        RoutineSwitch(model:model, bots:bots, bot:bot, rule:rule).controlSize(.small)
       }
+      if !rule.routineNotice.isEmpty { Text(verbatim: rule.routineNotice).font(.caption).foregroundStyle(StudioInk.amber) }
       let cron = rule["trigger_type"] == "cron"
       Text(
         verbatim: cron

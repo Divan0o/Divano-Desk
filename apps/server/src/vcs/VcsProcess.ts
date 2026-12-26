@@ -26,6 +26,11 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { isolatedGit } from "./isolatedGit.ts";
+
+export const IsolatedGit = Context.Reference<boolean>("t3/vcs/IsolatedGit", {
+  defaultValue: () => false,
+});
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -96,12 +101,7 @@ export const GIT_INDEX_LOCKED_DETAIL =
 
 export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
 
-export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.untrackedCache=false",
-] as const;
+export { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "./isolatedGit.ts";
 
 // Caller operations are diagnostic strings; only known labels may become metric attributes.
 const gitMetricOperations = new Set([
@@ -318,18 +318,28 @@ export const make = Effect.gen(function* () {
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
+    const isolated = yield* IsolatedGit;
+    if (isolated && (input.command !== "git" || input.shell)) {
+      return yield* new VcsProcessExitError({
+        ...baseError,
+        exitCode: 1,
+        detail: "仅允许隔离的本机版本检查。",
+      });
+    }
+    const secure = isolated ? isolatedGit(input.args, input.env) : undefined;
     let failedExit = false;
     const execution = processRunner
       .run({
-        command: input.command,
-        args: input.args,
+        command: secure?.command ?? input.command,
+        args: secure?.args ?? input.args,
+        ...(secure ? { extendEnv: false } : {}),
         ...(input.shell !== undefined ? { shell: input.shell } : {}),
         cwd: input.cwd,
         ...(input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
         ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
-        env: {
+        env: secure?.env ?? {
           ...(input.command === "git"
             ? unsetInheritedRepositoryEnv(process.env, hostPlatform)
             : {}),

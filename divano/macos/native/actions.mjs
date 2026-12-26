@@ -9,7 +9,7 @@ import {
 } from "./contacts.mjs";
 export { validateLabelText };
 import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
-import { handleBot, openBots } from "./bots.mjs";
+import { checkRunlog, handleBot, openBots } from "./bots.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -829,6 +829,7 @@ export async function handle(c, a) {
     }
     case "archivePreview": {
       need(typeof a.active === "boolean" && typeof a.paused === "boolean", "归档预览状态无效。");
+      if (a.active) await checkRunlog(c, c.rooms());
       c.archivePreview = a.active;
       c.queue.preview(a.paused);
       break;

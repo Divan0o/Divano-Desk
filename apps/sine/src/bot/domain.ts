@@ -15,6 +15,7 @@ export type Bot = Binding & {
   display_name: string;
   status: string;
   vault_dir_rel: string;
+  vault_identity: string | null;
   auth_generation: number;
   autonomy_tier: Level | "L2_CONTROLLED";
   thinking_level: string;
@@ -37,6 +38,8 @@ export type Job = Binding & {
   input_prompt: string;
   objective_digest: string;
   workspace_path: string;
+  workspace_pin: string | null;
+  workspace_release: string | null;
   status: Status;
   checkpoint_json: string | null;
   updated_at: number;
@@ -47,7 +50,7 @@ export type Job = Binding & {
 export type Action = {
   action_id: string;
   action_kind: string;
-  ticket_id: string;
+  ticket_id: string | null;
   job_id: string;
   bot_id: string;
   payload_sha256: string;
@@ -143,6 +146,8 @@ export function transition(
       s.event("handoff", j.job_id, edge, now);
   }
   s.event("job", j.job_id, next, now);
+  if (finished || next === "blocked" || next === "needs_verification")
+    s.onEnd?.(j.job_id, next, now);
 }
 export function sameBinding(a: Binding, b: Binding | undefined) {
   return (

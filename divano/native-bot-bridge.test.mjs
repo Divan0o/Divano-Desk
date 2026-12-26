@@ -14,7 +14,7 @@ NodeTest.test(
       token: NodeCrypto.randomUUID(),
       jobId: NodeCrypto.randomUUID(),
     };
-    const daemon_epoch = NodeCrypto.randomUUID();
+    let daemon_epoch = NodeCrypto.randomUUID();
     let seq = 1;
     let notify, received;
     const refresh = async () => {
@@ -47,7 +47,11 @@ NodeTest.test(
       },
     };
     await openBots(c);
-    const stale = events.at(-1).value.tickets[0];
+    const original = events.at(-1).value.tickets[0];
+    daemon_epoch = NodeCrypto.randomUUID();
+    await handleBot(c, { method: "refresh", requestId: NodeCrypto.randomUUID() });
+    const stale = events.findLast((x) => x.event === "botInbox").value.tickets[0];
+    NodeAssert.notEqual(stale.ref, original.ref);
     const approve = (record) =>
       handleBot(c, {
         requestId: NodeCrypto.randomUUID(),
@@ -75,7 +79,7 @@ NodeTest.test(
   "bot packets repair display text only and raw failures are never forwarded",
   async () => {
     const raw = "\ud800";
-    for (const event of ["botInbox", "botResult"]) {
+    for (const event of ["botInbox", "botResult", "trackDelta", "approvalCard"]) {
       NodeAssert.equal(
         JSON.parse(desktopPacket({ type: "desktop", event, text: raw })).text,
         "\ufffd",

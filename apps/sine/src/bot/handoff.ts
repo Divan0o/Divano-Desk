@@ -11,7 +11,8 @@ import {
   type Action,
   type Job,
 } from "./domain.ts";
-import { hash, invalid, need, stale } from "./guards.ts";
+import { claimAction, localReceipt } from "./ledger.ts";
+import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { planHandoff, type Level } from "./policy.ts";
 
@@ -30,7 +31,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     const root = jobFor(s, parent.root_job_id);
     const target = botFor(s, botId);
     need(
-      /^[a-f0-9-]{36}$/iu.test(key) &&
+      protocolUUID(key) &&
         ["running", "needs_approval"].includes(parent.status) &&
         botFor(s, parent.bot_id).status === "active" &&
         authorized(s, parent, e.provider) &&
@@ -103,7 +104,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
           plan.effective +
           " → " +
           requested +
-          "\n" +
+          "\n本次仅委派文字任务，不执行脚本。外发需另行审批。\n" +
           prompt,
       });
     }
@@ -117,34 +118,14 @@ export function escalate(e: BotEngine, j: Job, a: Action) {
   s.tx(() => {
     const now = clock();
     const scope = JSON.parse(j.scope_json);
-    need(
-      j.parent_job_id &&
-        scope.requested &&
-        authorized(s, j, e.provider) &&
-        validCheckpoint(s, j) &&
-        a.status === "pending_exec" &&
-        hash(a.payload_json) === a.payload_sha256 &&
-        JSON.parse(a.payload_json).scope === hash(j.scope_json),
-      invalid,
-    );
-    need(
-      s.run(
-        `UPDATE action_executions SET status='confirmed_success',attempt_count=1,receipt_json=?,updated_at=? WHERE action_id=? AND status='pending_exec'
-      AND EXISTS(SELECT 1 FROM approval_tickets WHERE ticket_id=? AND status='approved' AND action_kind='handoff_escalation' AND payload_sha256=?)`,
-        JSON.stringify({ via: "desktop", id: a.action_id }),
-        now,
-        a.action_id,
-        a.ticket_id,
-        a.payload_sha256,
-      ) === 1,
-      stale,
-    );
+    need(j.parent_job_id && scope.requested, invalid);
+    const claimed = claimAction(s, j, e.provider, a, "handoff_escalation", now);
+    localReceipt(s, j, claimed, now);
     s.run(
       "UPDATE job_runs SET scope_json=? WHERE job_id=?",
       JSON.stringify({ effective: scope.requested }),
       j.job_id,
     );
-    s.event("action", a.action_id, "confirmed_success", now);
     requestApproval(s, jobFor(s, j.job_id), now);
   });
 }

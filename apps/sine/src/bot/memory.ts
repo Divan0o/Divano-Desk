@@ -1,21 +1,12 @@
-import { NodePath } from "./platform.ts";
-import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import {
-  authorized,
-  botFor,
-  jobFor,
-  transition,
-  type Job,
-  type Action,
-  type Provider,
-} from "./domain.ts";
-import { memory, commitMemory } from "./files.ts";
+import { claimAction, localReceipt, assertAction } from "./ledger.ts";
+import { botFor, jobFor, transition, type Job, type Action, type Provider } from "./domain.ts";
+import { memory, commitMemory, reconcileMemory, type MemoryExchange } from "./files.ts";
 import { hash, need, invalid, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 import { requestApproval } from "./approvals.ts";
 
 export function vault(s: BotStore, j: Job) {
-  return NodePath.join(s.root, botFor(s, j.bot_id).vault_dir_rel);
+  return s.vault(botFor(s, j.bot_id));
 }
 function proposal(body: string, addition: string) {
   const prefix = body && !body.endsWith("\n") ? body + "\n" : body;
@@ -44,49 +35,26 @@ export function propose(s: BotStore, j: Job, now: number, conflict = false) {
 
 // A durable executing marker distinguishes resuming a completed rename from
 // an unrelated edit made before this action ever reached the writer.
-export function applyMemory(s: BotStore, provider: Provider, a: Action, now: number) {
-  const validate = () => {
-    const j = jobFor(s, a.job_id);
-    need(
-      j.status === "running" &&
-        authorized(s, j, provider) &&
-        validCheckpoint(s, j) &&
-        botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY",
-      invalid,
-    );
-    need(
-      a.action_kind === "memory.append" &&
-        a.payload_sha256 === hash(a.payload_json) &&
-        s.get(
-          "SELECT 1 FROM approval_tickets WHERE ticket_id=? AND job_id=? AND status='approved' AND action_kind='memory.append' AND payload_sha256=? AND base_file_sha256=json_extract(payload_json,'$.base')",
-          a.ticket_id,
-          j.job_id,
-          a.payload_sha256,
-        ),
-      invalid,
-    );
-    return j;
-  };
+export function applyMemory(
+  s: BotStore,
+  provider: Provider,
+  a: Action,
+  now: number,
+  exchange: MemoryExchange,
+) {
   const resume = a.status === "executing";
-  if (!resume)
-    s.tx(() => {
-      const j = validate();
-      need(
-        s.run(
-          "UPDATE action_executions SET status='executing',attempt_count=1,updated_at=? WHERE action_id=? AND status='pending_exec'",
-          now,
-          a.action_id,
-        ) === 1,
-        invalid,
-      );
-      saveCheckpoint(s, j);
-      s.event("action", a.action_id, "executing", now);
-    });
+  const claimed = resume
+    ? a
+    : s.tx(() => claimAction(s, jobFor(s, a.job_id), provider, a, "memory.append", now));
   return s.tx(() => {
-    const j = validate();
+    const j = jobFor(s, a.job_id);
+    assertAction(s, j, provider, claimed, "memory.append");
+    const ticket = a.ticket_id;
+    need(ticket && botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY", invalid);
     const { base, target } = JSON.parse(a.payload_json);
     const root = vault(s, j);
-    const current = memory(root);
+    const publication = { action: claimed.action_id, exchange };
+    const current = resume ? reconcileMemory(root, publication, base, target) : memory(root);
     const retry = () => {
       s.run("UPDATE approval_tickets SET status='conflict' WHERE ticket_id=?", a.ticket_id);
       s.run(
@@ -94,7 +62,7 @@ export function applyMemory(s: BotStore, provider: Provider, a: Action, now: num
         now,
         a.action_id,
       );
-      s.event("ticket", a.ticket_id, "conflict", now);
+      s.event("ticket", ticket, "conflict", now);
       s.event("action", a.action_id, "cancelled", now);
       try {
         propose(s, j, now, true);
@@ -112,21 +80,15 @@ export function applyMemory(s: BotStore, provider: Provider, a: Action, now: num
       const { next } = proposal(current.body, j.input_prompt);
       need(hash(next) === target, invalid);
       try {
-        need(commitMemory(root, current, next) === target, invalid);
+        if (commitMemory(root, current, next, publication) !== target) return retry();
       } catch (error) {
-        if (memory(root).digest !== base) return retry();
+        const latest = reconcileMemory(root, publication, base, target);
+        if (latest.digest !== base) return retry();
         throw error;
       }
     } else if (!resume || current.digest !== target) return retry();
     s.run("UPDATE bots SET memory_sha256=? WHERE bot_id=?", target, j.bot_id);
-    s.run(
-      "UPDATE action_executions SET status='confirmed_success',receipt_json=?,updated_at=? WHERE action_id=?",
-      JSON.stringify({ via: "desktop", id: a.action_id }),
-      now,
-      a.action_id,
-    );
-    s.event("action", a.action_id, "confirmed_success", now);
-    saveCheckpoint(s, j);
+    localReceipt(s, j, claimed, now);
     return true;
   });
 }

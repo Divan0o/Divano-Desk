@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <limits.h>
 
 static int same_user(int fd) {
     uid_t uid;
@@ -30,8 +31,20 @@ static int invoke(int argc, char **argv) {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     int n = snprintf(addr.sun_path, sizeof(addr.sun_path),
         "%s/Library/Application Support/Divano Desk T3/sine-daemon/sine.sock",home);
-    if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) return 1;
     struct stat st;
+    if (n <= 0) return 1;
+    if ((size_t)n >= sizeof(addr.sun_path)) {
+        char vault[PATH_MAX], dir[sizeof(addr.sun_path)];
+        n = snprintf(vault,sizeof(vault),"%s/Library/Application Support/Divano Desk T3/sine-daemon",home);
+        if (n <= 0 || (size_t)n >= sizeof(vault) || lstat(vault,&st) || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 07777) != 0700) return 1;
+        n = snprintf(dir,sizeof(dir),"/private/tmp/sine-%u-%llu-%llu",(unsigned)geteuid(),
+            (unsigned long long)st.st_dev,(unsigned long long)st.st_ino);
+        if (n <= 0 || (size_t)n >= sizeof(dir) || lstat(dir,&st) || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 07777) != 0700) return 1;
+        n = snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/sine.sock",dir);
+        if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) return 1;
+    }
     if (lstat(addr.sun_path,&st) || !S_ISSOCK(st.st_mode) ||
         st.st_uid != geteuid() || (st.st_mode & 0777) != 0600) return 1;
     int fd = socket(AF_UNIX,SOCK_STREAM,0);
