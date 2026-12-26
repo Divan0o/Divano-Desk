@@ -14,9 +14,9 @@ import {
 import { hash, protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Check } from "./sandbox.ts";
-import { checkout, merge, review, validateTarget, type Base, type Change } from "./worktree.ts";
+import { Worktree, validateTarget, type Base, type Change } from "./worktree.ts";
 
-type CodeScope = { repo: string; check: Check; base?: Base; change?: Change };
+type CodeScope = { repo: string; check: Check; base?: Base; prepared?: boolean; change?: Change };
 type Input = { botId: string; key: string; repo: string; check: Check };
 const labels = { test: "运行测试 test.mjs", build: "构建 build.mjs", lint: "静态检查 index.js" };
 export function dispatchCode(e: BotEngine, input: Input) {
@@ -128,7 +128,7 @@ function receipt(e: BotEngine, j: Job, key: string, ok: boolean) {
   saveCheckpoint(e.s, j);
   e.s.event("action", key, status, e.clock());
 }
-export async function runCode(e: BotEngine, id: string) {
+export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   const { s, clock, projects, sandbox } = e;
   need(projects, invalid);
   let j = jobFor(s, id);
@@ -141,26 +141,35 @@ export async function runCode(e: BotEngine, id: string) {
   j = current(e, id);
   const scope: CodeScope = JSON.parse(j.scope_json);
   const cwd = j.workspace_path;
+  const workspace = new Worktree(cwd, id, signal);
   if (a?.action_kind === "worktree.merge") {
     need(scope.change, invalid);
     if (a.status !== "confirmed_success") {
       const key = claim(e, id, "worktree.merge", a);
-      merge(scope.change, cwd, id);
+      await workspace.merge(scope.change);
       s.tx(() => receipt(e, current(e, id), key, true));
     }
     s.tx(() => transition(s, current(e, id), "completed", clock()));
     return;
   }
-  if (!scope.base) {
-    scope.base = await checkout(projects, scope.repo, cwd, id);
-    if (e.closing) return;
+  const persist = () =>
     s.tx(() => {
       current(e, id);
       s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", JSON.stringify(scope), id);
       saveCheckpoint(s, jobFor(s, id));
     });
+  if (!scope.base) {
+    scope.base = await workspace.plan(projects, scope.repo);
+    scope.prepared = false;
+    persist();
+  }
+  if (scope.prepared === false) {
+    await workspace.checkout(projects, scope.base);
+    scope.prepared = true;
+    persist();
   }
   if (a?.status !== "confirmed_success") {
+    if (!a) await workspace.pristine(scope.base);
     const ready = (a || tier(s, j) === "L1B_SANDBOX_EXEC") && (await sandbox.available(cwd, id));
     if (e.closing) return;
     if (!ready) {
@@ -186,7 +195,7 @@ export async function runCode(e: BotEngine, id: string) {
     });
     if (!ok) return;
   }
-  const result = await review(projects, scope.base, cwd, id);
+  const result = await workspace.review(projects, scope.base);
   if (e.closing) return;
   s.tx(() => {
     const job = current(e, id);

@@ -14,6 +14,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeNet from "node:net";
 import { delegate } from "../apps/sine/src/bot/handoff.ts";
 import { JobCli, checkUid } from "../apps/sine/src/bot/cli.ts";
+import { regularChanges } from "../apps/sine/src/bot/gitModes.ts";
 import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
@@ -1043,7 +1044,7 @@ if(!child)assert.equal(cp.spawnSync(process.execPath,["test.mjs","child"],{timeo
   },
 );
 
-function project(f) {
+function project(f, seed) {
   const e = f.engine();
   const repo = NodeFS.mkdtempSync(NodePath.join(f.home, "repo-"));
   const git = (cwd, ...args) =>
@@ -1071,6 +1072,7 @@ function project(f) {
     'import fs from "node:fs";fs.writeFileSync("answer.txt","new\\n")',
   );
   NodeFS.writeFileSync(NodePath.join(repo, "answer.txt"), "old\n");
+  seed?.(repo);
   git(repo, "add", ".");
   git(repo, "commit", "-m", "fixture");
   const head = git(repo, "rev-parse", "HEAD").trim();
@@ -1091,6 +1093,8 @@ function project(f) {
   };
   return {
     start,
+    git: (...args) => git(repo, ...args),
+    head,
     repo,
     read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
   };
@@ -1473,3 +1477,112 @@ NodeTest.test(
     );
   },
 );
+
+for (const mode of ["rename", "retarget"]) {
+  NodeTest.test("rejects existing symlink " + mode + " before merge preview", async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, sandbox: true }, f.botId, 1);
+    const p = project(f, (repo) =>
+      NodeFS.symlinkSync("answer.txt", NodePath.join(repo, "example")),
+    );
+    t.mock.method(e.sandbox, "available", async () => true);
+    t.mock.method(e.sandbox, "run", async (root) => {
+      const name = NodePath.join(root, "example");
+      if (mode === "rename") NodeFS.renameSync(name, name + "2");
+      else {
+        NodeFS.unlinkSync(name);
+        NodeFS.symlinkSync("build.mjs", name);
+      }
+      return true;
+    });
+    const id = await p.start();
+    NodeAssert.equal(p.git("rev-parse", "refs/heads/sine/" + id).trim(), p.head);
+    NodeAssert.equal(f.job(id).status, "blocked");
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.equal(p.git("rev-parse", "HEAD").trim(), p.head);
+    NodeAssert.equal(NodeFS.readlinkSync(NodePath.join(p.repo, "example")), "answer.txt");
+  });
+}
+
+NodeTest.test("raw Git validation checks both modes, hashes and complete NUL records", () => {
+  const a = "a".repeat(40),
+    b = "b".repeat(40),
+    zero = "0".repeat(40);
+  const record = ":100644 100755 " + a + " " + b + " M\0dir/file\0";
+  NodeAssert.deepEqual(regularChanges(record), ["dir/file"]);
+  NodeAssert.deepEqual(regularChanges(":000000 100644 " + zero + " " + a + " A\0file\0"), ["file"]);
+  for (const malformed of [
+    record + record,
+    record.replace("dir", ".."),
+    record.slice(0, -1),
+    record.replace("100644", "160000"),
+    record.replace("100755", "120000"),
+    record.replace("M", "R"),
+    record.replace(a, zero),
+    record.replace(a, "a".repeat(64)),
+  ])
+    NodeAssert.equal(regularChanges(malformed), null);
+});
+
+NodeTest.test(
+  "a cancellation interrupts a slow Git child before releasing its checkout",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      p = project(f);
+    const start = Promise.withResolvers(),
+      end = Promise.withResolvers();
+    e.projects.resolve = async (root, signal) => {
+      const proc = NodeChildProcess.spawn("/usr/bin/git", ["hash-object", "--stdin"], {
+        cwd: root,
+        signal,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
+      });
+      proc.on("error", (err) => {
+        if (err.name !== "AbortError") end.reject(err);
+      });
+      proc.once("spawn", () => start.resolve());
+      proc.once("close", (_, sig) => end.resolve(sig));
+      t.after(() => proc.stdin.end());
+      await end.promise;
+      return { root, branch: "main", head: p.head };
+    };
+    const id = dispatchCode(e, {
+      botId: f.botId,
+      repo: p.repo,
+      key: NodeCrypto.randomUUID(),
+      check: "lint",
+    });
+    await start.promise;
+    const when = performance.now();
+    e.cancel(id);
+    NodeAssert.equal(await end.promise, "SIGTERM");
+    await e.active.get(id);
+    NodeAssert.ok(performance.now() - when < 2000);
+    NodeAssert.equal(f.job(id).status, "cancelled");
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(p.repo, ".git/worktrees")), false);
+  },
+);
+
+NodeTest.test("recovery after checkout reuses the exact task worktree", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    p = project(f);
+  const original = e.projects.baseline;
+  let started;
+  e.projects.baseline = async (...args) => {
+    await original(...args);
+    e.projects.baseline = original;
+    started = args[0];
+    e.closing = true;
+  };
+  const id = await p.start();
+  NodeAssert.equal(f.job(id).status, "running");
+  NodeAssert.equal(started, f.job(id).workspace_path);
+  await f.restart();
+  NodeAssert.equal(f.ticket().kind, "sandbox.run");
+  NodeAssert.equal(f.job(id).workspace_path, started);
+  NodeAssert.equal(p.git("worktree", "list", "--porcelain").split("worktree ").length, 3);
+  NodeAssert.equal(p.git("rev-parse", "HEAD").trim(), p.head);
+});

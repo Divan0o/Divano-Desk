@@ -647,6 +647,14 @@ async function verifyStartup(hasCodex, hasAgy) {
       );
       git("add", "build.mjs");
       git("commit", "-m", "fixture");
+      // A harmless sentinel covers the shared checkpoint driver as well as
+      // checkout / review / merge plumbing, including reference transactions.
+      const sentinel = join(repo, ".git", "unexpected-hook");
+      const hook = join(repo, ".git/hooks/reference-transaction");
+      NodeFS.mkdirSync(join(repo, ".git/hooks"), { recursive: true });
+      NodeFS.writeFileSync(hook, "#!/bin/sh\n: > '" + sentinel.replaceAll("'", "'\\''") + "'\n", {
+        mode: 0o700,
+      });
       const coder = await bot("bots.create", {
         name: "构建助手",
         slug: "builder",
@@ -671,6 +679,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       await bot("approvals.decide", { ticketId: merge.id, ref: merge.ref, decision: "approve" });
       await until(() => code()?.status === "completed", "approved worktree merge");
       assert.equal(read(join(repo, "output.txt")), "已构建\n");
+      assert(!NodeFS.existsSync(sentinel), "no hooks from checkpoint or merge");
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );

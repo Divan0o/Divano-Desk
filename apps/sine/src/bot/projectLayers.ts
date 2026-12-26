@@ -5,6 +5,11 @@ import { CheckpointStore } from "../../../server/src/checkpointing/CheckpointSto
 import { readCheckpointPatch } from "../../../server/src/checkpointing/CheckpointDiffQuery.ts";
 import { TaskFolders } from "../../../server/src/workspace/TaskFolders.ts";
 import type { Projects } from "./worktree.ts";
+import { IsolatedGit } from "../../../server/src/vcs/VcsProcess.ts";
+
+function run<A, E>(signal: AbortSignal, task: Effect.Effect<A, E>) {
+  return Effect.runPromise(Effect.provideService(task, IsolatedGit, true), { signal });
+}
 
 const before = (id: string) => CheckpointRef.make("refs/sine/checkpoints/" + id + "/before");
 const after = (id: string) => CheckpointRef.make("refs/sine/checkpoints/" + id + "/after");
@@ -22,8 +27,9 @@ function makeProjects(
   folders: TaskFolders["Service"],
 ): Projects {
   return {
-    resolve: (repo) =>
-      Effect.runPromise(
+    resolve: (repo, signal) =>
+      run(
+        signal,
         Effect.gen(function* () {
           if (yield* folders.find(repo)) return { root: null, branch: null, head: null };
           const root = yield* git.repositoryRoot(repo);
@@ -32,12 +38,11 @@ function makeProjects(
           return { root, branch, head };
         }),
       ),
-    baseline: (cwd, id, head) =>
-      Effect.runPromise(
-        checkpoints.captureHeadCheckpoint({ cwd, head, checkpointRef: before(id) }),
-      ),
-    snapshot: (cwd, id) =>
-      Effect.runPromise(
+    baseline: (cwd, id, head, signal) =>
+      run(signal, checkpoints.captureHeadCheckpoint({ cwd, head, checkpointRef: before(id) })),
+    snapshot: (cwd, id, signal) =>
+      run(
+        signal,
         Effect.gen(function* () {
           const previousCheckpointRef = before(id),
             checkpointRef = after(id);

@@ -52,6 +52,7 @@ export type Settings = {
 export type Dispatch = { botId: string; prompt: string; key: string; depth?: number };
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
 export class BotEngine extends Executions {
+  private readonly gitTasks = new Map<string, AbortController>();
   readonly sandbox = new Seatbelt();
   projects?: Projects;
   cli?: JobCli;
@@ -324,6 +325,7 @@ export class BotEngine extends Executions {
     );
   }
   override release(id: string) {
+    this.gitTasks.get(id)?.abort();
     this.sandbox.stop(id);
     super.release(id);
   }
@@ -420,7 +422,15 @@ export class BotEngine extends Executions {
   async drive(id: string) {
     const s = this.s;
     const job = jobFor(s, id);
-    if (job.workspace_mode === "git_worktree") return runCode(this, id);
+    if (job.workspace_mode === "git_worktree") {
+      const controller = new AbortController();
+      this.gitTasks.set(id, controller);
+      try {
+        return await runCode(this, id, controller.signal);
+      } finally {
+        this.gitTasks.delete(id);
+      }
+    }
     const last = actionsFor(s, id).at(-1);
     if (last?.action_kind === "handoff_escalation" && job.status === "running") {
       escalate(this, job, last);
@@ -586,6 +596,7 @@ export class BotEngine extends Executions {
     this.closing = true;
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();
+    for (const controller of this.gitTasks.values()) controller.abort();
     this.sandbox.close();
     this.cli?.close();
     try {
