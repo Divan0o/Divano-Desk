@@ -1566,6 +1566,77 @@ NodeTest.test("dropping a single receipt removes only its entry on the next read
 
 for (const mode of ["parallel", "sequential"]) {
   NodeTest.test(
+    "a degraded second reference cannot earn credit for restoring the original answer · " + mode,
+    async (t) => {
+      const more = "- 时间窗口已由负责人复核";
+      const extra = {
+        variant: "domain",
+        check: "时间窗口",
+        quote: more,
+        observation: "新增时间窗口",
+      };
+      const list = {
+        variant: "domain",
+        check: "清单结构",
+        quote: reference,
+        observation: "分条列出",
+      };
+      const plain = domain.replace(/^- /gmu, "");
+      for (const scenario of ["coverage", "mixed", "format", "repeat-format"]) {
+        const f = fixture(t),
+          e = f.engine();
+        e.configure({ ...settings, fanout: 8 }, f.botId, 1);
+        const repeat = scenario === "repeat-format";
+        const format = repeat || scenario === "format";
+        const mixed = scenario === "mixed";
+        const final = mixed ? domain + "\n" + more : domain;
+        const calls = fake(f, (input) => {
+          const first = input.round === 1;
+          if (input.phase === "reference")
+            return first && !repeat ? domain : format ? plain : reference;
+          if (input.phase === "domain") return final;
+          if (input.phase === "compose") {
+            if (first && !mixed && !repeat)
+              return { behavioral_contrast: [], adopted_variant: "reference", composed_md: domain };
+            const claims = response(input).behavioral_contrast;
+            if (mixed) {
+              // Round two mixes the actual gain with a line already present in the original.
+              if (first) claims.length = 0;
+              claims.push(extra);
+            }
+            return {
+              behavioral_contrast: format ? [list] : claims,
+              adopted_variant: "domain",
+              composed_md: final,
+            };
+          }
+          if (input.phase === "reflect") return input.choices[0];
+          return response(input);
+        });
+        const row = start(f, {
+          generation: 2,
+          mode,
+          k: 2,
+          ...(format
+            ? { goal: "整理成清单", checks: [] }
+            : { checks: [check, "时间窗口"], material: quote + "\n" + more }),
+        });
+        await approveLive(e, row.root_job_id);
+        const report = getTrial(e.s, row.trial_id);
+        NodeAssert.equal(report.status, "completed", scenario);
+        NodeAssert.equal(report.rounds[1].adopted, "domain", scenario);
+        NodeAssert.equal(report.selectedRound, repeat ? 2 : 1, scenario);
+        NodeAssert.equal(report.adopted, repeat || mixed ? "domain" : "reference", scenario);
+        NodeAssert.equal(report.variants.at(-1).output, final);
+        NodeAssert.equal(calls.length, repeat ? 11 : 10);
+        NodeAssert.equal(!!f.ticket(), repeat);
+        await f.restart();
+        NodeAssert.deepEqual(getTrial(f.engine().s, row.trial_id), report);
+      }
+    },
+  );
+
+  NodeTest.test(
     "two rounds protect verified gains across ties, regressions, extensions and combinations · " +
       mode,
     async (t) => {

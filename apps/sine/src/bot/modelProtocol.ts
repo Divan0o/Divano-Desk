@@ -282,17 +282,23 @@ function assess(plan: ModelPlan, answers: Answers, raw: string) {
 // cannot create evidence or erase the last verified answer.
 function compareRounds(plan: ModelPlan, first: Round, current: ReturnType<typeof assess>) {
   const prior = first.composed;
-  if (prior === current.composed) return "tie";
-  if (!current.evidence) return "unverified";
-  const original = first.answers.reference;
-  if (current.claims[0]?.check === checklistCheck)
-    return prior === original && checklist(original, current.composed, current.claims[0].quote)
-      ? "extended"
-      : "unverified";
+  const same = prior === current.composed;
+  if (!current.evidence) return same ? "tie" : "unverified";
+  // Even a repeated answer must earn every claimed gain over the original.
+  // Otherwise a worse second Ref can manufacture an improvement by omission.
+  const anchors = new Set([first.answers.reference]);
+  if (!same) anchors.add(prior);
+  const change = same ? "tie" : "extended";
+  const claim = current.claims[0];
+  if (claim?.check === checklistCheck) {
+    for (const draft of anchors)
+      if (!checklist(draft, current.composed, claim.quote)) return "unverified";
+    return change;
+  }
 
   const allowed = new Set([...prior.split("\n"), ...current.claims.map((c) => c.quote)]);
   if (current.composed.split("\n").some((l) => l.trim() && !allowed.has(l))) return "unverified";
-  for (const draft of new Set([original, prior])) {
+  for (const draft of anchors) {
     const input = { draft, material: plan.material, checks: plan.checks, prior: [] };
     const base = observe(input, draft);
     if (
@@ -301,7 +307,7 @@ function compareRounds(plan: ModelPlan, first: Round, current: ReturnType<typeof
     )
       return "unverified";
   }
-  return "extended";
+  return change;
 }
 
 // A single deterministic interpreter drives live execution, recovery and
