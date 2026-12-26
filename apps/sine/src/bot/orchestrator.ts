@@ -16,7 +16,7 @@ import { VaultWriters, markdownDigests, nativeExchange } from "./files.ts";
 import { NodeCrypto } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
-import { requestApproval, decide, type Decision } from "./approvals.ts";
+import { requestApproval, decide, type DecisionRequest } from "./approvals.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import {
   actionsFor,
@@ -234,12 +234,18 @@ export class BotEngine extends Executions {
     this.routines.sync();
     return botId;
   }
-  dispatch(input: Dispatch) {
+  dispatch(input: Dispatch, mobile?: { deviceId: string; check: () => void }) {
     const s = this.s;
     const depth = input.depth ?? 0;
     need(Number.isInteger(depth) && depth >= 0 && depth <= 2, "任务层级超出限制。");
     need(depth === 0 && protocolUUID(input.key), invalid);
-    const id = s.tx(() => this.enqueue(input));
+    const id = s.tx(() => {
+      if (!mobile) return this.enqueue(input);
+      mobile.check();
+      need(botFor(s, input.botId).status === "active", invalid);
+      const key = "mobile:" + hash(mobile.deviceId + ":" + input.key);
+      return this.enqueue({ ...input, key }, null, "mobile_pwa");
+    });
     this.begin(id);
     return id;
   }
@@ -399,7 +405,7 @@ export class BotEngine extends Executions {
       }
     });
   }
-  decide(input: Decision) {
+  decide(input: DecisionRequest) {
     const id = decide(this.s, this.provider, input, this.clock);
     if (jobFor(this.s, id).status === "running") this.schedule(id);
     return id;
