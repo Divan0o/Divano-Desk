@@ -53,6 +53,12 @@ export class BotStore {
         if (!this.get("SELECT 1 FROM pragma_table_info('bots') WHERE name='vault_identity'"))
           db.exec("ALTER TABLE bots ADD COLUMN vault_identity TEXT");
         db.exec(`CREATE INDEX IF NOT EXISTS job_children ON job_runs(parent_job_id);
+          CREATE INDEX IF NOT EXISTS job_recent ON job_runs(updated_at);
+          CREATE INDEX IF NOT EXISTS job_thread ON job_runs(thread_id);
+          CREATE INDEX IF NOT EXISTS receipt_thread ON action_executions(json_extract(receipt_json,'$.id'))
+            WHERE action_kind='provider.send' AND status='confirmed_success' AND json_extract(receipt_json,'$.via') IS NULL;
+          CREATE INDEX IF NOT EXISTS handoff_recent ON handoff_edges(updated_at);
+          CREATE INDEX IF NOT EXISTS handoff_status ON handoff_edges(status);
           CREATE UNIQUE INDEX IF NOT EXISTS bot_vault_owner ON bots(vault_dir_rel COLLATE NOCASE);
           CREATE TRIGGER IF NOT EXISTS immutable_bot_vault BEFORE UPDATE OF vault_dir_rel ON bots
           WHEN OLD.vault_dir_rel != NEW.vault_dir_rel BEGIN SELECT RAISE(ABORT,'vault'); END;`);

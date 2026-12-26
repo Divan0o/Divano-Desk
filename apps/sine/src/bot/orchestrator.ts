@@ -1,5 +1,6 @@
 import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
-import { appearance, updateUiSynth } from "./tracks.ts";
+import { botViews, pending, recent } from "./projections.ts";
+import { updateUiSynth } from "./tracks.ts";
 import type { JobCli } from "./cli.ts";
 import { settle } from "./ledger.ts";
 import { runCode, verifyMerge } from "./codeJob.ts";
@@ -9,7 +10,7 @@ import { Seatbelt } from "./sandbox.ts";
 import { Routines } from "./scheduler.ts";
 import { skills } from "./skills.ts";
 import { vault, propose, applyMemory } from "./memory.ts";
-import { VaultWriters } from "./files.ts";
+import { VaultWriters, markdownDigests } from "./files.ts";
 import { NodeCrypto } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
@@ -587,46 +588,58 @@ export class BotEngine extends Executions {
     return {
       routines: this.routines.list(),
       skills: skills(s).map(({ id, botId, title }) => ({ id, botId, title })),
-      loggedThreads: s
-        .all<{ id: string }>(
-          "SELECT thread_id id FROM job_runs JOIN runlog_entries USING(job_id) WHERE thread_id IS NOT NULL",
-        )
-        .map((r) => r.id),
-      handoffs: s.all<(typeof BotSnapshot.Type)["handoffs"][number]>(
-        `SELECT handoff_id id,from_job_id fromJob,to_job_id toJob,from_bot_id fromBot,to_bot_id toBot,status,updated_at updatedAt
-         FROM handoff_edges WHERE status IN ('dispatched','accepted') OR handoff_id IN
-         (SELECT handoff_id FROM handoff_edges ORDER BY updated_at DESC,rowid DESC LIMIT 64)
-         ORDER BY updated_at DESC,rowid DESC`,
-      ),
-      bots: s
-        .all<
-          Omit<(typeof BotSnapshot.Type)["bots"][number], "ui_synth_json"> & {
-            ui_synth_json: string;
-          }
-        >(
-          "SELECT bot_id id,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,coalesce(json_extract(budget_json,'$.fanout'),4) fanout FROM bots ORDER BY created_at,rowid",
-        )
-        .map((b) => ({ ...b, ui_synth_json: appearance(b.ui_synth_json) }))
-        .sort((a, b) => a.ui_synth_json.track_order - b.ui_synth_json.track_order),
-      jobs: s.all<
-        (typeof BotSnapshot.Type)["jobs"][number]
-      >(`SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode workspaceMode,COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,j.thread_id threadId,EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,j.created_at createdAt,j.updated_at updatedAt,j.routine_id routineId,
-     CASE WHEN json_extract(j.artifacts_json,'$[0].name')='result.md' THEN 'result.md'
-        WHEN j.status='completed' AND a.action_kind='worktree.merge' THEN '已合并改动'
-        WHEN j.status='completed' AND a.action_kind='memory.append' THEN 'MEMORY.md' ELSE NULL END artifact,
-     j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
-     a.action_id actionId,a.attempt_count attempt,a.status execution,CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop' THEN 'manual' ELSE 'provider' END receipt
-     FROM job_runs j LEFT JOIN action_executions a ON a.rowid=(SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)
-     WHERE j.status IN ('running','queued','needs_approval','needs_verification','blocked')
-     OR j.job_id IN (SELECT job_id FROM job_runs ORDER BY updated_at DESC LIMIT 32)
-     ORDER BY j.updated_at DESC,j.rowid DESC`),
-      tickets: s.all<(typeof BotSnapshot.Type)["tickets"][number]>(
-        `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
-     FROM approval_tickets t JOIN job_runs j ON j.job_id=t.job_id JOIN bots b ON b.bot_id=t.bot_id
-     WHERE t.status='pending' AND t.expires_at>? AND t.auth_generation=b.auth_generation AND j.status='needs_approval' ORDER BY t.created_at`,
-        this.clock(),
-      ),
+      ...recent(s),
+      bots: botViews(s),
+      tickets: pending(s, this.clock()),
     };
+  }
+  revokeByJob(jobId: string, ticketId: string) {
+    const s = this.s;
+    s.tx(() => {
+      const now = this.clock();
+      need(
+        s.get(
+          "SELECT 1 FROM approval_tickets WHERE job_id=? AND ticket_id=? AND status='pending' AND expires_at>?",
+          jobId,
+          ticketId,
+          now,
+        ) && jobFor(s, jobId).status === "needs_approval",
+        stale,
+      );
+      this.stop(jobId, now);
+    });
+  }
+  async syncMarkdownFiles(id: string, generation: number) {
+    const s = this.s;
+    const resolve = () => {
+      const b = botFor(s, id);
+      need(
+        b.auth_generation === generation &&
+          b.status === "active" &&
+          b.autonomy_tier !== "L0_READONLY",
+        stale,
+      );
+      return s.vault(b);
+    };
+    const path = resolve();
+    await this.writers.write(path, () =>
+      s.tx(() => {
+        need(resolve() === path, stale);
+        const { soul, memory } = markdownDigests(path);
+        if (
+          s.run(
+            "UPDATE bots SET soul_sha256=?,memory_sha256=?,updated_at=? WHERE bot_id=? AND (soul_sha256 IS NOT ? OR memory_sha256 IS NOT ?)",
+            soul,
+            memory,
+            this.clock(),
+            id,
+            soul,
+            memory,
+          )
+        )
+          s.event("bot", id, "markdown_synced", this.clock());
+      }),
+    );
   }
   close() {
     if (!this.s.db.isOpen) return;

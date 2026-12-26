@@ -551,6 +551,23 @@ async function verifyStartup(hasCodex, hasAgy) {
       const ticket = inbox().tickets[0];
       assert.equal(ticket.jobId, jobId);
       assert(!("token" in ticket));
+      const pending = await rpc.request("approvals.listPending");
+      assert.equal(pending.data[0].id, ticket.id);
+      const current = await rpc.request("jobs.getTrackSnapshot");
+      assert.equal(current.daemon_epoch, pending.daemon_epoch);
+      assert.equal(current.cursor_seq, pending.cursor_seq);
+      assert.equal((await rpc.request("bots.get", { botId })).id, botId);
+      assert.equal((await rpc.request("bots.list"))[0].id, botId);
+      assert.equal(
+        (await rpc.request("bots.syncMarkdownFiles", { botId, generation: 1 })).ok,
+        true,
+      );
+      assert.equal((await rpc.request("jobs.get", { jobId })).job.status, "needs_approval");
+      assert.equal((await rpc.request("jobs.list", { botId, limit: 1 })).jobs[0].id, jobId);
+      assert.equal(
+        (await rpc.request("approvals.revokeByJob", { jobId, ticketId: crypto.randomUUID() })).ok,
+        false,
+      );
       const appearance = { waveform: "noise", color: "#72D9AF", track_order: 3 };
       await bot("bots.updateUiSynth", { botId, ...appearance });
       assert.deepEqual(inbox().bots[0].ui_synth_json, appearance);
@@ -600,7 +617,19 @@ async function verifyStartup(hasCodex, hasAgy) {
       await bot("bots.setAutoTrigger", { ...owner, enabled: true, queued_job_policy: "drain" });
       const staged = await bot("routines.triggerNow", { id: rule, key: crypto.randomUUID() });
       assert.equal(inbox().tickets[0].jobId, staged);
-      await bot("jobs.cancel", { jobId: staged });
+      const stagedTicket = inbox().tickets[0].id;
+      assert.equal(
+        (await rpc.request("approvals.revokeByJob", { jobId: staged, ticketId: stagedTicket })).ok,
+        true,
+      );
+      await until(
+        () => !inbox().tickets.some((item) => item.id === stagedTicket),
+        "revocation delta",
+      );
+      assert.equal((await rpc.request("jobs.get", { jobId: staged })).job.status, "cancelled");
+      console.log(
+        "PASS local bot and job reads, digest sync, cursor-aligned approvals and ticket-bound revocation",
+      );
       await bot("bots.setAutoTrigger", {
         ...owner,
         enabled: false,
@@ -691,6 +720,12 @@ async function verifyStartup(hasCodex, hasAgy) {
         );
       }, "owned temporary refs and worktree reclaimed");
       assert(!NodeFS.existsSync(sentinel), "no hooks from checkpoint or merge");
+      const detail = await rpc.request("jobs.get", { jobId: codeId });
+      assert.equal(detail.actions.at(-1).preview, merge.prompt);
+      assert.equal(detail.job.receipt, "local");
+      assert(!JSON.stringify(detail).includes(repo));
+      const logged = await rpc.request("jobs.list", { threadIds: [detail.job.threadId] });
+      assert.deepEqual(logged.loggedThreads, [detail.job.threadId]);
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );

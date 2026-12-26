@@ -73,6 +73,10 @@ export function nextProbeState({ failures = 0, ready = false }, isLive) {
 
 const displayEvents = new Set([
   "state",
+  // Native clients consume the track delta and approval card together in
+  // botInbox. Keep the RFC display aliases subject to the same repair.
+  "trackDelta",
+  "approvalCard",
   "botInbox",
   "botResult",
   "oldDraft",

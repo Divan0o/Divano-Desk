@@ -396,6 +396,22 @@ export class VaultWriters {
     }
   }
 }
+// This operation only refreshes the two local digests. The daemon never
+// creates SOUL.md or republishes a user's source text as configuration.
+export function markdownDigests(root: string) {
+  const pin = pinRoot(root);
+  const digest = (name: string) => {
+    const path = NodePath.join(root, name);
+    const prior = checkTarget(root, path);
+    if (!prior) return null;
+    const bytes = readVerified(root, path, prior);
+    if (bytes.length) checkedText(decodeUtf8(bytes), 32768, true);
+    return sha256(bytes);
+  };
+  const result = { soul: digest("SOUL.md"), memory: digest("MEMORY.md") };
+  verifyPins(root, pin, []);
+  return result;
+}
 export function memory(root: string) {
   const pin = pinRoot(root);
   const path = NodePath.join(root, "MEMORY.md");

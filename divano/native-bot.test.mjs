@@ -30,7 +30,9 @@ import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
 import { appendRunlog, readIsolated, writeIsolated } from "../apps/sine/src/bot/files.ts";
-import { safeIssue } from "./macos/native/store.mjs";
+import { safeIssue, DesktopStore } from "./macos/native/store.mjs";
+import { Workspace } from "./macos/native/workspace.mjs";
+import { botViews, listJobs, jobDetail, pending } from "../apps/sine/src/bot/projections.ts";
 
 const settings = { name: "示例", slug: "demo", model: "test", provider: "codex", files: true };
 const receipt = { id: "offline", outcome: "success", reply: "已完成" };
@@ -1062,7 +1064,9 @@ if(!child)assert.equal(cp.spawnSync(process.execPath,["test.mjs","child"],{timeo
 
 function project(f, seed) {
   const e = f.engine();
-  const repo = NodeFS.mkdtempSync(NodePath.join(f.home, "repo-"));
+  // A random basename can resemble a sensitive identifier in a merge preview.
+  const repo = NodePath.join(NodeFS.mkdtempSync(NodePath.join(f.home, "repo-")), "fixture");
+  NodeFS.mkdirSync(repo, { mode: 0o700 });
   const git = (cwd, ...args) =>
     NodeChildProcess.execFileSync(
       "/usr/bin/git",
@@ -2100,5 +2104,234 @@ NodeTest.test(
     NodeAssert.deepEqual(poll(), []);
     NodeAssert.doesNotMatch(JSON.stringify(f.engine().snapshot()), /fixture|huge\.md|private\.md/u);
     NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "bot queries, read-only Markdown digest sync and ticket-bound revocation agree with the live snapshot",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s,
+      id = f.run(),
+      first = f.ticket();
+    NodeAssert.deepEqual(botViews(s, f.botId), e.snapshot().bots);
+    NodeAssert.deepEqual(pending(s, f.now), e.snapshot().tickets);
+    const root = NodePath.dirname(f.job(id).workspace_path);
+    const file = NodePath.join(root, "SOUL.md");
+    const digest = () => s.get("SELECT soul_sha256 s,memory_sha256 m FROM bots");
+    const sha = (x) => NodeCrypto.createHash("sha256").update(x).digest("hex");
+    await e.syncMarkdownFiles(f.botId, 1);
+    NodeAssert.equal(NodeFS.existsSync(file), false);
+    NodeFS.writeFileSync(file, "仅用户编辑");
+    NodeFS.writeFileSync(NodePath.join(root, "MEMORY.md"), "本机记忆");
+    await e.syncMarkdownFiles(f.botId, 1);
+    NodeAssert.deepEqual({ ...digest() }, { s: sha("仅用户编辑"), m: sha("本机记忆") });
+    NodeAssert.deepEqual(f.ticket(), first);
+    const cursor = s.cursor();
+    await e.syncMarkdownFiles(f.botId, 1);
+    NodeAssert.deepEqual(s.cursor(), cursor);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "仅用户编辑");
+    await NodeAssert.rejects(e.syncMarkdownFiles(f.botId, 2));
+    NodeFS.renameSync(file, file + ".bak");
+    NodeFS.symlinkSync(file + ".bak", file);
+    await NodeAssert.rejects(e.syncMarkdownFiles(f.botId, 1));
+    NodeAssert.throws(() => e.revokeByJob(id, NodeCrypto.randomUUID()));
+    e.revokeByJob(id, first.id);
+    NodeAssert.equal(jobDetail(s, id).job.status, "cancelled");
+    NodeAssert.throws(() => e.revokeByJob(id, first.id));
+    NodeAssert.deepEqual(pending(s, f.now), []);
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+function addOldJobs(f, n) {
+  const s = f.engine().s;
+  s.tx(() => {
+    s.run(
+      `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?)
+      INSERT INTO job_runs(job_id,bot_id,root_job_id,thread_id,trigger_source,status,title,input_prompt,objective_digest,
+        workspace_mode,auth_generation,provider_id,model_id,created_at,updated_at)
+      SELECT printf('c0000000-0000-4000-8000-%012d',i),?,'historic',printf('e0000000-0000-4000-8000-%012d',i),
+        'desktop_chat',CASE WHEN i%3=0 THEN 'blocked' ELSE 'completed' END,
+        '离线历史','离线历史','','task_folder',1,'codex','test',?,? FROM seq`,
+      n,
+      f.botId,
+      f.now + 1,
+      f.now + 1,
+    );
+    s.run(
+      "INSERT INTO runlog_entries SELECT job_id,bot_id,trigger_source,'fixture',created_at FROM job_runs WHERE root_job_id='historic' AND status='completed'",
+    );
+  });
+}
+
+NodeTest.test(
+  "ten thousand historical rows stay out of six live tracks, paged queries keep every blocked job",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const bots = [f.botId, ...Array.from({ length: 5 }, (_, i) => worker(f, "track" + i))];
+    const live = bots.map((botId) =>
+      e.dispatch({ ...f.input, botId, key: NodeCrypto.randomUUID() }),
+    );
+    addOldJobs(f, 10000);
+    for (let i = 0; i < 12; i++) {
+      e.updateUiSynth({ botId: bots[i % 6], track_order: i });
+      NodeAssert.equal(e.trackSnapshot().data.tickets.length, live.length);
+    }
+    const frame = e.trackSnapshot(),
+      size = Buffer.byteLength(JSON.stringify(frame));
+    const { tickets, jobs, blockedCount, loggedThreads } = frame.data;
+    NodeAssert.equal(blockedCount, 3333);
+    NodeAssert.deepEqual(tickets.map((t) => t.jobId).sort(), live.toSorted());
+    NodeAssert.ok(live.every((id) => jobs.some((j) => j.id === id)));
+    NodeAssert.ok(jobs.length <= 70 && loggedThreads.length <= 32 && size < 100000);
+    const seen = new Set();
+    let beforeId;
+    do {
+      const page = listJobs(s, { blocked: true, limit: 64, beforeId });
+      for (const job of page.jobs) {
+        NodeAssert.equal(job.status, "blocked");
+        NodeAssert.ok(!seen.has(job.id));
+        seen.add(job.id);
+      }
+      beforeId = page.beforeId;
+    } while (beforeId);
+    NodeAssert.equal(seen.size, blockedCount);
+    for (const p of [
+      { limit: 0 },
+      { limit: 65 },
+      { threadIds: Array(129).fill(f.botId) },
+      { threadIds: ["not-a-thread"] },
+      { beforeId: "missing" },
+    ])
+      NodeAssert.throws(() => listJobs(s, p));
+    const old = "e0000000-0000-4000-8000-000000000001";
+    NodeAssert.deepEqual(listJobs(s, { threadIds: [old, old, f.input.key] }).loggedThreads, [old]);
+    NodeAssert.equal(listJobs(s, { botId: bots[1] }).jobs[0].id, live[1]);
+  },
+);
+
+NodeTest.test(
+  "receipt threads reconnect to a single DesktopStore room and suppress old seven-day writes even outside the track window",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const receiptId = NodeCrypto.randomUUID();
+    f.receipt = { ...receipt, id: receiptId };
+    const first = f.run(),
+      second = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+    const events = [];
+    let notify,
+      cursor,
+      fail = false;
+    const c = new Workspace({
+      home: f.home,
+      emit: (event, data) => events.push({ event, data }),
+      rpc: {
+        supportsBots: true,
+        request: async (method, payload) => {
+          if (method === "jobs.getTrackSnapshot") return e.trackSnapshot();
+          if (method === "jobs.listEventsSince") return s.events(payload);
+          if (method === "jobs.list") return fail ? null : listJobs(s, payload);
+          if (method === "jobs.get") return jobDetail(s, payload.jobId);
+          NodeAssert.fail("unexpected call");
+        },
+        subscribe: (_, start, send) => {
+          cursor = start;
+          notify = send;
+          return () => {};
+        },
+      },
+    });
+    c.store = new DesktopStore(f.home, "fixture", () => new Map());
+    try {
+      c.loaded = true;
+      c.publish = () => {};
+      c.draft = () => false;
+      c.fetchThread = async () => {};
+      c.view = (room) => ({
+        time: 1,
+        rows: [{ id: room.id, time: 1, role: "user", body: "测试历史" }],
+      });
+      const create = (threadId) =>
+        c.store.save({
+          revision: "",
+          environmentId: "fixture",
+          id: NodeCrypto.randomUUID(),
+          title: "原会话",
+          entries: [{ packets: [{ threadId }] }],
+        });
+      const match = create(receiptId),
+        ordinary = create(NodeCrypto.randomUUID());
+      await openBots(c);
+      await approveLive(e, first);
+      e.revokeByJob(second, f.ticket().id);
+      const backlog = s.events(cursor);
+      await notify({ ...backlog, events: backlog.events.slice(-1) });
+      await notify(backlog);
+      const live = events.filter((x) => x.event === "botInbox");
+      NodeAssert.equal(live.length, 2);
+      NodeAssert.equal(live.at(-1).data.tickets.length, 0);
+      NodeAssert.ok(c.loggedThreads.has(receiptId));
+      NodeAssert.equal(eligible(match, c.view(match), f.now, false, c), false);
+      NodeAssert.equal(jobDetail(s, first).job.providerThreadId, receiptId);
+      NodeAssert.equal(jobDetail(s, first).actions[0].receipt, "provider");
+      NodeAssert.equal(c.rooms().length, 2);
+      addOldJobs(f, 100);
+      await notify({ ...s.cursor(), resync_required: true, events: [] });
+      NodeAssert.ok(!c.loggedThreads.has(receiptId));
+      await handleBot(c, { requestId: NodeCrypto.randomUUID(), method: "jobs.get", jobId: first });
+      NodeAssert.equal(events.at(-1).data.detail.roomId, match.id);
+      NodeAssert.ok(!JSON.stringify(events.at(-1)).includes(receiptId));
+      c.queue.reset({ enabled: true, root: "offline", generation: 1 });
+      fail = true;
+      await c.queue.scan();
+      const writes = () => events.filter((r) => r.event === "archiveWrite").map((r) => r.data.id);
+      NodeAssert.deepEqual(writes(), []);
+      fail = false;
+      await c.queue.scan();
+      NodeAssert.deepEqual(writes(), [ordinary.id]);
+      NodeAssert.ok(c.loggedThreads.has(receiptId));
+      NodeAssert.equal(c.rooms().length, 2);
+      NodeAssert.equal(c.store.room(match.id).revision, match.revision);
+      create(receiptId);
+      await handleBot(c, { requestId: NodeCrypto.randomUUID(), method: "jobs.get", jobId: first });
+      NodeAssert.equal(events.at(-1).data.detail.roomId, undefined);
+    } finally {
+      c.store.close();
+    }
+  },
+);
+
+NodeTest.test(
+  "history shows the approved merge diff after retirement without forwarding paths or credentials",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    e.configure({ ...settings, sandbox: true }, f.botId, 1);
+    const p = project(f),
+      id = await p.start(),
+      approval = f.ticket();
+    NodeAssert.equal(approval.kind, "worktree.merge");
+    await approveLive(e, id);
+    const detail = jobDetail(e.s, id),
+      last = detail.actions.at(-1);
+    NodeAssert.equal(detail.job.status, "completed");
+    NodeAssert.equal(last.kind, "worktree.merge");
+    NodeAssert.equal(last.receipt, "local");
+    NodeAssert.equal(last.preview, approval.prompt);
+    NodeAssert.equal(last.attempt, 1);
+    NodeAssert.ok(!JSON.stringify(detail).includes(p.repo));
+    NodeAssert.ok(!JSON.stringify(detail).includes(approval.token));
+    e.s.run(
+      "UPDATE approval_tickets SET preview_json=? WHERE ticket_id=?",
+      JSON.stringify({ diff: "替换预览" }),
+      approval.id,
+    );
+    NodeAssert.throws(() => jobDetail(e.s, id));
   },
 );

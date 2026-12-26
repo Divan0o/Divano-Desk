@@ -15,6 +15,7 @@ import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
 import { extract, saveSkill, skills } from "./skills.ts";
+import { botViews, listJobs, jobDetail, pending } from "./projections.ts";
 import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
@@ -124,6 +125,15 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     );
   return SineBotRpcGroup.toLayer(
     SineBotRpcGroup.of({
+      "bots.list": () => read((e) => botViews(e.s)),
+      "bots.get": ({ botId }) => read((e) => botViews(e.s, botId)[0] ?? null),
+      "bots.syncMarkdownFiles": (p) =>
+        run((e) => e.syncMarkdownFiles(p.botId, p.generation), false),
+      "jobs.list": (p) => read((e) => listJobs(e.s, p)),
+      "jobs.get": ({ jobId }) => read((e) => jobDetail(e.s, jobId)),
+      "approvals.listPending": () =>
+        read((e) => e.s.tx(() => ({ ...e.s.cursor(), data: pending(e.s, e.clock()) }))),
+      "approvals.revokeByJob": (p) => run((e) => e.revokeByJob(p.jobId, p.ticketId), false),
       "bots.create": (input) => run((e) => e.configure(input)),
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
       "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
