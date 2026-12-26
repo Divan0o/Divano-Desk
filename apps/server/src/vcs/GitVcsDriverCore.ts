@@ -63,6 +63,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { CHECKPOINT_REFS_PREFIX } from "./VcsDriver.ts";
 import {
+  IsolatedGit,
   gitConfigEnv,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
@@ -10810,6 +10811,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
     yield* FiberMap.remove(indexRefreshes, target);
+    if (yield* IsolatedGit) {
+      // Never run a project teardown, prune unrelated registrations or force
+      // removal of a changed checkout in the unattended scope.
+      yield* executeGit("GitVcsDriver.removeWorktree", input.cwd, [
+        "worktree",
+        "remove",
+        "--",
+        target,
+      ]);
+      return;
+    }
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,

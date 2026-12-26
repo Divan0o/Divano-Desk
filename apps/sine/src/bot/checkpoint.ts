@@ -17,6 +17,7 @@ function checkpoint(s: BotStore, j: Job) {
       j.workspace_path === path &&
       NodeFS.realpathSync.native(path) === path &&
       stat.isDirectory() &&
+      (!j.workspace_pin || j.workspace_pin === stat.dev + "-" + stat.ino) &&
       stat.uid === BigInt(process.getuid?.() ?? -1) &&
       (stat.mode & 0o7777n) === 0o700n &&
       hash(j.input_prompt) === j.objective_digest,

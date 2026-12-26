@@ -31,6 +31,7 @@ export async function initialize(
       }
     }
     if (pending) engine.recover();
+    engine.cleanup.recover(engine);
     started = true;
     return true;
   } finally {

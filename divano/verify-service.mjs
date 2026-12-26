@@ -676,9 +676,20 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(merge.kind, "worktree.merge");
       assert.match(merge.prompt, /\+已构建/u);
       assert(!NodeFS.existsSync(join(repo, "output.txt")));
+      assert(NodeFS.existsSync(join(repo, ".git/refs/sine/checkpoints", codeId, "before")));
+      assert(NodeFS.existsSync(join(repo, ".git/refs/sine/checkpoints", codeId, "after")));
       await bot("approvals.decide", { ticketId: merge.id, ref: merge.ref, decision: "approve" });
       await until(() => code()?.status === "completed", "approved worktree merge");
       assert.equal(read(join(repo, "output.txt")), "已构建\n");
+      await until(() => {
+        const ref = (name) => NodeFS.existsSync(join(repo, ".git", name));
+        return (
+          !ref("worktrees/" + codeId) &&
+          !ref("refs/heads/sine/" + codeId) &&
+          !ref("refs/sine/checkpoints/" + codeId + "/before") &&
+          !ref("refs/sine/checkpoints/" + codeId + "/after")
+        );
+      }, "owned temporary refs and worktree reclaimed");
       assert(!NodeFS.existsSync(sentinel), "no hooks from checkpoint or merge");
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",

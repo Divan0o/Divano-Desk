@@ -4,7 +4,21 @@ import { regularChanges } from "./gitModes.ts";
 import { privateDirectoryId } from "./files.ts";
 import { hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
 
+export type Checkpoints = Partial<Record<"before" | "after", string>>;
 export type Projects = {
+  claim?: (
+    parent: string,
+    id: string,
+    create: (target: string) => string,
+  ) => { target: string; pin: string } | null;
+  release?: (path: string, owned: () => boolean, signal: AbortSignal) => Promise<boolean>;
+  removeWorktree?: (repo: string, path: string, signal: AbortSignal) => Promise<void>;
+  dropCheckpoints?: (
+    repo: string,
+    id: string,
+    refs: Checkpoints,
+    signal: AbortSignal,
+  ) => Promise<void>;
   resolve: (
     repo: string,
     signal: AbortSignal,
@@ -44,13 +58,13 @@ export class Worktree {
   private readonly signal: AbortSignal;
   private readonly branch: string;
   private readonly pin: string;
-  constructor(cwd: string, id: string, signal: AbortSignal) {
+  constructor(cwd: string, id: string, signal: AbortSignal, existingPin?: string) {
     need(recordId(id) && NodePath.basename(cwd) === id, invalid);
     this.id = id;
     this.cwd = cwd;
     this.signal = signal;
     this.branch = "sine/" + id;
-    this.pin = privateDirectoryId(cwd);
+    this.pin = existingPin ?? privateDirectoryId(cwd);
   }
   private check() {
     need(!this.signal.aborted && privateDirectoryId(this.cwd) === this.pin, stale);
@@ -182,7 +196,10 @@ export class Worktree {
       invalid,
     );
   }
-  async ref(repo: string, ref: string) {
+  async checkpoint(repo: string, stage: "before" | "after") {
+    return this.ref(repo, "refs/sine/checkpoints/" + this.id + "/" + stage);
+  }
+  private async ref(repo: string, ref: string) {
     const raw = (
       await this.git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref)
     ).trim();
@@ -315,6 +332,61 @@ export class Worktree {
       change.commit,
     );
     need((await this.inspect(change)) === "merged", invalid);
+  }
+  async retire(
+    projects: Projects,
+    base: Base,
+    change: Change | undefined,
+    checkpoints: Checkpoints,
+  ) {
+    const repo = base.repo;
+    need(base.identity && repositoryIdentity(repo) === base.identity, stale);
+    await this.safe(repo);
+    const expected = change?.commit ?? base.head;
+    need(oid.test(expected), invalid);
+    if (change) need((await this.inspect(change)) === "merged", stale);
+    const refs: Checkpoints = {};
+    for (const stage of ["before", "after"] as const) {
+      const actual = await this.checkpoint(repo, stage);
+      if (!actual) continue;
+      need(checkpoints[stage] === actual, stale);
+      refs[stage] = actual;
+    }
+    const branch = "refs/heads/" + this.branch;
+    if (NodeFS.lstatSync(this.cwd, { throwIfNoEntry: false })) {
+      need((await this.linked(base)) === expected, stale);
+      need(
+        !(await this.git(
+          this.cwd,
+          "status",
+          "--porcelain=v1",
+          "--untracked-files=all",
+          "--ignored",
+          "--ignore-submodules=none",
+        )),
+        stale,
+      );
+      this.check();
+      if (projects.removeWorktree) await projects.removeWorktree(repo, this.cwd, this.signal);
+      else await this.git(repo, "worktree", "remove", "--", this.cwd);
+    }
+    need(
+      !NodeFS.lstatSync(this.cwd, { throwIfNoEntry: false }) &&
+        !NodeFS.lstatSync(NodePath.join(repo, ".git/worktrees", this.id), {
+          throwIfNoEntry: false,
+        }),
+      stale,
+    );
+    if (Object.keys(refs).length) {
+      need(projects.dropCheckpoints, invalid);
+      await projects.dropCheckpoints(repo, this.id, refs, this.signal);
+    }
+    const head = await this.ref(repo, branch);
+    if (head) {
+      const registered = await this.git(repo, "worktree", "list", "--porcelain", "-z");
+      need(head === expected && !registered.split("\0").includes("branch " + branch), stale);
+      await this.git(repo, "update-ref", "--no-deref", "-d", branch, expected);
+    }
   }
 }
 export function preview(base: Base, diff: string) {

@@ -1950,3 +1950,56 @@ for (const fault of ["projects", "query", "refresh", "recovery"])
       retry.close();
     }
   });
+
+for (const outcome of ["merged", "clean", "rejected", "failed", "cancelled", "changed"])
+  NodeTest.test(
+    "workspace retirement after " + outcome + " preserves only unmerged files",
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        p = project(f);
+      t.mock.method(e.sandbox, "available", async () => true);
+      if (outcome === "failed" || outcome === "clean")
+        t.mock.method(e.sandbox, "run", async () => outcome === "clean");
+      const id = await p.start();
+      const path = f.job(id).workspace_path;
+      if (outcome === "rejected") {
+        const ticket = f.ticket();
+        e.decide({ ticketId: ticket.id, token: ticket.token, decision: "reject" });
+      } else if (outcome === "cancelled") e.cancel(id);
+      else {
+        await approveLive(e, id);
+        if (outcome === "merged") await approveLive(e, id);
+        if (outcome === "changed") e.cancel(id);
+      }
+      await e.cleanup.pending.get(id);
+      const retain = outcome === "changed";
+      NodeAssert.equal(f.job(id).workspace_release, retain ? "retained" : "released");
+      NodeAssert.equal(NodeFS.existsSync(path), retain);
+      if (retain)
+        NodeAssert.equal(NodeFS.readFileSync(NodePath.join(path, "answer.txt"), "utf8"), "new\n");
+      NodeAssert.equal(p.git("branch", "--list", "sine/" + id).length > 0, retain);
+      NodeAssert.equal(p.read(), outcome === "merged" ? "new\n" : "old\n");
+    },
+  );
+NodeTest.test(
+  "non-project task folders register identity and never remove a substituted directory",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      id = f.run();
+    const original = f.job(id).workspace_path;
+    NodeAssert.ok(f.job(id).workspace_pin);
+    NodeFS.renameSync(original, original + "-kept");
+    NodeFS.mkdirSync(original, { mode: 0o700 });
+    e.cancel(id);
+    await e.cleanup.pending.get(id);
+    NodeAssert.equal(f.job(id).workspace_release, "retained");
+    NodeAssert.ok(NodeFS.existsSync(original));
+    const empty = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+    e.cancel(empty);
+    await e.cleanup.pending.get(empty);
+    NodeAssert.equal(f.job(empty).workspace_release, "released");
+    NodeAssert.equal(NodeFS.existsSync(f.job(empty).workspace_path), false);
+  },
+);

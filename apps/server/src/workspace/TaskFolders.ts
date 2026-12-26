@@ -2086,4 +2086,31 @@ const make = Effect.gen(function* () {
   });
 });
 
+// Non-project jobs have neither a project ID nor a layout command. The
+// caller registers ownership in the same transaction as the job. No project
+// row, link or checkout is created in the interactive workspace database.
+export const isolatedTaskFolders = Effect.fn("TaskFolders.isolated")(function* (root: string) {
+  const folders = yield* TaskFolders;
+  const path = yield* Path.Path;
+  if (yield* folders.find(root)) return null;
+  const contained = (target: string) =>
+    path.dirname(path.dirname(target)) === root && path.resolve(target) === target;
+  return {
+    claim: (parent: string, id: string, create: (target: string) => string) => {
+      const target = path.join(parent, id);
+      if (!contained(target) || path.dirname(target) !== parent || path.basename(target) !== id)
+        return null;
+      return { target, pin: create(target) };
+    },
+    release: (target: string, owned: () => boolean) =>
+      withWorkspaceLease(
+        target,
+        Effect.gen(function* () {
+          if (!contained(target) || (yield* folders.find(target)) || !owned()) return false;
+          return yield* removeEmptyDirectory(target);
+        }),
+      ),
+  };
+});
+
 export const layer = Layer.effect(TaskFolders, make);

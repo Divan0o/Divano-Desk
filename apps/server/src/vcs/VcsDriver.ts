@@ -92,6 +92,8 @@ export interface VcsListAuthoredPathsInput {
 export interface VcsDeleteCheckpointRefsInput {
   readonly cwd: string;
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  /** Delete only exact locally owned revisions, without recursive or force fallback. */
+  readonly expected?: ReadonlyMap<CheckpointRef, string>;
 }
 
 export interface VcsCheckpointOps {

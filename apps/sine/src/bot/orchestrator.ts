@@ -1,3 +1,4 @@
+import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
 import { appearance, updateUiSynth } from "./tracks.ts";
 import type { JobCli } from "./cli.ts";
 import { settle } from "./ledger.ts";
@@ -29,7 +30,6 @@ import { Executions } from "./executions.ts";
 import { appendRunlog, readIsolated, writeIsolated } from "./files.ts";
 import {
   badCheckpoint,
-  directory,
   hash,
   protocolUUID,
   invalid,
@@ -56,6 +56,7 @@ const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
 export class BotEngine extends Executions {
   private readonly gitTasks = new Map<string, AbortController>();
   readonly sandbox = new Seatbelt();
+  readonly cleanup = new WorkspaceCleanup();
   projects?: Projects;
   cli?: JobCli;
   grantCli(id: string) {
@@ -71,6 +72,7 @@ export class BotEngine extends Executions {
       this.s.afterCommit(() => {
         if (status === "needs_verification") super.release(id);
         else this.release(id);
+        if (status !== "needs_verification" && status !== "blocked") this.cleanup.enqueue(this, id);
         this.cli?.revoke(id);
       });
     };
@@ -255,10 +257,10 @@ export class BotEngine extends Executions {
     need(b.status === "active", invalid);
     const now = this.clock(),
       id = NodeCrypto.randomUUID();
-    const path = directory(s.vault(b), id);
+    const { target: path, pin } = claimFolder(this, s.vault(b), id);
     s.run(
-      `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?)`,
+      `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,workspace_pin,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?,?)`,
       id,
       b.bot_id,
       routineId,
@@ -271,6 +273,7 @@ export class BotEngine extends Executions {
       prompt,
       hash(prompt),
       path,
+      pin,
       b.auth_generation,
       b.provider_id,
       b.model_id,
@@ -629,6 +632,7 @@ export class BotEngine extends Executions {
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();
     for (const controller of this.gitTasks.values()) controller.abort();
+    this.cleanup.close();
     this.sandbox.close();
     this.cli?.close();
     try {

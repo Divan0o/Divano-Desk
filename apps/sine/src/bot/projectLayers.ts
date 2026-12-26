@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import { GitWorkflowService } from "../../../server/src/git/GitWorkflowService.ts";
 import { CheckpointStore } from "../../../server/src/checkpointing/CheckpointStore.ts";
 import { readCheckpointPatch } from "../../../server/src/checkpointing/CheckpointDiffQuery.ts";
-import { TaskFolders } from "../../../server/src/workspace/TaskFolders.ts";
+import { TaskFolders, isolatedTaskFolders } from "../../../server/src/workspace/TaskFolders.ts";
 import type { Projects } from "./worktree.ts";
 import { IsolatedGit } from "../../../server/src/vcs/VcsProcess.ts";
 
@@ -17,9 +17,12 @@ export const projectLayers = Effect.fn("BotProjects")(function* (isolationRoot: 
   const git = yield* GitWorkflowService;
   const checkpoints = yield* CheckpointStore;
   const folders = yield* TaskFolders;
-  // An isolated task folder cannot live inside a managed project checkout.
-  if (yield* folders.find(isolationRoot)) return null;
-  return makeProjects(git, checkpoints, folders);
+  const isolated = yield* isolatedTaskFolders(isolationRoot);
+  if (!isolated) return null;
+  const projects: Projects = makeProjects(git, checkpoints, folders);
+  projects.claim = isolated.claim;
+  projects.release = (path, owned, signal) => run(signal, isolated.release(path, owned));
+  return projects;
 });
 function makeProjects(
   git: GitWorkflowService["Service"],
@@ -27,6 +30,21 @@ function makeProjects(
   folders: TaskFolders["Service"],
 ): Projects {
   return {
+    removeWorktree: (repo, path, signal) =>
+      run(signal, git.removeWorktree({ cwd: repo, path, force: false })),
+    dropCheckpoints: (repo, id, refs, signal) => {
+      const expected = new Map<CheckpointRef, string>();
+      if (refs.before) expected.set(before(id), refs.before);
+      if (refs.after) expected.set(after(id), refs.after);
+      return run(
+        signal,
+        checkpoints.deleteCheckpointRefs({
+          cwd: repo,
+          checkpointRefs: [...expected.keys()],
+          expected,
+        }),
+      );
+    },
     resolve: (repo, signal) =>
       run(
         signal,

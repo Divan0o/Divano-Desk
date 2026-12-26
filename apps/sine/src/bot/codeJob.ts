@@ -14,9 +14,16 @@ import {
 import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Check } from "./sandbox.ts";
-import { Worktree, validateTarget, type Base, type Change } from "./worktree.ts";
+import { Worktree, validateTarget, type Base, type Change, type Checkpoints } from "./worktree.ts";
 
-type CodeScope = { repo: string; check: Check; base?: Base; prepared?: boolean; change?: Change };
+export type CodeScope = {
+  checkpoints?: Checkpoints;
+  repo: string;
+  check: Check;
+  base?: Base;
+  prepared?: boolean;
+  change?: Change;
+};
 type Input = { botId: string; key: string; repo: string; check: Check };
 const labels = { test: "运行测试 test.mjs", build: "构建 build.mjs", lint: "静态检查 index.js" };
 export function dispatchCode(e: BotEngine, input: Input) {
@@ -145,6 +152,8 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   }
   if (scope.prepared === false) {
     await workspace.checkout(projects, scope.base);
+    const before = await workspace.checkpoint(scope.repo, "before");
+    scope.checkpoints = before ? { before } : {};
     scope.prepared = true;
     persist();
   }
@@ -177,7 +186,12 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   }
   const result = await workspace.review(projects, scope.base);
   if (e.closing) return;
-  if (!result) return e.finishJob(current(e, id));
+  const after = await workspace.checkpoint(scope.repo, "after");
+  if (after) scope.checkpoints = { ...scope.checkpoints, after };
+  if (!result) {
+    persist();
+    return e.finishJob(current(e, id));
+  }
   s.tx(() => {
     current(e, id);
     s.run(

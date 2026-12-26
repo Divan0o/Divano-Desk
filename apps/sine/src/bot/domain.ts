@@ -38,6 +38,8 @@ export type Job = Binding & {
   input_prompt: string;
   objective_digest: string;
   workspace_path: string;
+  workspace_pin: string | null;
+  workspace_release: string | null;
   status: Status;
   checkpoint_json: string | null;
   updated_at: number;

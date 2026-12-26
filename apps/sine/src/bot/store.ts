@@ -46,6 +46,10 @@ export class BotStore {
         need(version === 0 || version === 1, "任务库版本不兼容，已停止写入。");
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
           db.exec("ALTER TABLE job_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'");
+        if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='workspace_pin'"))
+          db.exec(
+            "ALTER TABLE job_runs ADD COLUMN workspace_pin TEXT; ALTER TABLE job_runs ADD COLUMN workspace_release TEXT;",
+          );
         if (!this.get("SELECT 1 FROM pragma_table_info('bots') WHERE name='vault_identity'"))
           db.exec("ALTER TABLE bots ADD COLUMN vault_identity TEXT");
         db.exec(`CREATE INDEX IF NOT EXISTS job_children ON job_runs(parent_job_id);
