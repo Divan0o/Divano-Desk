@@ -1,3 +1,4 @@
+import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { authorized, jobFor, isTrialJob, transition, type Job, type Provider } from "./domain.ts";
@@ -144,7 +145,11 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       transition(s, j, "failed", now, "rejected");
       return j.job_id;
     }
-    if (!authorized(s, j, provider) || !validCheckpoint(s, j)) {
+    if (
+      !authorized(s, j, provider) ||
+      !validCheckpoint(s, j) ||
+      (isTrialJob(j) && !validTrialProof(s, j))
+    ) {
       s.run(
         "UPDATE approval_tickets SET status='revoked',decided_via='system_revoke',decided_option_id=NULL WHERE ticket_id=?",
         t.ticket_id,

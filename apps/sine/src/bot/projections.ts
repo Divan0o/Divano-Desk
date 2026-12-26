@@ -1,6 +1,6 @@
 import type { BotSnapshot } from "@t3tools/contracts";
-import { harnessText } from "./harnessInput.ts";
-import { botFor } from "./domain.ts";
+import { checkedTrialProof } from "./trialProof.ts";
+import { botFor, jobFor } from "./domain.ts";
 import { hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 import { appearance } from "./tracks.ts";
@@ -261,29 +261,6 @@ export function getTrial(s: BotStore, id: string) {
   need(t, invalid);
   const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
   if (t.status !== "completed") return { ...t, summary: null, variants };
-  const report = s.get<{ summary: string; composed: string }>(
-    "SELECT contrast_summary_md summary,composed_md composed FROM harness_trials WHERE trial_id=?",
-    id,
-  );
-  need(report, invalid);
-  for (const [i, role] of (["reference", "general", "domain"] as const).entries()) {
-    const job = i === 0 ? t.refJobId : t.candidateIds[i - 1];
-    need(job, invalid);
-    const row = s.get<{ output: string; digest: string }>(
-      `SELECT j.summary_md output,json_extract(a.receipt_json,'$.output') digest
-      FROM job_runs j JOIN action_executions a USING(job_id)
-      WHERE j.job_id=? AND j.bot_id=? AND j.parent_job_id=? AND j.status='completed'
-       AND json_extract(j.scope_json,'$.harness')=? AND json_extract(j.scope_json,'$.role')=?
-       AND a.action_kind='harness.probe' AND a.status='confirmed_success'`,
-      job,
-      t.botId,
-      t.rootJobId,
-      t.id,
-      role,
-    );
-    need(row && hash(row.output) === row.digest, stale);
-    variants.push({ id: role, output: harnessText(row.output) });
-  }
-  variants.push({ id: "combined", output: harnessText(report.composed) });
-  return { ...t, summary: text(report.summary, 1200, true), variants };
+  const proof = checkedTrialProof(s, jobFor(s, t.rootJobId));
+  return { ...t, summary: proof.summary, variants: proof.variants };
 }

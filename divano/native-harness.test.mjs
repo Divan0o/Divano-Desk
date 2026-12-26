@@ -854,3 +854,44 @@ NodeTest.test(
     NodeAssert.equal(f.engine().snapshot().tickets.length, 0);
   },
 );
+
+NodeTest.test(
+  "edited or unreceipted evidence cannot authorize a library write or subsequent reuse",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const altered = await compare(f);
+    s.run(
+      "UPDATE harness_trials SET composed_md=? WHERE trial_id=?",
+      "未通过实测的组合",
+      altered.trial_id,
+    );
+    NodeAssert.throws(() => getTrial(s, altered.trial_id));
+    e.decide(f.approval());
+    NodeAssert.equal(f.job(altered.root_job_id).status, "blocked");
+    NodeAssert.equal(
+      s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", altered.proposal_ticket_id)
+        .status,
+      "revoked",
+    );
+    NodeAssert.equal(actionsFor(s, altered.root_job_id).length, 0);
+    const second = await compare(f, { target: "skills/*.md" });
+    f.approve();
+    s.run("UPDATE action_executions SET receipt_json=NULL WHERE job_id=?", second.ref_job_id);
+    await f.restart();
+    NodeAssert.equal(f.job(second.root_job_id).status, "blocked");
+    NodeAssert.equal(f.engine().snapshot().skills.length, 0);
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(vault(f), "skills")), false);
+    const last = await compare(f);
+    await approveLive(f.engine(), last.root_job_id);
+    NodeAssert.equal(approvedRecipes(f.engine(), f.botId).length, 2);
+    f.engine().s.run(
+      "UPDATE harness_trials SET contrast_summary_md=? WHERE trial_id=?",
+      "无依据的结论",
+      last.trial_id,
+    );
+    NodeAssert.deepEqual(approvedRecipes(f.engine(), f.botId), []);
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);

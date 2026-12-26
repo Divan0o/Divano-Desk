@@ -1,3 +1,4 @@
+import { readTrialProof, validTrialProof } from "./trialProof.ts";
 import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
@@ -33,8 +34,14 @@ export function approvedRecipes(e: BotEngine, id: string): Recipe[] {
   if (!body) return [];
   const entries = new Set(harnessText(body, 16384).split("\n"));
   const result = new Set<Recipe>();
-  for (const row of s.all<{ scope: string; digest: string; receipt: string; action: string }>(
-    `SELECT j.scope_json scope,json_extract(a.payload_json,'$.scope') digest,
+  for (const row of s.all<{
+    root: string;
+    scope: string;
+    digest: string;
+    receipt: string;
+    action: string;
+  }>(
+    `SELECT j.job_id root,j.scope_json scope,json_extract(a.payload_json,'$.scope') digest,
       json_extract(a.receipt_json,'$.id') receipt,a.action_id action
      FROM harness_trials t JOIN job_runs j ON j.job_id=t.root_job_id
      JOIN approval_tickets p ON p.ticket_id=t.proposal_ticket_id AND p.job_id=j.job_id AND p.status='approved'
@@ -48,9 +55,15 @@ export function approvedRecipes(e: BotEngine, id: string): Recipe[] {
   )) {
     if (row.receipt !== row.action || hash(row.scope) !== row.digest) continue;
     const offer: Offer = JSON.parse(row.scope).offer;
-    if (offer.kind !== "experience.append" || !entries.has(offer.addition)) continue;
+    if (
+      offer.kind !== "experience.append" ||
+      !entries.has(offer.addition) ||
+      !validTrialProof(s, jobFor(s, row.root))
+    )
+      continue;
     for (const rule of offer.recipes)
       if (rule === "dedupe" || rule === "coverage") result.add(rule);
+    if (result.size === 2) break;
   }
   return [...result];
 }
@@ -171,7 +184,7 @@ export function composeTrial(
   s.run(
     "UPDATE job_runs SET summary_md=?,scope_json=? WHERE job_id=?",
     selected,
-    JSON.stringify({ ...scope, offer }),
+    JSON.stringify({ ...scope, offer, proof: readTrialProof(s, scope.harness, j.job_id).digest }),
     j.job_id,
   );
   const root = jobFor(s, j.job_id);

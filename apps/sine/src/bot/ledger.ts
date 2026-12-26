@@ -1,3 +1,4 @@
+import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { authorized, tier, isTrialJob, type Action, type Job, type Provider } from "./domain.ts";
@@ -110,6 +111,7 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
     need(
       scope.role === "coordinator" &&
         scope.offer?.kind === kind &&
+        validTrialProof(s, j) &&
         ["memory.append", "experience.append", "routine.prompt", "skill.draft"].includes(kind) &&
         s.get(
           "SELECT 1 FROM harness_trials WHERE root_job_id=? AND trial_id=? AND bot_id=? AND status='completed' AND proposal_ticket_id=? AND adopted_variant!='reference'",
