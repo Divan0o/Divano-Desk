@@ -5,22 +5,16 @@ import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
 import * as NodeUtil from "node:util";
 import * as NodeTimersPromises from "node:timers/promises";
+import { guardNetwork, guardSettings } from "./macos/native/networkPolicy.mjs";
+import { safeIssue } from "./macos/native/store.mjs";
 import { isBundledRoot, serverEntryFor, identityFor } from "./macos/runtime.mjs";
 
 const { execFile, spawn } = NodeChildProcess;
 const { fileURLToPath } = NodeURL;
 const { dirname, isAbsolute, join, resolve } = NodePath;
 const { homedir } = NodeOS;
-const {
-  accessSync,
-  constants,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-  renameSync,
-} = NodeFS;
+const { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync, renameSync } =
+  NodeFS;
 const { promisify } = NodeUtil;
 const { setTimeout: wait } = NodeTimersPromises;
 
@@ -92,7 +86,8 @@ export function configure(home, binaries = {}) {
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(home, "Workspace"), { recursive: true });
   const file = join(dir, "settings.json");
-  const cfg = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  guardNetwork([], process.env);
+  const cfg = guardSettings(home);
   const cli = serverEntryFor(root);
   const webIndex = join(root, "apps/web/dist/index.html");
   for (const required of [cli, webIndex])
@@ -262,6 +257,7 @@ export function stopChild(child, timeoutMs = 5000) {
   return stopPromise;
 }
 export function serviceEnv(home, botCodex) {
+  guardNetwork([], process.env);
   return {
     ...envFor(home),
     SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "",
@@ -346,6 +342,13 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
 }
 // The standalone launcher opens only the installed Mac application.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    guardNetwork(process.argv.slice(2), process.env);
+    guardSettings(base);
+  } catch (error) {
+    console.error(safeIssue(error));
+    process.exit(1);
+  }
   const current = join(homedir(), "Applications/Sine.app");
   const app = existsSync(current) ? current : join(homedir(), "Applications/Divano Desk.app");
   if (!existsSync(app)) {
