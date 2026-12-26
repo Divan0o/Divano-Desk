@@ -578,6 +578,8 @@ async function verifyStartup(hasCodex, hasAgy) {
         "autonomy_tier",
         "capability_json",
         "budget_json",
+        "evo",
+        "evo_enabled",
         "x",
       ]) {
         const unsafe = await rpc.request("bots.updateUiSynth", {
@@ -668,6 +670,70 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert(!delta.resync_required && delta.events.length > 0);
       assert.equal(inbox().tickets.length, 0);
       console.log("PASS routine ARM, draft, skill, approval, memory and cursor via packaged RPC");
+      const trialInput = {
+        ...owner,
+        key: crypto.randomUUID(),
+        draft: "- 整理文档\n- 整理文档",
+        material: "- 核对清单并附上回退说明",
+        checks: ["回退说明"],
+        actions: ["provider.send", "worktree.merge", "file.delete", "computer.use"],
+      };
+      assert.equal(inbox().bots[0].evo_enabled, 0);
+      assert.equal((await rpc.request("harness.startTrial", trialInput)).ok, false);
+      await bot("bots.setEvoEnabled", { ...owner, enabled: true });
+      assert.equal(inbox().bots[0].evo_enabled, 1);
+      assert.equal(
+        (await rpc.request("harness.startTrial", { ...trialInput, target: "SOUL.md" })).ok,
+        false,
+      );
+      assert.equal(
+        (await rpc.request("harness.startTrial", { ...trialInput, score: 100 })).ok,
+        false,
+      );
+      const trialId = await bot("harness.startTrial", trialInput);
+      const projected = () => inbox().trials.find((t) => t.id === trialId);
+      await until(
+        () => projected()?.status === "completed" || projected()?.status === "failed",
+        "local trial receipt",
+      );
+      assert.equal(projected().status, "completed");
+      assert.equal(projected().adopted, "combined");
+      assert.equal(inbox().jobs.filter((j) => j.trialId === trialId).length, 4);
+      const report = await rpc.request("harness.getTrial", { trialId });
+      assert.equal(report.variants.length, 4);
+      assert.match(report.summary, /仅干跑（已拦截 4 项）/u);
+      assert.equal((await rpc.request("harness.listTrials", { botId }))[0].id, trialId);
+      await bot("harness.cancelTrial", { trialId });
+      const approval = inbox().tickets.find((t) => t.jobId === projected().rootJobId);
+      assert.equal(approval.kind, "experience.append");
+      assert(!("token" in approval));
+      const library = join(home, "sine-daemon", "offline", "EXPERIENCE.md");
+      assert.equal(NodeFS.existsSync(library), false);
+      await bot("approvals.decide", {
+        ticketId: approval.id,
+        ref: approval.ref,
+        decision: "approve",
+      });
+      await until(
+        () => inbox().jobs.some((j) => j.id === approval.jobId && j.status === "completed"),
+        "approved experience",
+      );
+      assert.match(read(library), /Ref → 组合/u);
+      assert.equal(NodeFS.statSync(library).mode & 0o777, 0o600);
+      const reuse = await bot("harness.startTrial", { ...trialInput, key: crypto.randomUUID() });
+      await until(
+        () => inbox().trials.some((t) => t.id === reuse && t.status === "completed"),
+        "read-only reuse",
+      );
+      assert.equal(
+        (await rpc.request("harness.getTrial", { trialId: reuse })).adopted,
+        "reference",
+      );
+      assert.equal(inbox().tickets.length, 0);
+      await bot("bots.setEvoEnabled", { ...owner, enabled: false });
+      console.log(
+        "PASS authenticated Harness RPC, read-only comparison, approved EXPERIENCE and no-repeat reuse",
+      );
       const repo = join(NodeFS.mkdtempSync(join(work, "repository-")), "fixture");
       NodeFS.mkdirSync(repo, { mode: 0o700 });
       const git = (...args) =>

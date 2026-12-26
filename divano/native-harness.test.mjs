@@ -7,6 +7,9 @@ import * as NodeTest from "node:test";
 import { prepareProbe, probeText, observe, improves } from "../apps/sine/src/bot/contrast.ts";
 import { decodeTrial, decodeEvo } from "../apps/sine/src/bot/harnessInput.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
+import { getTrial, listTrials, jobDetail } from "../apps/sine/src/bot/projections.ts";
+import { handleBot, openBots } from "./macos/native/bots.mjs";
+import { desktopPacket } from "./macos/host.mjs";
 import { safeIssue } from "./macos/native/store.mjs";
 
 import { fixture, approveLive, settings, plan } from "./bot-fixture.mjs";
@@ -572,5 +575,143 @@ NodeTest.test(
     NodeAssert.match(after.prompt_template, /^按最新安排整理\n.+Ref → 组合/u);
     NodeAssert.deepEqual({ ...after, prompt_template: before.prompt_template }, { ...before });
     NodeAssert.equal(f.prepared, 0);
+  },
+);
+
+NodeTest.test(
+  "a trial is one cursor group even when all its children age out of the recent window",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const row = await compare(f);
+    const old = e.trackSnapshot();
+    s.tx(() => {
+      for (let i = 0; i < 36; i++) {
+        const id = e.enqueue({ ...f.input, key: NodeCrypto.randomUUID() });
+        e.stop(id, ++f.now);
+      }
+    });
+    const latest = e.trackSnapshot(),
+      data = latest.data;
+    NodeAssert.equal(data.trials.length, 1);
+    NodeAssert.deepEqual(data.trials[0].candidateIds, row.children.slice(1));
+    const clientJobs = data.jobs.filter((j) => j.trialId === row.trial_id);
+    NodeAssert.equal(clientJobs.length, 4);
+    NodeAssert.equal(data.tickets[0].jobId, row.root_job_id);
+    const report = getTrial(s, row.trial_id);
+    NodeAssert.deepEqual(
+      report.variants.map((v) => v.id),
+      ["reference", "general", "domain", "combined"],
+    );
+    NodeAssert.equal(report.variants.at(-1).output, f.job(row.root_job_id).summary_md);
+    NodeAssert.ok(!JSON.stringify(report).includes(f.ticket().token));
+    NodeAssert.equal(
+      s.events({ daemon_epoch: old.daemon_epoch, after_seq: old.cursor_seq }).resync_required,
+      false,
+    );
+    const other = await compare(f, { adopt: "reference" });
+    NodeAssert.equal(listTrials(s, { botId: f.botId, limit: 1 })[0].id, other.trial_id);
+    NodeAssert.equal(listTrials(s, { beforeId: other.trial_id })[0].id, row.trial_id);
+    NodeAssert.throws(() => listTrials(s, { beforeId: NodeCrypto.randomUUID() }));
+    const prompt = f.ticket().prompt;
+    f.now++;
+    await approveLive(e, row.root_job_id);
+    NodeAssert.equal(jobDetail(s, row.root_job_id).actions[0].preview, prompt);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+    NodeAssert.equal(
+      e.snapshot().jobs.find((j) => j.id === row.root_job_id).artifact,
+      "EXPERIENCE.md",
+    );
+    s.run("UPDATE job_runs SET summary_md=? WHERE job_id=?", "不可信", row.ref_job_id);
+    NodeAssert.throws(() => getTrial(s, row.trial_id));
+  },
+);
+
+NodeTest.test(
+  "bridge shares cursor with Needs You, filters private report fields, and never forwards a decision credential",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      events = [];
+    const key = NodeCrypto.randomUUID();
+    let notify, cursor;
+    const desk = {
+      extra: new Set(),
+      emit: (event, data) =>
+        events.push(JSON.parse(desktopPacket({ type: "desktop", event, data }))),
+      rpc: {
+        supportsBots: true,
+        subscribe: (_method, from, next) => {
+          notify = next;
+          cursor = from;
+          return () => {};
+        },
+        request: async (method, p) => {
+          if (method === "jobs.getTrackSnapshot") return e.trackSnapshot();
+          if (method === "jobs.listEventsSince") return e.s.events(p);
+          if (method === "bots.setEvoEnabled") return { ok: true, id: setEvoEnabled(e, p) };
+          if (method === "harness.startTrial") return { ok: true, id: startTrial(e, p) };
+          if (method === "harness.listTrials")
+            return listTrials(e.s, p).map((o) => ({ ...o, token: key }));
+          if (method === "harness.getTrial") {
+            const r = getTrial(e.s, p.trialId);
+            return {
+              ...r,
+              summary: r.summary + "\ud800",
+              decision_token: key,
+              scope_json: key,
+              variants: r.variants.map((o) => ({ ...o, token: key })),
+            };
+          }
+          if (method === "harness.cancelTrial") {
+            cancelTrial(e, p.trialId);
+            return { ok: true };
+          }
+          if (method === "approvals.decide") return { ok: true, id: e.decide(p) };
+          NodeAssert.fail("unexpected operation");
+        },
+      },
+    };
+    const request = async (method, fields) => {
+      const requestId = NodeCrypto.randomUUID();
+      await handleBot(desk, { op: "bot", requestId, method, ...fields });
+      const result = events.at(-1).data;
+      NodeAssert.equal(result.requestId, requestId);
+      return result;
+    };
+    const inbox = () => events.findLast((x) => x.event === "botInbox").data;
+    await openBots(desk);
+    NodeAssert.ok((await request("bots.updateUiSynth", { botId: f.botId, evo_enabled: 1 })).issue);
+    await request("bots.setEvoEnabled", { botId: f.botId, generation: 1, enabled: true });
+    NodeAssert.equal(inbox().bots[0].evo_enabled, 1);
+    const id = (await request("harness.startTrial", options(f))).id;
+    const root = trial(f, id).root_job_id;
+    await e.active.get(root);
+    const batch = e.s.events(cursor);
+    await notify({ ...batch, events: batch.events.slice(-1) });
+    const before = inbox();
+    NodeAssert.equal(before.trials[0].status, "completed");
+    NodeAssert.equal(before.tickets[0].jobId, root);
+    NodeAssert.equal(before.jobs.filter((j) => j.trialId === id).length, 4);
+    NodeAssert.equal(
+      (await request("harness.listTrials", { botId: f.botId })).trialHistory[0].id,
+      id,
+    );
+    const report = await request("harness.getTrial", { trialId: id });
+    NodeAssert.ok(report.trial.summary.endsWith("\ufffd"));
+    NodeAssert.equal(inbox(), before);
+    for (const raw of [key, f.ticket().token, "scope_json", "decision_token"])
+      NodeAssert.equal(JSON.stringify(events).includes(raw), false);
+    const ticket = before.tickets[0];
+    await request("approvals.decide", { ticketId: ticket.id, ref: ticket.ref, decision: "reject" });
+    await notify(batch);
+    NodeAssert.equal(inbox().tickets.length, 0);
+    NodeAssert.equal(inbox().jobs.find((j) => j.id === root).status, "failed");
+    const next = await request("harness.startTrial", options(f, { mode: "sequential" }));
+    await request("harness.cancelTrial", { trialId: next.id });
+    await e.active.get(trial(f, next.id).root_job_id);
+    NodeAssert.equal(inbox().trials.find((x) => x.id === next.id).status, "cancelled");
+    NodeAssert.equal(f.sent.length, 0);
   },
 );

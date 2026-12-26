@@ -1,4 +1,5 @@
 import type { BotSnapshot } from "@t3tools/contracts";
+import { harnessText } from "./harnessInput.ts";
 import { botFor } from "./domain.ts";
 import { hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
@@ -20,7 +21,7 @@ export function botViews(s: BotStore, id?: string) {
   return s
     .all<Omit<BotView, "ui_synth_json"> & { ui_synth_json: string }>(
       `SELECT bot_id id,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
-      auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,coalesce(json_extract(budget_json,'$.fanout'),4) fanout
+      auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,evo_enabled,coalesce(json_extract(budget_json,'$.fanout'),4) fanout
      FROM bots WHERE (? IS NULL OR bot_id=?) ORDER BY created_at,rowid`,
       id ?? null,
       id ?? null,
@@ -45,8 +46,12 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
    COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,
    j.thread_id threadId, EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,
    j.created_at createdAt,j.updated_at updatedAt,j.routine_id routineId,
+   json_extract(j.scope_json,'$.harness') trialId,json_extract(j.scope_json,'$.role') variant,
    CASE WHEN json_extract(j.artifacts_json,'$[0].name')='result.md' THEN 'result.md'
      WHEN j.status='completed' AND a.action_kind='worktree.merge' THEN '已合并改动'
+     WHEN j.status='completed' AND a.action_kind='experience.append' THEN 'EXPERIENCE.md'
+     WHEN j.status='completed' AND a.action_kind='skill.draft' THEN '实测技能'
+     WHEN j.status='completed' AND a.action_kind='routine.prompt' THEN '例程提示词'
      WHEN j.status='completed' AND a.action_kind='memory.append' THEN 'MEMORY.md' ELSE NULL END artifact,
    j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
    a.action_id actionId,a.action_kind actionKind,a.attempt_count attempt,a.status execution,${receipt} receipt,
@@ -77,13 +82,24 @@ export function recent(s: BotStore) {
   const items = jobs(
     s,
     `WHERE j.rowid IN (
-      SELECT rowid FROM job_runs WHERE status IN ('running','queued','needs_approval','needs_verification')
+      WITH visible AS (
+      SELECT rowid AS pos FROM job_runs WHERE status IN ('running','queued','needs_approval','needs_verification')
       UNION SELECT rowid FROM (SELECT rowid FROM job_runs WHERE status='blocked' ORDER BY updated_at DESC,rowid DESC LIMIT 32)
       UNION SELECT rowid FROM (SELECT rowid FROM job_runs ORDER BY updated_at DESC,rowid DESC LIMIT 32)
+      )
+      SELECT pos FROM visible
+      UNION SELECT rowid FROM job_runs WHERE root_job_id IN (
+        SELECT root_job_id FROM job_runs WHERE rowid IN (SELECT pos FROM visible) AND json_extract(scope_json,'$.harness') IS NOT NULL
+      )
     ) ORDER BY j.updated_at DESC,j.rowid DESC`,
   );
   return {
     jobs: items,
+    trials: trialViews(
+      s,
+      "WHERE t.trial_id IN (SELECT value FROM json_each(?)) ORDER BY t.rowid DESC",
+      JSON.stringify(items.filter((j) => j.variant === "coordinator").map((j) => j.trialId)),
+    ),
     loggedThreads: logged(items),
     blockedCount: s.get<{ n: number }>("SELECT count(*) n FROM job_runs WHERE status='blocked'")!.n,
     handoffs: s.all<Snapshot["handoffs"][number]>(
@@ -173,7 +189,7 @@ export function jobDetail(s: BotStore, id: string) {
     .map(({ payload, digest, preview, ...view }) => {
       if (
         preview !== null &&
-        ["worktree.merge", "sandbox.run", "handoff_escalation"].includes(view.kind)
+        (["worktree.merge", "sandbox.run", "handoff_escalation"].includes(view.kind) || job.trialId)
       ) {
         need(
           hash(payload) === digest &&
@@ -185,4 +201,89 @@ export function jobDetail(s: BotStore, id: string) {
       return { ...view, preview: null };
     });
   return { job, actions };
+}
+
+type TrialView = Snapshot["trials"][number];
+type StoredView = Omit<TrialView, "candidateIds"> & { candidateIds: string };
+
+// The cursor projection and history share an allowlist. Never include raw
+// scopes, approval credentials or the material used to generate a plan.
+function trialViews(s: BotStore, where: string, ...args: (string | number)[]): TrialView[] {
+  return s
+    .all<StoredView>(
+      `SELECT t.trial_id id,t.bot_id botId,t.root_job_id rootJobId,
+    t.ref_job_id refJobId,t.candidate_ids_json candidateIds,t.mode,t.budget_k k,t.status,
+    t.adopted_variant adopted,t.created_at createdAt,t.updated_at updatedAt FROM harness_trials t ` +
+        where,
+      ...args,
+    )
+    .map((row) => {
+      const candidateIds: unknown = JSON.parse(row.candidateIds);
+      need(
+        protocolUUID(row.refJobId) &&
+          Array.isArray(candidateIds) &&
+          candidateIds.length === 2 &&
+          candidateIds.every(protocolUUID),
+        invalid,
+      );
+      return { ...row, candidateIds };
+    });
+}
+export function listTrials(s: BotStore, p: Pick<List, "botId" | "beforeId" | "limit">) {
+  const limit = p.limit ?? 32;
+  need(Number.isSafeInteger(limit) && limit > 0 && limit <= 64, invalid);
+  const where: string[] = [],
+    args: (string | number)[] = [];
+  if (p.botId !== undefined) {
+    botFor(s, p.botId);
+    where.push("t.bot_id=?");
+    args.push(p.botId);
+  }
+  if (p.beforeId !== undefined) {
+    const anchor = s.get<{ pos: number; owner: string }>(
+      "SELECT rowid pos,bot_id owner FROM harness_trials WHERE trial_id=?",
+      p.beforeId,
+    );
+    need(anchor && (!p.botId || anchor.owner === p.botId), stale);
+    where.push("t.rowid<?");
+    args.push(anchor.pos);
+  }
+  return trialViews(
+    s,
+    (where.length ? "WHERE " + where.join(" AND ") : "") + " ORDER BY t.rowid DESC LIMIT ?",
+    ...args,
+    limit,
+  );
+}
+
+export function getTrial(s: BotStore, id: string) {
+  const [t] = trialViews(s, "WHERE t.trial_id=?", id);
+  need(t, invalid);
+  const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
+  if (t.status !== "completed") return { ...t, summary: null, variants };
+  const report = s.get<{ summary: string; composed: string }>(
+    "SELECT contrast_summary_md summary,composed_md composed FROM harness_trials WHERE trial_id=?",
+    id,
+  );
+  need(report, invalid);
+  for (const [i, role] of (["reference", "general", "domain"] as const).entries()) {
+    const job = i === 0 ? t.refJobId : t.candidateIds[i - 1];
+    need(job, invalid);
+    const row = s.get<{ output: string; digest: string }>(
+      `SELECT j.summary_md output,json_extract(a.receipt_json,'$.output') digest
+      FROM job_runs j JOIN action_executions a USING(job_id)
+      WHERE j.job_id=? AND j.bot_id=? AND j.parent_job_id=? AND j.status='completed'
+       AND json_extract(j.scope_json,'$.harness')=? AND json_extract(j.scope_json,'$.role')=?
+       AND a.action_kind='harness.probe' AND a.status='confirmed_success'`,
+      job,
+      t.botId,
+      t.rootJobId,
+      t.id,
+      role,
+    );
+    need(row && hash(row.output) === row.digest, stale);
+    variants.push({ id: role, output: harnessText(row.output) });
+  }
+  variants.push({ id: "combined", output: harnessText(report.composed) });
+  return { ...t, summary: text(report.summary, 1200, true), variants };
 }
