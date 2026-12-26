@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
-import { verifyTailnetHelper } from "./verify-tailnet.mjs";
+import { unsafeLaunchCases, unsafeSettingCases, verifyTailnetHelper } from "./verify-tailnet.mjs";
 import * as NodeFS from "node:fs";
 import { native, project } from "./bot-fixture.mjs";
 import { botFor } from "../apps/sine/src/bot/domain.ts";
@@ -37,43 +37,22 @@ import {
 NodeTest.test(
   "network guard rejects hidden LAN, wildcard or conflicting inputs before defaults",
   () => {
-    for (const args of [
-      ["--lan"],
-      ["--lan=false"],
-      ["--host=0.0.0.0"],
-      ["--host", "::"],
-      ["--bind=[::]"],
-    ]) {
-      NodeAssert.throws(() => guardNetwork(args, {}));
+    for (const [args, env] of unsafeLaunchCases) {
+      NodeAssert.throws(
+        () => guardNetwork(args, env),
+        (e) => safeIssue(e).includes("网络"),
+      );
     }
-    for (const env of [
-      { T3CODE_LAN: "on" },
-      { T3CODE_LAN: "typo" },
-      { SINE_LAN: "1" },
-      { T3CODE_HOST: "0.0.0.0" },
-      { SINE_HOST: "::" },
-      { HOST: "[::]" },
-      { T3CODE_BOOTSTRAP_FD: "3" },
-      { T3CODE_TAILSCALE_SERVE: "true" },
-    ]) {
-      NodeAssert.throws(() => guardNetwork([], env));
-    }
-    for (const cfg of [
-      { lan: true },
-      { "--lan": false },
-      { host: "::" },
-      { network: { bind: "0.0.0.0" } },
-      { server: { host: "192.168.0.1" } },
-      { remoteApproval: { enabled: true } },
-    ]) {
+    for (const cfg of unsafeSettingCases) {
       NodeAssert.throws(
         () => guardNetwork([], {}, cfg),
         (e) => safeIssue(e).includes("网络"),
       );
     }
+    guardNetwork([], { HOST: "0:0:0:0:0:0:0:1" });
     guardNetwork(
       ["--host", "127.0.0.1"],
-      { T3CODE_LAN: "false" },
+      { T3CODE_LAN: "false", HOST: "[::1]:443" },
       { host: "127.0.0.1", profiles: [{ host: "other" }] },
     );
   },

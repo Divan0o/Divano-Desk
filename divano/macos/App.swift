@@ -11,8 +11,11 @@ struct Launcher {
   // its child. Reject network overrides here before that could hide them.
   private static func allowsLaunch() -> Bool {
     func wildcard(_ text: String) -> Bool {
-      text.trimmingCharacters(in:.whitespacesAndNewlines)
-        .range(of:#"^(?:0\.0\.0\.0|::|\[::\]|0:0:0:0:0:0:0:0|\*)(?::\d+)?$"#, options:.regularExpression) != nil
+      let zero4 = #"(?:0{1,3}\.){3}0{1,3}"#
+      let zero6 = #"(?:0{0,4}:){2,7}(?:0{0,4}|(?:ffff:)?\#(zero4)|ffff:0{1,4}:0{1,4})"#
+      let any = #"^(?:\#(zero6)|(?:\*|\#(zero4)|\[\#(zero6)\])(?::\d+)?)$"#
+      return text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        .range(of:any, options:.regularExpression) != nil
     }
     for arg in CommandLine.arguments.dropFirst() {
       let parts = arg.split(separator:"=",maxSplits:1,omittingEmptySubsequences:false)

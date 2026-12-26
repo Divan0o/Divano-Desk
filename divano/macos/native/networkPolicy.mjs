@@ -9,7 +9,11 @@ const off = (v) =>
   v === 0 ||
   (typeof v === "string" && /^(?:false|0|off|no)?$/iu.test(v.trim()));
 const local = (v) => v === undefined || v === "127.0.0.1";
-const wildcard = /^(?:0\.0\.0\.0|::|\[::\]|0:0:0:0:0:0:0:0|\*)(?::\d+)?$/u;
+// Include zero-padded, compressed and IPv4-mapped spellings. Swift has
+// to reject these before launch; both implementations replay the same cases.
+const zero4 = "(?:0{1,3}\\.){3}0{1,3}";
+const zero6 = "(?:0{0,4}:){2,7}(?:0{0,4}|(?:ffff:)?" + zero4 + "|ffff:0{1,4}:0{1,4})";
+const wildcard = new RegExp(`^(?:${zero6}|(?:\\*|${zero4}|\\[${zero6}\\])(?::\\d+)?)$`, "iu");
 
 // Check inputs before either the launcher or shared CLI precedence can hide a conflict.
 export function guardNetwork(args, env, config = {}) {
@@ -47,14 +51,10 @@ export function guardNetwork(args, env, config = {}) {
       env.T3CODE_TAILSCALE_SERVE_PORT === undefined,
     denied,
   );
-  for (const part of [
-    config,
-    config?.network,
-    config?.server,
-    config?.remote,
-    config?.remoteApproval,
-  ]) {
-    if (part === undefined || (part === false && part !== config)) continue;
+  // Descend only through known network sections. Provider profiles can
+  // legitimately carry a different host and are not listener controls.
+  const sections = new Set([config]);
+  for (const part of sections) {
     need(
       part && typeof part === "object" && !Array.isArray(part) && !Object.hasOwn(part, "--lan"),
       denied,
@@ -86,8 +86,11 @@ export function guardNetwork(args, env, config = {}) {
       "remote_approval_enabled",
     ])
       need(off(part[key]), denied);
+    need(off(part.remoteApproval?.enabled) && off(part.remote?.enabled), denied);
+    for (const child of [part.network, part.server, part.remote, part.remoteApproval]) {
+      if (child !== undefined && child !== false) sections.add(child);
+    }
   }
-  need(off(config?.remoteApproval?.enabled) && off(config?.remote?.enabled), denied);
 }
 
 export function guardSettings(home) {

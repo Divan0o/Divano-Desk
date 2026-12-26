@@ -8,7 +8,7 @@ import * as NodeAssert from "node:assert";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
-import { verifyTailnetHelper } from "./verify-tailnet.mjs";
+import { unsafeLaunchCases, unsafeSettingCases, verifyTailnetHelper } from "./verify-tailnet.mjs";
 import { providerFixtures } from "./verify-providers.mjs";
 import { computerProbe } from "./verify-computer.mjs";
 import { collectThirdPartyLicenses } from "./macos/Packaging/licenses.mjs";
@@ -1091,12 +1091,7 @@ try {
     assert.ok(!result.stderr.includes(work));
   }
   const native = join(app, "Contents/MacOS/DivanoDesk");
-  for (const [argv, flags] of [
-    [["--lan"], {}],
-    [["--host=0.0.0.0"], {}],
-    [[], { SINE_REMOTE_BIND: "::" }],
-    [[], { T3CODE_LAN: "1" }],
-  ]) {
+  for (const [argv, flags] of unsafeLaunchCases) {
     const result = NodeChildProcess.spawnSync(native, argv, {
       cwd: work,
       env: { HOME: work, CFFIXED_USER_HOME: work, ...flags },
@@ -1108,11 +1103,11 @@ try {
     assert.ok(!result.stderr.includes(work));
   }
   console.log(
-    "PASS native launcher rejects unsafe network arguments before child environment filtering",
+    `PASS native launcher rejects ${unsafeLaunchCases.length} unsafe network overrides before child environment filtering`,
   );
   const unsafeHome = NodeFS.mkdtempSync(join(work, "bad-config-"));
   NodeFS.mkdirSync(join(unsafeHome, "userdata"));
-  for (const config of [{ host: "0.0.0.0" }, { network: { bind: "::" } }, { lan: true }]) {
+  for (const config of unsafeSettingCases) {
     NodeFS.writeFileSync(join(unsafeHome, "userdata/settings.json"), JSON.stringify(config), {
       mode: 0o600,
     });
