@@ -1,3 +1,7 @@
+import {
+  trialWrites as kinds,
+  trialLimits,
+} from "../../../../packages/contracts/src/sineHarness.ts";
 import { evaluatorVersion, readTrialProof } from "./trialProof.ts";
 import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
@@ -23,12 +27,6 @@ import { previewAppend, reapprove } from "./memory.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { dryRun, installDraft } from "./skills.ts";
 
-const kinds = {
-  "EXPERIENCE.md": "experience.append",
-  "MEMORY.md": "memory.append",
-  "skills/*.md": "skill.draft",
-  prompt_template: "routine.prompt",
-} as const;
 type Offer = {
   evaluator: typeof evaluatorVersion;
   kind: (typeof kinds)[Target];
@@ -190,7 +188,7 @@ export function publishTrial(
   }
   const summary = text(
     [result.summary, scope.omittedExperience && partialContext, notice].filter(Boolean).join("\n"),
-    1200,
+    trialLimits.summary,
     true,
   );
   need(

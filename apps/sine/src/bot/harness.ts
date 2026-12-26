@@ -1,10 +1,11 @@
+import { trialLimits, probeRoles } from "../../../../packages/contracts/src/sineHarness.ts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { requestApproval } from "./approvals.ts";
 import { library, type Experience } from "./experience.ts";
 import { modelConsent } from "./modelProof.ts";
-import type { ModelPlan, Role } from "./modelProtocol.ts";
+import type { ModelPlan, Role, ProbeRole } from "./modelProtocol.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { prepareProbe, type ProbeInput } from "./contrast.ts";
+import { prepareProbe, type ProbeInput, variantLabels } from "./contrast.ts";
 import { actionsFor, authorized, botFor, jobFor, sameBinding, transition } from "./domain.ts";
 import {
   hash,
@@ -29,11 +30,9 @@ import { NodeCrypto } from "./platform.ts";
 import { fitsBudget } from "./policy.ts";
 import { composeTrial } from "./reflection.ts";
 
-type Variant = "reference" | "general" | "domain";
 type TrialInput = ReturnType<typeof decodeTrial>;
 type ProbePlan = ReturnType<typeof prepareProbe>;
 type TrialRow = { trial_id: string; root_job_id: string; status: string };
-type ChildSpec = { variant: Variant; role: Variant; title: string };
 type RunCtx = {
   trialId: string;
   rootId: string;
@@ -46,11 +45,6 @@ type RunCtx = {
 };
 
 const PROBE_KIND = "harness.probe";
-const SPECS: readonly ChildSpec[] = [
-  { variant: "reference", role: "reference", title: "Ref" },
-  { variant: "general", role: "general", title: "通用" },
-  { variant: "domain", role: "domain", title: "领域" },
-];
 
 function parseObject(raw: string): Record<string, unknown> | undefined {
   try {
@@ -83,7 +77,7 @@ function isCoordScope(raw: string, trialId: string): boolean {
   return sc?.harness === trialId && sc.role === "coordinator" && sc.effective === "L0_READONLY";
 }
 
-function isChildScope(raw: string, trialId: string, role: Variant, planHash: string): boolean {
+function isChildScope(raw: string, trialId: string, role: ProbeRole, planHash: string): boolean {
   const sc = parseObject(raw);
   return (
     sc?.harness === trialId &&
@@ -113,7 +107,7 @@ function sourceDraft(
       (model ? sameBinding(src, botFor(e.s, botId)) : authorized(e.s, src, e.provider)),
     stale,
   );
-  return harnessText(src.summary_md, 4096);
+  return harnessText(src.summary_md, trialLimits.input);
 }
 
 function failTrial(e: BotEngine, rootId: string) {
@@ -136,7 +130,7 @@ function currentRoot(e: BotEngine, ctx: RunCtx) {
 
 function currentChild(e: BotEngine, ctx: RunCtx, i: number) {
   const id = ctx.childIds[i],
-    spec = SPECS[i],
+    spec = probeRoles[i],
     digest = ctx.planHashes[i];
   need(id && spec && digest, invalid);
   const child = jobFor(e.s, id);
@@ -145,7 +139,7 @@ function currentChild(e: BotEngine, ctx: RunCtx, i: number) {
       child.parent_job_id === ctx.rootId &&
       child.root_job_id === ctx.rootId &&
       child.depth === 1 &&
-      isChildScope(child.scope_json, ctx.trialId, spec.role, digest) &&
+      isChildScope(child.scope_json, ctx.trialId, spec, digest) &&
       authorized(e.s, child, e.provider) &&
       validCheckpoint(e.s, child),
     stale,
@@ -198,7 +192,7 @@ function finalizeTrial(e: BotEngine, ctx: RunCtx, outputs: readonly string[]) {
         stale,
       );
     }
-    need(outputs.length === SPECS.length, invalid);
+    need(outputs.length === probeRoles.length, invalid);
     composeTrial(e, root, ctx.p, ctx.input, outputs, e.clock(), ctx.overCapacity);
   });
 }
@@ -220,7 +214,7 @@ async function runTrial(e: BotEngine, ctx: RunCtx) {
       );
       e.s.event("harness_trial", ctx.trialId, "running", now);
     });
-    for (const i of SPECS.keys()) {
+    for (const i of probeRoles.keys()) {
       const task = runChild(e, ctx, i);
       inFlight.push(task);
       if (ctx.p.mode === "sequential") await task;
@@ -283,7 +277,12 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       return { deferred: true as const, trialId: sc.harness as string };
     }
     need(
-      fitsBudget(1, 0, fanoutLimit(b.budget_json), p.engine === "model" ? 4 * p.k : SPECS.length),
+      fitsBudget(
+        1,
+        0,
+        fanoutLimit(b.budget_json),
+        p.engine === "model" ? trialLimits.workersPerRound * p.k : probeRoles.length,
+      ),
       invalid,
     );
     if (p.target === "prompt_template") {
@@ -379,7 +378,7 @@ export function startTrial(e: BotEngine, raw: unknown): string {
     if (p.engine === "model") {
       const goal = harnessText(
         p.goal ?? (p.jobId ? jobFor(e.s, p.jobId).input_prompt : source),
-        4096,
+        trialLimits.input,
       );
       const history = p.jobId || p.goal ? (source ?? "") : "";
       const workers = Array.from({ length: p.k }, (_, i) => {
@@ -388,9 +387,9 @@ export function startTrial(e: BotEngine, raw: unknown): string {
           child(role, title + " · 第 " + round + " 轮", { round });
         return {
           analysis: lane("analysis", "策略与核对"),
-          reference: lane("reference", "Ref"),
-          general: lane("general", "通用"),
-          domain: lane("domain", "领域"),
+          reference: lane("reference", variantLabels.reference),
+          general: lane("general", variantLabels.general),
+          domain: lane("domain", variantLabels.domain),
         };
       });
       const last = workers.at(-1)!;
@@ -417,9 +416,11 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       checks: p.checks,
       prior,
     };
-    const plans = SPECS.map((spec) => prepareProbe(input, spec.variant, p.k));
+    const plans = probeRoles.map((spec) => prepareProbe(input, spec, p.k));
     const planHashes = plans.map((plan) => hash(JSON.stringify(plan)));
-    const childIds = SPECS.map((spec, i) => child(spec.role, spec.title, { plan: planHashes[i]! }));
+    const childIds = probeRoles.map((spec, i) =>
+      child(spec, variantLabels[spec], { plan: planHashes[i]! }),
+    );
     queue(childIds);
     return {
       deferred: false as const,

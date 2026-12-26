@@ -1,6 +1,14 @@
+import {
+  trialLimits,
+  trialTargets,
+  trialVariants,
+  probeRoles,
+  modelPhases,
+  isProbe,
+} from "../../../../packages/contracts/src/sineHarness.ts";
 import { Schema } from "effect";
 import { visit } from "jsonc-parser";
-import { improves, observe, type Variant } from "./contrast.ts";
+import { improves, observe, type Variant, variantLabels as labels } from "./contrast.ts";
 import { invalid, need, unsafe } from "./guards.ts";
 import {
   evidenceProtocol,
@@ -10,13 +18,13 @@ import {
   permitsCoverage,
   selectReflection,
 } from "./evidencePolicy.ts";
-import { harnessText, trialTargets, type TrialInput } from "./harnessInput.ts";
+import { harnessText, type TrialInput } from "./harnessInput.ts";
 import type { Experience } from "./experience.ts";
 
 export type ProbeRole = Exclude<Variant, "combined">;
 export type Role = ProbeRole | "analysis";
 export type Turn = {
-  phase: ProbeRole | "propose" | "compose" | "reflect";
+  phase: (typeof modelPhases)[number];
   round: number;
   jobId: string;
   prompt: string;
@@ -62,34 +70,32 @@ export function finalRound(result: ModelResult) {
 
 export function roundVariants(round: Round): { id: Variant; output: string }[] {
   return [
-    { id: "reference", output: round.answers.reference },
-    { id: "general", output: round.answers.general },
-    { id: "domain", output: round.answers.domain },
+    ...probeRoles.map((id) => ({ id, output: round.answers[id] })),
     { id: "combined", output: round.composed },
   ];
 }
 const line = (n: number) =>
   Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(n), Schema.isPattern(/^[^\r\n]+$/));
 const destination = Schema.Literals(trialTargets);
-const patch = Schema.Struct({ target: destination, patch: line(480) });
+const patch = Schema.Struct({ target: destination, patch: line(trialLimits.strategy) });
 const proposal = Schema.Struct({ general: patch, domain: patch });
 const contrast = Schema.Struct({
   behavioral_contrast: Schema.Array(
     Schema.Struct({
       variant: Schema.Literals(["general", "domain"]),
-      check: line(128),
+      check: line(trialLimits.check),
       quote: line(320),
       observation: line(160),
     }),
   ).check(Schema.isMaxLength(4)),
-  adopted_variant: Schema.Literals(["reference", "general", "domain", "combined"]),
-  composed_md: Schema.String.check(Schema.isMaxLength(8192)),
+  adopted_variant: Schema.Literals(trialVariants),
+  composed_md: Schema.String.check(Schema.isMaxLength(trialLimits.output)),
 });
 const reflection = Schema.Struct({
   target: destination,
-  strategy: line(480),
+  strategy: line(trialLimits.strategy),
   quote: line(320),
-  lesson: line(400),
+  lesson: line(trialLimits.lesson),
 });
 const options = { onExcessProperty: "error" } as const;
 
@@ -150,7 +156,6 @@ const verifiedGuidance = {
     "核对三份回答，单选照录获选回答，组合仅合并有据的新增原句。仅按用户指定的 checks 核查并逐项引用材料中的完整新增原句。仅明确要求清单时，清单结构可作为单独核查项，引用首行。没有依据时返回 reference 原文。",
   reflect: "请在 choices 中挑选与实测改进最相关的一条，逐字返回整个对象，不要改写经验或添加推论。",
 };
-const labels = { reference: "Ref", general: "通用", domain: "领域", combined: "组合" };
 function output(answers: Answers, adopted: Variant, composed: string) {
   return adopted === "combined" ? composed : answers[adopted];
 }
@@ -311,7 +316,7 @@ export function replay(
   for (const [i, workers] of plan.workers.entries()) {
     const round = i + 1;
     const ask = (phase: Turn["phase"], data: object) => {
-      const control = phase === "propose" || phase === "compose" || phase === "reflect";
+      const control = !isProbe(phase);
       const prompt = JSON.stringify({
         phase,
         round,

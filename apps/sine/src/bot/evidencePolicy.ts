@@ -1,3 +1,4 @@
+import { trialLimits } from "../../../../packages/contracts/src/sineHarness.ts";
 import { need, invalid } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 
@@ -35,7 +36,7 @@ type Choice = { target: string; quote: string; strategy: string; lesson: string 
 export function evidenceLesson(check: string) {
   return check === checklistCheck
     ? "核对原文与清单结构，逐条对照原始材料确认条目清晰且无遗漏或改写。"
-    : harnessText("对照原始材料逐项复核“" + check + "”，确认内容与原文一致。", 400);
+    : harnessText("对照原始材料逐项复核“" + check + "”，确认内容与原文一致。", trialLimits.lesson);
 }
 
 // Return only a locally derived instruction. A valid citation cannot endorse

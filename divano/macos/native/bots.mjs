@@ -1,3 +1,12 @@
+import {
+  trialVariants as variants,
+  modelPhases as phases,
+  turnStates as states,
+  trialRounds,
+  trialWrites,
+  trialLimits as limits,
+  isProbe,
+} from "../../../packages/contracts/src/sineHarness.ts";
 import { need, safeIssue, localError, uuid } from "./store.mjs";
 import { isUUID } from "./proposal.mjs";
 import { isReadOnlyRoom } from "./timeline.mjs";
@@ -80,7 +89,6 @@ const ticketKeys = [
   "model",
   "name",
 ];
-const variants = ["reference", "general", "domain", "combined"];
 const decisions = ["pending", "approved", "rejected", "expired", "revoked", "conflict", "modified"];
 const publications = [
   ...decisions,
@@ -91,7 +99,7 @@ const publications = [
   "blocked",
   "needs_verification",
 ];
-const targets = ["experience.append", "skill.draft", "memory.append", "routine.prompt"];
+const targets = Object.values(trialWrites);
 function readable(value, max) {
   need(typeof value === "string", messages[0]);
   return harnessText(value.toWellFormed(), max);
@@ -100,7 +108,7 @@ function displayOutputs(items) {
   need(Array.isArray(items) && items.length === variants.length, messages[0]);
   return items.map(({ id, output }, i) => {
     need(id === variants[i], messages[0]);
-    return { id, output: readable(output, 8192) };
+    return { id, output: readable(output, limits.output) };
   });
 }
 // Reports are read-only. Never forward the raw RPC object to the Swift pipe.
@@ -128,7 +136,7 @@ function displayTrial(t) {
       (proposalStatus === null || publications.includes(proposalStatus)) &&
       (t.adopted === null || variants.includes(t.adopted)) &&
       ["sequential", "parallel"].includes(t.mode) &&
-      [1, 2].includes(t.k) &&
+      trialRounds.includes(t.k) &&
       ["queued", "running", "completed", "failed", "cancelled"].includes(t.status) &&
       Number.isSafeInteger(t.createdAt) &&
       Number.isSafeInteger(t.updatedAt),
@@ -167,27 +175,19 @@ function displayTrial(t) {
 }
 function displayRationale(value) {
   try {
-    return readable(value, 2400);
+    return readable(value, limits.rationale);
   } catch {
     return safeIssue(localError("判定说明未通过安全检查，已隐藏。"));
   }
 }
 function displayProgress(steps, k) {
-  const phases = ["propose", "reference", "general", "domain", "compose", "reflect"];
-  const states = [
-    "confirmed_success",
-    "confirmed_failed",
-    "outcome_unknown",
-    "not_sent",
-    "cancelled",
-  ];
-  need(Array.isArray(steps) && steps.length <= k * 5 + 1, messages[0]);
+  need(Array.isArray(steps) && steps.length <= k * limits.callsPerRound + 1, messages[0]);
   let last = -1;
   return steps.map(({ round, phase, status, output }) => {
     const index = phases.indexOf(phase);
     const position = (round - 1) * phases.length + index;
     need(
-      [1, 2].includes(round) &&
+      trialRounds.includes(round) &&
         round <= k &&
         index >= 0 &&
         position > last &&
@@ -196,9 +196,8 @@ function displayProgress(steps, k) {
       messages[0],
     );
     last = position;
-    const probe =
-      status === "confirmed_success" && ["reference", "general", "domain"].includes(phase);
-    return { round, phase, status, ...(probe ? { output: readable(output, 8192) } : {}) };
+    const probe = status === "confirmed_success" && isProbe(phase);
+    return { round, phase, status, ...(probe ? { output: readable(output, limits.output) } : {}) };
   });
 }
 function displayReport(report) {
@@ -234,16 +233,16 @@ function displayReport(report) {
   return {
     ...view,
     ...(selectedRound ? { selectedRound } : {}),
-    summary: readable(report.summary, 1200),
-    lesson: report.lesson ? readable(report.lesson, 400) : null,
+    summary: readable(report.summary, limits.summary),
+    lesson: report.lesson ? readable(report.lesson, limits.lesson) : null,
     variants: displayOutputs(report.variants),
     rounds: rounds.map((r, i) => {
       need(r.round === i + 1 && variants.includes(r.adopted), messages[0]);
       return {
         round: r.round,
         adopted: r.adopted,
-        general: readable(r.general, 480),
-        domain: readable(r.domain, 480),
+        general: readable(r.general, limits.strategy),
+        domain: readable(r.domain, limits.strategy),
         rationale: displayRationale(r.rationale),
         variants: displayOutputs(r.variants),
       };
@@ -259,7 +258,7 @@ function displayJob(item) {
   const job = pick(item, jobKeys);
   if (["available", "stale", "unverified"].includes(item.sourceStatus))
     job.sourceStatus = item.sourceStatus;
-  if (job.trialId && job.reply) job.reply = readable(job.reply, 8192);
+  if (job.trialId && job.reply) job.reply = readable(job.reply, limits.output);
   const issue = job.status === "blocked" && blockedReasons.get(job.issue);
   return issue ? { ...job, statusNote: safeIssue(localError(issue)) } : job;
 }
@@ -327,7 +326,7 @@ class Inbox {
       if (ticket.kind === "harness.authorize") {
         try {
           need(isUUID(ticket.id) && isUUID(token) && isUUID(ticket.jobId));
-          ticket.prompt = readable(ticket.prompt, 32768);
+          ticket.prompt = readable(ticket.prompt, limits.consent);
         } catch {
           ticketNotice = safeIssue(
             localError("有外发申请无法安全显示，已停用该审批。请取消对应对照后重新申请。"),

@@ -92,6 +92,7 @@ for (const file of [
   "apps/web/public/divano-credits/NOTICE.txt",
   "使用说明.md",
   "divano/start.mjs",
+  "packages/contracts/src/sineHarness.ts",
   "packages/shared/src/graphemePrefix.ts",
   "packages/shared/src/utf16.ts",
   "packages/client-runtime/src/divano/apiHistory.ts",

@@ -1,3 +1,9 @@
+import {
+  trialTargets,
+  trialVariants,
+  trialRounds,
+  trialLimits,
+} from "../../../../packages/contracts/src/sineHarness.ts";
 import { harnessText } from "../../../../divano/macos/native/botShared.mjs";
 import { hash, invalid, need, protocolUUID, strictObject } from "./guards.ts";
 
@@ -18,7 +24,7 @@ export const sourceStatusSql = `CASE
 
 export type Target = (typeof trialTargets)[number];
 type TrialMode = "sequential" | "parallel";
-type AdoptMode = "auto" | "reference" | "general" | "domain" | "combined";
+type AdoptMode = "auto" | (typeof trialVariants)[number];
 type TrialAction =
   | "provider.send"
   | "worktree.merge"
@@ -45,17 +51,11 @@ export type TrialInput = {
   actions: TrialAction[];
 };
 
-export const trialTargets = [
-  "EXPERIENCE.md",
-  "MEMORY.md",
-  "skills/*.md",
-  "prompt_template",
-] as const;
 const TARGETS = new Set<Target>(trialTargets);
 const ENGINES = new Set<TrialInput["engine"]>(["deterministic", "model"]);
 const MODES = new Set<TrialMode>(["sequential", "parallel"]);
-const KS = new Set<1 | 2>([1, 2]);
-const ADOPTS = new Set<AdoptMode>(["auto", "reference", "general", "domain", "combined"]);
+const KS = new Set<1 | 2>(trialRounds);
+const ADOPTS = new Set<AdoptMode>(["auto", ...trialVariants]);
 const ACTIONS = new Set<TrialAction>([
   "provider.send",
   "worktree.merge",
@@ -130,9 +130,9 @@ function pick<T extends string | number>(
 function decodeChecks(o: Record<string, unknown>): string[] {
   if (!Object.hasOwn(o, "checks")) return [];
   const seen = new Set<string>();
-  return strictArray(o.checks, 16).map((item) => {
+  return strictArray(o.checks, trialLimits.checks).map((item) => {
     need(typeof item === "string" && item === item.trim() && !/[\r\n]/u.test(item), invalid);
-    const v = harnessText(item, 128);
+    const v = harnessText(item, trialLimits.check);
     need(!seen.has(v), invalid);
     seen.add(v);
     return v;
@@ -172,13 +172,13 @@ export function decodeTrial(input: unknown): TrialInput {
     k: pick(o, "k", KS, 1),
     target,
     adopt: pick(o, "adopt", ADOPTS, "auto"),
-    material: Object.hasOwn(o, "material") ? harnessText(o.material, 4096) : "",
+    material: Object.hasOwn(o, "material") ? harnessText(o.material, trialLimits.input) : "",
     checks: decodeChecks(o),
     actions: decodeActions(o),
   };
   if (hasJob) out.jobId = uuid(o.jobId);
-  else if (hasDraft) out.draft = harnessText(o.draft, 4096);
-  if (hasGoal) out.goal = harnessText(o.goal, 4096);
+  else if (hasDraft) out.draft = harnessText(o.draft, trialLimits.input);
+  if (hasGoal) out.goal = harnessText(o.goal, trialLimits.input);
   if (engine === "model") need(out.adopt === "auto" && !out.actions.length, invalid);
   if (hasRoutine) out.routineId = uuid(o.routineId);
   return out;

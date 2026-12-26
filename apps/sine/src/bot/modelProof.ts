@@ -1,3 +1,4 @@
+import { trialLimits, isProbe } from "../../../../packages/contracts/src/sineHarness.ts";
 import type { HarnessProgress } from "@t3tools/contracts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { checkedHistory } from "./checkpoint.ts";
@@ -8,7 +9,7 @@ import { replay, type ModelPlan, type Turn } from "./modelProtocol.ts";
 import type { BotStore } from "./store.ts";
 
 export function modelConsent(root: Job, plan: ModelPlan) {
-  const count = plan.k * 5;
+  const count = plan.k * trialLimits.callsPerRound;
   const calls = plan.writable && !plan.overCapacity ? count + "–" + (count + 1) : String(count);
   // Keep the original v3 preview byte-for-byte for historical proofs.
   const field = (value: string) =>
@@ -28,10 +29,10 @@ export function modelConsent(root: Job, plan: ModelPlan) {
     ]
       .filter(Boolean)
       .join("\n\n"),
-    32768,
+    trialLimits.consent,
     true,
   );
-  return plan.protocol === evidenceProtocol ? harnessText(preview, 32768) : preview;
+  return plan.protocol === evidenceProtocol ? harnessText(preview, trialLimits.consent) : preview;
 }
 
 // The original consent covers one immutable plan. Publication adds proof
@@ -198,7 +199,7 @@ function inspectChain(s: BotStore, root: Job, submission?: Submission, progress?
       }
     }
   }
-  need(jobs.size === plan.k * 4, stale);
+  need(jobs.size === plan.k * trialLimits.workersPerRound, stale);
   const next: ModelTurn[] = [];
   const chain = [hash(JSON.stringify([grant.action_id, grant.payload_sha256, grant.receipt_json]))];
   const result = replay(plan, (turn) => {
@@ -246,7 +247,7 @@ function inspectChain(s: BotStore, root: Job, submission?: Submission, progress?
         /^[a-f0-9]{64}$/u.test(r.id),
       stale,
     );
-    const probe = phase === "reference" || phase === "general" || phase === "domain";
+    const probe = isProbe(phase);
     if (probe) need(child.status === "completed" && child.summary_md === r.reply, stale);
     progress?.push({
       phase,

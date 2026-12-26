@@ -1,3 +1,4 @@
+import { isProbe, probeRoles } from "../../../../packages/contracts/src/sineHarness.ts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import { authorized, jobFor, transition, type Action, type Job, type Receipt } from "./domain.ts";
@@ -54,7 +55,7 @@ function advance(e: BotEngine, rootId: string) {
       root,
       plan,
       { ...result, recipes: [] },
-      [answers.reference, answers.general, answers.domain],
+      probeRoles.map((role) => answers[role]),
       now,
       plan.overCapacity,
     );
@@ -131,8 +132,7 @@ function record(
       // Validate the prospective reply before storing it. Failed validation
       // retains only audit hashes, never untrusted text or parser errors.
       try {
-        if (turn.phase === "reference" || turn.phase === "general" || turn.phase === "domain")
-          harnessText(reply);
+        if (isProbe(turn.phase)) harnessText(reply);
         modelState(s, root, { id: a.action_id, reply });
         data = JSON.stringify({ id, input, output, outcome: "success", reply });
         ok = true;
@@ -146,7 +146,7 @@ function record(
     if (data) transition(s, j, "failed", now, "provider");
     else transition(s, j, "needs_verification", now, "unknown");
     fail(e, j.root_job_id);
-  } else if (turn.phase === "reference" || turn.phase === "general" || turn.phase === "domain") {
+  } else if (isProbe(turn.phase)) {
     s.run("UPDATE job_runs SET summary_md=? WHERE job_id=?", receipt!.reply!, j.job_id);
     transition(s, j, "completed", now);
   }

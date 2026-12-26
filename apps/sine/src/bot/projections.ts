@@ -1,3 +1,5 @@
+import { trialLimits } from "../../../../packages/contracts/src/sineHarness.ts";
+import type { Variant } from "./contrast.ts";
 import { modelProgress } from "./modelProof.ts";
 import { sourceStatusSql, harnessText } from "./harnessInput.ts";
 import { roundVariants } from "./modelProtocol.ts";
@@ -100,7 +102,7 @@ function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
     let sourceStatus = j.sourceStatus;
     if (sourceStatus === "available") {
       try {
-        harnessText(j.reply, 4096);
+        harnessText(j.reply, trialLimits.input);
       } catch {
         sourceStatus = "unverified";
       }
@@ -313,7 +315,7 @@ export function listTrials(s: BotStore, p: Pick<List, "botId" | "beforeId" | "li
 export function getTrial(s: BotStore, id: string) {
   const [t] = trialViews(s, "WHERE t.trial_id=?", id);
   need(t, invalid);
-  const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
+  const variants: { id: Variant; output: string }[] = [];
   if (t.status !== "completed") {
     const partial = t.engine === "model" && (t.status === "failed" || t.status === "cancelled");
     return {

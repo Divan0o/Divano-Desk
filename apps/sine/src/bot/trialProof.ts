@@ -1,3 +1,4 @@
+import { trialLimits } from "../../../../packages/contracts/src/sineHarness.ts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { jobFor, type Job } from "./domain.ts";
 import { modelState } from "./modelProof.ts";
@@ -74,7 +75,7 @@ export function readTrialProof(
     const root = jobFor(s, rootId);
     const { result, chain } = modelState(s, root);
 
-    const summary = text(trial.contrast_summary_md, 1200, true);
+    const summary = text(trial.contrast_summary_md, trialLimits.summary, true);
     need(
       result &&
         result.adopted === trial.adopted_variant &&
@@ -128,7 +129,7 @@ export function readTrialProof(
     });
   }
 
-  const summary = text(trial.contrast_summary_md, 1200, true);
+  const summary = text(trial.contrast_summary_md, trialLimits.summary, true);
   variants.push({ id: "combined", output: harnessText(trial.composed_md, 8192) });
   const digest = hash(
     JSON.stringify({

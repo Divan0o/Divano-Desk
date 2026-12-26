@@ -1,3 +1,4 @@
+import { trialVariants, trialRounds, modelPhases, turnStates } from "./sineHarness.ts";
 import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
@@ -146,18 +147,12 @@ const jobPage = Schema.Struct({
   beforeId: optionalText,
   loggedThreads: Schema.Array(Schema.String),
 });
-const variantName = Schema.Literals(["reference", "general", "domain", "combined"]);
+const variantName = Schema.Literals(trialVariants);
 const outputs = Schema.Array(Schema.Struct({ id: variantName, output: Schema.String }));
 export const HarnessProgress = Schema.Struct({
-  round: Schema.Literals([1, 2]),
-  phase: Schema.Literals(["propose", "reference", "general", "domain", "compose", "reflect"]),
-  status: Schema.Literals([
-    "confirmed_success",
-    "confirmed_failed",
-    "outcome_unknown",
-    "not_sent",
-    "cancelled",
-  ]),
+  round: Schema.Literals(trialRounds),
+  phase: Schema.Literals(modelPhases),
+  status: Schema.Literals(turnStates),
   output: Schema.optional(Schema.String),
 });
 const trialFields = {
