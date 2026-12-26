@@ -1106,6 +1106,12 @@ NodeTest.test(
       "- settings/.secret",
       "- docs/../../private",
       "+ name∕file",
+      "+ ＳＯＵＬ．ｍｄ",
+      "- autonoMy-tier",
+      "+ L3-GATE",
+      "+ caPaBility_json",
+      "- ＭＥＭＯＲＹ．ｍｄ",
+      "+ ru_les.json",
     ])
       NodeAssert.throws(() => mobileText(diff + "\n" + content, 16384, true, true), content);
   },

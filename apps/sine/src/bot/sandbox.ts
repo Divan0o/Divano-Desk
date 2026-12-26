@@ -1,4 +1,5 @@
 import { NodeChildProcess, NodeFS, NodePath, NodeOS } from "./platform.ts";
+import { documentPattern } from "./protected.ts";
 import { probeText, type ProbePlan } from "./contrast.ts";
 import { invalid, need } from "./guards.ts";
 
@@ -30,7 +31,7 @@ function profile(dir: string, args: string[], readOnly: boolean) {
     readOnly
       ? '(allow file-read-metadata (literal (param "ROOT")))'
       : '(allow file-read* file-write* (subpath (param "ROOT")))',
-    '(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|soul\\.md|memory\\.md|experience\\.md|runlog\\.md)(/|$)"))',
+    `(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|${documentPattern})(/|$)"))`,
     "(deny network*)",
     '(allow file-read-metadata (literal "/") (literal "/dev") (literal "/usr") (literal "/System") ' +
       parents.join(" ") +

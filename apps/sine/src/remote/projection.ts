@@ -1,3 +1,4 @@
+import { mentionsProtected } from "../bot/protected.ts";
 import { experienceDelta } from "../bot/memory.ts";
 import { jobFor } from "../bot/domain.ts";
 import type { BotEngine } from "../bot/orchestrator.ts";
@@ -36,14 +37,13 @@ export function mobileText(value: unknown, max: number, multiline = false, patch
   const trace = /\b(?:[a-z]+Error|Traceback|error\s*:|stack\s*:|at\s+\S+\s*\()/iu;
   const secrets =
     /\b(?:process\.env|os\.environ|Bearer|Authorization|decision[_ -]?token|api[_ -]?key|private[_ -]?key|secret|password)\b|\$\{?[a-z_]\w*|\b[a-z_]\w*["']?\s*[=:]\s*\S|[a-z0-9_-]{40,}|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/iu;
-  const locked =
-    /(?:SOUL\.md|MEMORY\.md|rules\.json|autonomy_tier|capability_json|L3\s*GATE|(?:^|[/.])env\b)/iu;
   need(
     !paths.test(s) &&
       s.split("\n").every((line) => publicLine(line, patch)) &&
       !trace.test(s) &&
       !secrets.test(s) &&
-      !locked.test(s),
+      !mentionsProtected(s, ["memorymd"]) &&
+      !/(?:^|[/.])env\b/iu.test(s),
     unsafe,
   );
   return raw;

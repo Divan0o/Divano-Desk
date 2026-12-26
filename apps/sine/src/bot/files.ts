@@ -1,3 +1,4 @@
+import { managedDocuments } from "./protected.ts";
 import { nativeHelper } from "./nativeHelper.ts";
 import { NodeCrypto, NodeFS, NodePath, NodeChildProcess } from "./platform.ts";
 import {
@@ -14,10 +15,7 @@ type Pin = { readonly dev: bigint; readonly ino: bigint };
 const RUNLOG_NAME = "RUNLOG.md";
 const ALLOWED_EXTS = new Set([".txt", ".md"]);
 const PROTECTED_FILES = new Set([
-  "soul.md",
-  "memory.md",
-  "experience.md",
-  "runlog.md",
+  ...managedDocuments,
   "agents.md",
   "claude.md",
   "identity.md",

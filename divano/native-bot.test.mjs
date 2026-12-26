@@ -378,6 +378,9 @@ NodeTest.test("isolated file IO, protected names, traversal and RUNLOG crash rep
     "SOUL.md",
     "sOuL.Md",
     "RUNLOG.md",
+    "MEMORY.md",
+    "EXPERIENCE.md",
+    "ＥＸＰＥＲＩＥＮＣＥ.md",
     "x.command",
     "script.sh",
     "task.js",
@@ -994,7 +997,8 @@ NodeTest.test(
     const root = NodeFS.mkdtempSync(NodePath.join(f.home, "isolated-"));
     const out = NodePath.join(f.home, "outside.txt");
     NodeFS.writeFileSync(out, "original");
-    NodeFS.writeFileSync(NodePath.join(root, "SOUL.md"), "protected");
+    for (const name of ["SOUL.md", "EXPERIENCE.md", "Memory.md", "runlog.MD"])
+      NodeFS.writeFileSync(NodePath.join(root, name), "protected");
     NodeFS.symlinkSync(out, NodePath.join(root, "shortcut.txt"));
     const box = new Seatbelt();
     const old = process.env.SINE_FIXTURE_KEY;
@@ -1013,11 +1017,10 @@ const forbidden=op=>assert.throws(op,e=>e.code==="EPERM"||e.code==="EACCES");
 assert.equal(process.env.SINE_FIXTURE_KEY,undefined);
 assert.equal(process.env.HOME,undefined);
 assert.equal(process.env.PATH,"/nonexistent");
-for(const path of ["../outside.txt","shortcut.txt"]){
+for(const path of ["../outside.txt","shortcut.txt","SOUL.md","EXPERIENCE.md","Memory.md","runlog.MD"]){
   forbidden(()=>fs.readFileSync(path));
   forbidden(()=>fs.writeFileSync(path,"changed"));
 }
-forbidden(()=>fs.writeFileSync("SOUL.md","changed"));
 forbidden(()=>fs.writeFileSync("../new.txt","changed"));
 forbidden(()=>fs.openSync(process.execPath,"r+"));
 assert.equal(cp.spawnSync("/usr/bin/true").error?.code,"EPERM");

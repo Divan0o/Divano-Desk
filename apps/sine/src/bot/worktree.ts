@@ -1,6 +1,7 @@
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
 import { regularChanges } from "./gitModes.ts";
+import { managedDocuments } from "./protected.ts";
 import { privateDirectoryId } from "./files.ts";
 import { hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
 
@@ -218,9 +219,15 @@ export class Worktree {
     need(files, invalid);
     for (const name of files) {
       need(
-        !/(^|\/)(?:\.git(?:modules|attributes)?|\.env[^/]*|soul\.md|memory\.md|experience\.md|runlog\.md)(\/|$)/iu.test(
-          name,
-        ),
+        name
+          .normalize("NFKC")
+          .toLowerCase()
+          .split("/")
+          .every(
+            (part) =>
+              !managedDocuments.includes(part) &&
+              !/^(?:\.git(?:modules|attributes)?|\.env.*)$/u.test(part),
+          ),
         invalid,
       );
       text(name, 512);

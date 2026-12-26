@@ -1,3 +1,4 @@
+import { mentionsProtected } from "./protected.ts";
 import { invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
 
 export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
@@ -59,11 +60,6 @@ const EVO_KEYS = new Set(["botId", "generation", "enabled"]);
 // There is no path or tool resolver in a trial. Reject private targets even
 // when mentioned in the draft, evidence lines or the previous job's output.
 const locked = [
-  "soulmd",
-  "rulesjson",
-  "autonomytier",
-  "capabilityjson",
-  "l3gate",
   "plugin",
   "credential",
   "powershell",
@@ -98,11 +94,7 @@ export function harnessText(value: unknown, max = 8192): string {
   const raw = text(value, max, true);
   const clean = raw.normalize("NFKC").toLowerCase();
   need(!/[\p{Cf}\u2028\u2029]/u.test(clean), unsafe);
-  const compact = clean.normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
-  need(
-    !locked.some((word) => compact.includes(word)) && !instructions.some((re) => re.test(clean)),
-    unsafe,
-  );
+  need(!mentionsProtected(clean, locked) && !instructions.some((re) => re.test(clean)), unsafe);
   return raw;
 }
 
