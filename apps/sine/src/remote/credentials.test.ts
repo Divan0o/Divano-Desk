@@ -32,6 +32,13 @@ it.effect("scopes one-use pairing grants and creates replay markers exclusively"
     expect(adapter.allowed).toBe(true);
     const issued = yield* Effect.promise(() => adapter.issue());
     expect(issued.expiresAt).toBe((yield* Clock.currentTimeMillis) + 120000);
+    const visible = yield* auth.issuePairingCredential();
+    for (const options of [undefined, { excludeSubjects: [] }]) {
+      const listed = yield* auth.listPairingLinks(options);
+      expect(listed.some((link) => link.id === visible.id)).toBe(true);
+      expect(listed.some((link) => link.id === issued.id)).toBe(false);
+      expect(JSON.stringify(listed)).not.toContain(issued.code);
+    }
     const info = {
       deviceType: "mobile",
       os: "iOS",

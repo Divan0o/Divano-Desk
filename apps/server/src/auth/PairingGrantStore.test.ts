@@ -247,6 +247,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
         Stream.runForEach((change) => Queue.offer(changes, change)),
         Effect.forkScoped({ startImmediately: true }),
       );
+      // Sine approvals have a separate audience. The internal list may hold
+      // metadata, but neither issue nor spend broadcasts a public grant.
+      const phoneInput = { subject: SINE_APPROVAL_SUBJECT, scopes: [] };
+      const phone = yield* grants.issueOneTimeToken(phoneInput);
+      const meta = (yield* grants.listActive()).find((link) => link.id === phone.id);
+      expect(meta?.subject).toBe(SINE_APPROVAL_SUBJECT);
+      expect(meta?.scopes).toEqual([]);
+      expect(meta).not.toHaveProperty("credential");
+      expect(JSON.stringify(meta)).not.toContain(phone.credential);
+      yield* grants.consume(phone.credential, { allowedSubject: SINE_APPROVAL_SUBJECT });
+      const revoked = yield* grants.issueOneTimeToken(phoneInput);
+      expect(yield* grants.revoke(revoked.id)).toBe(true);
+      // A generic remove notification contains only the opaque id.
+      expect(yield* Queue.take(changes)).toEqual({ type: "pairingLinkRemoved", id: revoked.id });
+      expect((yield* grants.listActive()).map((link) => link.id)).not.toContain(revoked.id);
+      yield* Effect.flip(
+        grants.consume(revoked.credential, { allowedSubject: SINE_APPROVAL_SUBJECT }),
+      );
       // An app approval code sends no update, issued or spent; the next belongs to a plain code.
       const approval = yield* grants.issueOneTimeToken({ mcpApproval: "auto" });
       yield* grants.consume(approval.credential, {
