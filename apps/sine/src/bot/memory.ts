@@ -148,6 +148,7 @@ export function applyMemory(
 ) {
   const { name, addition, kind } = target(jobFor(s, a.job_id));
   const resume = a.status === "executing";
+  const recovering = resume || a.attempt_count > 0;
   const claimed = resume
     ? a
     : s.tx(() => claimAction(s, jobFor(s, a.job_id), provider, a, kind, now));
@@ -162,13 +163,14 @@ export function applyMemory(
     const retry = () => reapprove(s, j, a, now, () => propose(s, j, now, true));
     let current;
     try {
-      current = resume ? reconcileMemory(root, publication, base, target) : memory(root, name);
+      current = recovering ? reconcileMemory(root, publication, base, target) : memory(root, name);
     } catch (error) {
       // An interrupted exchange may have displaced an independent edit.
       // Preserve both inodes for manual verification on ambiguous recovery.
-      if (resume || !isTrialJob(j)) throw error;
+      if (recovering || !isTrialJob(j)) throw error;
       return retry();
     }
+    if (current.digest === null) return retry();
     if (current.digest === base) {
       const { next } = proposal(current.body, addition, name);
       need(hash(next) === target, invalid);
@@ -179,7 +181,7 @@ export function applyMemory(
         if (latest.digest !== base) return retry();
         throw error;
       }
-    } else if (!resume || current.digest !== target) return retry();
+    } else if (!recovering || current.digest !== target) return retry();
     if (name === "MEMORY.md")
       s.run("UPDATE bots SET memory_sha256=? WHERE bot_id=?", target, j.bot_id);
     localReceipt(s, j, claimed, now);

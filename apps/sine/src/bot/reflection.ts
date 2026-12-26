@@ -14,6 +14,7 @@ import {
   unsafe,
   routineUnavailable,
   libraryFull,
+  experienceFull,
 } from "./guards.ts";
 import { harnessText, type TrialInput, type Target } from "./harnessInput.ts";
 import { assertAction, claimAction, localReceipt } from "./ledger.ts";
@@ -160,6 +161,7 @@ export function composeTrial(
   input: ProbeInput,
   outputs: readonly string[],
   now: number,
+  overCapacity: boolean,
 ) {
   const { s } = e;
   const scope = JSON.parse(j.scope_json);
@@ -179,7 +181,7 @@ export function composeTrial(
   );
   const readonly = botFor(s, j.bot_id).autonomy_tier === "L0_READONLY";
   let offer: Offer | undefined =
-    recipes.length && evidence && instruction && !readonly
+    recipes.length && evidence && instruction && !readonly && !overCapacity
       ? {
           evaluator: evaluatorVersion,
           kind: kinds[p.target],
@@ -192,13 +194,14 @@ export function composeTrial(
   // exact diff before sealing the report and use this same base for approval.
   let file: ReturnType<typeof previewAppend> | undefined;
   let draft: ReturnType<typeof prompt>;
-  let notice = readonly ? "当前为只读档位，不生成写入提案。" : "";
+  let notice = overCapacity ? experienceFull : readonly ? "当前为只读档位，不生成写入提案。" : "";
   if (offer && (p.target === "EXPERIENCE.md" || p.target === "MEMORY.md")) {
     try {
       file = previewAppend(s, j, p.target, offer.addition);
     } catch (error) {
-      if (safeIssue(error) !== libraryFull) throw error;
-      notice = libraryFull;
+      const issue = safeIssue(error);
+      if (issue !== libraryFull && issue !== experienceFull) throw error;
+      notice = issue;
       offer = undefined;
     }
   }

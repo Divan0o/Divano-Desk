@@ -2375,3 +2375,51 @@ NodeTest.test(
     NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "SOUL.md"), "utf8"), "不可写");
   },
 );
+
+for (const point of ["prepared", "published", "foreign"]) {
+  NodeTest.test(
+    "first explicit memory retry reconciles only its own stage · " + point,
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        source = f.run();
+      await approveLive(e, source);
+      const dir = e.s.vault(e.s.get("SELECT * FROM bots WHERE bot_id=?", f.botId)),
+        file = NodePath.join(dir, "MEMORY.md");
+      const base = "我的记忆\n",
+        addition = "核实附件",
+        target = base + addition + "\n";
+      NodeFS.writeFileSync(file, base, { mode: 0o600 });
+      const id = e.proposeMemory(source, addition);
+      f.approve();
+      const a = e.s.tx(() =>
+        claimAction(e.s, f.job(id), f.provider, f.action(id), "memory.append", f.now),
+      );
+      const stage = NodePath.join(dir, ".memory-" + a.action_id + ".tmp");
+      if (point === "published") NodeFS.writeFileSync(file, target);
+      NodeFS.writeFileSync(
+        stage,
+        point === "prepared" ? target : point === "published" ? base : "保留我",
+        { mode: 0o600 },
+      );
+      e.record(a);
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      await e.verifyJob(id, a.action_id, 1, "resend", new AbortController().signal);
+      await e.active.get(id);
+      NodeAssert.equal(f.action(id).attempt_count, 2);
+      if (point === "foreign") {
+        NodeAssert.equal(f.job(id).status, "needs_verification");
+        NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), base);
+        NodeAssert.equal(NodeFS.readFileSync(stage, "utf8"), "保留我");
+      } else {
+        NodeAssert.equal(f.action(id).status, "confirmed_success");
+        NodeAssert.equal(f.job(id).status, "completed");
+        NodeAssert.equal(NodeFS.existsSync(stage), false);
+        await f.restart();
+        NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), target);
+        NodeAssert.equal(f.action(id).attempt_count, 2);
+      }
+      NodeAssert.equal(f.sent.length, 1);
+    },
+  );
+}

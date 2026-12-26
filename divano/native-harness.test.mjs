@@ -1102,3 +1102,109 @@ for (const scenario of [
     );
   });
 }
+
+NodeTest.test(
+  "an oversized experience library disables reuse and offers, but keeps every read-only comparison",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      file = NodePath.join(vault(f), "EXPERIENCE.md");
+    const rule = e.routines.upsert(plan(f));
+    const data = Buffer.alloc(16 * 1024 + 1, 0xff);
+    NodeFS.writeFileSync(file, data, { mode: 0o600 });
+    for (const target of ["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]) {
+      const row = await compare(f, {
+        target,
+        ...(target === "prompt_template" ? { routineId: rule } : {}),
+      });
+      NodeAssert.equal(row.status, "completed");
+      NodeAssert.equal(row.proposal_ticket_id, null);
+      NodeAssert.equal(f.job(row.ref_job_id).summary_md, draft);
+      NodeAssert.equal(f.job(row.root_job_id).status, "completed");
+      NodeAssert.match(getTrial(e.s, row.trial_id).summary, /超过 16 KB.*仅保留对照报告/u);
+    }
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.deepEqual(NodeFS.readFileSync(file), data);
+    NodeAssert.equal(f.sent.length, 0);
+    NodeFS.unlinkSync(file);
+    const outside = NodePath.join(f.root, "oversized.md");
+    NodeFS.writeFileSync(outside, data);
+    NodeFS.symlinkSync(outside, file);
+    NodeAssert.throws(() => startTrial(e, options(f, { once: true })));
+  },
+);
+
+for (const point of ["before approval", "during swap", "after swap crash", "foreign stage"]) {
+  NodeTest.test("oversized EXPERIENCE edit preserves the editor inode · " + point, async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      dir = vault(f),
+      file = NodePath.join(dir, "EXPERIENCE.md");
+    const data = Buffer.alloc(16385, 0xff);
+    NodeFS.writeFileSync(file, "原始版本\n", { mode: 0o600 });
+    const row = await compare(f),
+      id = row.root_job_id;
+    const editor = NodePath.join(dir, "editor.md");
+    NodeFS.writeFileSync(editor, data, { mode: 0o600 });
+    const identity = NodeFS.statSync(editor).ino;
+    if (point === "during swap") {
+      const swap = e.exchangeMemory.exchange;
+      let first = true;
+      e.exchangeMemory.exchange = (...args) => {
+        if (first) {
+          first = false;
+          NodeFS.renameSync(editor, file);
+        }
+        return swap(...args);
+      };
+      await approveLive(e, id);
+    } else if (point === "before approval") {
+      NodeFS.renameSync(editor, file);
+      await approveLive(e, id);
+    } else {
+      f.approve();
+      const action = e.s.tx(() =>
+        claimAction(e.s, f.job(id), f.provider, f.action(id), "experience.append", f.now),
+      );
+      const stage = NodePath.join(dir, ".memory-" + action.action_id + ".tmp");
+      if (point === "foreign stage") {
+        NodeFS.renameSync(editor, file);
+        NodeFS.writeFileSync(stage, "来自另一编辑器", { mode: 0o600 });
+      } else {
+        NodeFS.renameSync(editor, stage);
+        NodeFS.writeFileSync(
+          file,
+          "原始版本\n" + JSON.parse(f.job(id).scope_json).offer.addition + "\n",
+        );
+      }
+      await f.restart();
+    }
+    for (let i = 0; i < 2; i++) {
+      const staged = NodeFS.readdirSync(dir).filter((n) => n.endsWith(".tmp"));
+      NodeAssert.equal(NodeFS.statSync(file).ino, identity);
+      NodeAssert.deepEqual(NodeFS.readFileSync(file), data);
+      if (point === "foreign stage") {
+        NodeAssert.equal(f.job(id).status, "needs_verification");
+        NodeAssert.equal(staged.length, 1);
+        NodeAssert.equal(
+          NodeFS.readFileSync(NodePath.join(dir, staged[0]), "utf8"),
+          "来自另一编辑器",
+        );
+      } else {
+        NodeAssert.equal(f.job(id).status, "blocked");
+        NodeAssert.equal(f.job(id).error_code, "experience_capacity");
+        NodeAssert.equal(f.action(id).status, "cancelled");
+        NodeAssert.equal(
+          f
+            .engine()
+            .s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", row.proposal_ticket_id)
+            .status,
+          "conflict",
+        );
+        NodeAssert.deepEqual(staged, []);
+      }
+      NodeAssert.equal(f.ticket(), undefined);
+      if (!i) await f.restart();
+    }
+  });
+}
