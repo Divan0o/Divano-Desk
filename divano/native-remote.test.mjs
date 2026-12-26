@@ -20,6 +20,7 @@ import {
   temporaryPem,
   cert,
 } from "./remote-fixture.mjs";
+import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
 import { startTrial } from "../apps/sine/src/bot/harness.ts";
 import { nativeHelper } from "../apps/sine/src/bot/nativeHelper.ts";
 import { mobileText } from "../apps/sine/src/remote/projection.ts";
@@ -867,6 +868,61 @@ NodeTest.test(
       NodeFS.readFileSync(file, "utf8"),
       original + [first, second].map((x) => x.detail.split("+ ")[1] + "\n").join(""),
     );
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), ["dedupe"]);
+    const draft = "- 早班\n  - 核对附件\n- 晚班\n  - 核对附件";
+    const trialId = startTrial(e, {
+      botId: f.botId,
+      generation: 1,
+      key: NodeCrypto.randomUUID(),
+      once: true,
+      draft,
+      adopt: "reference",
+    });
+    const trial = e.s.get("SELECT * FROM harness_trials WHERE trial_id=?", trialId);
+    await e.active.get(trial.root_job_id);
+    NodeAssert.equal(f.job(trial.ref_job_id).summary_md, draft);
+    NodeAssert.equal((await r.call("inbox")).body.tickets.length, 0);
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "phone can save an evidenced skill once, never grant its use or write memory",
+  async (t) => {
+    const r = rig(t),
+      { f } = r,
+      e = f.engine();
+    await r.pair();
+    const offer = async (target) => {
+      const trial = startTrial(e, {
+        botId: f.botId,
+        generation: 1,
+        key: NodeCrypto.randomUUID(),
+        once: true,
+        draft: "- 核查日程\n- 核查日程",
+        target,
+      });
+      const id = e.s.get("SELECT root_job_id id FROM harness_trials WHERE trial_id=?", trial).id;
+      await e.active.get(id);
+      return (await r.call("inbox")).body.tickets.find((c) => c.jobId === id);
+    };
+    const skill = await offer("skills/*.md");
+    NodeAssert.ok(skill.revision);
+    NodeAssert.match(skill.detail, /仍须逐次审批/u);
+    NodeAssert.equal(e.snapshot().skills.length, 0);
+    NodeAssert.equal((await choose(r, skill, "approve", { required_tools: [] })).status, 400);
+    NodeAssert.equal((await choose(r, skill)).body.outcome, "approved");
+    await e.active.get(skill.jobId);
+    NodeAssert.equal((await choose(r, skill)).status, 409);
+    NodeAssert.equal(e.snapshot().skills.length, 1);
+    const record = e.s.get("SELECT required_tools_json,max_risk_level FROM bot_skills");
+    NodeAssert.deepEqual(JSON.parse(record.required_tools_json), ["provider.send"]);
+    NodeAssert.equal(record.max_risk_level, "L3");
+    const memory = await offer("MEMORY.md");
+    NodeAssert.equal(memory.revision, null);
+    NodeAssert.equal((await choose(r, { ...memory, revision: skill.revision })).status, 409);
+    NodeAssert.equal(f.job(memory.jobId).status, "needs_approval");
+    NodeAssert.ok(!NodeFS.existsSync(NodePath.join(e.s.vault(botFor(e.s, f.botId)), "MEMORY.md")));
     NodeAssert.equal(f.sent.length, 0);
   },
 );
@@ -900,6 +956,40 @@ NodeTest.test(
     NodeAssert.notEqual(other.detail, check.detail);
     NodeAssert.equal((await choose(r, other, "reject")).status, 200);
     NodeAssert.equal(second.read(), "old\n");
+    // Only the review of this complete, unredacted diff can merge it.
+    const third = project(r.f),
+      next = await third.start();
+    NodeAssert.equal((await choose(r, await get(next))).status, 200);
+    await e.active.get(next);
+    const approved = await get(next);
+    NodeAssert.equal((await choose(r, { ...approved, revision: merge.revision })).status, 409);
+    NodeAssert.equal(third.read(), "old\n");
+    NodeAssert.equal((await choose(r, approved)).body.outcome, "approved");
+    await e.active.get(next);
+    NodeAssert.equal(third.read(), "new\n");
+    NodeAssert.equal(
+      e.s.get("SELECT decided_via FROM approval_tickets WHERE ticket_id=?", approved.id)
+        .decided_via,
+      "mobile_pwa",
+    );
+    const local = project(r.f, (repo) => {
+      NodeFS.writeFileSync(
+        NodePath.join(repo, "build.mjs"),
+        'import fs from "node:fs";fs.writeFileSync("answer.txt","./notes/today.md\\n")',
+      );
+    });
+    const p = await local.start();
+    NodeAssert.equal((await choose(r, await get(p))).status, 200);
+    await e.active.get(p);
+    const privateCard = await get(p);
+    NodeAssert.match(r.f.ticket().prompt, /notes\/today/u);
+    NodeAssert.equal(privateCard.revision, null);
+    NodeAssert.ok(!JSON.stringify(privateCard).includes("today"));
+    NodeAssert.equal(
+      (await choose(r, { ...privateCard, revision: approved.revision })).status,
+      409,
+    );
+    NodeAssert.equal(local.read(), "old\n");
   },
 );
 

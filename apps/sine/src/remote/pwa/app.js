@@ -15,7 +15,7 @@ const code = $("#code"),
 if ("serviceWorker" in navigator)
   void navigator.serviceWorker.register("/worker.js").catch(() => {});
 
-let grant, sync, retry, expiry, ticketExpiry, pending, lastJob;
+let grant, sync, retry, expiry, ticketExpiry, pending, lastJob, approvedJob;
 let retryAt = 0;
 let sending = false,
   online = false;
@@ -38,7 +38,8 @@ function node(tag, value, style) {
   if (style) item.className = style;
   return item;
 }
-function notice(message = "") {
+function notice(message = "", jobId) {
+  approvedJob = jobId;
   $("#notice").textContent = message;
   $("#notice").hidden = !message;
 }
@@ -187,6 +188,17 @@ function review(ticket) {
 function paint(snapshot) {
   const tasks = snapshot.jobs.filter((job) => job.status === "needs_verification").map(jobSummary);
   const tickets = snapshot.tickets.filter((ticket) => ticket.expiresAt > Date.now());
+  // A committed approval can later conflict at the file boundary. Supersede
+  // its notice only for the same job, even if events arrived before the POST.
+  if (
+    approvedJob &&
+    (tickets.some((item) => item.jobId === approvedJob) ||
+      snapshot.jobs.some(
+        (item) =>
+          item.id === approvedJob && !["running", "queued", "completed"].includes(item.status),
+      ))
+  )
+    notice();
   const cards = [...tasks, ...tickets.map(review)];
   $("#count").textContent = String(cards.length);
   $("#tickets").replaceChildren(...(cards.length ? cards : [node("p", "已全部处理", "empty")]));
@@ -333,7 +345,7 @@ async function submit(path, body) {
   buttons();
   notice();
   try {
-    const { outcome } = await request(path, body, AbortSignal.timeout(18000));
+    const { outcome, jobId } = await request(path, body, AbortSignal.timeout(18000));
     if (session !== grant) return;
     if (path === "jobs") {
       lastJob = undefined;
@@ -348,7 +360,7 @@ async function submit(path, body) {
             : "请在动态中核对任务状态。",
       );
     } else if (outcome === "approved" && body.decision === "approve") {
-      notice("已批准一次，请在动态中查看执行结果。");
+      notice("已批准一次，请在动态中查看执行结果。", jobId);
     } else if (outcome === "rejected" && body.decision === "reject") {
       notice("已拒绝本次请求。");
     } else {

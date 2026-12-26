@@ -2,6 +2,9 @@
 // a pinned synthetic certificate, and the same TLS/SQLite rig as the Node tests.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import { startTrial } from "../apps/sine/src/bot/harness.ts";
+import { botFor } from "../apps/sine/src/bot/domain.ts";
 import * as NodeModule from "node:module";
 import * as NodeTest from "node:test";
 import * as NodePath from "node:path";
@@ -12,7 +15,7 @@ const { chromium } = NodeModule.createRequire(new URL("../apps/web/package.json"
   "playwright",
 );
 NodeTest.test(
-  "mobile PWA • same-origin pairing, offline resync, one decision, dispatch, revoke",
+  "mobile PWA • pairing, offline resync, dispatch, refusal, backoff, re-review and revocation",
   { timeout: 60000 },
   async (t) => {
     const r = rig(t);
@@ -142,6 +145,7 @@ NodeTest.test(
     await page.getByText("已全部处理").waitFor();
     NodeAssert.equal(r.f.sent.length, 1);
     NodeAssert.equal(r.f.job(id).status, "completed");
+    await page.getByText("已批准一次", { exact: false }).waitFor();
     await find("[data-page=dispatch]").click();
     await find("#bot").selectOption(botId);
     await find("#prompt").fill("为下一次例会准备三个讨论提纲。");
@@ -209,6 +213,39 @@ NodeTest.test(
     await page.getByText("已全部处理").waitFor();
     NodeAssert.equal(await find("#pairing").isVisible(), false);
     NodeAssert.equal(r.f.sent.length, 1);
+    const reviewer = e.configure({
+      name: "日程助理",
+      slug: "calendar",
+      model: "gpt-5.4",
+      provider: "codex",
+      files: true,
+    });
+    const trial = startTrial(e, {
+      botId: reviewer,
+      generation: 1,
+      key: NodeCrypto.randomUUID(),
+      once: true,
+      draft: "- 校对议程\n- 校对议程",
+    });
+    const root = e.s.get("SELECT root_job_id id FROM harness_trials WHERE trial_id=?", trial).id;
+    await e.active.get(root);
+    await find(".approve").waitFor();
+    const library = NodePath.join(e.s.vault(botFor(e.s, reviewer)), "EXPERIENCE.md");
+    const local = "只保留在本机的既有经验\n";
+    NodeFS.writeFileSync(library, local, { mode: 0o600 });
+    await find(".approve").click();
+    await find("#commit").click();
+    await page.getByText("旧审批已失效", { exact: false }).waitFor();
+    NodeAssert.match(await find("#tickets h2").textContent(), /已变化.*重新确认/u);
+    NodeAssert.doesNotMatch(await find("#tickets").textContent(), /只保留在本机/u);
+    NodeAssert.match(await find("#tickets pre").textContent(), /重复 1→0/u);
+    NodeAssert.doesNotMatch(await find("#notice").textContent(), /已批准/u);
+    await capture("ReReview");
+    await find(".reject").click();
+    await find("#commit").click();
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(NodeFS.readFileSync(library, "utf8"), local);
+    NodeAssert.equal(r.f.sent.length, 1);
     const compact = await context.browser().newPage({
       viewport: { width: 320, height: 640 },
       deviceScaleFactor: 2,
@@ -228,7 +265,9 @@ NodeTest.test(
     await compact.locator("#pair-form button").click();
     await compact.getByText("已全部处理").waitFor();
     await compact.locator("[data-page=activity]").click();
-    await compact.locator(".tag.completed").waitFor();
+    const completed = compact.locator(".tag.completed");
+    await completed.first().waitFor();
+    NodeAssert.equal(await completed.count(), 4);
     await capture("Compact", compact);
     await compact.close();
     const device = (await r.manage("listDevices")).devices[0];
@@ -238,7 +277,7 @@ NodeTest.test(
     NodeAssert.equal(await find("#code").inputValue(), "");
     NodeAssert.equal(
       routes.filter(([method, path]) => method === "POST" && path.endsWith("/decide")).length,
-      4,
+      6,
     );
     NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 2);
     NodeAssert.deepEqual(errors, []);
