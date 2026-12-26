@@ -1,6 +1,10 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
+import * as NodePath from "node:path";
+import * as NodeFS from "node:fs";
+import { project } from "./bot-fixture.mjs";
+import { botFor } from "../apps/sine/src/bot/domain.ts";
 import { loopback, privatePort } from "../apps/sine/src/remote/listener.ts";
 import {
   rig,
@@ -809,5 +813,98 @@ NodeTest.test(
       NodeAssert.ok(!(await r.call("inbox")).body.tickets.some((t) => t.id === card.id));
     }
     NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "phone re-review discloses only the exact new experience and binds a fresh conflict",
+  async (t) => {
+    const r = rig(t),
+      { f } = r,
+      e = f.engine();
+    await r.pair();
+    const file = NodePath.join(e.s.vault(botFor(e.s, f.botId)), "EXPERIENCE.md");
+    const original = "不相关的旧经验\n";
+    NodeFS.writeFileSync(file, original, { mode: 0o600 });
+    const prepare = async (target = "EXPERIENCE.md") => {
+      const trialId = startTrial(e, {
+        botId: f.botId,
+        generation: 1,
+        key: NodeCrypto.randomUUID(),
+        once: true,
+        draft: "- 校对\n- 校对",
+        target,
+      });
+      const { id } = e.s.get("SELECT root_job_id id FROM harness_trials WHERE trial_id=?", trialId);
+      await e.active.get(id);
+      return (await r.call("inbox")).body.tickets.find((t) => t.jobId === id);
+    };
+    const first = await prepare(),
+      second = await prepare();
+    NodeAssert.equal(first.conflict, false);
+    for (const card of [first, second]) {
+      NodeAssert.ok(card.revision);
+      NodeAssert.match(card.detail, /EXPERIENCE\.md\n\+ 对照 .+重复 1→0/u);
+      NodeAssert.ok(!card.detail.includes(original));
+      const { offer } = JSON.parse(f.job(card.jobId).scope_json);
+      NodeAssert.ok(card.detail.endsWith("+ " + offer.addition));
+      NodeAssert.ok(
+        f
+          .engine()
+          .snapshot()
+          .tickets.find((t) => t.id === card.id)
+          .prompt.includes(original),
+      );
+    }
+    for (const card of [first, second]) {
+      NodeAssert.equal((await choose(r, card)).status, 200);
+      await e.active.get(card.jobId);
+    }
+    const replaced = (await r.call("inbox")).body.tickets[0];
+    NodeAssert.ok(replaced.conflict);
+    NodeAssert.match(replaced.title, /已变化.*重新确认/u);
+    NodeAssert.equal(replaced.detail, second.detail);
+    NodeAssert.notEqual(replaced.revision, second.revision);
+    NodeAssert.equal((await choose(r, second)).status, 409);
+    NodeAssert.equal((await choose(r, { ...replaced, revision: second.revision })).status, 409);
+    NodeAssert.equal((await choose(r, replaced)).status, 200);
+    await e.active.get(second.jobId);
+    NodeAssert.equal(
+      NodeFS.readFileSync(file, "utf8"),
+      original + [first, second].map((x) => x.detail.split("+ ")[1] + "\n").join(""),
+    );
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "mobile sandbox and merge cards identify even same-name checkouts and show every safe hunk",
+  async (t) => {
+    const r = rig(t),
+      e = r.f.engine();
+    await r.pair();
+    const first = project(r.f),
+      id = await first.start();
+    const get = async (jobId) =>
+      (await r.call("inbox")).body.tickets.find((t) => t.jobId === jobId);
+    const check = await get(id);
+    NodeAssert.ok(check.revision);
+    NodeAssert.match(check.detail, /fixture.+main.+build\.mjs/u);
+    NodeAssert.ok(!check.detail.includes(first.repo));
+    NodeAssert.equal((await choose(r, check)).status, 200);
+    await e.active.get(id);
+    const merge = await get(id);
+    NodeAssert.ok(merge.revision);
+    NodeAssert.match(merge.detail, /fixture.+main/u);
+    NodeAssert.match(merge.detail, /-old\n\+new/u);
+    NodeAssert.equal(merge.detail, r.f.ticket().prompt);
+    NodeAssert.equal((await choose(r, merge, "reject")).status, 200);
+    NodeAssert.equal(first.read(), "old\n");
+    const second = project(r.f),
+      other = await get(await second.start());
+    NodeAssert.match(other.detail, /fixture.+main.+build\.mjs/u);
+    NodeAssert.notEqual(other.detail, check.detail);
+    NodeAssert.equal((await choose(r, other, "reject")).status, 200);
+    NodeAssert.equal(second.read(), "old\n");
   },
 );

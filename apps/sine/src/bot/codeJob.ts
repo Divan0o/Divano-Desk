@@ -14,7 +14,14 @@ import {
 import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Check } from "./sandbox.ts";
-import { Worktree, validateTarget, type Base, type Change, type Checkpoints } from "./worktree.ts";
+import {
+  Worktree,
+  projectTarget,
+  validateTarget,
+  type Base,
+  type Change,
+  type Checkpoints,
+} from "./worktree.ts";
 
 export type CodeScope = {
   checkpoints?: Checkpoints;
@@ -169,7 +176,7 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
       s.tx(() =>
         requestApproval(s, current(e, id), clock(), undefined, {
           kind: "sandbox.run",
-          preview: scope.base!.branch + " · " + labels[scope.check],
+          preview: projectTarget(scope.base!) + " · " + labels[scope.check],
         }),
       );
       return;

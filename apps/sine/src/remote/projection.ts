@@ -1,3 +1,4 @@
+import { experienceDelta } from "../bot/memory.ts";
 import { jobFor } from "../bot/domain.ts";
 import type { BotEngine } from "../bot/orchestrator.ts";
 import { botViews, pendingReviews, recent } from "../bot/projections.ts";
@@ -64,13 +65,28 @@ function review(t: Ticket, access: Access) {
     };
   if (title && (risk === "L3") === (t.kind === "provider.send")) {
     try {
-      const detail = mobileText(t.prompt, 16384, true);
+      // Older code-action tickets lack a project identifier. Require a
+      // fresh local review instead of displaying an ambiguous target.
+      if (t.kind === "sandbox.run" || t.kind === "worktree.merge")
+        need(/^(?:合并到 )?项目 .+ · [A-P]{10} · /u.test(t.prompt), invalid);
+      const detail = mobileText(
+        t.kind === "experience.append" ? experienceDelta(t.prompt, t.addition) : t.prompt,
+        16384,
+        true,
+      );
       const model = risk === "L3" ? mobileText(t.model, 100) : null;
-      const view = { ...base, title, detail, model };
+      const conflict = !!t.conflict;
+      const view = {
+        ...base,
+        conflict,
+        title: conflict ? "内容已变化，请重新确认 · " + title : title,
+        detail,
+        model,
+      };
       // Bind this exact presentation to one device. The approval credential
       // itself stays in the daemon even if the mobile session is compromised.
       const revision = NodeCrypto.createHmac("sha256", access.digest)
-        .update(JSON.stringify([view, t.kind, t.token]))
+        .update(JSON.stringify([view, t.kind, t.token, t.binding]))
         .digest("base64url");
       return { ...view, revision };
     } catch {

@@ -36,6 +36,22 @@ function target(j: Job) {
   };
 }
 export const libraryFull = "追加后将超过 16 KB，未生成写入提案。";
+const capacityWarning = "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n";
+const addedLines = (addition: string) =>
+  addition
+    .split("\n")
+    .map((line) => "+ " + line)
+    .join("\n");
+
+// The new lines come from the signed-off offer, never from interpreting user
+// content in the existing file as a diff. Keep the desktop context local.
+export function experienceDelta(preview: string, addition: string | null) {
+  need(addition, invalid);
+  const header = (preview.startsWith(capacityWarning) ? capacityWarning : "") + "EXPERIENCE.md\n";
+  const added = addedLines(harnessText(addition));
+  need(preview.startsWith(header) && preview.endsWith("\n" + added), invalid);
+  return header + added;
+}
 function proposal(body: string, addition: string, name: LibraryFile) {
   const prefix = body && !body.endsWith("\n") ? body + "\n" : body;
   const next = prefix + addition + "\n";
@@ -49,10 +65,7 @@ function proposal(body: string, addition: string, name: LibraryFile) {
       .slice(0, -1)
       .map((line) => "  " + line + "\n")
       .join("") +
-    addition
-      .split("\n")
-      .map((line) => "+ " + line)
-      .join("\n");
+    addedLines(addition);
   return { next, diff: text(diff, 49152, true) };
 }
 export function previewAppend(
@@ -66,10 +79,7 @@ export function previewAppend(
   const base = memory(vault(s, j), name);
   if (isTrialJob(j) && base.body) harnessText(base.body, 16384);
   const { next, diff } = proposal(base.body, addition, name);
-  const warning =
-    name === "EXPERIENCE.md" && Buffer.byteLength(next) > 8192
-      ? "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n"
-      : "";
+  const warning = name === "EXPERIENCE.md" && Buffer.byteLength(next) > 8192 ? capacityWarning : "";
   return {
     change: { base: base.digest, target: hash(next), diff, conflict },
     preview: warning + diff,

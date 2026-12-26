@@ -38,7 +38,7 @@ import { safeIssue, DesktopStore } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { botViews, listJobs, jobDetail, pending } from "../apps/sine/src/bot/projections.ts";
 
-import { approveLive, fixture, native, plan, receipt, settings } from "./bot-fixture.mjs";
+import { approveLive, fixture, native, plan, project, receipt, settings } from "./bot-fixture.mjs";
 
 NodeTest.test(
   "upgrade real v1 in place twice without losing a job, approval, receipt or cursor",
@@ -1040,63 +1040,6 @@ if(!child)assert.equal(cp.spawnSync(process.execPath,["test.mjs","child"],{timeo
   },
 );
 
-function project(f, seed) {
-  const e = f.engine();
-  // A random basename can resemble a sensitive identifier in a merge preview.
-  const repo = NodePath.join(NodeFS.mkdtempSync(NodePath.join(f.home, "repo-")), "fixture");
-  NodeFS.mkdirSync(repo, { mode: 0o700 });
-  const git = (cwd, ...args) =>
-    NodeChildProcess.execFileSync(
-      "/usr/bin/git",
-      [
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "user.name=Offline",
-        "-c",
-        "user.email=offline@localhost.invalid",
-        ...args,
-      ],
-      {
-        cwd,
-        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    );
-  git(repo, "init", "-b", "main");
-  NodeFS.writeFileSync(
-    NodePath.join(repo, "build.mjs"),
-    'import fs from "node:fs";fs.writeFileSync("answer.txt","new\\n")',
-  );
-  NodeFS.writeFileSync(NodePath.join(repo, "answer.txt"), "old\n");
-  seed?.(repo);
-  git(repo, "add", ".");
-  git(repo, "commit", "-m", "fixture");
-  const head = git(repo, "rev-parse", "HEAD").trim();
-  e.projects = {
-    resolve: async (root) => ({ root, head, branch: "main" }),
-    baseline: async (cwd) => NodeAssert.equal(git(cwd, "rev-parse", "HEAD").trim(), head),
-    snapshot: async (cwd) => git(cwd, "diff", "HEAD"),
-  };
-  const start = async () => {
-    const id = dispatchCode(e, {
-      botId: f.botId,
-      repo,
-      key: NodeCrypto.randomUUID(),
-      check: "build",
-    });
-    await e.active.get(id);
-    return id;
-  };
-  return {
-    start,
-    git: (...args) => git(repo, ...args),
-    head,
-    repo,
-    read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
-  };
-}
 NodeTest.test(
   "sandbox unavailable never spawns an unconfined check, including after L2 approval",
   async (t) => {

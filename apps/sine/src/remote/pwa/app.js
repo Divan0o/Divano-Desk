@@ -155,7 +155,9 @@ function review(ticket) {
   card.querySelector(".target").textContent = ticket.model
     ? ticket.model + " · 仅本次文字，可能消耗额度"
     : ticket.revision
-      ? "请核对以下完整改动或操作"
+      ? ticket.conflict
+        ? "旧审批已失效，请核对基于最新版本的新增内容"
+        : "请核对以下完整改动或操作"
       : "仅在本机可用";
   card.querySelector("pre").textContent = ticket.detail;
   card.querySelector(".time").textContent =
