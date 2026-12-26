@@ -1,4 +1,5 @@
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthFilesystemWriteScope,
   ProviderDriverKind,
@@ -25,7 +26,10 @@ import { BotEngine } from "./orchestrator.ts";
 import { TextProvider } from "./provider.ts";
 import { badCheckpoint, invalid, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
 
-type Service = { engine: BotEngine; refresh: Effect.Effect<void> };
+import { credentials } from "../remote/credentials.ts";
+import { RemoteApproval } from "../remote/listener.ts";
+
+type Service = { remote: RemoteApproval; engine: BotEngine; refresh: Effect.Effect<void> };
 export class BotService extends Context.Service<BotService, Service | null>()(
   "@sine/mac-build/bot/rpc/BotService",
 ) {}
@@ -93,17 +97,39 @@ export const layer = Layer.effect(
         });
       }
     }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("1 second")), Effect.forkScoped);
-    return { engine, refresh };
+    const auth = yield* credentials;
+    const remote = yield* Effect.acquireRelease(
+      Effect.sync(
+        () =>
+          new RemoteApproval(
+            { engine, refresh: (signal) => runPromise(refresh, { signal }) },
+            auth,
+          ),
+      ),
+      (r) => Effect.sync(() => r.close()),
+    );
+    return { engine, refresh, remote };
   }),
 );
 const known = [invalid, stale, unavailable, unsafe, badCheckpoint];
-export function botHandlers(service: Service | null, session: AuthenticatedSession) {
+export function botHandlers(
+  service: Service | null,
+  session: AuthenticatedSession,
+  localTransport = false,
+) {
   const allowed =
     session.method === "browser-session-cookie" &&
     session.subject === "one-time-token" &&
     session.scopes.includes(AuthOrchestrationOperateScope) &&
     session.scopes.includes(AuthFilesystemWriteScope);
   const engine = allowed ? service?.engine : undefined;
+  const manage = (method: Parameters<RemoteApproval["manage"]>[0]) => (input: unknown) =>
+    service && allowed && localTransport && session.scopes.includes(AuthAccessWriteScope)
+      ? Effect.tryPromise({
+          try: (signal) => service.remote.manage(method, input, signal),
+          catch: safeIssue,
+        }).pipe(Effect.orElseSucceed(() => ({ ok: false, issue: "unavailable" })))
+      : Effect.succeed({ ok: false, issue: "unavailable" });
   const run = Effect.fn("BotService.run")(function* (
     fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void>,
     check = true,
@@ -126,6 +152,10 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     );
   return SineBotRpcGroup.toLayer(
     SineBotRpcGroup.of({
+      "remote.getStatus": manage("getStatus"),
+      "remote.createPairSession": manage("createPairSession"),
+      "remote.listDevices": manage("listDevices"),
+      "remote.revokeDevice": manage("revokeDevice"),
       "bots.list": () => read((e) => botViews(e.s)),
       "bots.get": ({ botId }) => read((e) => botViews(e.s, botId)[0] ?? null),
       "bots.syncMarkdownFiles": (p) =>

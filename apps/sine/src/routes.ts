@@ -3,6 +3,9 @@
 // Keeps real environment metadata, authentication, exact static identity files, and /ws RPC.
 import { SineBotRpcGroup, EnvironmentHttpApi } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import { loopback } from "./remote/listener.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -160,19 +163,23 @@ const layerSineSessionWsRoute = Layer.unwrap(
     const sql = yield* SqlClient.SqlClient;
     const bots = yield* BotService;
     return Ws.makeWsRoute((connection) =>
-      RpcServer.make(SineSessionWsRpcGroup, Ws.WS_RPC_SERVER_OPTIONS).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            connection.middleware,
-            botHandlers(bots, connection.session),
-            Ws.layerSessionWsRpc(connection).pipe(
-              // Handler-context reporters see only request defects, not server-wide defects.
-              Layer.provide(DefectReporter.layer),
-              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const local = loopback(NodeHttpServerRequest.toIncomingMessage(request));
+        return yield* RpcServer.make(SineSessionWsRpcGroup, Ws.WS_RPC_SERVER_OPTIONS).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              connection.middleware,
+              botHandlers(bots, connection.session, local),
+              Ws.layerSessionWsRpc(connection).pipe(
+                // Handler-context reporters see only request defects, not server-wide defects.
+                Layer.provide(DefectReporter.layer),
+                Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      }),
     );
   }),
 );
