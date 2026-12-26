@@ -1,4 +1,4 @@
-import { NodeCrypto } from "./platform.ts";
+import { assertAction, claimAction, localReceipt, stageSandbox } from "./ledger.ts";
 import { requestApproval } from "./approvals.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import {
@@ -11,7 +11,7 @@ import {
   type Action,
   type Job,
 } from "./domain.ts";
-import { hash, protocolUUID, invalid, need, stale } from "./guards.ts";
+import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Check } from "./sandbox.ts";
 import { Worktree, validateTarget, type Base, type Change } from "./worktree.ts";
@@ -63,79 +63,60 @@ function current(e: BotEngine, id: string) {
   );
   return j;
 }
-function claim(e: BotEngine, id: string, kind: "sandbox.run" | "worktree.merge", action?: Action) {
-  const { s, clock } = e;
+function claim(e: BotEngine, id: string, kind: "sandbox.run" | "worktree.merge", a?: Action) {
+  const { s, provider, clock } = e;
   return s.tx(() => {
-    const j = current(e, id);
-    const now = clock();
-    const key = action?.action_id ?? NodeCrypto.randomUUID();
-    if (action) {
-      need(
-        action.status === "pending_exec" &&
-          action.action_kind === kind &&
-          action.payload_sha256 === hash(action.payload_json) &&
-          JSON.parse(action.payload_json).scope === hash(j.scope_json),
-        stale,
-      );
-      need(
-        s.run(
-          `UPDATE action_executions SET status='executing',attempt_count=1,updated_at=? WHERE action_id=? AND status='pending_exec'
-        AND EXISTS (SELECT 1 FROM approval_tickets WHERE ticket_id=? AND status='approved' AND action_kind=? AND payload_sha256=?)`,
-          now,
-          key,
-          action.ticket_id,
-          kind,
-          action.payload_sha256,
-        ) === 1,
-        stale,
-      );
-    } else {
-      need(tier(s, j) === "L1B_SANDBOX_EXEC" && kind === "sandbox.run", invalid);
-      const payload = JSON.stringify({ scope: hash(j.scope_json) });
-      s.run(
-        `INSERT INTO action_executions(action_id,job_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,attempt_count,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,'executing',1,?,?)`,
-        key,
-        id,
-        j.bot_id,
-        kind,
-        j.input_prompt,
-        payload,
-        hash(payload),
-        NodeCrypto.randomUUID(),
-        j.auth_generation,
-        now,
-        now,
-      );
-    }
-    saveCheckpoint(s, j);
-    s.event("action", key, "executing", now);
-    return key;
+    const j = current(e, id),
+      now = clock();
+    const action = a ?? stageSandbox(s, j, now);
+    return claimAction(s, jobFor(s, id), provider, action, kind, now);
   });
 }
-function receipt(e: BotEngine, j: Job, key: string, ok: boolean) {
-  const status = ok ? "confirmed_success" : "confirmed_failed";
+
+// Resolve the local effect by its approved tree, parent and destination ref.
+// If any identity has diverged, keep the human verification card intact.
+export async function verifyMerge(e: BotEngine, a: Action, signal: AbortSignal) {
+  const { s, provider, clock } = e;
+  const j = jobFor(s, a.job_id);
+  const scope: CodeScope = JSON.parse(j.scope_json);
   need(
-    e.s.run(
-      "UPDATE action_executions SET status=?,receipt_json=?,updated_at=? WHERE action_id=? AND status='executing'",
-      status,
-      JSON.stringify({ via: "desktop", id: key }),
-      e.clock(),
-      key,
-    ) === 1,
+    scope.change &&
+      validCheckpoint(s, j) &&
+      authorized(s, j, provider) &&
+      tier(s, j) !== "L0_READONLY" &&
+      j.status === "needs_verification",
     stale,
   );
-  saveCheckpoint(e.s, j);
-  e.s.event("action", key, status, e.clock());
+  const view = new Worktree(j.workspace_path, j.job_id, signal);
+  need((await view.inspect(scope.change)) === "merged" && !e.closing, stale);
+  s.tx(() => {
+    const job = jobFor(s, j.job_id);
+    need(
+      job.status === "needs_verification" &&
+        job.scope_json === j.scope_json &&
+        a.status === "outcome_unknown",
+      stale,
+    );
+    transition(s, job, "running", clock());
+    const running = jobFor(s, j.job_id);
+    assertAction(s, running, provider, a, "worktree.merge");
+    localReceipt(s, running, a, clock());
+  });
 }
+
 export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   const { s, clock, projects, sandbox } = e;
   need(projects, invalid);
   let j = jobFor(s, id);
-  const a = actionsFor(s, id).at(-1);
+  let a = actionsFor(s, id).at(-1);
   if (a?.status === "executing") {
-    e.record(a);
-    return;
+    if (!e.record(a)) return;
+    a = actionsFor(s, id).at(-1);
+  }
+  if (a?.status === "outcome_unknown") {
+    if (a.action_kind !== "worktree.merge") return;
+    await verifyMerge(e, a, signal);
+    return e.finishJob(jobFor(s, id));
   }
   if (j.status !== "running") return;
   j = current(e, id);
@@ -147,10 +128,9 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
     if (a.status !== "confirmed_success") {
       const key = claim(e, id, "worktree.merge", a);
       await workspace.merge(scope.change);
-      s.tx(() => receipt(e, current(e, id), key, true));
+      s.tx(() => localReceipt(s, current(e, id), key, clock()));
     }
-    s.tx(() => transition(s, current(e, id), "completed", clock()));
-    return;
+    return e.finishJob(current(e, id));
   }
   const persist = () =>
     s.tx(() => {
@@ -169,7 +149,7 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
     persist();
   }
   if (a?.status !== "confirmed_success") {
-    if (!a) await workspace.pristine(scope.base);
+    await workspace.pristine(scope.base);
     const ready = (a || tier(s, j) === "L1B_SANDBOX_EXEC") && (await sandbox.available(cwd, id));
     if (e.closing) return;
     if (!ready) {
@@ -190,19 +170,16 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
     if (e.closing || jobFor(s, id).status !== "running") return;
     s.tx(() => {
       const job = current(e, id);
-      receipt(e, job, key, ok);
+      localReceipt(s, job, key, clock(), ok);
       if (!ok) transition(s, job, "failed", clock(), "check");
     });
     if (!ok) return;
   }
   const result = await workspace.review(projects, scope.base);
   if (e.closing) return;
+  if (!result) return e.finishJob(current(e, id));
   s.tx(() => {
-    const job = current(e, id);
-    if (!result) {
-      transition(s, job, "completed", clock());
-      return;
-    }
+    current(e, id);
     s.run(
       "UPDATE job_runs SET scope_json=? WHERE job_id=?",
       JSON.stringify({ ...scope, change: result.change }),

@@ -48,7 +48,7 @@ export type Job = Binding & {
 export type Action = {
   action_id: string;
   action_kind: string;
-  ticket_id: string;
+  ticket_id: string | null;
   job_id: string;
   bot_id: string;
   payload_sha256: string;

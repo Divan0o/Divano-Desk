@@ -116,12 +116,15 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     session.scopes.includes(AuthFilesystemWriteScope);
   const engine = allowed ? service?.engine : undefined;
   const run = Effect.fn("BotService.run")(function* (
-    fn: (e: BotEngine) => string | void,
+    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void>,
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
     if (check) yield* service.refresh;
-    return yield* Effect.try({ try: () => fn(engine), catch: (error) => safeIssue(error) }).pipe(
+    return yield* Effect.tryPromise({
+      try: async (signal) => fn(engine, signal),
+      catch: (error) => safeIssue(error),
+    }).pipe(
       Effect.match({
         onSuccess: (id) => (id ? { ok: true, id } : { ok: true }),
         onFailure: (message) => ({ ok: false, issue: String(known.indexOf(message)) }),
@@ -145,10 +148,11 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
       "jobs.cancel": (input) => run((e) => e.cancel(input.jobId), false),
       "approvals.decide": (input) => run((e) => e.decide(input), input.decision === "approve"),
       "jobs.verifyUnknownAction": (input) =>
-        run((e) => {
-          e.verify(input.jobId, input.actionId, input.attempt, input.choice);
-          e.schedule(input.jobId);
-        }, input.choice === "resend"),
+        run(
+          (e, signal) =>
+            e.verifyJob(input.jobId, input.actionId, input.attempt, input.choice, signal),
+          input.choice !== "abort",
+        ),
       "bots.setAutoTrigger": (input) => run((e) => e.routines.arm(input), false),
       "routines.upsert": (input) => run((e) => e.routines.upsert(input), false),
       "routines.list": () => read((e) => e.routines.list()),

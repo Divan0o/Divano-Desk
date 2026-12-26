@@ -1,6 +1,7 @@
 import { appearance, updateUiSynth } from "./tracks.ts";
 import type { JobCli } from "./cli.ts";
-import { runCode } from "./codeJob.ts";
+import { settle } from "./ledger.ts";
+import { runCode, verifyMerge } from "./codeJob.ts";
 import type { Projects } from "./worktree.ts";
 import { escalate } from "./handoff.ts";
 import { Seatbelt } from "./sandbox.ts";
@@ -305,12 +306,7 @@ export class BotEngine extends Executions {
     need(["queued", "running", "needs_approval", "blocked"].includes(j.status), stale);
     const active = actionsFor(s, id).find((a) => a.status === "executing");
     if (active) {
-      s.run(
-        "UPDATE action_executions SET status='outcome_unknown',unknown_reason='interrupted',updated_at=? WHERE action_id=?",
-        now,
-        active.action_id,
-      );
-      s.event("action", active.action_id, "outcome_unknown", now);
+      need(settle(s, j, active, now, null, false, "interrupted"), stale);
       transition(s, j, "needs_verification", now, "unknown");
     } else transition(s, j, "cancelled", now);
     s.run(
@@ -399,7 +395,11 @@ export class BotEngine extends Executions {
             ? "result.md"
             : actions.at(-1)?.action_kind === "memory.append"
               ? "MEMORY.md"
-              : "已核对");
+              : j.workspace_mode === "git_worktree"
+                ? actions.at(-1)?.action_kind === "worktree.merge"
+                  ? "已合并改动"
+                  : "隔离检查完成"
+                : "已核对");
         const digest = appendRunlog(s.vault(b), j.job_id, entry);
         s.run(
           "INSERT INTO runlog_entries VALUES(?,?,?,?,?)",
@@ -418,6 +418,23 @@ export class BotEngine extends Executions {
       j.job_id,
     );
     transition(s, j, failed ? "failed" : "completed", this.clock(), failed ? "provider" : null);
+  }
+  async verifyJob(
+    id: string,
+    action: string,
+    attempt: number,
+    choice: string,
+    signal: AbortSignal,
+  ) {
+    const a = actionsFor(this.s, id).at(-1);
+    need(
+      a && a.action_id === action && a.attempt_count === attempt && a.status === "outcome_unknown",
+      stale,
+    );
+    if (a.action_kind === "worktree.merge" && choice === "completed") {
+      await verifyMerge(this, a, signal);
+    } else this.verify(id, action, attempt, choice);
+    this.schedule(id);
   }
   async drive(id: string) {
     const s = this.s;
@@ -466,8 +483,11 @@ export class BotEngine extends Executions {
       }
       if (current?.status !== "confirmed_success") return;
     }
-    await this.writers.write(vault(s, job), () => {
-      if (!this.closing) this.complete(id);
+    await this.finishJob(job);
+  }
+  async finishJob(job: Job) {
+    await this.writers.write(vault(this.s, job), () => {
+      if (!this.closing) this.complete(job.job_id);
     });
   }
   private complete(id: string) {

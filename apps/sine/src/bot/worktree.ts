@@ -169,6 +169,7 @@ export class Worktree {
     this.check();
   }
   async pristine(base: Base) {
+    await this.clean(base);
     need(
       (await this.linked(base)) === base.head &&
         !(await this.git(

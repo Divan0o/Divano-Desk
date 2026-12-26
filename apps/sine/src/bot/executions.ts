@@ -10,6 +10,7 @@ import {
   type Receipt,
   type Worker,
 } from "./domain.ts";
+import { claimAction, settle } from "./ledger.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -93,20 +94,7 @@ export class Executions {
         transition(s, j, "blocked", now, "checkpoint");
         return;
       }
-      need(
-        s.run(
-          `UPDATE action_executions SET status='executing',attempt_count=attempt_count+1,updated_at=?
-       WHERE action_id=? AND status='pending_exec' AND action_kind='provider.send'
-       AND EXISTS(SELECT 1 FROM approval_tickets t WHERE t.ticket_id=action_executions.ticket_id AND t.status='approved'
-       AND t.job_id=action_executions.job_id AND t.payload_sha256=action_executions.payload_sha256 AND t.auth_generation=action_executions.auth_generation)`,
-          now,
-          a.action_id,
-        ) === 1,
-        invalid,
-      );
-      s.event("action", a.action_id, "executing", now);
-      saveCheckpoint(s, j);
-      return { ...a, status: "executing", attempt_count: a.attempt_count + 1 };
+      return claimAction(s, j, this.provider, a, "provider.send", now);
     });
   }
   record(a: Action, receipt?: Receipt) {
@@ -116,32 +104,11 @@ export class Executions {
       const now = this.clock();
       const j = jobFor(s, a.job_id);
       const data = receiptData(receipt);
-      const next = !data
-        ? "outcome_unknown"
-        : receipt?.outcome === "success"
-          ? "confirmed_success"
-          : "confirmed_failed";
-      const valid = validCheckpoint(s, j);
-      const changed = s.run(
-        `UPDATE action_executions SET status=?,receipt_json=?,updated_at=?,unknown_reason=?
-       WHERE action_id=? AND status=? AND attempt_count=? AND job_id=? AND external_idem_key=?`,
-        next,
-        data ?? null,
-        now,
-        data ? null : "missing_receipt",
-        a.action_id,
-        a.status,
-        a.attempt_count,
-        j.job_id,
-        a.external_idem_key,
-      );
-      if (changed !== 1) return false;
-      s.event("action", a.action_id, next, now);
+      if (!settle(s, j, a, now, data ?? null, receipt?.outcome === "success")) return false;
       if (j.status === "running" || j.status === "blocked" || j.status === "needs_verification") {
         if (!data && j.status !== "needs_verification")
           transition(s, j, "needs_verification", now, "unknown");
         if (data && j.status === "needs_verification") transition(s, j, "running", now);
-        if (valid) saveCheckpoint(s, j);
       }
       return true;
     });
@@ -159,6 +126,8 @@ export class Executions {
       );
       const now = this.clock();
       const resume = choice === "resend";
+      // A merge is provable locally. A manual assertion is never sufficient.
+      need(a.action_kind !== "worktree.merge" || choice !== "completed", stale);
       need(resume || choice === "completed" || choice === "abort", invalid);
       const valid = validCheckpoint(s, j);
       if (resume) need(valid && authorized(s, j, this.provider), stale);

@@ -14,6 +14,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeNet from "node:net";
 import { delegate } from "../apps/sine/src/bot/handoff.ts";
 import { JobCli, checkUid } from "../apps/sine/src/bot/cli.ts";
+import { Worktree } from "../apps/sine/src/bot/worktree.ts";
 import { regularChanges } from "../apps/sine/src/bot/gitModes.ts";
 import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
@@ -1527,6 +1528,7 @@ NodeTest.test("raw Git validation checks both modes, hashes and complete NUL rec
 
 NodeTest.test(
   "a cancellation interrupts a slow Git child before releasing its checkout",
+  { timeout: 2000 },
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
@@ -1555,11 +1557,9 @@ NodeTest.test(
       check: "lint",
     });
     await start.promise;
-    const when = performance.now();
     e.cancel(id);
     NodeAssert.equal(await end.promise, "SIGTERM");
     await e.active.get(id);
-    NodeAssert.ok(performance.now() - when < 2000);
     NodeAssert.equal(f.job(id).status, "cancelled");
     NodeAssert.equal(NodeFS.existsSync(NodePath.join(p.repo, ".git/worktrees")), false);
   },
@@ -1586,3 +1586,117 @@ NodeTest.test("recovery after checkout reuses the exact task worktree", async (t
   NodeAssert.equal(p.git("worktree", "list", "--porcelain").split("worktree ").length, 3);
   NodeAssert.equal(p.git("rev-parse", "HEAD").trim(), p.head);
 });
+
+for (const automatic of [false, true]) {
+  NodeTest.test(
+    "explicit retry after an interrupted " +
+      (automatic ? "automatic" : "approved") +
+      " sandbox is bound to the next attempt",
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        p = project(f);
+      if (automatic) e.configure({ ...settings, sandbox: true }, f.botId, 1);
+      t.mock.method(e.sandbox, "available", async () => true);
+      t.mock.method(e.sandbox, "run", async () => {
+        e.closing = true;
+        return false;
+      });
+      const id = await p.start();
+      if (!automatic) await approveLive(e, id);
+      const a = f.action(id);
+      NodeAssert.equal(a.attempt_count, 1);
+      NodeAssert.equal(a.status, "executing");
+      await f.restart();
+      const next = f.engine();
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      const run = t.mock.method(next.sandbox, "run", async () => {
+        throw new Error("offline");
+      });
+      t.mock.method(next.sandbox, "available", async () => true);
+      next.verify(id, a.action_id, 1, "resend");
+      next.schedule(id);
+      await next.active.get(id);
+      NodeAssert.equal(run.mock.callCount(), 1);
+      NodeAssert.equal(f.action(id).attempt_count, 2);
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      NodeAssert.throws(() => next.verify(id, a.action_id, 1, "abort"));
+      next.verify(id, a.action_id, 2, "abort");
+      NodeAssert.equal(f.job(id).status, "failed");
+    },
+  );
+}
+NodeTest.test(
+  "recovery independently proves a merged revision and never repeats the merge",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      p = project(f);
+    e.configure({ ...settings, sandbox: true }, f.botId, 1);
+    const id = await p.start();
+    const real = Worktree.prototype.merge;
+    const merge = t.mock.method(Worktree.prototype, "merge", async function (change) {
+      await real.call(this, change);
+      e.closing = true;
+    });
+    await approveLive(e, id);
+    const head = p.git("rev-parse", "HEAD").trim();
+    NodeAssert.notEqual(head, p.head);
+    NodeAssert.equal(actionsFor(e.s, id).at(-1).status, "executing");
+    await f.restart();
+    NodeAssert.equal(f.job(id).status, "completed");
+    NodeAssert.equal(merge.mock.callCount(), 1);
+    NodeAssert.equal(p.git("rev-parse", "HEAD").trim(), head);
+    NodeAssert.equal(
+      f.engine().s.get("SELECT count(*) n FROM runlog_entries WHERE job_id=?", id).n,
+      1,
+    );
+  },
+);
+NodeTest.test("a temporary ref alone never suffices as proof of merge", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    p = project(f);
+  e.configure({ ...settings, sandbox: true }, f.botId, 1);
+  const id = await p.start();
+  const mock = t.mock.method(Worktree.prototype, "merge", async function (change) {
+    p.git("update-ref", "refs/heads/sine/" + id, change.commit, change.head);
+    e.closing = true;
+  });
+  await approveLive(e, id);
+  mock.mock.restore();
+  await f.restart();
+  const next = f.engine(),
+    a = actionsFor(next.s, id).at(-1);
+  NodeAssert.equal(f.job(id).status, "needs_verification");
+  NodeAssert.throws(() => next.verify(id, a.action_id, 1, "completed"));
+  NodeAssert.equal(p.read(), "old\n");
+  next.verify(id, a.action_id, 1, "resend");
+  next.schedule(id);
+  await next.active.get(id);
+  NodeAssert.equal(f.job(id).status, "completed");
+  NodeAssert.equal(actionsFor(next.s, id).at(-1).attempt_count, 2);
+  NodeAssert.equal(p.read(), "new\n");
+});
+
+NodeTest.test(
+  "interrupted status and checkpoint move together without silently retrying a send",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      id = f.run();
+    f.approve();
+    const a = e.claim(id);
+    e.cancel(id);
+    NodeAssert.equal(f.job(id).status, "needs_verification");
+    NodeAssert.equal(e.record(a, receipt), false);
+    await f.restart();
+    NodeAssert.equal(f.sent.length, 0);
+    const next = f.engine();
+    await next.verifyJob(id, a.action_id, 1, "resend", new AbortController().signal);
+    await next.active.get(id);
+    NodeAssert.equal(f.job(id).status, "completed");
+    NodeAssert.equal(f.action(id).attempt_count, 2);
+    NodeAssert.equal(f.sent.length, 1);
+  },
+);
