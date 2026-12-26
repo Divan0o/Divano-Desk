@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import * as NodeSqlite from "node:sqlite";
 import { migrationV1 } from "../apps/sine/src/bot/migration.ts";
+import { stageText } from "../apps/sine/src/bot/provider.ts";
 import { BotStore } from "../apps/sine/src/bot/store.ts";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
@@ -2426,3 +2427,36 @@ for (const point of ["prepared", "published", "foreign"]) {
     },
   );
 }
+
+NodeTest.test(
+  "stageText rejects a tool event or a second thread even if followed by a successful text reply",
+  async (t) => {
+    const f = fixture(t);
+    for (const event of [
+      { type: "item.completed", item: { type: "command_execution" } },
+      { type: "thread.started", thread_id: "other" },
+    ]) {
+      const stub = NodePath.join(f.home, "offline-text");
+      NodeFS.writeFileSync(
+        stub,
+        [
+          "#!/bin/zsh -f",
+          "cat >/dev/null",
+          ...[
+            { type: "thread.started", thread_id: "offline" },
+            event,
+            { type: "item.completed", item: { type: "agent_message", text: "不可信结果" } },
+            { type: "turn.completed" },
+          ].map((value) => "print -r -- '" + JSON.stringify(value) + "'"),
+        ].join("\n") + "\n",
+        { mode: 0o700 },
+      );
+      f.provider.prepare = (j) => stageText(stub, j);
+      const id = f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+      await approveLive(f.engine(), id);
+      NodeAssert.equal(f.action(id).status, "outcome_unknown");
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      f.engine().verify(id, f.action(id).action_id, 1, "abort");
+    }
+  },
+);

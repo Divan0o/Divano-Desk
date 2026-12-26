@@ -1,5 +1,6 @@
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import type { ServerProvider } from "@t3tools/contracts";
+import { isTrialJob } from "./domain.ts";
 import type { Binding, Job, Provider, Receipt, Worker } from "./domain.ts";
 import { accountStamp, connectionStamp, hash, need, unavailable } from "./guards.ts";
 
@@ -23,6 +24,8 @@ export function stageText(binary: string, j: Job): Worker {
     'model_provider="openai"',
     "-c",
     "model_reasoning_effort=" + JSON.stringify(j.thinking_level),
+    "-c",
+    "sandbox_workspace_write.network_access=false",
     "-c",
     "mcp_servers={}",
     "-c",
@@ -55,12 +58,15 @@ export function stageText(binary: string, j: Job): Worker {
     detached: true,
     env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: process.env.LANG, NO_COLOR: "1" },
   });
-  let sent = false;
+  let sent = false,
+    released = false;
   let output = "";
   let timeout: AbortSignal | undefined;
   const release = () => {
     timeout?.removeEventListener("abort", release);
-    if (child.pid && child.exitCode === null && child.signalCode === null) {
+    if (released) return;
+    released = true;
+    if (child.pid) {
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
@@ -68,6 +74,8 @@ export function stageText(binary: string, j: Job): Worker {
       }
     }
   };
+  // An exited leader may still have descendants holding the output pipe.
+  child.once("exit", release);
   const done = new Promise<Receipt | undefined>((resolve) => {
     child.once("error", () => resolve(undefined));
     child.stdin.once("error", () => {
@@ -95,7 +103,12 @@ export function stageText(binary: string, j: Job): Worker {
           completed = false;
         for (const line of output.trim().split("\n")) {
           const event = JSON.parse(line);
-          if (event.type === "thread.started") id = event.thread_id;
+          if (event.type === "thread.started") {
+            if (id || typeof event.thread_id !== "string") return resolve(undefined);
+            id = event.thread_id;
+          }
+          if (event.item && !["reasoning", "agent_message"].includes(event.item.type))
+            return resolve(undefined);
           if (event.type === "item.completed" && event.item?.type === "agent_message")
             reply = event.item.text;
           if (event.type === "turn.completed") completed = true;
@@ -116,6 +129,14 @@ export function stageText(binary: string, j: Job): Worker {
     send: async (a) => {
       need(
         !sent &&
+          !released &&
+          a.status === "executing" &&
+          (isTrialJob(j)
+            ? a.action_kind === "harness.model" &&
+              j.depth === 1 &&
+              JSON.parse(j.scope_json).effective === "L0_READONLY" &&
+              JSON.parse(a.payload_json).input === j.objective_digest
+            : a.action_kind === "provider.send" && !!a.ticket_id) &&
           !child.killed &&
           child.exitCode === null &&
           a.job_id === j.job_id &&
