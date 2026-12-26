@@ -1,4 +1,4 @@
-import { readTrialProof, validTrialProof } from "./trialProof.ts";
+import { evaluatorVersion, readTrialProof, validTrialProof } from "./trialProof.ts";
 import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
@@ -18,6 +18,7 @@ const kinds = {
   prompt_template: "routine.prompt",
 } as const;
 type Offer = {
+  evaluator: typeof evaluatorVersion;
   kind: (typeof kinds)[Target];
   recipes: Recipe[];
   addition: string;
@@ -150,6 +151,7 @@ export function composeTrial(
   let offer: Offer | undefined =
     recipes.length && evidence && instruction && !readonly
       ? {
+          evaluator: evaluatorVersion,
           kind: kinds[p.target],
           recipes,
           addition: harnessText("对照 " + ordinal + " · " + evidence + "。" + instruction),

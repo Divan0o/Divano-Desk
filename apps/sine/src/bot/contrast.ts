@@ -19,7 +19,7 @@ export type Metrics = {
 };
 
 type LineKind = "empty" | "fence" | "diffCtrl" | "diffBody" | "list" | "text";
-type LineInfo = { raw: string; trimmed: string; kind: LineKind; key: string };
+type LineInfo = { raw: string; trimmed: string; kind: LineKind; repeat?: boolean };
 
 const OBS_FENCE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const OBS_LIST =
@@ -34,7 +34,6 @@ function parseDoc(text: string): LineInfo[] {
   const body = text.endsWith("\n") ? text.slice(0, -1) : text;
   const parts = body.length === 0 ? [] : body.split("\n");
   const info: LineInfo[] = [];
-  let section = 0;
   let fenceChar = "";
   let fenceLen = 0;
   let diffMode = 0;
@@ -50,7 +49,7 @@ function parseDoc(text: string): LineInfo[] {
         fenceChar = "";
         fenceLen = 0;
       }
-      info.push({ raw, trimmed, kind: "fence", key: raw });
+      info.push({ raw, trimmed, kind: "fence" });
       continue;
     }
     if (fm !== null) {
@@ -59,63 +58,126 @@ function parseDoc(text: string): LineInfo[] {
       if (mk.charAt(0) !== "`" || !rs.includes("`")) {
         fenceChar = mk.charAt(0);
         fenceLen = mk.length;
-        info.push({ raw, trimmed, kind: "fence", key: raw });
+        info.push({ raw, trimmed, kind: "fence" });
         continue;
       }
     }
     if (trimmed.length === 0 && !(diffMode === 2 && raw.startsWith(" "))) {
       diffMode = 0;
-      info.push({ raw, trimmed, kind: "empty", key: "" });
+      info.push({ raw, trimmed, kind: "empty" });
       continue;
     }
     if (OBS_HUNK.test(raw)) {
       diffMode = 2;
-      info.push({ raw, trimmed, kind: "diffCtrl", key: raw });
+      info.push({ raw, trimmed, kind: "diffCtrl" });
       continue;
     }
     if (OBS_DIFF_CTRL.test(raw) || (OBS_DIFF_FILE.test(raw) && !OBS_RULE.test(trimmed))) {
       diffMode = 1;
-      info.push({ raw, trimmed, kind: "diffCtrl", key: raw });
+      info.push({ raw, trimmed, kind: "diffCtrl" });
       continue;
     }
     if (trimmed === "\\ No newline at end of file") {
-      info.push({ raw, trimmed, kind: "diffCtrl", key: raw });
+      info.push({ raw, trimmed, kind: "diffCtrl" });
       continue;
     }
     if (diffMode === 2 && (raw.startsWith("+") || raw.startsWith("-") || raw.startsWith(" "))) {
-      info.push({ raw, trimmed, kind: "diffBody", key: raw });
+      info.push({ raw, trimmed, kind: "diffBody" });
       continue;
     }
     diffMode = 0;
-    const lm = OBS_LIST.exec(raw);
-    if (lm !== null) {
-      if (info.at(-1)?.kind !== "list") section++;
-      const box = lm[1] ? "[" + lm[1].toLowerCase() + "] " : "";
-      info.push({
-        raw,
-        trimmed,
-        kind: "list",
-        key:
-          section +
-          "|" +
-          raw.slice(0, raw.length - raw.trimStart().length) +
-          box +
-          (lm[2] ?? "").replace(/\s+/g, " ").trim(),
-      });
-    } else {
-      info.push({ raw, trimmed, kind: "text", key: trimmed });
-    }
+    info.push({ raw, trimmed, kind: OBS_LIST.test(raw) ? "list" : "text" });
   }
   return info;
 }
 
+// Never infer a parent from indentation. Only a single, flat unordered
+// block with an explicit end is eligible, and order-sensitive repeats stay.
+function plainLeaf(raw: string) {
+  return (
+    /^[-*+•] \S/u.test(raw) &&
+    !/^(?:\d+[.)、．]|[一二三四五六七八九十]+、|第.+步|step\s*\d|[-*+•]\s|[[\]#☐☑☒①-⑳])/iu.test(
+      raw.slice(2),
+    ) &&
+    !/[:：\\]\s*$|\s{2}$|^\s*[-*+•_ ]+$/u.test(raw)
+  );
+}
+function flatRepeats(lines: readonly LineInfo[]) {
+  const removed = new Set<number>();
+  for (let start = 0; start < lines.length;) {
+    const first = lines[start];
+    if (first?.kind !== "list") {
+      start++;
+      continue;
+    }
+    let end = start;
+    let flat = true;
+    while (lines[end]?.kind === "list") {
+      const raw = lines[end]?.raw ?? "";
+      if (raw[0] !== first.raw[0] || !plainLeaf(raw)) flat = false;
+      end++;
+    }
+    let following = end;
+    while (lines[following]?.kind === "empty") following++;
+    const next = lines[following];
+    if (lines[end]?.kind === "text" || (next && /^\s/u.test(next.raw))) flat = false;
+    if (flat) {
+      for (let i = start + 1; i < end; i++) if (lines[i]?.raw === lines[i - 1]?.raw) removed.add(i);
+    }
+    start = end;
+  }
+  return removed;
+}
+
+// Independently consume the original, in order, without using the worker's
+// deletion flags. A missing repeat must have its identical predecessor and
+// belong to a fully flat section. Fences, patches and blank lines count.
+function conserves(draft: readonly LineInfo[], result: readonly LineInfo[]) {
+  let pos = 0;
+  for (let i = 0; i < draft.length;) {
+    const first = draft[i];
+    if (!first) return false;
+    let end = i + 1;
+    if (first.kind === "list") while (draft[end]?.kind === "list") end++;
+    let skipped = false;
+    for (let k = i; k < end; k++) {
+      const raw = draft[k]?.raw;
+      if (raw === result[pos]?.raw) {
+        pos++;
+        continue;
+      }
+      if (k === i || raw !== draft[k - 1]?.raw || raw !== result[pos - 1]?.raw) return false;
+      skipped = true;
+    }
+    if (skipped) {
+      if (
+        !draft
+          .slice(i, end)
+          .every((line) => line.raw.startsWith(first.raw.slice(0, 2)) && plainLeaf(line.raw))
+      )
+        return false;
+      if (draft[end]?.kind === "text") return false;
+      let after = end;
+      while (draft[after]?.kind === "empty") after++;
+      if ((draft[after]?.raw ?? "").trimStart() !== (draft[after]?.raw ?? "")) return false;
+    }
+    i = end;
+  }
+  return true;
+}
+
 export function prepareProbe(input: ProbeInput, variant: Variant, k: 1 | 2) {
+  const draft = parseDoc(input.draft);
+  for (const index of flatRepeats(draft)) {
+    const item = draft[index];
+    if (item) item.repeat = true;
+  }
   return {
     variant,
     k,
     prior: input.prior,
     checks: input.checks,
-    draft: parseDoc(input.draft),
+    draft,
     material: parseDoc(input.material).filter(
       (item) => item.kind === "list" || item.kind === "text",
     ),
@@ -142,16 +204,7 @@ export function probeText(plan: ProbePlan): string {
   let lines = plan.draft.slice();
   for (const op of ops) {
     if (op === "dedupe") {
-      const seen = new Set<string>();
-      const next: LineInfo[] = [];
-      for (const line of lines) {
-        if (line.kind === "list") {
-          if (seen.has(line.key)) continue;
-          seen.add(line.key);
-        }
-        next.push(line);
-      }
-      lines = next;
+      lines = lines.filter((line) => !line.repeat);
       continue;
     }
     // At most 16 checks. Greedily use the shortest complete supporting
@@ -187,7 +240,7 @@ export function probeText(plan: ProbePlan): string {
       if (!best) break;
       const selected = best;
       if (separate) {
-        lines.push({ kind: "empty", raw: "", key: "", trimmed: "" });
+        lines.push({ kind: "empty", raw: "", trimmed: "" });
         length++;
       }
       lines.push(selected);
@@ -206,31 +259,14 @@ export function observe(input: ProbeInput, output: string): Metrics {
   const before = patch(src),
     after = patch(dst);
   const patchLines = before.filter((raw, i) => raw === after[i]).length;
-  const required = new Set<string>(),
-    seen = new Set<string>();
-  let pos = 0,
-    duplicates = 0;
-  for (const item of src) {
-    if (item.kind === "empty") continue;
-    if (item.kind === "list") {
-      if (required.has(item.key)) continue;
-      required.add(item.key);
-    }
-    while (pos < dst.length && dst[pos]?.raw !== item.raw) pos++;
-    pos++;
-  }
-  for (const item of dst)
-    if (item.kind === "list") {
-      if (seen.has(item.key)) duplicates++;
-      seen.add(item.key);
-    }
+  const duplicates = flatRepeats(dst).size;
   const hits = input.checks.filter((check) =>
     dst.some(
       (item) => item.kind !== "fence" && item.kind !== "diffCtrl" && item.raw.includes(check),
     ),
   );
   const preserved =
-    pos <= dst.length && patchLines === before.length && before.length === after.length;
+    conserves(src, dst) && patchLines === before.length && before.length === after.length;
   return {
     hits,
     covered: hits.length,

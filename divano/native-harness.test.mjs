@@ -20,6 +20,7 @@ import { delegate } from "../apps/sine/src/bot/handoff.ts";
 import { actionsFor, botFor } from "../apps/sine/src/bot/domain.ts";
 import { readIsolated, writeIsolated, memory } from "../apps/sine/src/bot/files.ts";
 import { claimAction } from "../apps/sine/src/bot/ledger.ts";
+import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
 import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
 
 const draft = "- 提交报告\n- 提交报告\n- 核查时间";
@@ -942,5 +943,69 @@ NodeTest.test(
     NodeAssert.equal(result, "isolated");
     NodeAssert.equal(NodeFS.readFileSync(sample, "utf8"), "虚构材料");
     NodeAssert.deepEqual(NodeFS.readdirSync(root), ["fixture.md"]);
+  },
+);
+
+NodeTest.test(
+  "only unambiguous flat leaves can improve a trial, including after reuse",
+  async (t) => {
+    const unsafe = [
+      "- 甲组\n  - 核对附件\n- 乙组\n  - 核对附件",
+      "- 打开报表\n  - 导出甲表\n- 打开报表\n  - 导出乙表",
+      "1. 上午\n   - [ ] 提交\n2. 下午\n   - [ ] 提交",
+      "- 检查\n- 检查\n  下一行",
+      "- 负责人：\n- 负责人：",
+      "- 第一步\n- 第一步",
+      "- 复核\n- 复核\n\n  - 后续",
+      "- 甲组\n  - 复核\n  - 复核",
+      "- 复核\n- 复核\n  ```\n  示例\n  ```",
+      "- 检查\n- 检查\n\n  下一行",
+      "- 检查\n- 检查\n继续一次",
+      "- [x] 确认\n- [x] 确认",
+      "1. 检查\n2. 检查",
+      "- 检查\n- 检查\n* 再试",
+      "- 检查\n- 核对\n- 检查",
+      "~~~\n- 保留\n- 保留\n~~~",
+      "@@ -1,2 +1 @@\n- 删除\n- 删除\n+ 留下",
+    ];
+    for (const source of unsafe) {
+      const p = { draft: source, checks: [], material: "", prior: ["dedupe"] };
+      for (const variant of ["reference", "general", "domain", "combined"])
+        NodeAssert.equal(probeText(prepareProbe(p, variant, 2)), source);
+      NodeAssert.equal(observe(p, source).duplicates, 0);
+      const lines = source.split("\n");
+      lines.splice(1, 1);
+      NodeAssert.equal(observe(p, lines.join("\n")).preserved, false);
+    }
+    const f = fixture(t),
+      e = f.engine();
+    const opts = { checks: [] };
+    const trialRow = await compare(f, { ...opts, draft: unsafe[0] });
+    NodeAssert.equal(trialRow.adopted_variant, "reference");
+    NodeAssert.equal(f.ticket(), undefined);
+    const flat = await compare(f, opts);
+    NodeAssert.equal(flat.adopted_variant, "general");
+    await approveLive(e, flat.root_job_id);
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), ["dedupe"]);
+    const later = await compare(f, { ...opts, draft: unsafe[0], adopt: "reference" });
+    NodeAssert.equal(f.job(later.ref_job_id).summary_md, unsafe[0]);
+    // Simulate an intact historical offer and receipt issued before the
+    // structural evaluator. Its report stays readable but cannot teach.
+    const job = f.job(flat.root_job_id),
+      scope = JSON.parse(job.scope_json);
+    NodeAssert.equal(validTrialProof(e.s, job), true);
+    delete scope.offer.evaluator;
+    const legacy = JSON.stringify(scope);
+    e.s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", legacy, job.job_id);
+    e.s.run(
+      "UPDATE action_executions SET payload_json=json_set(payload_json,'$.scope',?) WHERE job_id=?",
+      NodeCrypto.createHash("sha256").update(legacy).digest("hex"),
+      job.job_id,
+    );
+    NodeAssert.ok(getTrial(e.s, flat.trial_id));
+    NodeAssert.equal(validTrialProof(e.s, f.job(job.job_id)), false);
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), []);
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.equal(f.sent.length, 0);
   },
 );
