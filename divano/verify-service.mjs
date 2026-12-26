@@ -167,7 +167,7 @@ async function free() {
 async function until(fn, label) {
   const start = Date.now();
   do {
-    if (fn()) return;
+    if (await fn()) return;
     await wait(100);
   } while (Date.now() - start < 20000);
   throw new Error("Timed out during " + label);
@@ -924,23 +924,44 @@ async function verifyStartup(hasCodex, hasAgy) {
           once: true,
           draft: "- 核对归档",
         });
-      const opened = await request();
-      assert.equal(opened.ok, true, "first trial after idle restart");
-      const limit = Date.now() + 20000;
-      let report;
-      do {
-        report = await fresh.request("harness.getTrial", { trialId: opened.id });
-        if (report.status !== "queued" && report.status !== "running") break;
-        await wait(100);
-      } while (Date.now() < limit);
-      assert.equal(report.status, "completed");
-      assert.equal(report.adopted, "reference");
+      const complete = async (label) => {
+        const opened = await request();
+        assert.equal(opened.ok, true, label);
+        await until(async () => {
+          const report = await fresh.request("harness.getTrial", { trialId: opened.id });
+          if (report.status === "queued" || report.status === "running") return false;
+          assert.equal(report.status, "completed");
+          assert.equal(report.adopted, "reference");
+          return true;
+        }, label);
+      };
+      await complete("first trial after idle restart");
+      // Leave both the executable and the account file untouched. A failed
+      // provider probe must not fall back to the warm, previously valid model.
+      const trialIds = async () =>
+        (await fresh.request("harness.listTrials", { botId: coldOwner.botId })).map(
+          (item) => item.id,
+        );
+      const unavailable = async (label) => {
+        const previous = await trialIds();
+        const blocked = await request();
+        assert.equal(blocked.ok, false, label);
+        assert.equal(blocked.issue, "2");
+        assert.deepEqual(await trialIds(), previous);
+      };
+      const peer = join(home, "peer.mjs");
+      NodeFS.renameSync(peer, peer + ".unavailable");
+      try {
+        await unavailable("an unavailable provider must not reuse a cached binding");
+      } finally {
+        NodeFS.renameSync(peer + ".unavailable", peer);
+      }
+      await complete("same provider recovers on the next explicit comparison");
+      console.log("PASS failed provider refresh creates no trial and recovers on the next request");
       const auth = join(home, ".codex/auth.json");
       NodeFS.renameSync(auth, auth + ".previous");
       NodeFS.writeFileSync(auth, "{}");
-      const blocked = await request();
-      assert.equal(blocked.ok, false);
-      assert.equal(blocked.issue, "2");
+      await unavailable("a new account stamp must not rebind the original bot");
       console.log(
         "PASS cold first trial refreshes the pinned account and refuses changed identity",
       );
