@@ -91,7 +91,7 @@ import SwiftUI
     state = SineItem(fields)
     issue = value["notice"]
     if !same || !enabled || expiry <= now { code = ""; image = nil }
-    if creating, enabled, expiry > now, expiry.timeIntervalSince(now) <= 121,
+    if creating, enabled, expiry > now, expiry.timeIntervalSince(now) <= 120, value["code"].utf8.count == 12,
       value["code"].range(of: #"^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$"#,options:.regularExpression) != nil {
       code = value["code"]
       image = Self.qr(value["origin"] + "/#pair=" + code)

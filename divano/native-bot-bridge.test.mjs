@@ -252,12 +252,14 @@ NodeTest.test(
 
 NodeTest.test(
   "local pairing bridge restricts request and presentation fields and never republishes a pairing code",
-  async () => {
+  async (t) => {
+    const now = 1700000000000;
+    t.mock.timers.enable({ apis: ["Date"], now });
     const calls = [],
       results = [];
     const device = NodeCrypto.randomUUID();
     const origin = "https://mac.demo.ts.net:41874";
-    const pair = { code: "ABCD2345EFGH", expiresAt: 1700000120000 };
+    const pair = { code: "ABCD2345EFGH", expiresAt: now + 120000 };
     const result = {
       ok: true,
       enabled: true,
@@ -318,8 +320,37 @@ NodeTest.test(
     NodeAssert.equal(list.remote.devices[0].id, device);
     await send("revokeDevice", { deviceId: device });
     NodeAssert.deepEqual(calls.at(-1).payload, { deviceId: device });
-    result.origin = "https://malformed.invalid/?private-not-for-display";
-    NodeAssert.ok((await send("getStatus")).issue);
+    for (const code of [
+      "ABCD2345EFG0",
+      "ABCD2345EFGI",
+      pair.code + "\n",
+      pair.code.toLowerCase(),
+      pair.code + "A",
+    ]) {
+      result.pair = { ...pair, code };
+      NodeAssert.ok((await send("createPairSession")).issue);
+    }
+    for (const expiresAt of [now, now + 120001]) {
+      result.pair = { ...pair, expiresAt };
+      result.pairExpiresAt = expiresAt;
+      NodeAssert.ok((await send("createPairSession")).issue);
+    }
+    result.pair = pair;
+    result.pairExpiresAt = pair.expiresAt;
+    result.devices[0].expiresAt++;
+    NodeAssert.ok((await send("listDevices")).issue);
+    result.devices[0].expiresAt--;
+    for (const value of [
+      "https://malformed.invalid/?private-not-for-display",
+      origin + "/",
+      origin.replace("41874", "443"),
+      origin.replace("mac", "user@mac"),
+      origin.replace("mac", "-mac"),
+      origin.replace("mac.demo", ("m".repeat(63) + ".").repeat(3) + "s".repeat(63)),
+    ]) {
+      result.origin = value;
+      NodeAssert.ok((await send("getStatus")).issue);
+    }
     result.origin = origin;
     result.devices[0].name = "/private/Users/not-for-display";
     NodeAssert.ok((await send("listDevices")).issue);

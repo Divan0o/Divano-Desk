@@ -4618,9 +4618,16 @@ import SwiftUI
     precondition(posted.last?["method"] == "remote.revokeDevice" && posted.last?["deviceId"] == id)
     payload["devices"] = []
     model.receive("botResult",["requestId":remote.pending,"remote":payload])
+    for bad in ["ABCD2345EFG0","ABCD2345EFGI",code + "\n",code.lowercased(),code + "A",code] {
+      remote.send(model,.renew)
+      payload["pairExpiresAt"] = bad == code ? deadline + 1 : deadline
+      payload["code"] = bad
+      precondition(remote.receive(SineItem(["requestId":remote.pending,"remote":payload]),now:now))
+      precondition(remote.code.isEmpty && remote.image == nil)
+    }
     remote.send(model,.renew)
     payload["pairExpiresAt"] = deadline
-    precondition(remote.receive(SineItem(["requestId":remote.pending,"remote":payload]),now:now.addingTimeInterval(121)))
+    precondition(remote.receive(SineItem(["requestId":remote.pending,"remote":payload]),now:Date(timeIntervalSince1970:deadline/1000)))
     precondition(remote.code.isEmpty && remote.image == nil && remote.devices.isEmpty)
     remote.send(model,.stop)
     precondition(posted.last?.flag("all") == true)

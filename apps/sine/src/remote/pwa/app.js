@@ -2,6 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const link = $("#link"),
   pairing = $("#pairing"),
   workspace = $("#workspace");
+const issuedCode = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u;
 const code = $("#code"),
   bot = $("#bot"),
   prompt = $("#prompt"),
@@ -9,7 +10,7 @@ const code = $("#code"),
 {
   const bootstrap = new URLSearchParams(location.hash.slice(1)).get("pair");
   history.replaceState(null, "", "/");
-  if (/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(bootstrap)) code.value = bootstrap;
+  if (issuedCode.test(bootstrap)) code.value = bootstrap;
 }
 if ("serviceWorker" in navigator)
   void navigator.serviceWorker.register("/worker.js").catch(() => {});
@@ -302,8 +303,7 @@ $("#pair-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (sending) return;
   const value = code.value.toUpperCase().replace(/[ -]/gu, "");
-  if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(value))
-    return notice("请输入 Mac 上显示的 12 位配对码。");
+  if (!issuedCode.test(value)) return notice("请输入 Mac 上显示的 12 位配对码。");
   sending = true;
   buttons();
   notice();

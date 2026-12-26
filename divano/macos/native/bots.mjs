@@ -1,6 +1,13 @@
 import { need, safeIssue, localError, uuid } from "./store.mjs";
 import { isUUID } from "./proposal.mjs";
 import { isReadOnlyRoom } from "./timeline.mjs";
+import {
+  deviceLifetime,
+  deviceLimit,
+  issuedCode,
+  pairLifetime,
+  privateOrigin,
+} from "./remotePolicy.mjs";
 import { botIssues } from "./botShared.mjs";
 const messages = {
   ...botIssues,
@@ -434,21 +441,17 @@ async function manageRemote(c, a) {
       devices: [],
       notice: Object.hasOwn(remoteIssues, problem) ? remoteIssues[problem] : "",
     };
-  need(
-    typeof origin === "string" &&
-      origin.length <= 270 &&
-      /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,4}ts\.net:41874$/u.test(origin),
-    failed,
-  );
+  need(privateOrigin(origin), failed);
+  const now = Date.now();
   const display = { enabled, origin };
   if (pairExpiresAt !== undefined) {
-    need(Number.isSafeInteger(pairExpiresAt), failed);
+    need(Number.isSafeInteger(pairExpiresAt) && pairExpiresAt <= now + pairLifetime, failed);
     display.pairExpiresAt = pairExpiresAt;
   }
   if (method === "remote.createPairSession") {
     need(
-      typeof pair?.code === "string" &&
-        /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(pair.code) &&
+      issuedCode(pair?.code) &&
+        pairExpiresAt > now &&
         Number.isSafeInteger(pairExpiresAt) &&
         pair.expiresAt === pairExpiresAt,
       remoteIssues.pair,
@@ -456,14 +459,15 @@ async function manageRemote(c, a) {
     display.code = pair.code;
   }
   if (method !== "remote.getStatus") {
-    need(Array.isArray(devices) && devices.length <= 8, failed);
+    need(Array.isArray(devices) && devices.length <= deviceLimit, failed);
     display.devices = devices.map(({ id, name, createdAt, expiresAt }) => {
       need(
         isUUID(id) &&
           ["iPhone", "iPad", "Android", "移动设备"].includes(name) &&
           Number.isSafeInteger(createdAt) &&
           Number.isSafeInteger(expiresAt) &&
-          expiresAt > createdAt,
+          expiresAt > createdAt &&
+          expiresAt - createdAt <= deviceLifetime,
         failed,
       );
       return { id, name, createdAt, expiresAt };

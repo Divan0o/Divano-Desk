@@ -82,6 +82,18 @@ NodeTest.test(
     const old = send();
     // A cookie from another service on this host has no port boundary.
     await context.addCookies([{ name: "unrelated", value: "ambient", url: origin, secure: true }]);
+    for (const invalid of [
+      "ABCD2345EFG0",
+      "ABCD2345EFGI",
+      first.code + "\n",
+      "abcd2345efgh",
+      first.code + "A",
+    ]) {
+      await page.goto(origin + "/#pair=" + encodeURIComponent(invalid));
+      await page.waitForFunction(() => location.hash === "");
+      NodeAssert.equal(await page.locator("#code").inputValue(), "");
+      await page.goto("about:blank");
+    }
     const opening = await page.goto(origin + "/#pair=" + first.code);
     NodeAssert.equal(opening.status(), 200);
     NodeAssert.equal(await opening.request().headerValue("cookie"), "unrelated=ambient");

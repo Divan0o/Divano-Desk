@@ -1,5 +1,6 @@
 import { isTailscaleIpv4Address } from "@t3tools/tailscale";
 import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodeOS } from "../bot/platform.ts";
+import { pairLifetime, tailName } from "../../../../divano/macos/native/remotePolicy.mjs";
 import { nativeHelper } from "../bot/nativeHelper.ts";
 import { localError, need } from "../bot/guards.ts";
 
@@ -61,10 +62,7 @@ export function endpoint(status: Identity, interfaces: Interfaces): Endpoint {
   const dns =
     typeof peer.DNSName === "string" ? peer.DNSName.toLowerCase().replace(/\.$/u, "") : "";
   need(
-    dns.length <= 253 &&
-      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,4}ts\.net$/u.test(dns) &&
-      Array.isArray(status.CertDomains) &&
-      status.CertDomains.includes(dns),
+    tailName(dns) && Array.isArray(status.CertDomains) && status.CertDomains.includes(dns),
     noCertificate,
   );
   return { name, address, dns, node: peer.ID };
@@ -121,7 +119,7 @@ export function certificateMaterial(pem: Buffer, bound: Endpoint, now: number) {
     need(
       leaf.checkHost(bound.dns, { wildcards: false, subject: "never" }) === bound.dns &&
         leaf.validFromDate.getTime() <= now &&
-        leaf.validToDate.getTime() > now + 120000 &&
+        leaf.validToDate.getTime() > now + pairLifetime &&
         leaf.checkPrivateKey(NodeCrypto.createPrivateKey(key)),
       noCertificate,
     );

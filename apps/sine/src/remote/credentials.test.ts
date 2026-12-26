@@ -11,6 +11,8 @@ import * as SqlitePersistence from "../../../server/src/persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../../server/src/policy/ManagedPolicy.ts";
 import * as EnvironmentAuth from "../../../server/src/auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../../../server/src/auth/ServerSecretStore.ts";
+import { PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from "@t3tools/contracts";
+import { issuedCode } from "../../../../divano/macos/native/remotePolicy.mjs";
 import { credentials } from "./credentials.ts";
 import { RemoteSessions } from "./sessions.ts";
 
@@ -97,3 +99,10 @@ it.effect("managed local-only policy prevents remote activation", () =>
     ),
   ),
 );
+it("keeps the native code gate aligned with the shared pairing contract", () => {
+  for (const ch of PAIRING_CODE_ALPHABET)
+    expect(issuedCode(ch.repeat(PAIRING_CODE_LENGTH))).toBe(true);
+  for (const ch of "01IOa #") expect(issuedCode(ch.repeat(PAIRING_CODE_LENGTH))).toBe(false);
+  for (const count of [PAIRING_CODE_LENGTH - 1, PAIRING_CODE_LENGTH + 1])
+    expect(issuedCode("A".repeat(count))).toBe(false);
+});

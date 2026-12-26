@@ -1,9 +1,14 @@
+import {
+  deviceLifetime,
+  deviceLimit,
+  issuedCode,
+  pairLifetime,
+} from "../../../../divano/macos/native/remotePolicy.mjs";
 import { hash, need } from "../bot/guards.ts";
 import { NodeCrypto } from "../bot/platform.ts";
 
 export const denied = "配对或设备授权已失效，请在 Mac 上重新配对。";
-export const pairLifetime = 120_000;
-const deviceLifetime = 15 * 60_000;
+export { pairLifetime };
 const tokenPattern = /^Bearer ([A-Za-z0-9_-]{43})$/u;
 const noncePattern =
   /^([0-9]{13})\.([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/u;
@@ -67,7 +72,10 @@ export class RemoteSessions {
   }
   async pair(signal?: AbortSignal) {
     this.sweep();
-    need(!signal?.aborted && this.auth.allowed && !this.closed && this.devices.size < 8, denied);
+    need(
+      !signal?.aborted && this.auth.allowed && !this.closed && this.devices.size < deviceLimit,
+      denied,
+    );
     const generation = ++this.generation;
     this.forget();
     const deadline = this.elapsed() + pairLifetime;
@@ -78,9 +86,10 @@ export class RemoteSessions {
       signal?.aborted ||
       generation !== this.generation ||
       this.elapsed() >= deadline ||
+      !Number.isSafeInteger(grant.expiresAt) ||
       grant.expiresAt <= now ||
       grant.expiresAt > now + pairLifetime ||
-      !/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(grant.code)
+      !issuedCode(grant.code)
     ) {
       void this.auth.revoke(grant.id).catch(() => undefined);
       need(false, denied);
@@ -96,11 +105,15 @@ export class RemoteSessions {
   async exchange(value: unknown, peer: string, agent: string) {
     this.sweep();
     const p = this.current;
-    need(p && !this.closed && this.devices.size < 8, denied);
+    need(p && !this.closed && this.devices.size < deviceLimit, denied);
     need(!spend(this.attempts, this.elapsed(), 24), denied);
     need(typeof value === "string" && /^[A-Za-z2-9 -]{12,16}$/u.test(value), denied);
     const code = value.replace(/[ -]/gu, "").toUpperCase();
-    need(NodeCrypto.timingSafeEqual(Buffer.from(hash(code)), Buffer.from(p.digest)), denied);
+    need(
+      issuedCode(code) &&
+        NodeCrypto.timingSafeEqual(Buffer.from(hash(code)), Buffer.from(p.digest)),
+      denied,
+    );
     // Reserve before yielding. A concurrent rotation, shutdown, expiry or failed
     // database consume must not allow even this correct code to mint a bearer.
     this.current = undefined;

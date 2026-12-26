@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
+import { privatePort } from "../../../../divano/macos/native/remotePolicy.mjs";
 import { NodeHttps, NodeNet } from "../bot/platform.ts";
 import { exact, localError, need, recordId, safeIssue, invalid } from "../bot/guards.ts";
 import { headers, remoteRequest, refuse, type Runtime } from "./http.ts";
@@ -14,7 +15,7 @@ import {
   type Endpoint,
 } from "./tailnet.ts";
 
-export const privatePort = 41874;
+export { privatePort };
 type Network = Pick<MacTailnet, "inspect" | "certificate" | "connected" | "bind">;
 type Operation = "getStatus" | "createPairSession" | "listDevices" | "revokeDevice";
 const policy = "本机管理策略不允许远程审批。";
