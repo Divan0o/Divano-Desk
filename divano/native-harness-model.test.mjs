@@ -4,6 +4,7 @@ import * as NodeTest from "node:test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { botFor, actionsFor } from "../apps/sine/src/bot/domain.ts";
+import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { initialize } from "../apps/sine/src/bot/initialize.ts";
 import { stageText } from "../apps/sine/src/bot/provider.ts";
 import { desktopPacket } from "./macos/host.mjs";
@@ -391,6 +392,45 @@ NodeTest.test(
     NodeAssert.equal(f.engine().decide(before).outcome, "revoked");
     NodeAssert.equal(f.job(pending.root_job_id).status, "blocked");
     NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "cold startup resolves the pinned account for a committed grant before the first model claim",
+  async (t) => {
+    for (const drift of [false, true]) {
+      const f = fixture(t),
+        calls = fake(f);
+      const row = start(f);
+      f.approve();
+      NodeAssert.equal(f.action(row.root_job_id).status, "pending_exec");
+      f.engine().close();
+      // A fresh daemon starts with an empty TextProvider registry.
+      const original = f.binding;
+      f.binding = undefined;
+      let refreshes = 0;
+      const cold = new BotEngine(f.home, f.provider, () => f.now);
+      try {
+        await initialize(
+          cold,
+          {},
+          "",
+          async () => {
+            refreshes++;
+            f.binding = drift ? { ...original, account_stamp: "changed" } : original;
+          },
+          new AbortController().signal,
+        );
+        await Promise.all(cold.active.values());
+        NodeAssert.equal(refreshes, 1);
+        NodeAssert.equal(calls.length, drift ? 0 : 6);
+        NodeAssert.equal(getTrial(cold.s, row.trial_id).status, drift ? "failed" : "completed");
+      } finally {
+        cold.close();
+      }
+      await f.restart();
+      NodeAssert.equal(calls.length, drift ? 0 : 6);
+    }
   },
 );
 
