@@ -1,5 +1,10 @@
 import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
-import { need, sensitive, validateLabelText } from "../../../../divano/macos/native/botShared.mjs";
+import {
+  botIssues,
+  need,
+  sensitive,
+  validateLabelText,
+} from "../../../../divano/macos/native/botShared.mjs";
 export {
   need,
   localError,
@@ -15,12 +20,18 @@ export {
 } from "../../../../packages/client-runtime/src/divano/migration.ts";
 
 export const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-export const invalid = "任务内容或授权已变化，请重新核对。";
-export const unsafe = "任务包含无效字符或敏感内容，已停止处理。";
-export const stale = "审批已处理、过期或撤销，请刷新收件箱。";
-export const unavailable = "无法核实原账号、连接或模型，任务已暂停。";
+export const [
+  invalid,
+  stale,
+  unavailable,
+  unsafe,
+  badCheckpoint,
+  routineUnavailable,
+  experienceFull,
+  libraryFull,
+] = botIssues;
+export const knownIssues: readonly string[] = botIssues;
 export const badFolder = "隔离目录或文件不安全，操作已停止。";
-export const badCheckpoint = "无法核实原会话、工作区或执行记录，任务已暂停。";
 
 export function text(value: unknown, max = 4096, multiline = false): string {
   need(

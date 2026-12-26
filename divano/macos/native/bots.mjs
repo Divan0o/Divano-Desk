@@ -1,13 +1,9 @@
 import { need, safeIssue, localError, uuid } from "./store.mjs";
 import { isUUID } from "./proposal.mjs";
 import { isReadOnlyRoom } from "./timeline.mjs";
-
+import { botIssues } from "./botShared.mjs";
 const messages = {
-  0: "任务内容或授权已变化，请重新核对。",
-  1: "审批已处理、过期或撤销，请刷新收件箱。",
-  2: "无法核实原账号、连接或模型，任务已暂停。",
-  3: "任务包含无效字符或敏感内容，已停止处理。",
-  4: "无法核实原会话、工作区或执行记录，任务已暂停。",
+  ...botIssues,
   unavailable: "无法连接任务库，请核对本机服务。",
 };
 const failed = "操作未确认，请刷新核对。没有自动重发。";
@@ -74,8 +70,14 @@ function displayTrial(t) {
     updatedAt,
   };
 }
-function displayJob({ providerThreadId: _thread, ...job }) {
-  return job;
+const blockedReasons = new Map([
+  ["routine_prompt", botIssues[5]],
+  ["experience_capacity", botIssues[6]],
+  ["library_capacity", botIssues[7]],
+]);
+function displayJob({ providerThreadId: _thread, statusNote: _note, ...job }) {
+  const issue = job.status === "blocked" && blockedReasons.get(job.issue);
+  return issue ? { ...job, statusNote: safeIssue(localError(issue)) } : job;
 }
 
 // Resolve only actual desktop conversation keys, including those older than

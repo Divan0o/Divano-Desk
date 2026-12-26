@@ -326,3 +326,31 @@ NodeTest.test(
     NodeAssert.ok(!JSON.stringify(results).includes("not-for-display"));
   },
 );
+
+NodeTest.test("blocked proposal notes use only the desktop allowlist", async () => {
+  const signals = [];
+  const jobs = ["routine_prompt", "experience_capacity", "library_capacity", "checkpoint"].map(
+    (issue) => ({ id: NodeCrypto.randomUUID(), status: "blocked", issue, statusNote: "untrusted" }),
+  );
+  const c = {
+    extra: new Set(),
+    emit: (event, value) => signals.push({ event, value }),
+    rpc: {
+      supportsBots: true,
+      subscribe: () => () => {},
+      request: async () => ({
+        daemon_epoch: NodeCrypto.randomUUID(),
+        cursor_seq: 1,
+        data: { jobs, tickets: [] },
+      }),
+    },
+  };
+  await openBots(c);
+  const projected = signals.find((s) => s.event === "botInbox").value.jobs;
+  NodeAssert.match(projected[0].statusNote, /例程.+未写入/u);
+  NodeAssert.match(projected[1].statusNote, /经验库.+16 KB/u);
+  NodeAssert.match(projected[2].statusNote, /未生成写入提案/u);
+  NodeAssert.equal(projected[3].statusNote, undefined);
+  NodeAssert.ok(!JSON.stringify(projected).includes("untrusted"));
+  for (const close of c.extra) await close();
+});

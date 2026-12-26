@@ -16,7 +16,16 @@ import {
   type LibraryFile,
   type MemoryExchange,
 } from "./files.ts";
-import { hash, need, invalid, text } from "./guards.ts";
+import {
+  hash,
+  need,
+  invalid,
+  text,
+  safeIssue,
+  routineUnavailable,
+  libraryFull,
+  experienceFull,
+} from "./guards.ts";
 import type { BotStore } from "./store.ts";
 import { requestApproval } from "./approvals.ts";
 
@@ -35,7 +44,6 @@ function target(j: Job) {
     kind,
   };
 }
-export const libraryFull = "追加后将超过 16 KB，未生成写入提案。";
 const capacityWarning = "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n";
 const addedLines = (addition: string) =>
   addition
@@ -105,13 +113,26 @@ export function reapprove(s: BotStore, j: Job, a: Action, now: number, proposeAg
   s.event("action", a.action_id, "cancelled", now);
   try {
     proposeAgain();
-  } catch {
+  } catch (error) {
     // Never project sensitive or oversized edits back into the inbox.
     s.run(
       "UPDATE approval_tickets SET status='revoked' WHERE job_id=? AND status='pending'",
       j.job_id,
     );
-    transition(s, j, "blocked", now, "checkpoint");
+    const reason = safeIssue(error);
+    transition(
+      s,
+      j,
+      "blocked",
+      now,
+      reason === routineUnavailable
+        ? "routine_prompt"
+        : reason === experienceFull
+          ? "experience_capacity"
+          : reason === libraryFull
+            ? "library_capacity"
+            : "checkpoint",
+    );
   }
   return false;
 }

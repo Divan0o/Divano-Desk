@@ -21,6 +21,7 @@ import { actionsFor, botFor } from "../apps/sine/src/bot/domain.ts";
 import { readIsolated, writeIsolated, memory } from "../apps/sine/src/bot/files.ts";
 import { claimAction } from "../apps/sine/src/bot/ledger.ts";
 import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
+import { saveSkill } from "../apps/sine/src/bot/skills.ts";
 import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
 
 const draft = "- 提交报告\n- 提交报告\n- 核查时间";
@@ -1036,3 +1037,68 @@ NodeTest.test(
     NodeAssert.equal(f.sent.length, 0);
   },
 );
+
+for (const scenario of [
+  "full template",
+  "protected wording",
+  "combined cron",
+  "combined fsevents",
+]) {
+  NodeTest.test("routine keeps measured reports without unsafe writes · " + scenario, async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    let fields;
+    if (scenario.startsWith("combined")) {
+      const source = f.run();
+      await approveLive(e, source);
+      const steps = "核".repeat(900);
+      const skillId = saveSkill(
+        s,
+        { jobId: source, title: "核验", steps, required_tools: ["provider.send"] },
+        f.now,
+      );
+      const files = scenario.endsWith("fsevents");
+      fields = {
+        skillId,
+        trigger_type: files ? "fsevents" : "cron",
+        prompt: "文".repeat(4096 - steps.length - 1 - (files ? 2 : 0)),
+      };
+      NodeAssert.throws(() =>
+        e.routines.upsert(plan(f, { ...fields, prompt: fields.prompt + "文" })),
+      );
+    } else fields = { prompt: scenario === "full template" ? "文".repeat(3600) : "记录脚本说明" };
+    const id = e.routines.upsert(plan(f, fields));
+    const comparePrompt = () => compare(f, { target: "prompt_template", routineId: id });
+    const read = () => s.get("SELECT * FROM bot_routines WHERE routine_id=?", id);
+    const initial = read();
+    const skipped = await comparePrompt();
+    NodeAssert.equal(skipped.status, "completed");
+    NodeAssert.equal(skipped.proposal_ticket_id, null);
+    const report = getTrial(s, skipped.trial_id);
+    NodeAssert.equal(report.variants.length, 4);
+    NodeAssert.match(report.summary, /例程.+未写入/u);
+    NodeAssert.deepEqual(read(), initial);
+    e.routines.upsert(plan(f, { id }));
+    const pending = await comparePrompt();
+    NodeAssert.ok(pending.proposal_ticket_id);
+    e.routines.upsert(plan(f, { id, ...fields }));
+    const before = read();
+    await approveLive(e, pending.root_job_id);
+    NodeAssert.deepEqual(read(), before);
+    NodeAssert.equal(
+      s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", pending.proposal_ticket_id)
+        .status,
+      "conflict",
+    );
+    NodeAssert.equal(f.action(pending.root_job_id).status, "cancelled");
+    NodeAssert.equal(f.job(pending.root_job_id).status, "blocked");
+    NodeAssert.equal(f.job(pending.root_job_id).error_code, "routine_prompt");
+    NodeAssert.equal(getTrial(s, pending.trial_id).variants.length, 4);
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.equal(
+      s.get("SELECT count(*) n FROM action_executions WHERE status='outcome_unknown'").n,
+      0,
+    );
+  });
+}

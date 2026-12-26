@@ -4849,6 +4849,9 @@ import SwiftUI
   }
 
   static func checkHarness() {
+    let note = "例程内容已变更，未写入。"
+    precondition(BotPanel.statusLabel(SineItem(["status":"blocked","statusNote":note])) == note)
+    precondition(BotPanel.statusLabel(SineItem(["status":"completed","statusNote":note])) == "已完成")
     let host = Workbench()
     let model = host.session, bots = model.botSlice
     var posted = [SineItem]()

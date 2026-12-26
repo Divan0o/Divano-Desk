@@ -321,7 +321,7 @@ struct BotPanel: View {
               Button("查看任务记录") { bots.readJob(model,job) }
             }
             if bots.evidence(for:job)?.items("actions").isEmpty != false || job["status"] != "completed" {
-              Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
+              Text(verbatim: Self.statusLabel(job)).foregroundStyle(Ink.sub)
               if !job["receipt"].isEmpty { Text(verbatim: job.receiptLabel) }
             }
             if job.id != bots.target && !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
@@ -348,6 +348,10 @@ struct BotPanel: View {
         }
       }
     }.disabled(bots.busy || !model.online)
+  }
+  static func statusLabel(_ job: SineItem) -> String {
+    if job["status"] == "blocked" && !job["statusNote"].isEmpty { return job["statusNote"] }
+    return status[job["status"]] ?? "请核对任务状态"
   }
   private static let status = ["queued":"排队中","running":"正在执行","needs_approval":"等待批准",
     "needs_verification":"执行结果待核对","blocked":"已暂停，请核对原账号、模型、会话和工作区。",

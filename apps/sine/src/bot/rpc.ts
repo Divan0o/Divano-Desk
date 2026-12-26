@@ -24,7 +24,7 @@ import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import { TextProvider } from "./provider.ts";
-import { badCheckpoint, invalid, need, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
+import { knownIssues, need, safeIssue, stale } from "./guards.ts";
 
 import { credentials } from "../remote/credentials.ts";
 import { RemoteApproval } from "../remote/listener.ts";
@@ -111,7 +111,6 @@ export const layer = Layer.effect(
     return { engine, refresh, remote };
   }),
 );
-const known = [invalid, stale, unavailable, unsafe, badCheckpoint];
 export function botHandlers(
   service: Service | null,
   session: AuthenticatedSession,
@@ -142,7 +141,7 @@ export function botHandlers(
     }).pipe(
       Effect.match({
         onSuccess: (id) => (id ? { ok: true, id } : { ok: true }),
-        onFailure: (message) => ({ ok: false, issue: String(known.indexOf(message)) }),
+        onFailure: (message) => ({ ok: false, issue: String(knownIssues.indexOf(message)) }),
       }),
     );
   });
