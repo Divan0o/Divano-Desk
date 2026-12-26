@@ -939,8 +939,13 @@ NodeTest.test(
     };
     let notify,
       cursor,
-      bad = false;
-    fake(f);
+      bad = false,
+      historical = false;
+    fake(f, (p) => {
+      const value = response(p);
+      if (p.phase === "compose") value.behavioral_contrast[0].observation = "该项能在清单中 find";
+      return value;
+    });
     const desk = {
       extra: new Set(),
       emit: (name, data) => events.push(JSON.parse(desktopPacket({ name, data }))),
@@ -969,7 +974,7 @@ NodeTest.test(
                 ...r,
                 ...hidden,
                 general: bad ? hidden.workspace_path : r.general,
-                rationale: r.rationale + "\ud800",
+                rationale: historical ? "旧报告 find\n「引用」" : r.rationale + "\ud800",
                 variants: r.variants.map((v) => ({ ...v, ...hidden })),
               })),
             };
@@ -1017,6 +1022,11 @@ NodeTest.test(
     NodeAssert.ok(report.rounds[0].rationale.endsWith("\ufffd"));
     NodeAssert.equal(report.rounds[0].variants[2].output, domain);
     NodeAssert.equal(report.lesson, lesson);
+    historical = true;
+    const recovered = (await read()).trial;
+    NodeAssert.ok(recovered.rounds[0].rationale.includes("隐藏"));
+    NodeAssert.equal(recovered.rounds[0].variants[2].output, domain);
+    historical = false;
     await request("jobs.get", { jobId: r.ref_job_id });
     bad = true;
     NodeAssert.ok((await read()).issue);
@@ -1254,3 +1264,99 @@ NodeTest.test("only a requested checklist can earn structural credit", async (t)
     if (accepted) e.decide({ ...f.approval(), decision: "reject" });
   }
 });
+
+NodeTest.test(
+  "render consent before commit and quarantine only the stale card on all snapshots",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      calls = fake(f),
+      other = e.configure({ ...settings, name: "乙组", slug: "other" });
+    const job = e.dispatch({ botId: other, key: NodeCrypto.randomUUID(), prompt: "独立审核" });
+    const r = start(f, { goal: "请核对 open", checks: ["git", "事项"] });
+    const count = () => e.s.get("SELECT count(*) n FROM job_runs").n;
+    const before = count();
+    NodeAssert.throws(() => start(f, { checks: ["SO", "UL.md"] }));
+    NodeAssert.equal(count(), before);
+    let notify,
+      stops = 0,
+      damaged = false;
+    const events = [],
+      decisions = [];
+    const desk = {
+      extra: new Set(),
+      emit: (name, data) => events.push(JSON.parse(desktopPacket({ name, data }))),
+      rpc: {
+        supportsBots: true,
+        subscribe: (_, from, next) => {
+          notify = next;
+          return () => {
+            stops++;
+          };
+        },
+        request: async (method, args) => {
+          if (method === "jobs.getTrackSnapshot") {
+            const x = e.trackSnapshot();
+            if (damaged)
+              x.data.tickets.find((t) => t.kind === "harness.authorize").prompt =
+                "旧单 git\n不可展示";
+            return x;
+          }
+          if (method === "jobs.listEventsSince") return e.s.events(args);
+          if (method === "approvals.decide") {
+            decisions.push(args);
+            return { ok: true, id: e.decide(args).jobId };
+          }
+          NodeAssert.fail(method);
+        },
+      },
+    };
+    const latest = () => events.findLast((v) => v.name === "botInbox").data;
+    const send = async (method, body = {}) => {
+      await handleBot(desk, { op: "bot", method, requestId: NodeCrypto.randomUUID(), ...body });
+      return events.at(-1).data;
+    };
+    await openBots(desk);
+    NodeAssert.equal(latest().tickets.length, 2);
+    const grant = latest().tickets.find((t) => t.jobId === r.root_job_id);
+    const unrelated = latest().tickets.find((t) => t.jobId === job);
+    const cursor = e.s.cursor();
+    damaged = true;
+    e.configure({ ...settings, name: "丙组", slug: "third" });
+    await notify(e.s.events({ daemon_epoch: cursor.daemon_epoch, after_seq: cursor.cursor_seq }));
+    NodeAssert.deepEqual(latest().tickets, [unrelated]);
+    NodeAssert.ok(latest().ticketNotice);
+    NodeAssert.equal(stops, 0);
+    NodeAssert.ok(
+      (await send("approvals.decide", { ticketId: grant.id, ref: grant.ref, decision: "approve" }))
+        .issue,
+    );
+    NodeAssert.equal(decisions.length, 0);
+    NodeAssert.equal((await send("refresh")).issue, undefined);
+    NodeAssert.deepEqual(latest().tickets, [unrelated]);
+    NodeAssert.ok(!JSON.stringify(events).includes("不可展示"));
+    const cold = { ...desk, extra: new Set() };
+    await openBots(cold);
+    NodeAssert.equal(latest().tickets.length, 1);
+    NodeAssert.ok(latest().ticketNotice);
+    damaged = false;
+    await send("refresh");
+    NodeAssert.notEqual(latest().tickets.find((t) => t.id === grant.id).ref, grant.ref);
+    NodeAssert.equal(latest().ticketNotice, undefined);
+    NodeAssert.equal(
+      (
+        await send("approvals.decide", {
+          ticketId: unrelated.id,
+          ref: unrelated.ref,
+          decision: "reject",
+        })
+      ).issue,
+      undefined,
+    );
+    NodeAssert.equal(decisions.length, 1);
+    cancelTrial(e, r.trial_id);
+    await send("refresh");
+    NodeAssert.deepEqual(latest().tickets, []);
+    NodeAssert.equal(calls.length, 0);
+  },
+);

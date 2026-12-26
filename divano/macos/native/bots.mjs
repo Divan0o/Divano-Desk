@@ -165,6 +165,13 @@ function displayTrial(t) {
     updatedAt,
   };
 }
+function displayRationale(value) {
+  try {
+    return readable(value, 2400);
+  } catch {
+    return safeIssue(localError("判定说明未通过安全检查，已隐藏。"));
+  }
+}
 function displayReport(report) {
   const view = displayTrial(report);
   if (view.status !== "completed")
@@ -186,7 +193,7 @@ function displayReport(report) {
         adopted: r.adopted,
         general: readable(r.general, 480),
         domain: readable(r.domain, 480),
-        rationale: readable(r.rationale, 2400),
+        rationale: displayRationale(r.rationale),
         variants: displayOutputs(r.variants),
       };
     }),
@@ -258,15 +265,28 @@ class Inbox {
     const snapshot = result.data;
     const replace = reset || result.daemon_epoch !== this.cursor?.daemon_epoch;
     const next = new Map();
-    const tickets = snapshot.tickets.map((row) => {
+    let ticketNotice;
+    const tickets = snapshot.tickets.flatMap((row) => {
       const { token } = row;
       const ticket = pick(row, ticketKeys);
-      if (ticket.kind === "harness.authorize") ticket.prompt = readable(ticket.prompt, 32768);
+      // Quarantine a legacy bad preview before minting a ref. Every snapshot
+      // replaces the private map, so a prior decision cannot be replayed.
+      if (ticket.kind === "harness.authorize") {
+        try {
+          need(isUUID(ticket.id) && isUUID(token) && isUUID(ticket.jobId));
+          ticket.prompt = readable(ticket.prompt, 32768);
+        } catch {
+          ticketNotice = safeIssue(
+            localError("有外发申请无法安全显示，已停用该审批。请取消对应对照后重新申请。"),
+          );
+          return [];
+        }
+      }
       need(isUUID(ticket.id) && isUUID(token));
       const old = replace ? null : this.tickets.get(ticket.id);
       const ref = old?.token === token ? old.ref : uuid();
       next.set(ticket.id, { ref, token });
-      return { ...ticket, ref };
+      return [{ ...ticket, ref }];
     });
     const cursor = { daemon_epoch: result.daemon_epoch, after_seq: result.cursor_seq };
     const subscribe = !this.stop || replace;
@@ -288,6 +308,7 @@ class Inbox {
       jobs: snapshot.jobs?.map(displayJob),
       trials: snapshot.trials?.map(displayTrial) ?? [],
       tickets,
+      ...(ticketNotice ? { ticketNotice } : {}),
       resident: this.c.resident === true,
       residentRepair: this.c.residentRepair === true,
     });
