@@ -1,3 +1,4 @@
+import { nativeHelper } from "./nativeHelper.ts";
 import { NodeCrypto, NodeFS, NodePath, NodeChildProcess } from "./platform.ts";
 import {
   experienceFull,
@@ -276,47 +277,16 @@ export type MemoryExchange = (
 ) => void;
 
 export function nativeExchange(tool?: string) {
-  const issue = "无法核实文件交换组件。";
-  const resolve = () =>
-    fsRun(() => {
-      // Only use the helper alongside this app's signed Node. Standalone
-      // deployments must explicitly supply their own trusted binary.
-      if (!tool) need(process.execPath.endsWith(".app/Contents/MacOS/node"), issue);
-      const binary = tool ?? NodePath.join(NodePath.dirname(process.execPath), "SineRename");
-      const st = NodeFS.lstatSync(binary);
-      need(
-        NodePath.isAbsolute(binary) &&
-          NodeFS.realpathSync.native(binary) === binary &&
-          st.isFile() &&
-          st.nlink === 1 &&
-          (st.mode & 0o022) === 0,
-        issue,
-      );
-      return { binary, identity: [st.dev, st.ino, st.size, st.ctimeMs].join("/") };
-    }, issue);
-  // macOS may assess a newly installed executable on first launch. Never
-  // wait for that assessment inside a SQLite write transaction.
-  let ready: string | undefined;
-  async function prepare() {
-    const { binary, identity } = resolve();
-    if (ready === identity) return;
-    await new Promise<void>((done, fail) => {
-      NodeChildProcess.execFile(binary, ["probe"], { env: {}, timeout: 10000 }, (error) =>
-        error ? fail(localError(issue)) : done(),
-      );
-    });
-    ready = identity;
-  }
+  const helper = nativeHelper("SineRename", "无法核实文件交换组件。", tool);
   const exchange: MemoryExchange = (fd, stage, replace, name = "MEMORY.md") => {
-    const { binary, identity } = resolve();
-    need(identity === ready, issue);
+    const binary = helper.ready();
     NodeChildProcess.execFileSync(binary, [replace ? "exchange" : "exclusive", stage, name], {
       stdio: ["ignore", "ignore", "ignore", fd, fd],
       env: {},
       timeout: 1000,
     });
   };
-  return { prepare, exchange };
+  return { prepare: helper.prepare, exchange };
 }
 
 type Publication = { action: string; exchange: MemoryExchange; name?: LibraryFile };

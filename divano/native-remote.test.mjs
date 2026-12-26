@@ -2,8 +2,10 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
 import * as NodePath from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import { verifyTailnetHelper } from "./verify-tailnet.mjs";
 import * as NodeFS from "node:fs";
-import { project } from "./bot-fixture.mjs";
+import { native, project } from "./bot-fixture.mjs";
 import { botFor } from "../apps/sine/src/bot/domain.ts";
 import { loopback, privatePort } from "../apps/sine/src/remote/listener.ts";
 import {
@@ -19,6 +21,7 @@ import {
   cert,
 } from "./remote-fixture.mjs";
 import { startTrial } from "../apps/sine/src/bot/harness.ts";
+import { nativeHelper } from "../apps/sine/src/bot/nativeHelper.ts";
 import { mobileText } from "../apps/sine/src/remote/projection.ts";
 import { RemoteSessions } from "../apps/sine/src/remote/sessions.ts";
 import { guardNetwork } from "./macos/native/networkPolicy.mjs";
@@ -1132,3 +1135,70 @@ NodeTest.test(
     }
   },
 );
+
+NodeTest.test(
+  "Darwin interface pinning reads back the real bound interface and rejects a mismatched listener",
+  async () => {
+    const helper = NodePath.join(native, "SineTailnet");
+    const run = (args, input) =>
+      NodeChildProcess.execFileSync("/usr/bin/clang", ["-Wall", "-Wextra", "-Werror", ...args], {
+        input,
+      });
+    run(["divano/macos/Packaging/Tailnet.c", "-o", helper]);
+    await verifyTailnetHelper(helper);
+    const probe = NodePath.join(native, "PinLoopback");
+    run(
+      ["-x", "c", "-I", "divano/macos/Packaging", "-", "-o", probe],
+      String.raw`
+#define main production_main
+#include "Tailnet.c"
+#undef main
+#include <unistd.h>
+int main(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in local = { .sin_len = sizeof local, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+  if (fd < 0 || bind(fd, (struct sockaddr *)&local, sizeof local) || listen(fd, 1)) return 1;
+  unsigned int index = if_nametoindex("lo0"), bound = 0;
+  socklen_t size = sizeof bound;
+  if (pin_interface(fd,0) || !pin_interface(fd,index)) return 2;
+  if (getsockopt(fd,IPPROTO_IP,IP_BOUND_IF,&bound,&size) || size != sizeof bound || bound != index) return 3;
+  return close(fd);
+}
+`,
+    );
+    NodeChildProcess.execFileSync(probe, [], { env: {}, timeout: 10000 });
+  },
+);
+
+NodeTest.test("native helpers must be preflighted, private and unchanged until use", async (t) => {
+  const { root } = rig(t).f;
+  const issue = "无法核实测试组件。";
+  const valid = (error) => safeIssue(error) === issue;
+  const file = NodePath.join(root, "SineRename");
+  const source = NodePath.join(native, "SineRename");
+  const open = () => nativeHelper("SineRename", issue, file);
+  await NodeAssert.rejects(open().prepare(), valid);
+  NodeFS.symlinkSync(source, file);
+  await NodeAssert.rejects(open().prepare(), valid);
+  NodeFS.unlinkSync(file);
+  NodeFS.linkSync(source, file);
+  await NodeAssert.rejects(open().prepare(), valid);
+  NodeFS.unlinkSync(file);
+  NodeFS.copyFileSync(source, file);
+  for (const mode of [0o600, 0o722, 0o770, 0o4700]) {
+    NodeFS.chmodSync(file, mode);
+    await NodeAssert.rejects(open().prepare(), valid);
+  }
+  NodeFS.chmodSync(file, 0o700);
+  const h = open();
+  NodeAssert.throws(h.ready, valid);
+  await NodeAssert.rejects(h.prepare(AbortSignal.abort()), valid);
+  await h.prepare();
+  NodeAssert.equal(h.ready(), file);
+  await h.prepare();
+  NodeFS.renameSync(file, file + ".old");
+  NodeFS.copyFileSync(source, file);
+  NodeAssert.throws(h.ready, valid);
+  await NodeAssert.rejects(h.prepare(), valid);
+  await NodeAssert.rejects(nativeHelper("SineTailnet", issue, file).prepare(), valid);
+});

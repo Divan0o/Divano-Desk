@@ -17,6 +17,7 @@ static int pin_interface(int fd, unsigned int index) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "probe")) return 0;
     if (argc != 3 || strncmp(argv[1], "utun", 4) || !argv[1][4] ||
         strspn(argv[1]+4, "0123456789") != strlen(argv[1]+4)) return 1;
     struct in_addr expected;

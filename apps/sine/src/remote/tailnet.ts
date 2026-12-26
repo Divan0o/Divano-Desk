@@ -1,12 +1,6 @@
 import { isTailscaleIpv4Address } from "@t3tools/tailscale";
-import {
-  NodeChildProcess,
-  NodeCrypto,
-  NodeFS,
-  NodeNet,
-  NodeOS,
-  NodePath,
-} from "../bot/platform.ts";
+import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodeOS } from "../bot/platform.ts";
+import { nativeHelper } from "../bot/nativeHelper.ts";
 import { localError, need } from "../bot/guards.ts";
 
 export const disconnected = "未能核实 Tailscale 私网，远程审批已关闭。请检查本机客户端和网络。";
@@ -144,6 +138,7 @@ export function certificateMaterial(pem: Buffer, bound: Endpoint, now: number) {
 }
 
 export class MacTailnet {
+  private readonly helper = nativeHelper("SineTailnet", bindFailed);
   private pin?: string;
   private readonly clock: () => number;
   constructor(clock: () => number) {
@@ -187,6 +182,8 @@ export class MacTailnet {
   }
   async certificate(bound: Endpoint, signal: AbortSignal) {
     need(this.pin === this.currentBinary() && this.connected(bound), disconnected);
+    await this.helper.prepare(signal);
+    need(this.pin === this.currentBinary() && this.connected(bound), disconnected);
     const pem = await execute(
       cli,
       ["cert", "--cert-file=-", "--key-file=-", bound.dns],
@@ -201,8 +198,7 @@ export class MacTailnet {
     // before the first accept, and fail closed on a runtime without this fd.
     const fd = (server as { _handle?: { fd?: number } })._handle?.fd;
     need(fd !== undefined && Number.isInteger(fd) && fd >= 3 && this.connected(bound), bindFailed);
-    const helper = NodePath.join(NodePath.dirname(process.execPath), "SineTailnet");
-    need(NodeFS.realpathSync.native(helper) === helper, bindFailed);
+    const helper = this.helper.ready();
     const r = NodeChildProcess.spawnSync(helper, [bound.name, bound.address], {
       cwd: "/",
       env: {},
@@ -210,6 +206,6 @@ export class MacTailnet {
       timeout: 750,
       killSignal: "SIGKILL",
     });
-    need(r.status === 0 && !r.error, bindFailed);
+    need(r.status === 0 && !r.error && this.helper.ready() === helper, bindFailed);
   }
 }

@@ -8,6 +8,7 @@ import * as NodeAssert from "node:assert";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
+import { verifyTailnetHelper } from "./verify-tailnet.mjs";
 import { providerFixtures } from "./verify-providers.mjs";
 import { computerProbe } from "./verify-computer.mjs";
 import { collectThirdPartyLicenses } from "./macos/Packaging/licenses.mjs";
@@ -1045,6 +1046,15 @@ function verifyLicenseCollector() {
 }
 try {
   verifyLicenseCollector();
+  const tailnetHelper = join(app, "Contents/MacOS/SineTailnet");
+  NodeChildProcess.execFileSync("/usr/bin/codesign", [
+    "--verify",
+    "--strict",
+    '-R=identifier "com.divano.desk.mac.tailnet"',
+    tailnetHelper,
+  ]);
+  await verifyTailnetHelper(tailnetHelper);
+  console.log("PASS signed Tailnet helper preflight, loopback and address mismatch refusal");
   await free();
   const args = ["--base-dir", work, "--host", "127.0.0.1", "--port", String(port), "--no-browser"];
   for (const [a, env] of [
