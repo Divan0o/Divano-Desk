@@ -17,9 +17,8 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 const { join } = NodePath;
 // Disposable signed copies and a synthetic task database. Never point this test at live userdata.
-const [TARGET, CANDIDATE] = process.argv.slice(2);
-NodeAssert.ok(TARGET && CANDIDATE, "Pass the old and candidate app paths");
-const PRIMARY = join(TARGET, "Contents/Resources");
+const [CURRENT, CANDIDATE, BACKUPS] = process.argv.slice(2);
+NodeAssert.ok(CURRENT && CANDIDATE, "Pass the old and candidate app paths");
 const STAGE = NodeFS.realpathSync(NodeOS.tmpdir());
 const release = JSON.parse(
   NodeFS.readFileSync(join(CANDIDATE, "Contents/Resources/divano/release.json"), "utf8"),
@@ -28,8 +27,34 @@ const old = release.previous,
   next = release.version;
 NodeAssert.match(old, /^\d+\.\d+\.\d+$/u);
 NodeAssert.match(next, /^\d+\.\d+\.\d+$/u);
-NodeAssert.equal(await signedBundle(TARGET), old);
 NodeAssert.equal(await signedBundle(CANDIDATE), next);
+// Rebuilding the installed release still needs a real upgrade and downgrade.
+// Only the isolated candidate runner supplies the archive root. Authenticate
+// the installed receipt with its own signed manifest before using that copy.
+let TARGET = CURRENT;
+if (BACKUPS && (await signedBundle(CURRENT)) === next) {
+  requireCompatibleUpdate(CURRENT, CANDIDATE);
+  const installed = JSON.parse(
+    NodeFS.readFileSync(join(CURRENT, "Contents/Resources/divano/release.json"), "utf8"),
+  );
+  NodeAssert.equal(installed.version, next);
+  NodeAssert.equal(installed.previous, old);
+  const dir = join(BACKUPS, old);
+  NodeAssert.ok(
+    NodeFS.existsSync(dir) && NodeFS.lstatSync(dir).isDirectory(),
+    "Unverified previous release",
+  );
+  const apps = NodeFS.readdirSync(dir).filter((name) => name.endsWith(".app"));
+  NodeAssert.equal(apps.length, 1);
+  TARGET = join(dir, apps[0]);
+  NodeAssert.ok(NodeFS.lstatSync(TARGET).isDirectory(), "Unverified previous release");
+  NodeAssert.ok(recoveryMatches(dir, CURRENT, installed), "Unverified previous release");
+  console.log(
+    "PASS same-version candidate matches installed signature and verified rollback receipt",
+  );
+}
+NodeAssert.equal(await signedBundle(TARGET), old);
+const PRIMARY = join(TARGET, "Contents/Resources");
 // Never use a personal keychain for this regression. Exercise the public selection
 // rules with synthetic fingerprints, then check the verified candidate's actual DR.
 const testIdentity = "A".repeat(40);
