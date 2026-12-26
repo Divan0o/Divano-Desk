@@ -1,7 +1,7 @@
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { jobFor, type Job } from "./domain.ts";
 import { modelState } from "./modelProof.ts";
-import type { Round } from "./modelProtocol.ts";
+import { finalRound, roundVariants, type Round } from "./modelProtocol.ts";
 import type { Variant } from "./contrast.ts";
 import type { BotStore } from "./store.ts";
 import { hash, need, protocolUUID, stale, text } from "./guards.ts";
@@ -54,6 +54,7 @@ export function readTrialProof(
   digest: string;
   adopted: Variant;
   rounds?: Round[];
+  selectedRound?: number;
   lesson?: string;
 } {
   need(protocolUUID(trialId) && protocolUUID(rootId), stale);
@@ -72,22 +73,16 @@ export function readTrialProof(
   if (trial.engine === "model") {
     const root = jobFor(s, rootId);
     const { result, chain } = modelState(s, root);
-    const final = result?.rounds.at(-1);
+
     const summary = text(trial.contrast_summary_md, 1200, true);
     need(
       result &&
-        final &&
         result.adopted === trial.adopted_variant &&
         result.composed === trial.composed_md &&
         (summary === result.summary || summary.startsWith(result.summary + "\n")),
       stale,
     );
-    const variants: { id: Variant; output: string }[] = [
-      { id: "reference", output: final.answers.reference },
-      { id: "general", output: final.answers.general },
-      { id: "domain", output: final.answers.domain },
-      { id: "combined", output: final.composed },
-    ];
+    const variants = roundVariants(finalRound(result));
     const digest = hash(
       JSON.stringify({
         v: 3,
@@ -105,6 +100,7 @@ export function readTrialProof(
       digest,
       adopted: result.adopted,
       rounds: result.rounds,
+      selectedRound: result.selectedRound ?? result.rounds.length,
       lesson: result.instruction,
     };
   }

@@ -51,7 +51,23 @@ export type ModelResult = {
   instruction: string;
   summary: string;
   rounds: Round[];
+  selectedRound?: number;
 };
+
+export function finalRound(result: ModelResult) {
+  const picked = result.rounds[(result.selectedRound ?? result.rounds.length) - 1];
+  need(picked && picked.adopted === result.adopted && picked.composed === result.composed, invalid);
+  return picked;
+}
+
+export function roundVariants(round: Round): { id: Variant; output: string }[] {
+  return [
+    { id: "reference", output: round.answers.reference },
+    { id: "general", output: round.answers.general },
+    { id: "domain", output: round.answers.domain },
+    { id: "combined", output: round.composed },
+  ];
+}
 const line = (n: number) =>
   Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(n), Schema.isPattern(/^[^\r\n]+$/));
 const destination = Schema.Literals(trialTargets);
@@ -256,6 +272,33 @@ function assess(plan: ModelPlan, answers: Answers, raw: string) {
   return { adopted: chosen, composed, evidence, rationale, claims };
 }
 
+// The second reference already has the benefit of the first answer.
+// Compare against both anchors. A change in that new reference alone
+// cannot create evidence or erase the last verified answer.
+function compareRounds(plan: ModelPlan, first: Round, current: ReturnType<typeof assess>) {
+  const prior = first.composed;
+  if (prior === current.composed) return "tie";
+  if (!current.evidence) return "unverified";
+  const original = first.answers.reference;
+  if (current.claims[0]?.check === checklistCheck)
+    return prior === original && checklist(original, current.composed, current.claims[0].quote)
+      ? "extended"
+      : "unverified";
+
+  const allowed = new Set([...prior.split("\n"), ...current.claims.map((c) => c.quote)]);
+  if (current.composed.split("\n").some((l) => l.trim() && !allowed.has(l))) return "unverified";
+  for (const draft of new Set([original, prior])) {
+    const input = { draft, material: plan.material, checks: plan.checks, prior: [] };
+    const base = observe(input, draft);
+    if (
+      !improves(base, observe(input, current.composed)) ||
+      current.claims.some((c) => base.hits.includes(c.check))
+    )
+      return "unverified";
+  }
+  return "extended";
+}
+
 // A single deterministic interpreter drives live execution, recovery and
 // proof verification. Only a missing turn can request a new provider call.
 export function replay(
@@ -332,6 +375,37 @@ export function replay(
       };
       continue;
     }
+    let comparison = "";
+    if (plan.protocol === evidenceProtocol && round === 2) {
+      const first = rounds[0]!;
+      const change = compareRounds(plan, first, assessment);
+      const baseline =
+        first.adopted === "reference" ? "首轮沿用原始 Ref。" : "首轮相对原始 Ref 有已核实改进。";
+      if (change === "unverified" || !evidence) {
+        const reason =
+          change === "tie" ? "第二轮与首轮持平。" : "第二轮未保留首轮内容或未核实新增收益。";
+        return {
+          adopted: first.adopted,
+          composed: first.composed,
+          evidence: "",
+          instruction: "",
+          summary:
+            "模型对照 · 2 轮 · 保留首轮" +
+            labels[first.adopted] +
+            "\n" +
+            baseline +
+            reason +
+            "未生成写入提案。",
+          rounds,
+          selectedRound: 1,
+        };
+      }
+      comparison =
+        baseline +
+        (change === "extended"
+          ? "第二轮在首轮基础上通过新增核查项。"
+          : "第二轮独立复现，结果与首轮持平。");
+    }
     let instruction = "";
     if (evidence && plan.writable && !plan.overCapacity) {
       const choices =
@@ -358,8 +432,22 @@ export function replay(
       instruction = result.lesson;
     }
     const summary =
-      "模型对照 · " + round + " 轮 · 采用" + labels[adopted] + "\n" + (evidence || rationale);
-    return { adopted, composed, evidence, instruction, summary, rounds };
+      "模型对照 · " +
+      round +
+      " 轮 · 采用" +
+      labels[adopted] +
+      "\n" +
+      (evidence || rationale) +
+      (comparison ? "\n" + comparison : "");
+    return {
+      adopted,
+      composed,
+      evidence,
+      instruction,
+      summary,
+      rounds,
+      ...(plan.protocol === evidenceProtocol ? { selectedRound: round } : {}),
+    };
   }
   need(false, invalid);
 }

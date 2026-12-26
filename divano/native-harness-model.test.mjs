@@ -1524,3 +1524,103 @@ NodeTest.test("dropping a single receipt removes only its entry on the next read
   );
   NodeAssert.deepEqual(read(), [before[1]]);
 });
+
+for (const mode of ["parallel", "sequential"]) {
+  NodeTest.test(
+    "two rounds protect verified gains across ties, regressions, extensions and combinations · " +
+      mode,
+    async (t) => {
+      const more = "- 时间窗口已由项目负责人复核";
+      const extra = {
+        variant: "general",
+        check: "时间窗口",
+        quote: more,
+        observation: "核查时间窗口",
+      };
+      for (const scenario of [
+        "regression",
+        "tie",
+        "extension",
+        "combined",
+        "unsupported",
+        "restated",
+      ]) {
+        const f = fixture(t),
+          e = f.engine();
+        e.configure({ ...settings, fanout: 8 }, f.botId, 1);
+        const first = scenario === "combined" ? reference + "\n" + more + "\n" + quote : domain;
+        const extension = scenario === "extension";
+        const calls = fake(f, (input) => {
+          const { phase, round, previous } = input;
+          if (round === 1) {
+            if (scenario === "combined") {
+              if (phase === "general") return reference + "\n" + more;
+              if (phase === "compose")
+                return {
+                  behavioral_contrast: [extra, ...response(input).behavioral_contrast],
+                  adopted_variant: "combined",
+                  composed_md: first,
+                };
+            }
+            return response(input);
+          }
+          const base =
+            scenario === "tie" || extension
+              ? previous.answer
+              : scenario === "unsupported"
+                ? previous.answer + "\n- 无依据附言"
+                : scenario === "combined"
+                  ? domain
+                  : reference;
+          if (phase === "reference" || phase === "domain") return base;
+          if (phase === "general")
+            return (scenario === "restated" ? reference : base) + "\n" + more;
+          if (phase === "compose") {
+            if (extension || scenario === "restated")
+              return {
+                behavioral_contrast: [extra],
+                adopted_variant: "general",
+                composed_md: input.answers.general,
+              };
+            return { behavioral_contrast: [], adopted_variant: "reference", composed_md: base };
+          }
+          if (phase === "reflect") return input.choices[0];
+          return response(input);
+        });
+        const row = start(f, {
+          generation: 2,
+          k: 2,
+          mode,
+          checks: [check, "时间窗口"],
+          material: quote + "\n" + more,
+        });
+        await approveLive(e, row.root_job_id);
+        const report = getTrial(e.s, row.trial_id);
+        NodeAssert.equal(report.status, "completed", scenario);
+        NodeAssert.equal(report.rounds.length, 2);
+        NodeAssert.equal(report.selectedRound, extension ? 2 : 1, scenario);
+        NodeAssert.equal(
+          report.adopted,
+          extension ? "general" : scenario === "combined" ? "combined" : "domain",
+        );
+        NodeAssert.equal(
+          report.variants.find((v) => v.id === report.adopted).output,
+          extension ? domain + "\n" + more : first,
+        );
+        NodeAssert.equal(f.job(row.root_job_id).summary_md, report.variants.at(-1).output);
+        NodeAssert.match(
+          report.summary,
+          extension ? /新增核查项/u : scenario === "tie" ? /持平/u : /未保留|未核实/u,
+        );
+        NodeAssert.equal(calls.length, extension ? 11 : 10);
+        NodeAssert.equal(!!report.lesson, extension);
+        NodeAssert.equal(!!f.ticket(), extension);
+        for (const { input } of calls.filter((c) => c.input.round === 2))
+          NodeAssert.equal(input.previous.answer, first);
+        if (extension) NodeAssert.ok(validTrialProof(e.s, f.job(row.root_job_id)));
+        await f.restart();
+        NodeAssert.deepEqual(getTrial(f.engine().s, row.trial_id), report);
+      }
+    },
+  );
+}

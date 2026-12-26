@@ -8,12 +8,15 @@ struct ModelTrialReport: View {
 
   var body: some View {
     let rounds = report.items("rounds")
-    if let r = rounds.first(where: { $0.count("round") == selectedRound }) ?? rounds.last {
+    let winner = report.count("selectedRound") > 0 ? report.count("selectedRound") : rounds.count
+    let active = selectedRound > 0 ? selectedRound : winner
+    if let r = rounds.first(where: { $0.count("round") == active }) ?? rounds.last {
       VStack(alignment: .leading, spacing: 9) {
         HStack(spacing: 8) {
           Image(systemName: "text.magnifyingglass").foregroundStyle(StudioInk.accent)
           Text("模型行为对照").font(.callout.weight(.semibold))
-          Text("采用" + label(r["adopted"])).font(.caption.weight(.medium))
+          Text((winner == r.count("round") ? "最终采用" : "本轮判定") + TrialClips.label(r["adopted"]))
+            .font(.caption.weight(.medium))
             .foregroundStyle(StudioInk.accent)
           Spacer()
           if report["authorizationStatus"] == "approved" {
@@ -35,6 +38,9 @@ struct ModelTrialReport: View {
         }
         ScrollView {
           VStack(alignment: .leading, spacing: 10) {
+            if rounds.count > 1 {
+              block("跨轮对照 · 最终采用第 \(winner) 轮", report["summary"])
+            }
             HStack(alignment: .top, spacing: 14) {
               block("通用策略", r["general"])
               Divider()
@@ -42,23 +48,21 @@ struct ModelTrialReport: View {
             }.padding(10).background(StudioInk.panel, in: RoundedRectangle(cornerRadius: 6))
             outputs(r)
             block("判定依据", r["rationale"])
-            if r.count("round") == rounds.count {
+            if r.count("round") == winner {
               if !report["lesson"].isEmpty {
                 Divider()
                 block(report["proposalKind"].isEmpty ? "反思建议" : "改进提案", report["lesson"])
               }
-              if let notice = report["summary"].split(separator: "\n").dropFirst(2).first {
-                Text(verbatim: String(notice)).font(.caption).foregroundStyle(StudioInk.amber)
+              let notices = report["summary"].split(separator: "\n").dropFirst(2)
+              if rounds.count == 1 && !notices.isEmpty {
+                Text(verbatim: notices.joined(separator: "\n")).font(.caption)
+                  .foregroundStyle(StudioInk.amber)
               }
             }
           }.font(.callout).textSelection(.enabled).padding(.trailing, 4)
         }.id(r.count("round"))
       }.padding(14)
     }
-  }
-
-  private func label(_ id: String) -> String {
-    id == "combined" ? "组合" : TrialClips.label(id)
   }
 
   private func block(_ title: String, _ text: String) -> some View {
@@ -77,7 +81,7 @@ struct ModelTrialReport: View {
           get: { active.id }, set: { selectedOutput = $0 })
       ) {
         ForEach(variants) { v in
-          Text(verbatim: v.id == "combined" ? "合成终稿" : label(v.id)).tag(v.id)
+          Text(verbatim: v.id == "combined" ? "合成终稿" : TrialClips.label(v.id)).tag(v.id)
         }
       }.pickerStyle(.segmented).labelsHidden()
       Text(verbatim: active["output"]).fixedSize(horizontal: false, vertical: true)

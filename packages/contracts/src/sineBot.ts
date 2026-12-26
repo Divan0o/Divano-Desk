@@ -260,6 +260,7 @@ export const SineBotRpcGroup = RpcGroup.make(
         summary: optionalText,
         variants: outputs,
         lesson: optionalText,
+        selectedRound: Schema.optional(Schema.Int),
         rounds: Schema.Array(
           Schema.Struct({
             round: Schema.Int,

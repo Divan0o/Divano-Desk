@@ -5,6 +5,7 @@ import { sameExperience } from "./experience.ts";
 import { hash, need, stale } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 import { assertAction, claimAction, claimModel, localReceipt, settle } from "./ledger.ts";
+import { finalRound } from "./modelProtocol.ts";
 import { modelState, type ModelTurn } from "./modelProof.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { publishTrial } from "./reflection.ts";
@@ -47,7 +48,7 @@ function advance(e: BotEngine, rootId: string) {
       const control = live(e, worker.analysis);
       transition(s, control, "completed", now);
     }
-    const answers = result.rounds.at(-1)!.answers;
+    const answers = finalRound(result).answers;
     publishTrial(
       e,
       root,

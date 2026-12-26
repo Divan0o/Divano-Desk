@@ -175,7 +175,7 @@ struct TrialClips: View {
       "\(role) · \(text)")
   }
   static func label(_ role: String) -> String {
-    ["reference": "Ref", "general": "通用", "domain": "领域"][role] ?? role
+    ["reference": "Ref", "general": "通用", "domain": "领域", "combined": "组合"][role] ?? role
   }
   private func statusText(_ raw: String) -> String {
     [

@@ -181,8 +181,18 @@ function displayReport(report) {
     Array.isArray(rounds) && rounds.length === (view.engine === "model" ? view.k : 0),
     messages[0],
   );
+  const selectedRound = report.selectedRound ?? rounds.length;
+  need(
+    Number.isInteger(selectedRound) &&
+      selectedRound <= rounds.length &&
+      (rounds.length === 0
+        ? selectedRound === 0
+        : selectedRound > 0 && rounds[selectedRound - 1].adopted === view.adopted),
+    messages[0],
+  );
   return {
     ...view,
+    ...(selectedRound ? { selectedRound } : {}),
     summary: readable(report.summary, 1200),
     lesson: report.lesson ? readable(report.lesson, 400) : null,
     variants: displayOutputs(report.variants),

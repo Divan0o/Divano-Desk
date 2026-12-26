@@ -319,13 +319,13 @@ struct HarnessSheet: View {
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 6) {
           Text("对照结果").font(.caption).foregroundStyle(StudioInk.sub)
-          Text(verbatim: t["adopted"].trimmed.isEmpty ? "—" : variantLabel(t["adopted"])).font(
+          Text(verbatim: t["adopted"].trimmed.isEmpty ? "—" : TrialClips.label(t["adopted"])).font(
             .caption.weight(.semibold)
           ).foregroundStyle(StudioInk.accent)
         }
         if !variants.isEmpty {
           Picker("变体预览", selection: picked) {
-            ForEach(variants) { Text(verbatim: variantLabel($0.id)).tag($0.id) }
+            ForEach(variants) { Text(verbatim: TrialClips.label($0.id)).tag($0.id) }
           }.pickerStyle(.segmented).labelsHidden()
         }
         ScrollView {
@@ -407,9 +407,6 @@ struct HarnessSheet: View {
   private func routineLabel(_ r: SineItem) -> String {
     let n = r["name"].trimmed
     return n.isEmpty ? r.id : n
-  }
-  private func variantLabel(_ id: String) -> String {
-    ["reference": "基线", "general": "通用", "domain": "领域", "combined": "组合"][id] ?? id
   }
   private func statusMeta(_ s: String) -> (String, Color) {
     [

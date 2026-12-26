@@ -1,3 +1,4 @@
+import { roundVariants } from "./modelProtocol.ts";
 import type { BotSnapshot } from "@t3tools/contracts";
 import { checkedTrialProof } from "./trialProof.ts";
 import { botFor, jobFor } from "./domain.ts";
@@ -301,26 +302,20 @@ export function getTrial(s: BotStore, id: string) {
   const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
   if (t.status !== "completed") return { ...t, summary: null, variants, rounds: [], lesson: null };
   const proof = checkedTrialProof(s, jobFor(s, t.rootJobId));
-  const rounds = (proof.rounds ?? []).map(
-    ({ round, strategies, answers, rationale, adopted, composed }) => ({
-      round,
-      general: strategies.general,
-      domain: strategies.domain,
-      adopted,
-      rationale,
-      variants: [
-        { id: "reference", output: answers.reference },
-        { id: "general", output: answers.general },
-        { id: "domain", output: answers.domain },
-        { id: "combined", output: composed },
-      ] as const,
-    }),
-  );
+  const rounds = (proof.rounds ?? []).map((r) => ({
+    round: r.round,
+    general: r.strategies.general,
+    domain: r.strategies.domain,
+    adopted: r.adopted,
+    rationale: r.rationale,
+    variants: roundVariants(r),
+  }));
   return {
     ...t,
     summary: proof.summary,
     variants: proof.variants,
     rounds,
+    ...(proof.selectedRound ? { selectedRound: proof.selectedRound } : {}),
     lesson: proof.lesson || null,
   };
 }
