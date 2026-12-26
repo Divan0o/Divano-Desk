@@ -28,6 +28,9 @@ process.umask(0o077);
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const base = join(homedir(), "Library/Application Support/Divano Desk T3");
 export const localPort = 41873;
+// A packaged daemon and its pairing client share the same signed runtime,
+// even if a maintenance command is invoked from another Node installation.
+const runtimeNode = isBundledRoot(root) ? join(root, "../MacOS/node") : process.execPath;
 export function isExecutableFile(file) {
   if (typeof file !== "string" || !file || !isAbsolute(file)) return false;
   try {
@@ -66,7 +69,7 @@ const envFor = (home) => ({
     ),
   ),
   PATH: [
-    dirname(process.execPath),
+    dirname(runtimeNode),
     join(homedir(), ".local/bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -169,7 +172,7 @@ export async function session(home, port, signal) {
   if (signal?.aborted) throw abortError(signal);
   const cli = serverEntryFor(root);
   const { stdout } = await exec(
-    process.execPath,
+    runtimeNode,
     [cli, "pair", "--base-dir", home, "--ttl", "2m", "--label", "Sine"],
     {
       cwd: join(home, "Workspace"),
@@ -275,7 +278,7 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
   if (signal?.aborted) throw abortError(signal);
   const serverArgs = isBundledRoot(root) ? ["--max-semi-space-size=4", cli] : [cli];
   const child = spawn(
-    process.execPath,
+    runtimeNode,
     [
       ...serverArgs,
       "--base-dir",

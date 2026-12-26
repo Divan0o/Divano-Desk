@@ -449,6 +449,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       { codex: fake, agy: testAgy },
       both ? probe.fakeDesktop : undefined,
     );
+    assert.equal(child.spawnfile, join(app, "Contents/MacOS/node"));
     const settingsFile = join(home, "userdata/settings.json");
     const cfg = JSON.parse(read(settingsFile));
     assert.equal(NodeFS.statSync(settingsFile).mode & 0o777, 0o600);
@@ -643,6 +644,23 @@ async function verifyStartup(hasCodex, hasAgy) {
         () => inbox().jobs.some((j) => j.id === proposal && j.status === "completed"),
         "memory receipt",
       );
+      const memoryPath = join(home, "sine-daemon", "offline", "MEMORY.md");
+      assert.equal(read(memoryPath), "偏好简体中文\n");
+      const update = await bot("memory.propose", { jobId, addition: "先给出摘要" });
+      const second = inbox().tickets.find((item) => item.jobId === update);
+      assert.equal(second.kind, "memory.append");
+      await bot("approvals.decide", { ticketId: second.id, ref: second.ref, decision: "approve" });
+      await until(
+        () => inbox().jobs.some((j) => j.id === update && j.status === "completed"),
+        "second memory receipt",
+      );
+      assert.equal(read(memoryPath), "偏好简体中文\n先给出摘要\n");
+      assert.equal(NodeFS.statSync(memoryPath).mode & 0o777, 0o600);
+      assert.equal(
+        NodeFS.readdirSync(NodePath.dirname(memoryPath)).some((p) => p.startsWith(".memory-")),
+        false,
+      );
+      console.log("PASS bundled Node paired with the signed exclusive-create and exchange helper");
       const delta = await rpc.request("jobs.listEventsSince", {
         daemon_epoch: head.daemon_epoch,
         after_seq: head.cursor_seq,
