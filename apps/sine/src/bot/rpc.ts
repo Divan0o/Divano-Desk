@@ -169,7 +169,7 @@ export function botHandlers(
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
       "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
       "bots.setEvoEnabled": (p) => run((e) => setEvoEnabled(e, p), false),
-      "harness.startTrial": (p) => run((e) => startTrial(e, p), false),
+      "harness.startTrial": (p) => run((e) => startTrial(e, p)),
       "harness.cancelTrial": ({ trialId }) => run((e) => cancelTrial(e, trialId), false),
       "harness.listTrials": (p) => read((e) => listTrials(e.s, p)),
       "harness.getTrial": ({ trialId }) => read((e) => getTrial(e.s, trialId)),

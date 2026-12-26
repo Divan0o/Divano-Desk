@@ -1009,3 +1009,30 @@ NodeTest.test(
     NodeAssert.equal(f.sent.length, 0);
   },
 );
+
+NodeTest.test(
+  "a cold trial requires the exact live account, connection, provider and model",
+  async (t) => {
+    const f = fixture(t);
+    await f.restart();
+    const e = f.engine(),
+      pinned = f.binding;
+    for (const delta of [
+      null,
+      { account_stamp: "B" },
+      { connection_stamp: "D" },
+      { provider_id: "other" },
+      { model_id: "fallback" },
+    ]) {
+      f.binding = delta && { ...pinned, ...delta };
+      NodeAssert.throws(
+        () => startTrial(e, options(f, { once: true })),
+        (error) => safeIssue(error) === "无法核实原账号、连接或模型，任务已暂停。",
+      );
+      NodeAssert.equal(e.s.get("SELECT count(*) n FROM harness_trials").n, 0);
+    }
+    f.binding = pinned;
+    NodeAssert.equal((await compare(f, { draft: "复查目录", checks: [] })).status, "completed");
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);

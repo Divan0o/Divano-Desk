@@ -431,7 +431,7 @@ async function verifyStartup(hasCodex, hasAgy) {
   const { fake, testAgy } = providerFixtures(home, both, { identityLog, bot: both });
   if (!hasCodex) NodeFS.chmodSync(fake, 0o600);
   if (!hasAgy) NodeFS.unlinkSync(testAgy);
-  let child, desk, rpc, state;
+  let child, desk, rpc, state, coldOwner;
   const events = [];
   const act = (a) => handle(desk, a);
   const emit = (name, value) => {
@@ -619,6 +619,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       const skillId = await bot("skills.save", draft);
       assert.equal((await rpc.request("skills.list"))[0].id, skillId);
       const owner = { botId, generation: 1 };
+      coldOwner = owner;
       const rule = await bot("routines.upsert", {
         ...owner,
         skillId,
@@ -902,6 +903,51 @@ async function verifyStartup(hasCodex, hasAgy) {
     assert.notEqual(child.signalCode, "SIGKILL");
     assert.equal(NodeFS.lstatSync(db + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
     console.log("PASS graceful daemon shutdown with empty WAL");
+
+    // No pending work, no bots.create or dispatch to warm the directory.
+    assert(coldOwner);
+    const restarted = await start(home, port, { codex: fake, agy: testAgy });
+    let fresh;
+    try {
+      fresh = await connect(await session(home, port), port, () => {});
+      const snapshot = await fresh.request("jobs.getTrackSnapshot");
+      assert(
+        !snapshot.data.jobs.some((j) =>
+          ["queued", "running", "needs_approval", "needs_verification"].includes(j.status),
+        ),
+      );
+      const request = () =>
+        fresh.request("harness.startTrial", {
+          ...coldOwner,
+          key: crypto.randomUUID(),
+          once: true,
+          draft: "- 核对归档",
+        });
+      const opened = await request();
+      assert.equal(opened.ok, true, "first trial after idle restart");
+      const limit = Date.now() + 20000;
+      let report;
+      do {
+        report = await fresh.request("harness.getTrial", { trialId: opened.id });
+        if (report.status !== "queued" && report.status !== "running") break;
+        await wait(100);
+      } while (Date.now() < limit);
+      assert.equal(report.status, "completed");
+      assert.equal(report.adopted, "reference");
+      const auth = join(home, ".codex/auth.json");
+      NodeFS.renameSync(auth, auth + ".previous");
+      NodeFS.writeFileSync(auth, "{}");
+      const blocked = await request();
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.issue, "2");
+      console.log(
+        "PASS cold first trial refreshes the pinned account and refuses changed identity",
+      );
+    } finally {
+      await fresh?.close();
+      await stopChild(restarted);
+      assert(!(await live(port)));
+    }
   }
 }
 // Measure from a real desktop cancellation through the packaged RPC to
