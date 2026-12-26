@@ -25,6 +25,7 @@ export type Access = {
   abort: AbortController;
   stream?: { close: () => void; send: () => void; at: number };
   requests: number[];
+  deadline: number;
 };
 
 function fresh(now: number, issued: number) {
@@ -43,11 +44,17 @@ export class RemoteSessions {
   private readonly clock: () => number;
   private readonly devices = new Map<string, Access>();
   private readonly attempts: number[] = [];
-  private current: { id: string; digest: string; expiresAt: number } | undefined;
+  private current: { id: string; digest: string; expiresAt: number; deadline: number } | undefined;
+  readonly elapsed: () => number;
   private generation = 0;
   private closed = false;
 
-  constructor(auth: Credentials, clock: () => number) {
+  constructor(
+    auth: Credentials,
+    clock: () => number,
+    elapsed: () => number = () => performance.now(),
+  ) {
+    this.elapsed = elapsed;
     this.auth = auth;
     this.clock = clock;
   }
@@ -61,12 +68,14 @@ export class RemoteSessions {
     need(!signal?.aborted && this.auth.allowed && !this.closed && this.devices.size < 8, denied);
     const generation = ++this.generation;
     this.forget();
+    const deadline = this.elapsed() + pairLifetime;
     const grant = await this.auth.issue();
     const now = this.clock();
     if (
       this.closed ||
       signal?.aborted ||
       generation !== this.generation ||
+      this.elapsed() >= deadline ||
       grant.expiresAt <= now ||
       grant.expiresAt > now + pairLifetime ||
       !/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(grant.code)
@@ -74,7 +83,7 @@ export class RemoteSessions {
       void this.auth.revoke(grant.id).catch(() => undefined);
       need(false, denied);
     }
-    this.current = { id: grant.id, digest: hash(grant.code), expiresAt: grant.expiresAt };
+    this.current = { id: grant.id, digest: hash(grant.code), expiresAt: grant.expiresAt, deadline };
     this.attempts.length = 0;
     return { code: grant.code, expiresAt: grant.expiresAt };
   }
@@ -86,7 +95,7 @@ export class RemoteSessions {
     this.sweep();
     const p = this.current;
     need(p && !this.closed && this.devices.size < 8, denied);
-    spend(this.attempts, this.clock(), 24);
+    spend(this.attempts, this.elapsed(), 24);
     need(typeof value === "string" && /^[A-Za-z2-9 -]{12,16}$/u.test(value), denied);
     const code = value.replace(/[ -]/gu, "").toUpperCase();
     need(NodeCrypto.timingSafeEqual(Buffer.from(hash(code)), Buffer.from(p.digest)), denied);
@@ -96,7 +105,15 @@ export class RemoteSessions {
     const generation = this.generation;
     const spent = await this.auth.consume(code);
     const now = this.clock();
-    need(spent && !this.closed && this.generation === generation && now < p.expiresAt, denied);
+    need(
+      spent &&
+        !this.closed &&
+        this.generation === generation &&
+        this.elapsed() < p.deadline &&
+        now >= p.expiresAt - pairLifetime &&
+        now < p.expiresAt,
+      denied,
+    );
     const token = NodeCrypto.randomBytes(32).toString("base64url");
     const digest = hash(token);
     const device = {
@@ -111,22 +128,33 @@ export class RemoteSessions {
       createdAt: now,
       expiresAt: now + deviceLifetime,
     };
-    this.devices.set(digest, { device, peer, digest, abort: new AbortController(), requests: [] });
+    this.devices.set(digest, {
+      device,
+      peer,
+      digest,
+      abort: new AbortController(),
+      requests: [],
+      deadline: this.elapsed() + deviceLifetime,
+    });
     return { token, device: device.id.slice(0, 6), expiresAt: device.expiresAt };
   }
   devicesView() {
     this.sweep();
     return Array.from(this.devices.values(), (access) => ({ ...access.device }));
   }
-  check(access: Access) {
+  // Expire at the earlier of the absolute deadline or elapsed lifetime.
+  // A wall-clock adjustment must never extend a credential.
+  private valid(access: Access) {
     const now = this.clock();
-    need(
-      !this.closed &&
-        access === this.devices.get(access.digest) &&
-        now >= access.device.createdAt &&
-        now < access.device.expiresAt,
-      denied,
+    return (
+      now >= access.device.createdAt &&
+      now < access.device.expiresAt &&
+      this.elapsed() < access.deadline
     );
+  }
+  check(access: Access) {
+    if (!this.valid(access) && this.devices.get(access.digest) === access) this.drop(access);
+    need(!this.closed && access === this.devices.get(access.digest), denied);
   }
   async authenticate(header: string, nonce: string, peer: string) {
     const token = tokenPattern.exec(header)?.[1];
@@ -136,7 +164,7 @@ export class RemoteSessions {
     const access = this.devices.get(hash(token));
     need(access && peer === access.peer, denied);
     this.check(access);
-    spend(access.requests, now, 90);
+    spend(access.requests, this.elapsed(), 90);
     // Key by the random component, not by the user-controlled wall clock.
     need(await this.auth.mark(hash(`${access.device.id}:${match[2]}`)), denied);
     this.check(access);
@@ -154,16 +182,19 @@ export class RemoteSessions {
     this.drop(d);
   }
   sweep() {
-    const now = this.clock();
+    const now = this.clock(),
+      tick = this.elapsed();
     if (
       this.current &&
-      (this.current.expiresAt <= now || this.current.expiresAt > now + pairLifetime)
+      (tick >= this.current.deadline ||
+        this.current.expiresAt <= now ||
+        this.current.expiresAt > now + pairLifetime)
     )
       this.forget();
     for (const d of this.devices.values())
-      if (now < d.device.createdAt || now >= d.device.expiresAt) this.drop(d);
-      else if (d.stream && now - d.stream.at >= 10000) {
-        d.stream.at = now;
+      if (!this.valid(d)) this.drop(d);
+      else if (d.stream && tick - d.stream.at >= 10000) {
+        d.stream.at = tick;
         d.stream.send();
       }
   }

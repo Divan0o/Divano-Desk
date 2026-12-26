@@ -18,7 +18,11 @@ export const headers = {
 };
 type Request = NodeHttp.IncomingMessage;
 type Response = NodeHttp.ServerResponse;
-export type Runtime = { engine: BotEngine; refresh: (signal: AbortSignal) => Promise<void> };
+export type Runtime = {
+  engine: BotEngine;
+  elapsed?: () => number;
+  refresh: (signal: AbortSignal) => Promise<void>;
+};
 export type Channel = Runtime & {
   sessions: RemoteSessions;
   origin: string;
@@ -110,7 +114,7 @@ function events(ctx: Channel, res: Response, access: Access, epoch: string, afte
     res.destroy();
   }
   access.stream?.close();
-  access.stream = { close, send, at: ctx.engine.clock() };
+  access.stream = { close, send, at: ctx.sessions.elapsed() };
   res.once("close", close);
   res.writeHead(200, { ...headers, "Content-Type": "application/x-ndjson; charset=utf-8" });
   s.listeners.add(send);

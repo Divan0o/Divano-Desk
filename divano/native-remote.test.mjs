@@ -402,6 +402,7 @@ for (const [change, apply] of [
     (r) => {
       r.identity = { ...identity, Self: { ...identity.Self, ID: "n987" } };
       r.f.now += 1001;
+      r.elapsed += 1001;
     },
   ],
   [
@@ -416,6 +417,7 @@ for (const [change, apply] of [
     (r) => {
       r.identity = { ...identity, BackendState: "Stopped" };
       r.f.now += 1001;
+      r.elapsed += 1001;
     },
   ],
 ])
@@ -906,5 +908,62 @@ NodeTest.test(
     NodeAssert.notEqual(other.detail, check.detail);
     NodeAssert.equal((await choose(r, other, "reject")).status, 200);
     NodeAssert.equal(second.read(), "old\n");
+  },
+);
+
+NodeTest.test(
+  "elapsed heartbeats tolerate small clock corrections, but never extend a grant or device",
+  async (t) => {
+    const r = rig(t);
+    await r.pair();
+    const stream = await r.stream();
+    await stream.next();
+    await r.advance(2000);
+    r.f.now -= 1;
+    NodeAssert.equal((await r.manage("getStatus")).enabled, true);
+    NodeAssert.equal((await r.call("inbox")).status, 200);
+    await r.advance(8000);
+    await t.test("heartbeat follows elapsed time", { timeout: 1000 }, async () => {
+      await stream.next();
+    });
+    r.elapsed += 4001;
+    NodeAssert.equal((await r.manage("getStatus")).enabled, false);
+    await stream.closed;
+    NodeAssert.equal(r.server.listening, false);
+    const clock = { now: 1700000000000 };
+    let elapsed = 0;
+    const auth = grants(clock),
+      s = new RemoteSessions(
+        auth,
+        () => clock.now,
+        () => elapsed,
+      );
+    const p = await s.pair();
+    elapsed += 120000;
+    await NodeAssert.rejects(s.exchange(p.code, peer, ""));
+    const q = await s.pair();
+    const device = await s.exchange(q.code, peer, "");
+    elapsed += 900000;
+    await NodeAssert.rejects(s.authenticate("Bearer " + device.token, nonce(clock.now), peer));
+    NodeAssert.deepEqual(s.devicesView(), []);
+    const third = await s.pair();
+    clock.now = third.expiresAt;
+    await NodeAssert.rejects(s.exchange(third.code, peer, ""));
+    const other = await s.pair();
+    const last = await s.exchange(other.code, peer, "");
+    clock.now--;
+    await NodeAssert.rejects(s.authenticate("Bearer " + last.token, nonce(clock.now), peer));
+    NodeAssert.deepEqual(s.devicesView(), []);
+    s.close();
+  },
+);
+NodeTest.test(
+  "a large wall-clock discontinuity fails closed even before an elapsed heartbeat",
+  async (t) => {
+    const r = rig(t);
+    await r.pair();
+    r.f.now -= 120000;
+    NodeAssert.equal((await r.manage("getStatus")).enabled, false);
+    NodeAssert.equal(r.server.listening, false);
   },
 );

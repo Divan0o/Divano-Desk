@@ -72,6 +72,7 @@ class Listener {
   private server?: NodeHttps.Server;
   private expires = 0;
   private lastCheck = 0;
+  private wallAtCheck = 0;
   private inspecting = false;
   bound?: Endpoint;
   constructor(
@@ -83,7 +84,7 @@ class Listener {
     this.network = network;
     this.runtime = runtime;
     this.failed = failed;
-    this.sessions = new RemoteSessions(auth, runtime.engine.clock);
+    this.sessions = new RemoteSessions(auth, runtime.engine.clock, runtime.elapsed);
   }
   close() {
     this.stop.abort();
@@ -92,16 +93,22 @@ class Listener {
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
   }
+  private checked() {
+    this.lastCheck = this.sessions.elapsed();
+    this.wallAtCheck = this.runtime.engine.clock();
+  }
   connected() {
     const b = this.bound;
     if (!b || this.stop.signal.aborted) return false;
     try {
-      const now = this.runtime.engine.clock();
+      const now = this.runtime.engine.clock(),
+        age = this.sessions.elapsed() - this.lastCheck;
       if (
         this.network.connected(b) &&
         now < this.expires &&
-        now >= this.lastCheck &&
-        now - this.lastCheck <= 4000
+        age >= 0 &&
+        age <= 4000 &&
+        Math.abs(now - this.wallAtCheck - age) <= 4000
       )
         return true;
     } catch {
@@ -114,13 +121,13 @@ class Listener {
     const bound = this.bound;
     if (!bound || !this.connected()) return;
     this.sessions.sweep();
-    if (this.inspecting || this.runtime.engine.clock() - this.lastCheck < 1000) return;
+    if (this.inspecting || this.sessions.elapsed() - this.lastCheck < 1000) return;
     this.inspecting = true;
     return this.network
       .inspect(this.stop.signal)
       .then((next) => {
         need(this.connected() && identical(bound, next), disconnected);
-        this.lastCheck = this.runtime.engine.clock();
+        this.checked();
       })
       .catch(() => this.failed(disconnected))
       .finally(() => {
@@ -204,7 +211,7 @@ class Listener {
             bindFailed,
           );
           this.network.bind(server, b);
-          this.lastCheck = this.runtime.engine.clock();
+          this.checked();
           this.bound = b;
           need(this.connected(), disconnected);
           void Effect.runPromise(

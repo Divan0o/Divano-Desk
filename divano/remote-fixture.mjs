@@ -104,7 +104,15 @@ function rig(t) {
   f.now = new NodeCrypto.X509Certificate(cert).validFromDate.getTime() + 1000;
   const physical = NodeHttps.Server.prototype.listen;
   const binding = endpoint(identity, net);
-  const state = { f, bindings: [], interfaces: net, identity, refresh: async () => {}, pin: true };
+  const state = {
+    f,
+    elapsed: 0,
+    bindings: [],
+    interfaces: net,
+    identity,
+    refresh: async () => {},
+    pin: true,
+  };
   t.mock.method(NodeHttps.Server.prototype, "listen", function (options, done) {
     state.bindings.push([options.host, options.port]);
     NodeAssert.equal(options.host, ip);
@@ -142,7 +150,11 @@ function rig(t) {
   };
   const auth = grants(f);
   const app = new RemoteApproval(
-    { engine: f.engine(), refresh: (signal) => state.refresh(signal) },
+    {
+      engine: f.engine(),
+      elapsed: () => state.elapsed,
+      refresh: (signal) => state.refresh(signal),
+    },
     auth,
     network,
   );
@@ -239,11 +251,12 @@ function rig(t) {
       stream: true,
     });
   };
-  // Advance the wall clock without simulating a suspended health monitor.
+  // Advance both clocks while the health monitor remains active.
   const advance = async (ms) => {
     while (ms > 0) {
       const step = Math.min(ms, 2000);
       f.now += step;
+      state.elapsed += step;
       ms -= step;
       await app.live.pulse();
     }
