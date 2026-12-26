@@ -1,3 +1,4 @@
+import { evidenceProtocol } from "./evidencePolicy.ts";
 import { requestApproval } from "./approvals.ts";
 import { library, type Experience } from "./experience.ts";
 import { modelConsent } from "./modelProof.ts";
@@ -392,6 +393,7 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       });
       const last = workers.at(-1)!;
       queue([last.reference, last.general, last.domain], {
+        protocol: evidenceProtocol,
         goal,
         history,
         material: p.material,
@@ -456,6 +458,15 @@ export function cancelTrial(e: BotEngine, trialId: string): void {
 // probe as a normal provider job, or replay it on the user's behalf.
 export function recoverTrials(e: BotEngine) {
   e.s.tx(() => {
+    // Old approvals did not bind a constrained reflection. Keep completed
+    // history readable but never continue a superseded model plan.
+    for (const row of e.s.all<{ root_job_id: string }>(
+      `SELECT t.root_job_id FROM harness_trials t JOIN job_runs j ON j.job_id=t.root_job_id
+       WHERE t.engine='model' AND json_extract(j.scope_json,'$.modelPlan.protocol') IS NOT ?
+       AND (j.status='needs_approval' OR (j.status='running' AND t.status IN ('queued','running')))`,
+      evidenceProtocol,
+    ))
+      if (!e.active.has(row.root_job_id)) e.stop(row.root_job_id, e.clock());
     for (const row of e.s.all<TrialRow>(
       "SELECT root_job_id FROM harness_trials WHERE engine='deterministic' AND status IN ('queued','running')",
     ))

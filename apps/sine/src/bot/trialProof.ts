@@ -1,3 +1,4 @@
+import { evidenceProtocol } from "./evidencePolicy.ts";
 import { jobFor, type Job } from "./domain.ts";
 import { modelState } from "./modelProof.ts";
 import type { Round } from "./modelProtocol.ts";
@@ -165,7 +166,12 @@ export function checkedTrialProof(s: BotStore, j: Job) {
 export const evaluatorVersion = 2;
 export function validTrialProof(s: BotStore, j: Job) {
   try {
-    if (JSON.parse(j.scope_json).offer?.evaluator !== evaluatorVersion) return false;
+    const { offer, modelPlan } = JSON.parse(j.scope_json);
+    if (
+      offer?.evaluator !== evaluatorVersion ||
+      (modelPlan && modelPlan.protocol !== evidenceProtocol)
+    )
+      return false;
     checkedTrialProof(s, j);
     return true;
   } catch {

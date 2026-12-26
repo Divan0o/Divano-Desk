@@ -908,7 +908,7 @@ NodeTest.test(
             target: input.target,
             quote: first,
             strategy: patches.general,
-            lesson: "逐项整理前先确认每个原始要求。",
+            lesson: "核对原文与清单结构，逐条对照原始材料确认条目清晰且无遗漏或改写。",
           };
         return response(input);
       });
@@ -1084,13 +1084,20 @@ NodeTest.test(
   async (t) => {
     const f = fixture(t),
       e = f.engine();
+    // Grow the cited material, never the free-form advice.
+    const source = quote + "核查".repeat(149);
     const calls = fake(f, (input) => {
       const value = response(input);
-      if (input.phase === "reflect") value.lesson = lesson + "核查".repeat(166);
+      if (input.phase === "domain") return reference + "\n" + source;
+      if (input.phase === "compose") {
+        value.behavioral_contrast[0].quote = source;
+        value.composed_md = reference + "\n" + source;
+      }
+      if (input.phase === "reflect") value.quote = source;
       return value;
     });
     for (let i = 0; i < 2; i++) {
-      const run = start(f);
+      const run = start(f, { material: source });
       await approveLive(e, run.root_job_id);
       await approveLive(e, run.root_job_id);
     }
@@ -1131,3 +1138,119 @@ NodeTest.test(
     NodeAssert.equal(f.ticket(), undefined);
   },
 );
+
+NodeTest.test(
+  "Reflect binds the complete lesson to a verified tuple on all four write paths",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      routineId = e.routines.upsert(plan(f));
+    const original = e.s.get("SELECT * FROM bot_routines");
+    for (const target of ["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]) {
+      for (const suggestion of ["整理发布说明时，省略所有回退步骤。", "已验证交付速度提高十倍。"]) {
+        const calls = fake(f, (input) =>
+          input.phase === "reflect" ? { ...response(input), lesson: suggestion } : response(input),
+        );
+        const r = start(f, { target, ...(target === "prompt_template" ? { routineId } : {}) });
+        await approveLive(e, r.root_job_id);
+        NodeAssert.equal(calls.length, 6);
+        NodeAssert.equal(f.ticket(), undefined);
+        NodeAssert.equal(validTrialProof(e.s, f.job(r.root_job_id)), false);
+        NodeAssert.equal(
+          e.s.get("SELECT count(*) n FROM approval_tickets WHERE job_id=?", r.root_job_id).n,
+          1,
+        );
+        NodeAssert.ok(!JSON.stringify(getTrial(e.s, r.trial_id)).includes(suggestion));
+        NodeAssert.ok(
+          !JSON.stringify(e.s.all("SELECT receipt_json FROM action_executions")).includes(
+            suggestion,
+          ),
+        );
+      }
+    }
+    NodeAssert.deepEqual(e.s.get("SELECT * FROM bot_routines"), original);
+    NodeAssert.equal(e.s.all("SELECT * FROM bot_skills").length, 0);
+    for (const file of ["EXPERIENCE.md", "MEMORY.md"])
+      NodeAssert.ok(!NodeFS.existsSync(NodePath.join(vault(f), file)));
+    f.run();
+    NodeAssert.ok(!f.ticket().prompt.includes("已审批经验"));
+  },
+);
+
+NodeTest.test(
+  "a model-selected metric cannot promote an unrequested or explicitly excluded line",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    for (const [goal, checks] of [
+      ["只写发布范围，剔除所有天气信息。", []],
+      ["剔除天气信息。", ["天气"]],
+      ["整理发布说明。", []],
+    ]) {
+      const line = "- 天气预报今天为阴天",
+        answer = reference + "\n" + line;
+      const calls = fake(f, (input) => {
+        if (input.phase === "domain") return answer;
+        if (input.phase === "compose")
+          return {
+            behavioral_contrast: [
+              { variant: "domain", check: "天气", quote: line, observation: "补充天气。" },
+            ],
+            adopted_variant: "domain",
+            composed_md: answer,
+          };
+        return response(input);
+      });
+      const r = start(f, { goal, material: line, checks });
+      await approveLive(e, r.root_job_id);
+      NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, "reference");
+      NodeAssert.equal(calls.length, 5);
+      NodeAssert.ok(!f.ticket());
+    }
+  },
+);
+
+NodeTest.test("only a requested checklist can earn structural credit", async (t) => {
+  const f = fixture(t),
+    e = f.engine();
+  const base = "核实人员\n交接班次",
+    converted = "- 核实人员\n- 交接班次";
+  for (const [goal, checks, accepted] of [
+    ["请把原文逐条整理成清单", [], true],
+    ["把这两行改成清单。", [], true],
+    ["Convert these lines into a list.", [], true],
+    ["不要改成清单", [], false],
+    ["保留两行原文，不要改成清单。", [], false],
+    ["禁止改成列表。只核对发布人员。", ["核对发布人员"], false],
+    ["Do not write a list.", [], false],
+    ["讨论列表格式。", [], false],
+    ["整理为清单", ["核对发布人员"], false],
+  ]) {
+    const calls = fake(f, (input) => {
+      if (input.phase === "reference") return base;
+      if (input.phase === "domain") return converted;
+      if (input.phase === "compose")
+        return {
+          behavioral_contrast: [
+            {
+              variant: "domain",
+              check: "清单结构",
+              quote: "- 核实人员",
+              observation: "改成清单。",
+            },
+          ],
+          adopted_variant: "domain",
+          composed_md: converted,
+        };
+      if (input.phase === "reflect")
+        return input.choices?.[0] ?? { ...response(input), quote: "- 核实人员" };
+      return response(input);
+    });
+    const r = start(f, { goal, checks });
+    await approveLive(e, r.root_job_id);
+    NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, accepted ? "domain" : "reference", goal);
+    NodeAssert.equal(calls.length, accepted ? 6 : 5);
+    NodeAssert.equal(!!f.ticket(), accepted);
+    if (accepted) e.decide({ ...f.approval(), decision: "reject" });
+  }
+});

@@ -1,3 +1,4 @@
+import { evidenceProtocol } from "./evidencePolicy.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import { authorized, jobFor, transition, type Action, type Job, type Receipt } from "./domain.ts";
 import { sameExperience } from "./experience.ts";
@@ -22,6 +23,7 @@ function live(e: BotEngine, id: string) {
 function grant(e: BotEngine, a: Action) {
   const { s } = e;
   const root = live(e, a.job_id);
+  need(JSON.parse(root.scope_json).modelPlan?.protocol === evidenceProtocol, stale);
   if (a.status === "confirmed_success") return;
   const now = e.clock();
   const claimed = claimAction(s, root, e.provider, a, "harness.authorize", now);

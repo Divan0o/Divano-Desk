@@ -3,7 +3,7 @@ import { hash, invalid, need, protocolUUID, strictObject } from "./guards.ts";
 
 export { harnessText };
 
-export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
+export type Target = (typeof trialTargets)[number];
 type TrialMode = "sequential" | "parallel";
 type AdoptMode = "auto" | "reference" | "general" | "domain" | "combined";
 type TrialAction =
@@ -32,7 +32,13 @@ export type TrialInput = {
   actions: TrialAction[];
 };
 
-const TARGETS = new Set<Target>(["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]);
+export const trialTargets = [
+  "EXPERIENCE.md",
+  "MEMORY.md",
+  "skills/*.md",
+  "prompt_template",
+] as const;
+const TARGETS = new Set<Target>(trialTargets);
 const ENGINES = new Set<TrialInput["engine"]>(["deterministic", "model"]);
 const MODES = new Set<TrialMode>(["sequential", "parallel"]);
 const KS = new Set<1 | 2>([1, 2]);

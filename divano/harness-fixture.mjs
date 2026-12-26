@@ -12,7 +12,7 @@ const patches = {
   general: "先按主题分组并复查顺序",
   domain: "逐条核对发布范围和回退步骤",
 };
-const lesson = "交付发布清单前，按原文逐项核对回退责任。";
+const lesson = "对照原始材料逐项复核“回退步骤”，确认内容与原文一致。";
 const modelRequest = (f, changes = {}) => ({
   botId: f.botId,
   generation: 1,

@@ -1,30 +1,36 @@
+import { evidenceProtocol } from "./evidencePolicy.ts";
 import { checkedHistory } from "./checkpoint.ts";
 import { actionsFor, jobFor, sameBinding, type Action, type Job } from "./domain.ts";
 import { hash, need, protocolUUID, stale, text } from "./guards.ts";
+import { harnessText } from "./harnessInput.ts";
 import { replay, type ModelPlan, type Turn } from "./modelProtocol.ts";
 import type { BotStore } from "./store.ts";
 
 export function modelConsent(root: Job, plan: ModelPlan) {
   const count = plan.k * 5;
   const calls = plan.writable && !plan.overCapacity ? count + "–" + (count + 1) : String(count);
-  return text(
+  // Keep the original v3 preview byte-for-byte for historical proofs.
+  const field = (value: string) =>
+    plan.protocol === evidenceProtocol ? "「" + value + "」" : value;
+  const preview = text(
     [
       "L3 · " + root.model_id + " · " + plan.k + " 轮 · 预计 " + calls + " 次模型调用",
       "沿用原账号和模型，通过 Codex · OpenAI 单次请求发送，中断后不自动重发。",
       "每轮提出策略、生成三份回答并对照。仅在有实测改进且允许提案时再反思一次。",
       "仅向上列模型发送下方输入与本次中间结果。仅用临时只读沙箱（--sandbox read-only），禁用外网、搜索和全部工具。",
       "本次不写入改进。" + plan.target + " 的变更须另行审批。",
-      "任务目标\n" + plan.goal,
-      plan.history && "历史输出\n" + plan.history,
-      plan.material && "补充材料\n" + plan.material,
-      plan.checks.length && "核查项\n" + plan.checks.join("\n"),
-      plan.prior && "已审批经验\n" + plan.prior.entries.join("\n"),
+      "任务目标\n" + field(plan.goal),
+      plan.history && "历史输出\n" + field(plan.history),
+      plan.material && "补充材料\n" + field(plan.material),
+      plan.checks.length && "核查项\n" + plan.checks.map(field).join("\n"),
+      plan.prior && "已审批经验\n" + plan.prior.entries.map(field).join("\n"),
     ]
       .filter(Boolean)
       .join("\n\n"),
     32768,
     true,
   );
+  return plan.protocol === evidenceProtocol ? harnessText(preview, 32768) : preview;
 }
 
 // The original consent covers one immutable plan. Publication adds proof
@@ -80,7 +86,8 @@ function authorization(s: BotStore, root: Job, ticketId: string) {
 
 export function validAuthorization(s: BotStore, j: Job, id: string) {
   try {
-    return authorization(s, j, id).status === "queued";
+    const { plan, status } = authorization(s, j, id);
+    return plan.protocol === evidenceProtocol && status === "queued";
   } catch {
     return false;
   }
