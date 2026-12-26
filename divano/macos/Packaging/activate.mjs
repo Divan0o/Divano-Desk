@@ -28,14 +28,6 @@ function workingApp(dir) {
   need(matches.length === 1, "未找到唯一的工作台，已停止切换。");
   return matches[0];
 }
-function renameExclusive(source, destination) {
-  run("/usr/bin/swift", [
-    "-e",
-    "import Darwin; let args=CommandLine.arguments; guard args.count==3, renamex_np(args[1],args[2],UInt32(RENAME_EXCL)) == 0 else { exit(1) }",
-    source,
-    destination,
-  ]);
-}
 const recovery = "恢复旧版.command";
 // Kept in the stand-alone recovery helper. Staging imports the same asset list.
 export const brandAssets = Object.freeze([
@@ -202,14 +194,40 @@ function idleStore(db, sql) {
   need(count === "0", "仍有任务在执行、等待审批或暂停。请处理完后再切换版本。");
 }
 
-function swap(a, b) {
-  // RENAME_SWAP is atomic on APFS. Both copies remain in place on failure.
-  run("/usr/bin/swift", [
-    "-e",
-    "import Darwin; let args=CommandLine.arguments; guard args.count==3, renamex_np(args[1],args[2],UInt32(RENAME_SWAP)) == 0 else { exit(1) }",
-    a,
-    b,
-  ]);
+// Use the same signed, descriptor-bound rename primitive as MEMORY.md.
+// The newer bundle moves during rollback, so pin its executable before
+// the first swap and require that exact binary for any reversal.
+function applicationRenamer(source, target, next) {
+  const candidates = [source, target, next].map((app) => join(app, "Contents/MacOS/SineRename"));
+  const safe = (file) => {
+    const st = stat(file, { throwIfNoEntry: false });
+    return st?.isFile() && st.nlink === 1 && NodeFS.realpathSync.native(file) === file;
+  };
+  const first = candidates.slice(0, 2).find(safe);
+  const problem = "无法核实版本交换组件，已停止切换。";
+  need(first, problem);
+  const pinned = hash(read(first));
+  return (from, to, mode = "exchange") => {
+    const binary = candidates.find((file) => safe(file) && hash(read(file)) === pinned);
+    need(binary, problem);
+    const open = (folder) =>
+      NodeFS.openSync(folder, NodeFS.constants.O_DIRECTORY | NodeFS.constants.O_NOFOLLOW);
+    const left = open(dirname(from));
+    try {
+      const right = open(dirname(to));
+      try {
+        NodeChildProcess.execFileSync(binary, [mode, basename(from), basename(to)], {
+          env,
+          timeout: 5000,
+          stdio: ["ignore", "ignore", "ignore", left, right],
+        });
+      } finally {
+        NodeFS.closeSync(right);
+      }
+    } finally {
+      NodeFS.closeSync(left);
+    }
+  };
 }
 function publish(from, to) {
   const tmp = join(dirname(to), ".desk-" + NodeCrypto.randomUUID());
@@ -394,6 +412,7 @@ export async function activate({ source, target, repo, data, port, restore = fal
         created: new Date().toISOString(),
       }),
     );
+    const swap = applicationRenamer(source, target, next);
     if (exists(client)) stageUI(client, from, to);
     requireIdle(data, target);
     need(describe(target).id === from.id, "当前应用已变化，请重新检查。");
@@ -409,7 +428,7 @@ export async function activate({ source, target, repo, data, port, restore = fal
         swap(target, next);
         switched = true;
         if (target !== installed) {
-          renameExclusive(target, installed);
+          swap(target, installed, "exclusive");
           renamed = true;
         }
         if (exists(client))
@@ -433,7 +452,7 @@ export async function activate({ source, target, repo, data, port, restore = fal
         }
       } catch (error) {
         if (switched) {
-          if (renamed) renameExclusive(installed, target);
+          if (renamed) swap(installed, target, "exclusive");
           const original = join(next, "Contents/Resources/apps/web/dist");
           for (const file of published.reverse()) publish(join(original, file), join(client, file));
           swap(target, next);

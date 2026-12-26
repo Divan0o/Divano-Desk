@@ -28,14 +28,35 @@ import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
 import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
+import { claimAction } from "../apps/sine/src/bot/ledger.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
-import { appendRunlog, readIsolated, writeIsolated } from "../apps/sine/src/bot/files.ts";
+import {
+  appendRunlog,
+  readIsolated,
+  writeIsolated,
+  nativeExchange,
+} from "../apps/sine/src/bot/files.ts";
 import { safeIssue, DesktopStore } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { botViews, listJobs, jobDetail, pending } from "../apps/sine/src/bot/projections.ts";
 
 const settings = { name: "示例", slug: "demo", model: "test", provider: "codex", files: true };
 const receipt = { id: "offline", outcome: "success", reply: "已完成" };
+let native;
+NodeTest.before(() => {
+  native = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-io-"));
+  NodeChildProcess.execFileSync("/usr/bin/clang", [
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "divano/macos/Packaging/AtomicRename.c",
+    "-o",
+    NodePath.join(native, "SineRename"),
+  ]);
+});
+NodeTest.after(() => {
+  if (native) NodeFS.rmSync(native, { recursive: true, force: true });
+});
 function fixture(t, cliHome = false) {
   const root = NodeFS.mkdtempSync(
     NodePath.join(
@@ -68,7 +89,11 @@ function fixture(t, cliHome = false) {
       };
     },
   };
-  const open = () => new BotEngine(home, provider, () => f.now);
+  const open = () => {
+    const engine = new BotEngine(home, provider, () => f.now);
+    engine.exchangeMemory = nativeExchange(NodePath.join(native, "SineRename"));
+    return engine;
+  };
   let e = open();
   t.after(() => {
     e.close();
@@ -2333,5 +2358,124 @@ NodeTest.test(
       approval.id,
     );
     NodeAssert.throws(() => jobDetail(e.s, id));
+  },
+);
+
+async function approvedMemory(t, initial = "原文") {
+  const f = fixture(t),
+    e = f.engine(),
+    source = f.run();
+  await approveLive(e, source);
+  const dir = NodePath.join(e.s.root, "demo");
+  const path = NodePath.join(dir, "MEMORY.md");
+  if (initial !== null) NodeFS.writeFileSync(path, initial);
+  const id = e.proposeMemory(source, "追加内容");
+  return { f, e, id, path, dir, ticket: f.ticket().id };
+}
+
+for (const edit of ["created", "in-place", "replaced", "lost exit"]) {
+  NodeTest.test("MEMORY publication at final syscall preserves " + edit, async (t) => {
+    const { f, e, id, path, dir, ticket } = await approvedMemory(
+      t,
+      edit === "created" ? null : "原文",
+    );
+    const native = e.exchangeMemory.exchange;
+    let attempts = 0;
+    e.exchangeMemory.exchange = (fd, stage, replace) => {
+      if (++attempts === 1) {
+        if (edit === "lost exit") {
+          native(fd, stage, replace);
+          throw new Error("模拟回执丢失");
+        }
+        if (edit === "replaced") {
+          NodeFS.writeFileSync(path + ".editor", "用户修改");
+          NodeFS.renameSync(path + ".editor", path);
+        } else NodeFS.writeFileSync(path, "用户修改");
+      }
+      native(fd, stage, replace);
+    };
+    await approveLive(e, id);
+    const done = edit === "lost exit";
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), done ? "原文\n追加内容\n" : "用户修改");
+    NodeAssert.equal(f.job(id).status, done ? "completed" : "needs_approval");
+    NodeAssert.equal(
+      e.s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", ticket).status,
+      done ? "approved" : "conflict",
+    );
+    if (!done) NodeAssert.match(f.ticket().prompt, /用户修改\n\+ 追加内容/u);
+    NodeAssert.equal(
+      NodeFS.readdirSync(dir).some((n) => n.startsWith(".memory-")),
+      false,
+    );
+    await f.restart();
+    NodeAssert.equal(f.sent.length, 1);
+    NodeAssert.equal(f.job(id).status, done ? "completed" : "needs_approval");
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), done ? "原文\n追加内容\n" : "用户修改");
+  });
+}
+
+for (const point of ["staged", "exchanged", "displaced edit", "ambiguous"]) {
+  NodeTest.test("MEMORY restart after " + point + " retains every independent edit", async (t) => {
+    const { f, e, id, path, dir, ticket } = await approvedMemory(t);
+    f.approve();
+    const a = e.s.tx(() =>
+      claimAction(e.s, f.job(id), f.provider, f.action(id), "memory.append", f.now),
+    );
+    const tmp = NodePath.join(dir, ".memory-" + a.action_id + ".tmp");
+    const target = "原文\n追加内容\n";
+    const pending = point === "staged",
+      changed = point === "displaced edit",
+      ambiguous = point === "ambiguous";
+    NodeFS.writeFileSync(tmp, pending ? target : changed || ambiguous ? "用户修改" : "原文");
+    if (!pending) NodeFS.writeFileSync(path, ambiguous ? "再一次修改" : target);
+    await f.restart();
+    const expected = ambiguous ? "再一次修改" : changed ? "用户修改" : target;
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), expected);
+    NodeAssert.equal(
+      f.job(id).status,
+      ambiguous ? "needs_verification" : changed ? "needs_approval" : "completed",
+    );
+    if (ambiguous) NodeAssert.equal(NodeFS.readFileSync(tmp, "utf8"), "用户修改");
+    else NodeAssert.equal(NodeFS.existsSync(tmp), false);
+    if (changed) {
+      NodeAssert.equal(
+        f.engine().s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", ticket).status,
+        "conflict",
+      );
+      NodeAssert.match(f.ticket().prompt, /用户修改\n\+ 追加内容/u);
+    }
+    await f.restart();
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), expected);
+    NodeAssert.equal(f.sent.length, 1);
+  });
+}
+
+NodeTest.test(
+  "MEMORY file primitive requires owned directory handles and rejects protected names",
+  async (t) => {
+    const { dir, path } = await approvedMemory(t);
+    const tool = NodePath.join(native, "SineRename");
+    const stage = ".memory-" + NodeCrypto.randomUUID() + ".tmp";
+    NodeFS.writeFileSync(NodePath.join(dir, "SOUL.md"), "不可写");
+    NodeFS.writeFileSync(NodePath.join(dir, stage), "待发布");
+    const fd = NodeFS.openSync(dir, NodeFS.constants.O_DIRECTORY);
+    try {
+      for (const [from, to, handles] of [
+        [stage, "MEMORY.md", false],
+        [stage, "SOUL.md", true],
+        ["../" + stage, "MEMORY.md", true],
+        ["SOUL.md", "MEMORY.md", true],
+      ]) {
+        const r = NodeChildProcess.spawnSync(tool, ["exchange", from, to], {
+          stdio: handles ? ["ignore", "ignore", "ignore", fd, fd] : "ignore",
+          env: {},
+        });
+        NodeAssert.equal(r.status, 1);
+      }
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+    NodeAssert.equal(NodeFS.readFileSync(path, "utf8"), "原文");
+    NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "SOUL.md"), "utf8"), "不可写");
   },
 );

@@ -1,6 +1,6 @@
 import { claimAction, localReceipt, assertAction } from "./ledger.ts";
 import { botFor, jobFor, transition, type Job, type Action, type Provider } from "./domain.ts";
-import { memory, commitMemory } from "./files.ts";
+import { memory, commitMemory, reconcileMemory, type MemoryExchange } from "./files.ts";
 import { hash, need, invalid, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 import { requestApproval } from "./approvals.ts";
@@ -35,7 +35,13 @@ export function propose(s: BotStore, j: Job, now: number, conflict = false) {
 
 // A durable executing marker distinguishes resuming a completed rename from
 // an unrelated edit made before this action ever reached the writer.
-export function applyMemory(s: BotStore, provider: Provider, a: Action, now: number) {
+export function applyMemory(
+  s: BotStore,
+  provider: Provider,
+  a: Action,
+  now: number,
+  exchange: MemoryExchange,
+) {
   const resume = a.status === "executing";
   const claimed = resume
     ? a
@@ -47,7 +53,8 @@ export function applyMemory(s: BotStore, provider: Provider, a: Action, now: num
     need(ticket && botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY", invalid);
     const { base, target } = JSON.parse(a.payload_json);
     const root = vault(s, j);
-    const current = memory(root);
+    const publication = { action: claimed.action_id, exchange };
+    const current = resume ? reconcileMemory(root, publication, base, target) : memory(root);
     const retry = () => {
       s.run("UPDATE approval_tickets SET status='conflict' WHERE ticket_id=?", a.ticket_id);
       s.run(
@@ -73,9 +80,10 @@ export function applyMemory(s: BotStore, provider: Provider, a: Action, now: num
       const { next } = proposal(current.body, j.input_prompt);
       need(hash(next) === target, invalid);
       try {
-        need(commitMemory(root, current, next) === target, invalid);
+        if (commitMemory(root, current, next, publication) !== target) return retry();
       } catch (error) {
-        if (memory(root).digest !== base) return retry();
+        const latest = reconcileMemory(root, publication, base, target);
+        if (latest.digest !== base) return retry();
         throw error;
       }
     } else if (!resume || current.digest !== target) return retry();

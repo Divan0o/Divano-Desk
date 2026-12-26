@@ -10,7 +10,7 @@ import { Seatbelt } from "./sandbox.ts";
 import { Routines } from "./scheduler.ts";
 import { skills } from "./skills.ts";
 import { vault, propose, applyMemory } from "./memory.ts";
-import { VaultWriters, markdownDigests } from "./files.ts";
+import { VaultWriters, markdownDigests, nativeExchange } from "./files.ts";
 import { NodeCrypto } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
@@ -66,6 +66,7 @@ export class BotEngine extends Executions {
   }
   readonly routines = new Routines(this);
   private writers = new VaultWriters();
+  exchangeMemory = nativeExchange();
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
     this.s.onEnd = (id, status, now) => {
@@ -463,11 +464,13 @@ export class BotEngine extends Executions {
     }
     if (last?.action_kind === "memory.append") {
       if (job.status !== "running") return;
-      await this.writers.write(vault(s, job), () => {
+      await this.writers.write(vault(s, job), async () => {
+        if (this.closing || jobFor(s, id).status !== "running") return;
+        if (last.status !== "confirmed_success") await this.exchangeMemory.prepare();
         if (this.closing || jobFor(s, id).status !== "running") return;
         if (
           last.status === "confirmed_success" ||
-          applyMemory(s, this.provider, last, this.clock())
+          applyMemory(s, this.provider, last, this.clock(), this.exchangeMemory.exchange)
         )
           this.complete(id);
       });
