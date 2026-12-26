@@ -16,7 +16,7 @@ import {
   libraryFull,
   experienceFull,
 } from "./guards.ts";
-import { harnessText, type TrialInput, type Target } from "./harnessInput.ts";
+import { harnessText, requestHash, type TrialInput, type Target } from "./harnessInput.ts";
 import { assertAction, claimAction, localReceipt } from "./ledger.ts";
 import { previewAppend, reapprove } from "./memory.ts";
 import type { BotEngine } from "./orchestrator.ts";
@@ -123,14 +123,23 @@ export function composeTrial(
   now: number,
   overCapacity: boolean,
 ) {
+  need(JSON.parse(j.scope_json).request === requestHash(p) && j.bot_id === p.botId, stale);
+  publishTrial(e, j, p, behavioralContrast(p, input, outputs), outputs, now, overCapacity);
+}
+
+export function publishTrial(
+  e: BotEngine,
+  j: Job,
+  p: Pick<TrialInput, "target" | "routineId">,
+  result: ReturnType<typeof behavioralContrast>,
+  outputs: readonly string[],
+  now: number,
+  overCapacity: boolean,
+) {
   const { s } = e;
   const scope = JSON.parse(j.scope_json);
-  const result = behavioralContrast(p, input, outputs);
   const { adopted, recipes, instruction, evidence } = result;
-  need(
-    s.db.isTransaction && scope.request === hash(JSON.stringify(p)) && j.bot_id === p.botId,
-    stale,
-  );
+  need(s.db.isTransaction && scope.target === p.target, stale);
   const number = s.get<{ n: number }>(
     "SELECT rowid n FROM harness_trials WHERE trial_id=?",
     scope.harness,
@@ -141,7 +150,7 @@ export function composeTrial(
   );
   const readonly = botFor(s, j.bot_id).autonomy_tier === "L0_READONLY";
   let offer: Offer | undefined =
-    recipes.length && evidence && instruction && !readonly && !overCapacity
+    (recipes.length || scope.modelPlan) && evidence && instruction && !readonly && !overCapacity
       ? {
           evaluator: evaluatorVersion,
           kind: kinds[p.target],
@@ -193,6 +202,12 @@ export function composeTrial(
       ? result.composed
       : outputs[adopted === "reference" ? 0 : adopted === "general" ? 1 : 2];
   need(selected, invalid);
+  if (scope.modelPlan && offer)
+    s.run(
+      "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+      JSON.stringify({ ...scope, offer }),
+      j.job_id,
+    );
   s.run(
     "UPDATE job_runs SET summary_md=?,scope_json=? WHERE job_id=?",
     selected,

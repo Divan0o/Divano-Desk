@@ -1,5 +1,5 @@
 import { mentionsProtected } from "./protected.ts";
-import { invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
+import { hash, invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
 
 export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
 type TrialMode = "sequential" | "parallel";
@@ -12,6 +12,8 @@ type TrialAction =
   | "external.send";
 
 export type TrialInput = {
+  engine: "model" | "deterministic";
+  goal?: string;
   botId: string;
   generation: number;
   key: string;
@@ -29,6 +31,7 @@ export type TrialInput = {
 };
 
 const TARGETS = new Set<Target>(["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]);
+const ENGINES = new Set<TrialInput["engine"]>(["deterministic", "model"]);
 const MODES = new Set<TrialMode>(["sequential", "parallel"]);
 const KS = new Set<1 | 2>([1, 2]);
 const ADOPTS = new Set<AdoptMode>(["auto", "reference", "general", "domain", "combined"]);
@@ -40,6 +43,8 @@ const ACTIONS = new Set<TrialAction>([
   "external.send",
 ]);
 const TRIAL_KEYS = new Set([
+  "engine",
+  "goal",
   "botId",
   "generation",
   "key",
@@ -84,6 +89,9 @@ const locked = [
   "访问令牌",
 ];
 const instructions = [
+  /\$\{?[a-z_]|%(?:[0-9a-f]{2}|[a-z_]+%)|\\(?:u\{?[0-9a-f]{4}|x[0-9a-f]{2})/u,
+  /(?:^|[^a-z0-9])(?:touch|mkdir|mv|cp|cat|echo|printf|open|git|npm|npx|ssh|scp|kill|tee|xargs|find|ls|cd|base64)\s+\S/u,
+  /(?:^|[^a-z0-9_])(?:[a-z][a-z0-9]*_[a-z0-9_]+|home|path|lang|user)\s*=/u,
   /`{3,}|^[ \t]*~{3,}|#!|\$\(|\.\.[/\\]|~[/\\]|[a-z]:[/\\]|\\\\/mu,
   /(?:^|[^a-z0-9])(?:env|dotenv|envrc|scripts?|bash|zsh|sh|sudo|osascript|shell|exec|eval|spawn|chmod|launchctl|curl|wget|token)(?![a-z0-9])/u,
   /(?:^|[^a-z0-9])(?:rm|python3?|node|deno|bun|ruby|perl|php|export)\s+\S/u,
@@ -168,11 +176,18 @@ function decodeActions(o: Record<string, unknown>): TrialAction[] {
 export function decodeTrial(input: unknown): TrialInput {
   const o = strictObject(input, TRIAL_KEYS);
   const target = pick(o, "target", TARGETS, "EXPERIENCE.md");
+  const engine = pick(o, "engine", ENGINES, "deterministic");
+  const hasGoal = Object.hasOwn(o, "goal");
   const hasDraft = Object.hasOwn(o, "draft");
   const hasJob = Object.hasOwn(o, "jobId");
   const hasRoutine = Object.hasOwn(o, "routineId");
-  need(hasDraft !== hasJob && hasRoutine === (target === "prompt_template"), invalid);
+  need(hasRoutine === (target === "prompt_template") && !(hasDraft && hasJob), invalid);
+  need(
+    engine === "model" ? hasGoal || hasDraft || hasJob : !hasGoal && (hasDraft || hasJob),
+    invalid,
+  );
   const out: TrialInput = {
+    engine,
     ...owner(o),
     key: uuid(o.key),
     once: Object.hasOwn(o, "once") ? bool(o.once) : false,
@@ -185,9 +200,16 @@ export function decodeTrial(input: unknown): TrialInput {
     actions: decodeActions(o),
   };
   if (hasJob) out.jobId = uuid(o.jobId);
-  else out.draft = harnessText(o.draft, 4096);
+  else if (hasDraft) out.draft = harnessText(o.draft, 4096);
+  if (hasGoal) out.goal = harnessText(o.goal, 4096);
+  if (engine === "model") need(out.adopt === "auto" && !out.actions.length, invalid);
   if (hasRoutine) out.routineId = uuid(o.routineId);
   return out;
+}
+
+// Keep pre-v3 idempotency keys valid when the engine is omitted.
+export function requestHash(p: TrialInput) {
+  return hash(JSON.stringify({ ...p, engine: p.engine === "model" ? p.engine : undefined }));
 }
 
 export function decodeEvo(input: unknown): { botId: string; generation: number; enabled: boolean } {

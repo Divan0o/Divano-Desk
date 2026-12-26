@@ -1,5 +1,6 @@
 import { recoverTrials } from "./harness.ts";
 import { attachExperience } from "./experience.ts";
+import { runModel } from "./modelRun.ts";
 import { applyDraft } from "./reflection.ts";
 import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
 import { botViews, pending, recent } from "./projections.ts";
@@ -503,6 +504,7 @@ export class BotEngine extends Executions {
     const trial = isTrialJob(job);
     if (trial || last?.action_kind === "memory.append") {
       if (job.status !== "running" || !last || (trial && job.depth !== 0)) return;
+      if (trial && last.action_kind === "harness.authorize") return runModel(this, last);
       const file = last.action_kind === "experience.append" || last.action_kind === "memory.append";
       need(
         last.ticket_id &&
