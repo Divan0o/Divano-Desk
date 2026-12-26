@@ -144,6 +144,8 @@ export function transition(
       s.event("handoff", j.job_id, edge, now);
   }
   s.event("job", j.job_id, next, now);
+  if (finished || next === "blocked" || next === "needs_verification")
+    s.onEnd?.(j.job_id, next, now);
 }
 export function sameBinding(a: Binding, b: Binding | undefined) {
   return (

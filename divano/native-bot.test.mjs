@@ -20,6 +20,7 @@ import { eligible } from "./macos/native/archive.mjs";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeNet from "node:net";
 import { delegate } from "../apps/sine/src/bot/handoff.ts";
+import { initialize } from "../apps/sine/src/bot/initialize.ts";
 import { JobCli, checkUid } from "../apps/sine/src/bot/cli.ts";
 import { Worktree } from "../apps/sine/src/bot/worktree.ts";
 import { regularChanges } from "../apps/sine/src/bot/gitModes.ts";
@@ -35,7 +36,10 @@ const settings = { name: "示例", slug: "demo", model: "test", provider: "codex
 const receipt = { id: "offline", outcome: "success", reply: "已完成" };
 function fixture(t, cliHome = false) {
   const root = NodeFS.mkdtempSync(
-    NodePath.join(cliHome ? "/private/tmp" : NodeFS.realpathSync(NodeOS.tmpdir()), "sine-bot-"),
+    NodePath.join(
+      cliHome ? "/private/tmp" : NodeFS.realpathSync(NodeOS.tmpdir()),
+      cliHome === "long" ? "中文目录".repeat(8) : "sine-bot-",
+    ),
   );
   const home = cliHome ? NodePath.join(root, "Library/Application Support/Divano Desk T3") : root;
   if (cliHome) NodeFS.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -1801,3 +1805,148 @@ NodeTest.test(
     idle();
   },
 );
+
+for (const reason of ["reject", "expire", "failed", "blocked"])
+  NodeTest.test(
+    "descendants and grants are retired in the same transaction on " + reason,
+    { timeout: 2000 },
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        root = f.run();
+      const first = give(e, root, worker(f, "first")),
+        next = give(e, first, worker(f, "next"));
+      const ticket = e.snapshot().tickets.find((x) => x.jobId === root);
+      if (reason === "reject")
+        e.decide({ ticketId: ticket.id, token: ticket.token, decision: "reject" });
+      if (reason === "expire") {
+        e.s.run("UPDATE approval_tickets SET expires_at=? WHERE ticket_id=?", f.now, ticket.id);
+        e.tick();
+      }
+      if (reason === "failed") {
+        f.receipt = { id: "offline", outcome: "failed" };
+        await approveLive(e, root);
+      }
+      if (reason === "blocked") {
+        f.binding = undefined;
+        await approveLive(e, root);
+      }
+      NodeAssert.deepEqual(
+        [first, next].map((id) => f.job(id).status),
+        ["cancelled", "cancelled"],
+      );
+      NodeAssert.equal(
+        e.s.get("SELECT count(*) n FROM approval_tickets WHERE status='pending'").n,
+        0,
+      );
+      NodeAssert.equal(e.workers.size, 0);
+    },
+  );
+NodeTest.test("a rolled-back family cancellation keeps every staged worker and ticket", (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    id = f.run();
+  give(e, id, worker(f, "child"));
+  e.s.db.exec(
+    "CREATE TRIGGER fail_stop BEFORE UPDATE OF status ON job_runs WHEN OLD.depth=1 BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  NodeAssert.throws(() => e.cancel(id));
+  NodeAssert.equal(f.released, 0);
+  NodeAssert.equal(e.snapshot().tickets.length, 2);
+  NodeAssert.equal(e.workers.size, 2);
+});
+NodeTest.test("one failed suspension save cannot starve the rest of the inspection", (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    a = f.run(),
+    b = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+  f.now += 61000;
+  e.s.db.exec(
+    "CREATE TRIGGER fail_one BEFORE UPDATE OF checkpoint_json ON job_runs WHEN OLD.job_id='" +
+      a +
+      "' BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  NodeAssert.throws(() => e.tick());
+  NodeAssert.equal(e.workers.has(a), true);
+  NodeAssert.equal(e.workers.has(b), false);
+});
+
+NodeTest.test(
+  "long HOME, stale grant cleanup and fresh CLI account checks use the same signed helper protocol",
+  async (t) => {
+    const f = fixture(t, "long"),
+      e = f.engine(),
+      id = f.run(),
+      target = worker(f, "worker");
+    const tool = NodePath.join(f.home, "sine");
+    NodeChildProcess.execFileSync("/usr/bin/clang", [
+      "-Wall",
+      "-Werror",
+      "-O2",
+      "divano/macos/Packaging/sine.c",
+      "-o",
+      tool,
+    ]);
+    const file = NodePath.join(e.s.root, id + ".cap");
+    NodeFS.writeFileSync(file, id + " " + "0".repeat(64) + "\n", { mode: 0o600 });
+    let changed = false;
+    const cli = new JobCli(e, tool, async () => {
+      if (changed) f.binding = { ...f.binding, account_stamp: "B" };
+    });
+    await cli.listen();
+    e.cli = cli;
+    NodeAssert.equal(NodeFS.existsSync(file), false);
+    NodeAssert.ok(Buffer.byteLength(cli.path) < 104);
+    NodeAssert.equal(NodeFS.statSync(NodePath.dirname(cli.path)).mode & 0o777, 0o700);
+    e.grantCli(id);
+    const grant = NodeFS.readFileSync(file);
+    const ask = (...args) =>
+      new Promise((resolve, reject) => {
+        const child = NodeChildProcess.execFile(tool, args, { env: { HOME: f.root } }, (err, out) =>
+          err ? reject(err) : resolve(out.trim()),
+        );
+        child.stdin.end(grant);
+      });
+    NodeAssert.equal(await ask("status"), "needs_approval");
+    const duplicate = new JobCli(e, tool);
+    await NodeAssert.rejects(duplicate.listen());
+    duplicate.close();
+    NodeAssert.equal(NodeFS.existsSync(file), true);
+    changed = true;
+    await NodeAssert.rejects(ask("handoff", target));
+    NodeAssert.equal(e.snapshot().handoffs.length, 0);
+    e.cancel(id);
+    NodeAssert.equal(NodeFS.existsSync(file), false);
+  },
+);
+for (const fault of ["projects", "query", "refresh", "recovery"])
+  NodeTest.test("startup failure immediately releases its leases at " + fault, async (t) => {
+    const f = fixture(t, true),
+      e = f.engine();
+    project(f);
+    f.run();
+    const fail = () => {
+      throw new Error("fixture");
+    };
+    if (fault === "query") t.mock.method(e.s, "get", fail);
+    if (fault === "recovery") t.mock.method(e, "recover", fail);
+    await NodeAssert.rejects(
+      initialize(
+        e,
+        fault === "projects" ? null : e.projects,
+        "unused",
+        fault === "refresh" ? fail : async () => {},
+        new AbortController().signal,
+      ),
+    );
+    NodeAssert.equal(e.s.db.isOpen, false);
+    if (e.cli) NodeAssert.equal(NodeFS.existsSync(e.cli.path), false);
+    const retry = new BotEngine(f.home, f.provider, () => f.now);
+    try {
+      NodeAssert.ok(
+        await initialize(retry, e.projects, "unused", async () => {}, new AbortController().signal),
+      );
+    } finally {
+      retry.close();
+    }
+  });

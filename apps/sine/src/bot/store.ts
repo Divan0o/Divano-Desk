@@ -4,6 +4,12 @@ import { privateDirectoryId } from "./files.ts";
 import { migrationV1 } from "./migration.ts";
 
 export class BotStore {
+  onEnd?: (id: string, status: string, now: number) => void;
+  private committed: Array<() => void> = [];
+  afterCommit(callback: () => void) {
+    need(this.db.isTransaction, invalid);
+    this.committed.push(callback);
+  }
   readonly listeners = new Set<() => void>();
   private dirty = false;
   readonly db: NodeSqlite.DatabaseSync;
@@ -42,7 +48,8 @@ export class BotStore {
           db.exec("ALTER TABLE job_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'");
         if (!this.get("SELECT 1 FROM pragma_table_info('bots') WHERE name='vault_identity'"))
           db.exec("ALTER TABLE bots ADD COLUMN vault_identity TEXT");
-        db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS bot_vault_owner ON bots(vault_dir_rel COLLATE NOCASE);
+        db.exec(`CREATE INDEX IF NOT EXISTS job_children ON job_runs(parent_job_id);
+          CREATE UNIQUE INDEX IF NOT EXISTS bot_vault_owner ON bots(vault_dir_rel COLLATE NOCASE);
           CREATE TRIGGER IF NOT EXISTS immutable_bot_vault BEFORE UPDATE OF vault_dir_rel ON bots
           WHEN OLD.vault_dir_rel != NEW.vault_dir_rel BEGIN SELECT RAISE(ABORT,'vault'); END;`);
         const epoch = db
@@ -124,11 +131,20 @@ export class BotStore {
       need(!(result instanceof Promise), invalid);
       this.db.exec("COMMIT");
     } catch (error) {
+      this.committed = [];
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
     // Notification failure after commit cannot roll back a durable approval.
-    if (this.dirty)
+    const dirty = this.dirty;
+    for (const action of this.committed.splice(0)) {
+      try {
+        action();
+      } catch {
+        /* Durable state wins; remaining workers must still be released. */
+      }
+    }
+    if (dirty)
       for (const listener of this.listeners) {
         try {
           listener();

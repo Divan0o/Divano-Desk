@@ -1,4 +1,5 @@
 import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodePath } from "./platform.ts";
+import { privateDirectoryId } from "./files.ts";
 import { authorized, jobFor } from "./domain.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import { recordId, invalid, need, localError, safeIssue, assertSafeStoreFile } from "./guards.ts";
@@ -10,6 +11,17 @@ const denied = "本机任务授权无效，请重新授权。";
 export function checkUid(value: string) {
   need(process.getuid && value === String(process.getuid()) + "\n", denied);
 }
+function socketPath(root: string) {
+  const standard = NodePath.join(root, "sine.sock");
+  if (Buffer.byteLength(standard) < 104) return standard;
+  // Keep the token in the vault. Only the socket moves into a private,
+  // deterministic directory derived from the same inode as the C client.
+  const name = "sine-" + process.getuid?.() + "-" + privateDirectoryId(root);
+  const dir = NodePath.join("/private/tmp", name);
+  if (!NodeFS.lstatSync(dir, { throwIfNoEntry: false })) NodeFS.mkdirSync(dir, { mode: 0o700 });
+  privateDirectoryId(dir);
+  return NodePath.join(dir, "sine.sock");
+}
 export class JobCli {
   private e: BotEngine;
   private tool: string;
@@ -17,10 +29,16 @@ export class JobCli {
   private grants = new Map<string, { token: Buffer; expires: number; generation: number }>();
   private sockets = new Set<NodeNet.Socket>();
   private server: NodeNet.Server;
-  constructor(e: BotEngine, tool: string) {
+  private readonly refresh: (signal: AbortSignal) => Promise<void>;
+  constructor(
+    e: BotEngine,
+    tool: string,
+    refresh: (signal: AbortSignal) => Promise<void> = async () => {},
+  ) {
+    this.refresh = refresh;
     this.e = e;
     this.tool = tool;
-    this.path = NodePath.join(e.s.root, "sine.sock");
+    this.path = socketPath(e.s.root);
     this.server = NodeNet.createServer((socket) => this.open(socket));
     this.server.maxConnections = 8;
     this.server.on("error", () => this.close());
@@ -39,6 +57,8 @@ export class JobCli {
               st.isSocket() && st.uid === process.getuid?.() && (st.mode & 0o777) === 0o600,
               denied,
             );
+            this.clearStale();
+            this.server.off("error", fail);
             resolve();
           } catch {
             this.close();
@@ -73,6 +93,20 @@ export class JobCli {
       });
     });
   }
+  private clearStale() {
+    // Only the successful listener may discard grants from a crashed daemon.
+    for (const name of NodeFS.readdirSync(this.e.s.root)) {
+      const id = name.slice(0, -4);
+      if (!name.endsWith(".cap") || !recordId(id)) continue;
+      const file = this.file(id);
+      const st = assertSafeStoreFile(file, denied);
+      if (!st || st.uid !== process.getuid?.() || (st.mode & 0o7777) !== 0o600 || st.size !== 102)
+        continue;
+      const line = NodeFS.readFileSync(file, "utf8");
+      if (line.startsWith(id + " ") && /^[a-f0-9]{64}\n$/u.test(line.slice(37)))
+        NodeFS.unlinkSync(file);
+    }
+  }
   private file(id: string) {
     need(recordId(id), denied);
     return NodePath.join(this.e.s.root, id + ".cap");
@@ -102,6 +136,9 @@ export class JobCli {
     return id;
   }
   revoke(id: string) {
+    const grant = this.grants.get(id);
+    if (!grant) return;
+    grant.token.fill(0);
     this.grants.delete(id);
     const file = this.file(id);
     const st = assertSafeStoreFile(file, denied);
@@ -116,7 +153,7 @@ export class JobCli {
         this.revoke(id);
     }
   }
-  private handle(line: string) {
+  private async handle(line: string, socket: NodeNet.Socket) {
     const [id, job_capability_token, verb, target, requested, ...rest] = line.split(" ");
     need(
       id &&
@@ -133,6 +170,18 @@ export class JobCli {
         NodeCrypto.timingSafeEqual(grant.token, Buffer.from(job_capability_token, "hex")),
       denied,
     );
+    if (verb === "handoff") {
+      const controller = new AbortController();
+      socket.once("close", () => controller.abort());
+      await this.refresh(controller.signal);
+      need(
+        !socket.destroyed &&
+          !this.e.closing &&
+          this.grants.get(id) === grant &&
+          this.e.clock() < grant.expires,
+        denied,
+      );
+    }
     const j = this.requireJob(id);
     need(grant.generation === j.auth_generation, denied);
     if (verb === "handoff") {
@@ -187,7 +236,7 @@ export class JobCli {
       return;
     }
     let data = "";
-    socket.on("data", (part) => {
+    socket.on("data", async (part) => {
       data += String(part);
       if (data.length > 384) {
         socket.destroy();
@@ -197,7 +246,7 @@ export class JobCli {
       socket.pause();
       try {
         need(data.indexOf("\n") === data.length - 1, denied);
-        const reply = this.handle(data.slice(0, -1));
+        const reply = await this.handle(data.slice(0, -1), socket);
         socket.end("ok " + reply + "\n");
       } catch {
         socket.end(safeIssue(localError(denied)) + "\n");
@@ -205,8 +254,23 @@ export class JobCli {
     });
   }
   close() {
-    if (this.server.listening) this.server.close();
+    if (this.server.listening)
+      this.server.close(() => {
+        const dir = NodePath.dirname(this.path);
+        if (dir !== this.e.s.root)
+          try {
+            privateDirectoryId(dir);
+            NodeFS.rmdirSync(dir);
+          } catch {
+            /* An overlapping listener or a retained file owns the directory. */
+          }
+      });
     for (const socket of this.sockets) socket.destroy();
-    for (const id of this.grants.keys()) this.revoke(id);
+    for (const id of this.grants.keys())
+      try {
+        this.revoke(id);
+      } catch {
+        /* Revoked in memory; do not touch a substituted file. */
+      }
   }
 }

@@ -28,6 +28,7 @@ import {
 import { Executions } from "./executions.ts";
 import { appendRunlog, readIsolated, writeIsolated } from "./files.ts";
 import {
+  badCheckpoint,
   directory,
   hash,
   protocolUUID,
@@ -65,11 +66,19 @@ export class BotEngine extends Executions {
   private writers = new VaultWriters();
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
+    this.s.onEnd = (id, status, now) => {
+      if (status !== "completed") this.stopDescendants(id, now);
+      this.s.afterCommit(() => {
+        if (status === "needs_verification") super.release(id);
+        else this.release(id);
+        this.cli?.revoke(id);
+      });
+    };
   }
   updateUiSynth(input: unknown) {
     return updateUiSynth(this.s, input, this.clock);
   }
-  private stopBot(id: string, now: number, release: string[]) {
+  private stopBot(id: string, now: number) {
     for (const { job_id } of this.s.all<Job>(
       "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
       id,
@@ -77,24 +86,22 @@ export class BotEngine extends Executions {
       if (
         ["queued", "running", "blocked", "needs_approval"].includes(jobFor(this.s, job_id).status)
       )
-        this.cascade(job_id, now, release);
+        this.stop(job_id, now);
     }
   }
   setStatus(input: { botId: string; generation: number; status: string }) {
     const { botId, generation, status } = input;
     need(["active", "paused", "archived"].includes(status), invalid);
-    const release: string[] = [];
     this.s.tx(() => {
       const previous = botFor(this.s, botId);
       need(previous.auth_generation === generation, stale);
       if (previous.status === status) return;
       const now = this.clock();
-      if (status === "archived") this.stopBot(botId, now, release);
+      if (status === "archived") this.stopBot(botId, now);
       if (status === "active") this.routines.resetSlots(botId, now);
       this.s.run("UPDATE bots SET status=?,updated_at=? WHERE bot_id=?", status, now, botId);
       this.s.event("bot", botId, status, now);
     });
-    for (const id of release) this.release(id);
     this.routines.sync();
     return botId;
   }
@@ -133,7 +140,6 @@ export class BotEngine extends Executions {
           : "L0_READONLY";
     const cap = JSON.stringify({ fileIO: input.files });
     const botId = id ?? NodeCrypto.randomUUID();
-    const release: string[] = [];
     s.tx(() => {
       const now = this.clock();
       const thinking = input.thinking_level ?? (id ? botFor(s, id).thinking_level : "medium");
@@ -159,7 +165,7 @@ export class BotEngine extends Executions {
             id,
           );
           s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
-          this.stopBot(id, now, release);
+          this.stopBot(id, now);
         }
         s.run(
           "UPDATE bots SET display_name=?,slug=?,provider_id=?,model_id=?,connection_stamp=?,account_stamp=?,autonomy_tier=?,capability_json=?,auth_generation=auth_generation+?,updated_at=? WHERE bot_id=?",
@@ -203,7 +209,6 @@ export class BotEngine extends Executions {
       );
       s.event("bot", botId, id ? "updated" : "created", now);
     });
-    for (const job of release) this.release(job);
     this.routines.sync();
     return botId;
   }
@@ -307,6 +312,7 @@ export class BotEngine extends Executions {
     const active = actionsFor(s, id).find((a) => a.status === "executing");
     if (active) {
       need(settle(s, j, active, now, null, false, "interrupted"), stale);
+      s.afterCommit(() => this.release(id));
       transition(s, j, "needs_verification", now, "unknown");
     } else transition(s, j, "cancelled", now);
     s.run(
@@ -325,23 +331,21 @@ export class BotEngine extends Executions {
     this.sandbox.stop(id);
     super.release(id);
   }
-  private cascade(id: string, now: number, released: string[]) {
-    const descendants = this.s.all<Job>(
-      `WITH RECURSIVE family(job_id) AS (
-        SELECT job_id FROM job_runs WHERE parent_job_id=?
-        UNION SELECT j.job_id FROM job_runs j JOIN family f ON f.job_id=j.parent_job_id)
-        SELECT * FROM job_runs WHERE job_id IN family AND status IN ('queued','running','blocked','needs_approval') ORDER BY depth DESC`,
+  private stopDescendants(id: string, now: number) {
+    // Descend through an already-completed intermediary as well. Each stop
+    // cascades to the next level while the same immediate transaction is open.
+    for (const child of this.s.all<Job>(
+      "SELECT job_id,status FROM job_runs WHERE parent_job_id=? AND depth=(SELECT depth+1 FROM job_runs WHERE job_id=?)",
       id,
-    );
-    for (const next of [...descendants.map((j) => j.job_id), id]) {
-      this.stop(next, now);
-      released.push(next);
+      id,
+    )) {
+      if (["queued", "running", "blocked", "needs_approval"].includes(child.status))
+        this.stop(child.job_id, now);
+      else this.stopDescendants(child.job_id, now);
     }
   }
   cancel(id: string) {
-    const released: string[] = [];
-    this.s.tx(() => this.cascade(id, this.clock(), released));
-    for (const job of released) this.release(job);
+    this.s.tx(() => this.stop(id, this.clock()));
   }
   block(id: string) {
     const s = this.s;
@@ -357,12 +361,10 @@ export class BotEngine extends Executions {
         transition(s, j, "blocked", now, "checkpoint");
       }
     });
-    this.release(id);
   }
   decide(input: Decision) {
     const id = decide(this.s, this.provider, input, this.clock);
     if (jobFor(this.s, id).status === "running") this.schedule(id);
-    else this.release(id);
     return id;
   }
   finish(j: Job) {
@@ -530,26 +532,35 @@ export class BotEngine extends Executions {
     this.active.set(id, task);
   }
   tick() {
-    this.cli?.sweep();
+    let failed = false;
+    try {
+      this.cli?.sweep();
+    } catch {
+      failed = true;
+    }
     const s = this.s;
     const now = this.clock();
     for (const j of s.all<Job>("SELECT * FROM job_runs WHERE status='needs_approval'")) {
-      const expired = s.tx(() => {
-        if (
-          !s.run(
-            "UPDATE approval_tickets SET status='expired',decided_at=?,decided_via='system_timeout' WHERE job_id=? AND status='pending' AND expires_at<=?",
-            now,
-            j.job_id,
-            now,
+      try {
+        const expired = s.tx(() => {
+          if (
+            !s.run(
+              "UPDATE approval_tickets SET status='expired',decided_at=?,decided_via='system_timeout' WHERE job_id=? AND status='pending' AND expires_at<=?",
+              now,
+              j.job_id,
+              now,
+            )
           )
-        )
-          return false;
-        transition(s, j, "expired", now);
-        return true;
-      });
-      if (expired) this.release(j.job_id);
-      else if (now - j.updated_at > 60_000) this.suspend(j.job_id);
+            return false;
+          transition(s, j, "expired", now);
+          return true;
+        });
+        if (!expired && now - j.updated_at > 60_000) this.suspend(j.job_id);
+      } catch {
+        failed = true;
+      }
     }
+    need(!failed, badCheckpoint);
   }
   recover() {
     this.tick();
@@ -613,6 +624,7 @@ export class BotEngine extends Executions {
     };
   }
   close() {
+    if (!this.s.db.isOpen) return;
     this.closing = true;
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();

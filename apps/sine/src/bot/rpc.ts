@@ -15,7 +15,7 @@ import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
 import { extract, saveSkill, skills } from "./skills.ts";
-import { JobCli } from "./cli.ts";
+import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
@@ -56,36 +56,23 @@ export const layer = Layer.effect(
     );
     if (!engine) return null;
     const projects = yield* projectLayers(engine.s.root).pipe(Effect.orElseSucceed(() => null));
-    if (!projects) return null;
-    engine.projects = projects;
     const cliTool = yield* Config.String("SINE_BOT_CLI").pipe(
       Config.withDefault(""),
       Effect.orElseSucceed(() => ""),
     );
-    if (cliTool) {
-      const cli = new JobCli(engine, cliTool);
-      if (
-        yield* Effect.tryPromise({ try: () => cli.listen(), catch: safeIssue }).pipe(
-          Effect.isSuccess,
-        )
-      )
-        engine.cli = cli;
-    }
-    const pending = yield* Effect.try({
-      try: () =>
-        engine.s.get(
-          "SELECT 1 FROM job_runs WHERE status IN ('queued','running','needs_approval','needs_verification')",
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+    const ready = yield* Effect.tryPromise({
+      try: (signal) =>
+        initialize(
+          engine,
+          projects,
+          cliTool,
+          (abort) => runPromise(refresh, { signal: abort }),
+          signal,
         ),
       catch: safeIssue,
-    }).pipe(Effect.orElseSucceed(() => null));
-    if (pending === null) return null;
-    if (pending) {
-      yield* refresh;
-      const recovered = yield* Effect.try({ try: () => engine.recover(), catch: safeIssue }).pipe(
-        Effect.isSuccess,
-      );
-      if (!recovered) return null;
-    }
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!ready) return null;
     // Failed checkpoint saves must leave the worker alive until expiry.
     yield* Effect.try({ try: () => engine.tick(), catch: safeIssue }).pipe(
       Effect.ignore,
