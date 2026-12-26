@@ -4,10 +4,10 @@ import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
 import { botFor, jobFor, transition, type Job, type Action } from "./domain.ts";
 import { memory } from "./files.ts";
-import { hash, invalid, need, stale, text } from "./guards.ts";
+import { hash, invalid, need, safeIssue, stale, text } from "./guards.ts";
 import { harnessText, type TrialInput, type Target } from "./harnessInput.ts";
 import { assertAction, claimAction, localReceipt } from "./ledger.ts";
-import { propose, reapprove } from "./memory.ts";
+import { libraryFull, previewAppend, reapprove } from "./memory.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { dryRun, installDraft } from "./skills.ts";
 
@@ -119,7 +119,7 @@ function review(e: BotEngine, j: Job, offer: Offer, now: number, conflict = fals
       { base, target, diff, conflict },
       { kind: offer.kind, preview: diff },
     );
-  } else propose(e.s, j, now);
+  } else need(false, invalid);
 }
 
 export function composeTrial(
@@ -147,7 +147,7 @@ export function composeTrial(
     "〇一二三四五六七八九".charAt(Number(n)),
   );
   const readonly = botFor(s, j.bot_id).autonomy_tier === "L0_READONLY";
-  const offer: Offer | undefined =
+  let offer: Offer | undefined =
     recipes.length && evidence && instruction && !readonly
       ? {
           kind: kinds[p.target],
@@ -156,11 +156,20 @@ export function composeTrial(
           ...(p.routineId ? { routineId: p.routineId } : {}),
         }
       : undefined;
-  const summary = text(
-    result.summary + (readonly ? "\n当前为只读档位，不生成写入提案。" : ""),
-    1200,
-    true,
-  );
+  // A full library does not invalidate a measured result. Compute the
+  // exact diff before sealing the report and use this same base for approval.
+  let file: ReturnType<typeof previewAppend> | undefined;
+  let notice = readonly ? "当前为只读档位，不生成写入提案。" : "";
+  if (offer && (p.target === "EXPERIENCE.md" || p.target === "MEMORY.md")) {
+    try {
+      file = previewAppend(s, j, p.target, offer.addition);
+    } catch (error) {
+      if (safeIssue(error) !== libraryFull) throw error;
+      notice = libraryFull;
+      offer = undefined;
+    }
+  }
+  const summary = text([result.summary, notice].filter(Boolean).join("\n"), 1200, true);
   need(
     s.run(
       `UPDATE harness_trials SET status='completed',contrast_summary_md=?,adopted_variant=?,composed_md=?,updated_at=?
@@ -188,8 +197,10 @@ export function composeTrial(
     j.job_id,
   );
   const root = jobFor(s, j.job_id);
-  if (offer) review(e, root, offer, now);
-  else transition(s, root, "completed", now);
+  if (!offer) transition(s, root, "completed", now);
+  else if (file)
+    requestApproval(s, root, now, file.change, { kind: offer.kind, preview: file.preview });
+  else review(e, root, offer, now);
 }
 
 // Skill publication and prompt updates have no general purpose dispatch

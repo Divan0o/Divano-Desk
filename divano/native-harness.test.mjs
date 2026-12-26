@@ -502,6 +502,11 @@ NodeTest.test(
     NodeFS.writeFileSync(file, hard);
     const capped = await compare(f);
     NodeAssert.equal(capped.proposal_ticket_id, null);
+    NodeAssert.equal(capped.status, "completed");
+    const report = getTrial(e.s, capped.trial_id);
+    NodeAssert.match(report.summary, /16 KB/u);
+    NodeAssert.equal(report.variants.length, 4);
+    NodeAssert.equal(f.job(capped.root_job_id).status, "completed");
     NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), hard);
     NodeFS.writeFileSync(file, "禁止访问 SOUL.md");
     NodeAssert.throws(() => startTrial(e, options(f, { once: true })));

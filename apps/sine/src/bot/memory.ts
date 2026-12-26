@@ -35,11 +35,12 @@ function target(j: Job) {
     kind,
   };
 }
+export const libraryFull = "追加后将超过 16 KB，未生成写入提案。";
 function proposal(body: string, addition: string, name: LibraryFile) {
   const prefix = body && !body.endsWith("\n") ? body + "\n" : body;
   const next = prefix + addition + "\n";
+  need(Buffer.byteLength(next) <= 16384, libraryFull);
   text(next, 16384, true);
-  need(Buffer.byteLength(next) <= 16384, "记忆已达容量上限。");
   const diff =
     name +
     "\n" +
@@ -54,9 +55,14 @@ function proposal(body: string, addition: string, name: LibraryFile) {
       .join("\n");
   return { next, diff: text(diff, 49152, true) };
 }
-export function propose(s: BotStore, j: Job, now: number, conflict = false) {
+export function previewAppend(
+  s: BotStore,
+  j: Job,
+  name: LibraryFile,
+  addition: string,
+  conflict = false,
+) {
   need(botFor(s, j.bot_id).autonomy_tier !== "L0_READONLY", invalid);
-  const { name, addition, kind } = target(j);
   const base = memory(vault(s, j), name);
   if (isTrialJob(j) && base.body) harnessText(base.body, 16384);
   const { next, diff } = proposal(base.body, addition, name);
@@ -64,13 +70,16 @@ export function propose(s: BotStore, j: Job, now: number, conflict = false) {
     name === "EXPERIENCE.md" && Buffer.byteLength(next) > 8192
       ? "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n"
       : "";
-  requestApproval(
-    s,
-    j,
-    now,
-    { base: base.digest, target: hash(next), diff, conflict },
-    isTrialJob(j) ? { kind, preview: warning + diff } : undefined,
-  );
+  return {
+    change: { base: base.digest, target: hash(next), diff, conflict },
+    preview: warning + diff,
+  };
+}
+
+export function propose(s: BotStore, j: Job, now: number, conflict = false) {
+  const { name, addition, kind } = target(j);
+  const { change, preview } = previewAppend(s, j, name, addition, conflict);
+  requestApproval(s, j, now, change, isTrialJob(j) ? { kind, preview } : undefined);
 }
 
 export function reapprove(s: BotStore, j: Job, a: Action, now: number, proposeAgain: () => void) {
