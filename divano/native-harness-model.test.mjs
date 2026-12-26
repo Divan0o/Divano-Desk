@@ -1202,6 +1202,15 @@ NodeTest.test(
     for (const [goal, checks] of [
       ["只写发布范围，剔除所有天气信息。", []],
       ["剔除天气信息。", ["天气"]],
+      ["仅写发布范围。", ["天气"]],
+      ["请逐项核对，天气信息不 收 录。", ["天气"]],
+      ["整理发布范围，不许加入天气。", ["天气"]],
+      ["核实天气信息？", ["天气"]],
+      ["核实发布信息。", ["天气", "仅核对范围"]],
+      ["只保留原文，不用加入天气。", ["天气"]],
+      ["Review the draft, leaving out the weather.", ["天气"]],
+      ["Check the summary, skipping the weather.", ["天气"]],
+      ["请整理发布说明。", ["天气", "清单结构"]],
       ["整理发布说明。", []],
     ]) {
       const line = "- 天气预报今天为阴天",
@@ -1220,9 +1229,26 @@ NodeTest.test(
       });
       const r = start(f, { goal, material: line, checks });
       await approveLive(e, r.root_job_id);
-      NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, "reference");
+      NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, "reference", goal);
       NodeAssert.equal(calls.length, 5);
       NodeAssert.ok(!f.ticket());
+    }
+  },
+);
+
+NodeTest.test(
+  "positive directions in both languages can promote a verified requested addition",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    for (const goal of ["逐条核查发布说明。", "Please verify the release notes."]) {
+      const calls = fake(f);
+      const r = start(f, { goal });
+      await approveLive(e, r.root_job_id);
+      NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, "domain");
+      NodeAssert.equal(calls.length, 6);
+      NodeAssert.ok(validTrialProof(e.s, f.job(r.root_job_id)));
+      e.decide({ ...f.approval(), decision: "reject" });
     }
   },
 );

@@ -139,7 +139,7 @@ struct HarnessSheet: View {
           }
           inputSection
           editorBox("补充材料（可选）", $material, height: 48)
-          editorBox("要核对的关键词（每行一条）", $checksText, height: 44)
+          editorBox(engine == .model ? "核查项（每行一条，留空不评材料补漏）" : "要核对的关键词（每行一条）", $checksText, height: 44)
           configSection
         }.padding(14)
       }
