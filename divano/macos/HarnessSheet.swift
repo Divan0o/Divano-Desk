@@ -307,8 +307,8 @@ struct HarnessSheet: View {
         Button("取消") { bots.send(model, "harness.cancelTrial", ["trialId": t.id]) }.controlSize(
           .small
         ).disabled(!model.online || bots.busy)
-      } else if status == "completed" {
-        Button(selectedTrial?.id == t.id ? "查看中" : "查看") {
+      } else if t.hasTrialReport {
+        Button(selectedTrial?.id == t.id ? "查看中" : (status == "completed" ? "查看" : "进度")) {
           selectedVariant = ""
           bots.send(model, "harness.getTrial", ["trialId": t.id])
         }
@@ -320,7 +320,9 @@ struct HarnessSheet: View {
   }
 
   @ViewBuilder private var reportDetail: some View {
-    if let t = selectedTrial, t["engine"] == "model" {
+    if let t = selectedTrial, t["engine"] == "model", t["status"] != "completed" {
+      InterruptedTrialReport(report: t).id(t.id)
+    } else if let t = selectedTrial, t["engine"] == "model" {
       ModelTrialReport(report: t).id(t.id)
     } else if let t = selectedTrial {
       let variants = t.items("variants")
@@ -374,7 +376,7 @@ struct HarnessSheet: View {
         }.padding(14)
       }
     } else {
-      Text("在上方选择已完成的对照，查看检查结果和各版本原文。").font(.caption).foregroundStyle(StudioInk.sub).padding(16)
+      Text("在上方选择对照，查看完整报告或中断时的已确认进度。").font(.caption).foregroundStyle(StudioInk.sub).padding(16)
     }
   }
 

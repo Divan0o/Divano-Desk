@@ -1,3 +1,4 @@
+import { modelProgress } from "./modelProof.ts";
 import { sourceStatusSql, harnessText } from "./harnessInput.ts";
 import { roundVariants } from "./modelProtocol.ts";
 import type { BotSnapshot } from "@t3tools/contracts";
@@ -313,7 +314,18 @@ export function getTrial(s: BotStore, id: string) {
   const [t] = trialViews(s, "WHERE t.trial_id=?", id);
   need(t, invalid);
   const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
-  if (t.status !== "completed") return { ...t, summary: null, variants, rounds: [], lesson: null };
+  if (t.status !== "completed") {
+    const partial = t.engine === "model" && (t.status === "failed" || t.status === "cancelled");
+    return {
+      ...t,
+      adopted: null,
+      summary: null,
+      variants,
+      rounds: [],
+      lesson: null,
+      ...(partial ? { progress: modelProgress(s, jobFor(s, t.rootJobId)) } : {}),
+    };
+  }
   const proof = checkedTrialProof(s, jobFor(s, t.rootJobId));
   const rounds = (proof.rounds ?? []).map((r) => ({
     round: r.round,

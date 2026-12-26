@@ -529,6 +529,12 @@ for (const what of ["cancel", "shutdown", "account", "deactivate"]) {
       NodeAssert.equal(calls.length, 4);
       const unknown = allCalls(f).filter((a) => a.status === "outcome_unknown");
       NodeAssert.equal(unknown.length, 3);
+      const progress = getTrial(f.engine().s, r.trial_id).progress;
+      NodeAssert.deepEqual(
+        progress.map((step) => step.status),
+        ["confirmed_success", "outcome_unknown", "outcome_unknown", "outcome_unknown"],
+      );
+      NodeAssert.ok(progress.every((step) => !step.output));
       for (const a of unknown) {
         NodeAssert.equal(a.receipt_json, null);
         NodeAssert.equal(f.job(a.job_id).status, "needs_verification");
@@ -1398,6 +1404,13 @@ NodeTest.test(
           NodeAssert.equal(JSON.parse(last.receipt_json).outcome, "not_sent");
           const unknown = rows.filter((a) => a.status === "outcome_unknown");
           NodeAssert.equal(unknown.length, mode === "parallel" ? n : 0);
+          const progress = getTrial(f.engine().s, r.trial_id).progress;
+          NodeAssert.equal(progress.at(-1).status, "not_sent");
+          NodeAssert.equal(progress.length, rows.length);
+          NodeAssert.equal(
+            progress.filter((step) => step.status === "outcome_unknown").length,
+            unknown.length,
+          );
           NodeAssert.equal(
             f
               .engine()
@@ -1675,3 +1688,95 @@ NodeTest.test(
     );
   },
 );
+
+for (const mode of ["failed", "unknown"]) {
+  NodeTest.test(
+    "unfinished reports expose only verified progress and cannot publish after Reflect " + mode,
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        calls = fake(f, (input) => {
+          if (input.phase !== "reflect") return response(input);
+          if (mode === "unknown") throw new Error("no receipt");
+          return { ...response(input), quote: "无关联的反思引用" };
+        });
+      const row = start(f);
+      const read = () => getTrial(f.engine().s, row.trial_id);
+      await approveLive(e, row.root_job_id);
+      const report = read();
+      NodeAssert.equal(report.status, "failed");
+      const prefix = ["propose", "reference", "general", "domain", "compose"];
+      NodeAssert.deepEqual(
+        report.progress.map((x) => [x.round, x.phase, x.status]),
+        [
+          ...prefix.map((phase) => [1, phase, "confirmed_success"]),
+          [1, "reflect", mode === "unknown" ? "outcome_unknown" : "confirmed_failed"],
+        ],
+      );
+      NodeAssert.deepEqual(
+        report.progress.filter((x) => x.output).map((x) => x.output),
+        [reference, response({ phase: "general" }), domain],
+      );
+      NodeAssert.equal(report.adopted, null);
+      NodeAssert.equal(report.proposalStatus, null);
+      NodeAssert.equal(report.lesson, null);
+      NodeAssert.equal(report.summary, null);
+      NodeAssert.deepEqual(report.variants, []);
+      NodeAssert.deepEqual(report.rounds, []);
+      NodeAssert.doesNotMatch(
+        JSON.stringify(report),
+        /无关联|decision_token|receipt_json|action_id/u,
+      );
+      NodeAssert.ok(!f.ticket() && !NodeFS.existsSync(experience(f)));
+      const events = [];
+      const desk = {
+        extra: new Set(),
+        emit: (name, data) => events.push(JSON.parse(desktopPacket({ name, data }))),
+        rpc: {
+          supportsBots: true,
+          subscribe: () => () => {},
+          request: async (method) =>
+            method === "harness.getTrial"
+              ? {
+                  ...read(),
+                  progress: read().progress.map((item) => ({
+                    ...item,
+                    decision_token: "private",
+                    ...(item.phase === "reflect" ? { output: "不可信反思" } : {}),
+                  })),
+                  adopted: "general",
+                  lesson: "不可信反思",
+                  summary: "不可信反思",
+                }
+              : e.trackSnapshot(),
+        },
+      };
+      await openBots(desk);
+      await handleBot(desk, {
+        op: "bot",
+        method: "harness.getTrial",
+        requestId: NodeCrypto.randomUUID(),
+        trialId: row.trial_id,
+      });
+      const shown = events.at(-1).data.trial;
+      NodeAssert.deepEqual(shown.progress, report.progress);
+      NodeAssert.equal(shown.adopted, null);
+      NodeAssert.doesNotMatch(JSON.stringify(shown), /private|不可信|decision_token/u);
+      await f.restart();
+      NodeAssert.deepEqual(read(), report);
+      NodeAssert.equal(calls.length, 6);
+      const last = allCalls(f).at(-1);
+      if (mode === "unknown") {
+        NodeAssert.throws(() => f.engine().verify(last.job_id, last.action_id, 1, "resend"));
+        f.engine().verify(last.job_id, last.action_id, 1, "abort");
+        NodeAssert.equal(read().progress.at(-1).status, "cancelled");
+      }
+      f.engine().s.run(
+        "UPDATE action_executions SET receipt_json='{}' WHERE action_id=?",
+        allCalls(f)[1].action_id,
+      );
+      NodeAssert.deepEqual(read().progress, []);
+      NodeAssert.equal(calls.length, 6);
+    },
+  );
+}

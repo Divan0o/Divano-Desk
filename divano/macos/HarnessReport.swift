@@ -90,3 +90,56 @@ struct ModelTrialReport: View {
     }
   }
 }
+
+struct InterruptedTrialReport: View {
+  let report: SineItem
+
+  private func stage(_ step: SineItem) -> String {
+    let phase = step["phase"]
+    let name = ["propose": "提出策略", "compose": "对照评判", "reflect": "反思"][phase]
+      ?? TrialClips.label(phase)
+    return "第 \(step.count("round")) 轮 · " + name
+  }
+
+  static func receipt(_ step: SineItem) -> String {
+    [
+      "confirmed_success": "已确认", "confirmed_failed": "失败", "outcome_unknown": "待核对",
+      "not_sent": "未发出", "cancelled": "已终止",
+    ][step["status"]] ?? "未核实"
+  }
+
+  var body: some View {
+    let steps = report.items("progress")
+    VStack(alignment: .leading, spacing: 10) {
+      Label("未完成 · 只读进度", systemImage: "pause.circle")
+        .font(.callout.weight(.semibold)).foregroundStyle(StudioInk.amber)
+      Text(report["status"] == "cancelled" ? "试验已取消，不生成结论或提案。" : "试验已中断，不生成结论或提案。")
+        .font(.caption).foregroundStyle(StudioInk.sub)
+      if steps.contains(where: { $0["status"] == "outcome_unknown" }) {
+        Text("部分请求可能已发出，请在 Needs You 核对。不会自动重发。")
+          .font(.caption).foregroundStyle(StudioInk.amber)
+      }
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          if steps.isEmpty {
+            Text("暂无可核实的调用记录。").foregroundStyle(StudioInk.sub)
+          }
+          ForEach(steps.indices, id: \.self) { index in
+            let step = steps[index]
+            VStack(alignment: .leading, spacing: 5) {
+              HStack {
+                Text(verbatim: stage(step))
+                Spacer()
+                Text(verbatim: Self.receipt(step)).font(.caption.weight(.medium))
+                  .foregroundStyle(step["status"] == "confirmed_success" ? StudioInk.accent : StudioInk.amber)
+              }
+              if !step["output"].isEmpty {
+                Text(verbatim: step["output"]).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+              }
+            }.padding(9).background(StudioInk.panel, in: RoundedRectangle(cornerRadius: 6))
+          }
+        }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 4)
+      }
+    }.padding(14)
+  }
+}

@@ -50,7 +50,7 @@ import SwiftUI
       let current = trials.first(where: { $0.id == focusTrial }),
       !["queued", "running"].contains(current["status"]) else { return }
     focusTrial = ""
-    if current["status"] == "completed" {
+    if current.hasTrialReport {
       send(model, "harness.getTrial", ["trialId": current.id])
     }
   }

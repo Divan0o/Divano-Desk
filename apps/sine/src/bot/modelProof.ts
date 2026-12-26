@@ -1,3 +1,4 @@
+import type { HarnessProgress } from "@t3tools/contracts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { checkedHistory } from "./checkpoint.ts";
 import { actionsFor, jobFor, sameBinding, type Action, type Job } from "./domain.ts";
@@ -95,9 +96,49 @@ export function validAuthorization(s: BotStore, j: Job, id: string) {
 
 export type ModelTurn = Turn & { payload: string; action: Action | undefined };
 
+type Progress = typeof HarnessProgress.Type;
+type Submission = { id: string; reply: string };
+
+export function modelState(s: BotStore, root: Job, submission?: Submission) {
+  return inspectChain(s, root, submission);
+}
+
+// A terminal audit can never supply a prompt to the scheduler or a proof
+// to the writer. An invalid link quarantines the entire partial projection.
+export function modelProgress(s: BotStore, root: Job): Progress[] {
+  const progress: Progress[] = [];
+  try {
+    inspectChain(s, root, undefined, progress);
+    return progress;
+  } catch {
+    return [];
+  }
+}
+
+function stoppedStatus(a: Action, child: Job, input: string): Progress["status"] {
+  need(a.attempt_count === 1, stale);
+  if (a.status === "outcome_unknown") {
+    need(child.status === "needs_verification" && a.receipt_json === null, stale);
+    return "outcome_unknown";
+  }
+  need(a.receipt_json && child.status === "failed", stale);
+  const r = JSON.parse(a.receipt_json);
+  if (a.status === "cancelled") {
+    need(r?.outcome === "aborted" && r.id === "manual" && r.via === "desktop", stale);
+    return "cancelled";
+  }
+  need(a.status === "confirmed_failed" && r?.input === input, stale);
+  if (r.outcome === "not_sent") {
+    need(r.id === a.action_id && r.via === "desktop", stale);
+    return "not_sent";
+  }
+  need(r.outcome === "failed" && typeof r.id === "string" && /^[a-f0-9]{64}$/u.test(r.id), stale);
+  return "confirmed_failed";
+}
+
 // Rebuild the exact approved prompts and check the complete chain. No prompt
 // or response is trusted simply because a child has reached "completed".
-export function modelState(s: BotStore, root: Job, submission?: { id: string; reply: string }) {
+function inspectChain(s: BotStore, root: Job, submission?: Submission, progress?: Progress[]) {
   const grant = actionsFor(s, root.job_id)[0];
   need(
     grant?.ticket_id &&
@@ -111,7 +152,9 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
   );
   const { plan, status, payload } = authorization(s, root, grant.ticket_id);
   need(
-    (status === "running" || status === "completed") &&
+    (progress
+      ? status === "failed" || status === "cancelled"
+      : status === "running" || status === "completed") &&
       grant.payload_json === payload &&
       grant.payload_sha256 === hash(payload),
     stale,
@@ -135,6 +178,8 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
           child.scope_json ===
             JSON.stringify({ harness: trialId, role, effective: "L0_READONLY", round: i + 1 }) &&
           (child.status === "completed" ||
+            (progress &&
+              ["failed", "cancelled", "blocked", "needs_verification"].includes(child.status)) ||
             (status === "running" && (child.status === "queued" || child.status === "running"))),
         stale,
       );
@@ -178,8 +223,14 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
       need(action.status === "executing" && child.status === "running", stale);
       return submission.reply;
     }
+    need(round === 1 || round === 2, stale);
     if (!action || action.status !== "confirmed_success") {
-      need(child.status !== "completed" && status === "running", stale);
+      need(child.status !== "completed", stale);
+      if (progress) {
+        if (action) progress.push({ phase, round, status: stoppedStatus(action, child, input) });
+        return;
+      }
+      need(status === "running", stale);
       next.push({ ...turn, payload, action });
       return;
     }
@@ -195,8 +246,14 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
         /^[a-f0-9]{64}$/u.test(r.id),
       stale,
     );
-    if (phase === "reference" || phase === "general" || phase === "domain")
-      need(child.status === "completed" && child.summary_md === r.reply, stale);
+    const probe = phase === "reference" || phase === "general" || phase === "domain";
+    if (probe) need(child.status === "completed" && child.summary_md === r.reply, stale);
+    progress?.push({
+      phase,
+      round,
+      status: "confirmed_success",
+      ...(probe ? { output: harnessText(r.reply) } : {}),
+    });
     chain.push(
       hash(
         JSON.stringify([
@@ -210,6 +267,6 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
     );
     return r.reply;
   });
-  need(!actions.size && (result || next.length), stale);
+  need(!actions.size && (progress || result || next.length), stale);
   return { plan, result, next, chain, jobs };
 }

@@ -30,6 +30,11 @@ extension SineItem {
       && !self["reply"].trimmed.isEmpty
   }
 
+  var hasTrialReport: Bool {
+    self["status"] == "completed" ||
+      (self["engine"] == "model" && ["failed", "cancelled"].contains(self["status"]))
+  }
+
   var trialPublication: String {
     let target =
       [

@@ -172,10 +172,51 @@ function displayRationale(value) {
     return safeIssue(localError("判定说明未通过安全检查，已隐藏。"));
   }
 }
+function displayProgress(steps, k) {
+  const phases = ["propose", "reference", "general", "domain", "compose", "reflect"];
+  const states = [
+    "confirmed_success",
+    "confirmed_failed",
+    "outcome_unknown",
+    "not_sent",
+    "cancelled",
+  ];
+  need(Array.isArray(steps) && steps.length <= k * 5 + 1, messages[0]);
+  let last = -1;
+  return steps.map(({ round, phase, status, output }) => {
+    const index = phases.indexOf(phase);
+    const position = (round - 1) * phases.length + index;
+    need(
+      [1, 2].includes(round) &&
+        round <= k &&
+        index >= 0 &&
+        position > last &&
+        (phase !== "reflect" || round === k) &&
+        states.includes(status),
+      messages[0],
+    );
+    last = position;
+    const probe =
+      status === "confirmed_success" && ["reference", "general", "domain"].includes(phase);
+    return { round, phase, status, ...(probe ? { output: readable(output, 8192) } : {}) };
+  });
+}
 function displayReport(report) {
   const view = displayTrial(report);
-  if (view.status !== "completed")
-    return { ...view, variants: [], summary: null, rounds: [], lesson: null };
+  if (view.status !== "completed") {
+    const partial = view.engine === "model" && ["failed", "cancelled"].includes(view.status);
+    return {
+      ...view,
+      adopted: null,
+      proposalKind: null,
+      proposalStatus: null,
+      variants: [],
+      summary: null,
+      rounds: [],
+      lesson: null,
+      ...(partial ? { progress: displayProgress(report.progress ?? [], view.k) } : {}),
+    };
+  }
   const rounds = report.rounds ?? [];
   need(
     Array.isArray(rounds) && rounds.length === (view.engine === "model" ? view.k : 0),

@@ -5024,6 +5024,34 @@ import SwiftUI
     precondition(bots.trial?.items("rounds").last?.items("variants").count == 4)
     precondition(bots.trials[0].trialPublication == "经验提案 · 待审批")
     render(HarnessSheet(model:model,bots:bots,botId:"b0",engine:.model),width:836,height:604,proof:"harness-model")
+    var retained = trial
+    retained["selectedRound"] = 1
+    retained["lesson"] = nil
+    retained["proposalStatus"] = nil
+    retained["proposalKind"] = nil
+    retained["summary"] = "模型对照 · 2 轮 · 保留首轮领域\n首轮相对原始 Ref 有已核实改进。第二轮未保留首轮内容或未核实新增收益。未生成写入提案。"
+    sample["adopted"] = "reference"
+    sample["rationale"] = "未核实到有依据的净改进。"
+    retained["rounds"] = [firstRound, sample]
+    render(ModelTrialReport(report:SineItem(retained)).frame(width:480,height:412)
+      .background(StudioInk.desk).preferredColorScheme(.dark),width:480,height:412,proof:"harness-retained")
+    var interrupted: DeskObject = ["id":"trial","botId":"b0","engine":"model","status":"failed",
+      "authorizationStatus":"approved", "k":1]
+    let phases = ["propose","reference","general","domain","compose","reflect"]
+    interrupted["progress"] = phases.map { phase -> DeskObject in
+      var step: DeskObject = ["phase":phase,"round":1,
+        "status":phase == "reflect" ? "outcome_unknown" : "confirmed_success"]
+      if let answer = variants.first(where: { $0["id"] == phase }) { step["output"] = answer["output"] }
+      return step
+    }
+    let progress = SineItem(interrupted)
+    precondition(progress.hasTrialReport && !SineItem(["engine":"model","status":"running"]).hasTrialReport)
+    precondition(progress.items("progress").map(InterruptedTrialReport.receipt) ==
+      ["已确认","已确认","已确认","已确认","已确认","待核对"])
+    precondition(progress["lesson"].isEmpty && progress["adopted"].isEmpty)
+    render(InterruptedTrialReport(report:progress).frame(width:480,height:540)
+      .background(StudioInk.desk).preferredColorScheme(.dark),width:480,height:540,proof:"harness-progress")
+    print("PASS verified history selection, retained round and interrupted read-only progress")
     for (state, word) in [("reconfirm","需重审"),("applied","已生效"),("revoked","已撤销")] {
       trial["proposalStatus"] = state
       fixture["trials"] = [trial]

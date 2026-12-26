@@ -148,6 +148,18 @@ const jobPage = Schema.Struct({
 });
 const variantName = Schema.Literals(["reference", "general", "domain", "combined"]);
 const outputs = Schema.Array(Schema.Struct({ id: variantName, output: Schema.String }));
+export const HarnessProgress = Schema.Struct({
+  round: Schema.Literals([1, 2]),
+  phase: Schema.Literals(["propose", "reference", "general", "domain", "compose", "reflect"]),
+  status: Schema.Literals([
+    "confirmed_success",
+    "confirmed_failed",
+    "outcome_unknown",
+    "not_sent",
+    "cancelled",
+  ]),
+  output: Schema.optional(Schema.String),
+});
 const trialFields = {
   engine: Schema.Literals(["deterministic", "model"]),
   authorizationStatus: optionalText,
@@ -264,6 +276,7 @@ export const SineBotRpcGroup = RpcGroup.make(
         variants: outputs,
         lesson: optionalText,
         selectedRound: Schema.optional(Schema.Int),
+        progress: Schema.optional(Schema.Array(HarnessProgress)),
         rounds: Schema.Array(
           Schema.Struct({
             round: Schema.Int,
