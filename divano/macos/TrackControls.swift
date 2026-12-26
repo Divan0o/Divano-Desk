@@ -89,9 +89,12 @@ extension BotSlice {
       !model.isAuthorizingOrConfirming
     else { return }
     selectedBot = job["botId"]
+    clearReader()
     target = id
-    model.switchStudio(false)
-    model.show(needsAttention(id) ? "botInbox" : "botJobs")
+    model.showBotReader(needsAttention(id) ? "botInbox" : "botJobs")
+    if ["completed", "failed", "needs_verification"].contains(job["status"]) {
+      readJob(model,job)
+    }
   }
   func needsAttention(_ id: String) -> Bool {
     tickets.contains { $0["jobId"] == id } || waiting.contains { $0.id == id }

@@ -104,7 +104,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
           plan.effective +
           " → " +
           requested +
-          "\n" +
+          "\n本次仅委派文字任务，不执行脚本。外发需另行审批。\n" +
           prompt,
       });
     }

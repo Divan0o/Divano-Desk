@@ -131,7 +131,8 @@ struct CardDraft: Equatable {
   let botSlice = BotSlice()
   @Published var studioOpen = false
   func switchStudio(_ open: Bool) {
-    guard !isAuthorizingOrConfirming, panel == nil, !app.pendingTerminate else { return }
+    let reading = !open && ["botInbox", "botJobs"].contains(panel?.id ?? "")
+    guard !isAuthorizingOrConfirming, panel == nil || reading, !app.pendingTerminate else { return }
     if open { cancelSkills() }
     withAnimation(.easeOut(duration: 0.16)) { studioOpen = open }
   }

@@ -9,6 +9,7 @@ import SwiftUI
     var routines = [SineItem]()
     var skills = [SineItem]()
     var handoffs = [SineItem]()
+    var blockedCount = 0
     var resident = false
     var residentRepair = false
   }
@@ -21,6 +22,12 @@ import SwiftUI
   var handoffs: [SineItem] { projection.handoffs }
   var resident: Bool { projection.resident }
   var residentRepair: Bool { projection.residentRepair }
+  var blockedCount: Int { projection.blockedCount }
+  var activeCount: Int { active.filter { $0["status"] != "blocked" }.count + blockedCount }
+  @Published var page: SineItem?
+  @Published var detail: SineItem?
+  private var reading = ""
+  private var blockedOnly = false
   @Published var draft: SkillDraft.BotSteps?
   @Published private(set) var pending = ""
   @Published private(set) var issue = ""
@@ -36,7 +43,13 @@ import SwiftUI
   var active: [SineItem] { jobs.filter { ["running","queued","blocked"].contains($0["status"]) } }
   var busy: Bool { !pending.isEmpty }
 
+  func clearReader() {
+    page = nil
+    detail = nil
+    reading = ""
+  }
   func disconnected() {
+    clearReader()
     pending = ""
     projection = Projection()
     granted = ""
@@ -49,7 +62,20 @@ import SwiftUI
       pending = ""
       issue = data["issue"]
       guard issue.isEmpty else { return }
-      if method == "bots.create" || method == "bots.update" {
+      if method == "jobs.get" {
+        let response = data.child("detail")
+        let job = response.child("job")
+        guard !reading.isEmpty, job.id == reading, job.id == target,
+          displayedJobs.contains(where: { $0.matchesVersion(job) }) else { return }
+        detail = response
+      } else if method == "jobs.list" {
+        guard reading == "page" else { return }
+        var result = data.child("page").raw
+        result["blocked"] = blockedOnly
+        page = SineItem(result)
+        detail = nil
+        target = ""
+      } else if method == "bots.create" || method == "bots.update" {
         selectedBot = data.id
         editor = nil
       } else if method == "skills.extractFromJob" {
@@ -57,21 +83,25 @@ import SwiftUI
       } else if method == "skills.save" {
         draft = nil
       } else if ["memory.propose", "routines.triggerNow"].contains(method) {
+        clearReader()
         target = data.id
-        model.show("botInbox")
+        model.showBotReader("botInbox")
       } else if method == "jobs.grantCli" {
         granted = data.id
       } else if ["jobs.dispatchCode", "jobs.handoff"].contains(method) {
+        clearReader()
         target = data.id
-        model.show("botJobs")
+        model.showBotReader("botJobs")
       } else if method == "jobs.dispatch" {
         prompt = ""
         dispatchKey = UUID().uuidString.lowercased()
+        clearReader()
         target = data.id
-        model.show(tickets.contains(where: { $0["jobId"] == target }) ? "botInbox" : "botJobs")
+        model.showBotReader(tickets.contains(where: { $0["jobId"] == target }) ? "botInbox" : "botJobs")
       }
       return
     }
+    if data.flag("reset") || !data["issue"].isEmpty { clearReader() }
     if !data["issue"].isEmpty {
       projection = Projection()
       issue = data["issue"]
@@ -80,13 +110,19 @@ import SwiftUI
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     projection = Projection(tickets: data.items("tickets"), jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
-      handoffs: data.items("handoffs"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
+      handoffs: data.items("handoffs"),
+      blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
   }
   func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:]) {
     guard !busy, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
       !model.isAuthorizingOrConfirming else { return }
+    if operation == "jobs.get" { reading = fields["jobId"] as? String ?? "" }
+    if operation == "jobs.list" {
+      reading = "page"
+      blockedOnly = fields["blocked"] as? Bool == true
+    }
     pending = UUID().uuidString.lowercased()
     issue = ""
     method = operation
@@ -132,11 +168,13 @@ struct BotSidebar: View {
   var body: some View {
     VStack(spacing: 1) {
       SidebarFooterLink(title: "Needs You", symbol: "tray", badge: bots.tickets.count + bots.waiting.count + rooms.directory.inboxRooms.count) {
+        bots.clearReader()
         bots.target = ""
-        model.show("botInbox")
+        model.showBotReader("botInbox")
       }
-      SidebarFooterLink(title: "In Progress", symbol: "hourglass", badge: bots.active.count) {
-        model.show("botJobs")
+      SidebarFooterLink(title: "In Progress", symbol: "hourglass", badge: bots.activeCount) {
+        bots.clearReader()
+        model.showBotReader("botJobs")
       }
       SidebarFooterLink(title: "多轨工作台", symbol: "slider.horizontal.3", badge: 0) {
         model.switchStudio(true)
@@ -181,36 +219,37 @@ struct BotPanel: View {
           BotApprovalCard(model: model, bots: bots, ticket: selected)
         }
         ForEach(bots.waiting.sorted { $0.id == bots.target && $1.id != bots.target }) { job in
-          VerificationCard(model: model, bots: bots, job: job)
+          VerificationCard(model: model, bots: bots, job: job).id(job.verificationKey)
         }
         ForEach(bots.tickets.filter { $0["jobId"] != bots.target }) { ticket in
           BotApprovalCard(model: model, bots: bots, ticket: ticket)
         }
         ForEach(conversations) { room in
           Button {
-            model.closePanel()
-            if room.id == model.state.id { model.focusAttention() }
-            else { model.navigateToAttention(room.id) }
+            model.openOriginal(room.id, attention: true)
           } label: {
             Label(room.inboxTitle, systemImage: "bubble.left")
           }.buttonStyle(QuietButton())
         }
       } else {
-        if bots.jobs.isEmpty { Text("尚无任务。请在 Bots 中选择助手并手动派发。") }
+        JobPages(model: model, bots: bots)
+        if bots.displayedJobs.isEmpty { Text(bots.page == nil ? "尚无任务。请在 Bots 中选择助手并手动派发。" : "此页没有任务。") }
         if let draft = bots.draft {
           BotSkillEditor(model: model, bots: bots, initial: draft).id(draft.jobId)
         }
-        ForEach(bots.jobs.sorted { $0.id == bots.target && $1.id != bots.target }) { job in
+        ForEach(bots.displayedJobs.sorted { $0.id == bots.target && $1.id != bots.target }) { job in
           VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: job["name"] + " · " + job["model"]).fontWeight(.medium)
             if job.id == bots.target {
               ConversationStream.botContext(model, job)
+              JobEvidence(model:model, bots:bots, job:job)
             } else {
               Text(verbatim: job["prompt"]).lineLimit(3)
+              Button("查看任务记录") { bots.readJob(model,job) }
             }
-            Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
-            if !job["receipt"].isEmpty {
-              Text(job["receipt"] == "manual" ? "已记录人工核对" : "已保存模型回执")
+            if bots.evidence(for:job)?.items("actions").isEmpty != false || job["status"] != "completed" {
+              Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
+              if !job["receipt"].isEmpty { Text(verbatim: job.receiptLabel) }
             }
             if job.id != bots.target && !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
             if job["status"] == "completed" && !job["reply"].isEmpty {
@@ -225,7 +264,7 @@ struct BotPanel: View {
               WorkerControls(model: model, bots: bots, job: job)
             }
             if ["needs_approval","needs_verification"].contains(job["status"]) {
-              Button("前往核对") { bots.target = job.id; model.show("botInbox") }
+              Button("前往核对") { bots.openClip(model, job.id) }
             }
             if ["queued","running","needs_approval","blocked"].contains(job["status"]) {
               Button("取消任务") { bots.send(model, "jobs.cancel", ["jobId":job.id]) }
@@ -236,7 +275,7 @@ struct BotPanel: View {
     }.disabled(bots.busy || !model.online)
   }
   private static let status = ["queued":"排队中","running":"正在执行","needs_approval":"等待批准",
-    "needs_verification":"外部结果待核对","blocked":"已暂停，请核对原账号、模型、会话和工作区。",
+    "needs_verification":"执行结果待核对","blocked":"已暂停，请核对原账号、模型、会话和工作区。",
     "failed":"任务未完成","cancelled":"已取消","expired":"审批已过期","completed":"已完成"]
 }
 
@@ -246,19 +285,19 @@ private struct VerificationCard: View {
   let job: SineItem
   @SineState private var confirming = false
   private func verify(_ choice: String) {
-    bots.send(model, "jobs.verifyUnknownAction",
-      ["jobId":job.id, "actionId":job["actionId"], "attempt":job.count("attempt"), "choice":choice])
+    bots.verify(model, job, choice)
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Label(job["name"] + " · " + job["model"], systemImage: "exclamationmark.triangle")
         .foregroundStyle(Ink.warning)
-      Text(verbatim: job["prompt"]).textSelection(.enabled)
-      Text("未取得可靠回执。请先核对服务商记录，Sine 不会自动重发。")
-      Button("已确认外部完成") { verify("completed") }
-      Button("确认未发生并重发…") { confirming = true }
-        .confirmationDialog("重发可能重复执行或消耗额度", isPresented: $confirming, titleVisibility: .visible) {
-          Button("我已核对，重新发送一次", role: .destructive) { verify("resend") }
+      if bots.target != job.id { Text(verbatim: job["prompt"]).textSelection(.enabled) }
+      Text(verbatim: job.verificationNotice)
+      JobEvidence(model:model, bots:bots, job:job)
+      Button(job.completionLabel) { verify("completed") }
+      Button(job["actionKind"] == "provider.send" ? "确认未发生并重发…" : "确认未完成并重试…") { confirming = true }
+        .confirmationDialog("重试可能重复执行或消耗额度", isPresented: $confirming, titleVisibility: .visible) {
+          Button("我已核对，重试一次", role: .destructive) { verify("resend") }
         }
       Button("中止任务") { verify("abort") }
     }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
@@ -287,8 +326,10 @@ private struct WorkerControls: View {
             Text("双方权限交集").tag("")
             Text("只读").tag("L0_READONLY")
             Text("隔离文件读写").tag("L1A_FILE_IO")
-            Text("强沙箱检查").tag("L1B_SANDBOX_EXEC")
+            Text("L1b 权限上限").tag("L1B_SANDBOX_EXEC")
           }
+          Text("这里只委派文字任务。选择 L1b 不会运行脚本或创建工作树。超出双方权限交集需单独审批，外发仍需确认。")
+            .font(.caption).foregroundStyle(Ink.sub)
           TextField("子任务说明", text: $task, axis: .vertical).sineField()
           Button("提交委派") {
             var fields: DeskObject = ["parentId":job.id,"botId":worker,"prompt":task,
