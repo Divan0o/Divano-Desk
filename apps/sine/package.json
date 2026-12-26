@@ -68,5 +68,8 @@
     "unified": "catalog:",
     "yaml": "catalog:",
     "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:"
   }
 }

@@ -1,0 +1,175 @@
+import { hash, need } from "../bot/guards.ts";
+import { NodeCrypto } from "../bot/platform.ts";
+
+export const denied = "配对或设备授权已失效，请在 Mac 上重新配对。";
+export const pairLifetime = 120_000;
+const deviceLifetime = 15 * 60_000;
+const tokenPattern = /^Bearer ([A-Za-z0-9_-]{43})$/u;
+const noncePattern =
+  /^([0-9]{13})\.([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/u;
+
+type Grant = { id: string; code: string; expiresAt: number };
+export type Credentials = {
+  readonly allowed: boolean;
+  issue: () => Promise<Grant>;
+  revoke: (id: string) => Promise<void>;
+  consume: (code: string) => Promise<boolean>;
+  mark: (key: string) => Promise<boolean>;
+};
+
+type Device = { id: string; name: string; createdAt: number; expiresAt: number };
+export type Access = {
+  device: Device;
+  peer: string;
+  digest: string;
+  abort: AbortController;
+  stream?: { close: () => void; send: () => void; at: number };
+  requests: number[];
+};
+
+function fresh(now: number, issued: number) {
+  return issued > now - 30_000 && issued <= now + 5_000;
+}
+function spend(times: number[], now: number, max: number) {
+  while (times.length && times[0]! <= now - 60_000) times.shift();
+  need(times.length < max, denied);
+  times.push(now);
+}
+
+// No general server session is minted. Only digests live beyond the exchange.
+// Disabling, losing the tunnel or exiting the process destroys the entire epoch.
+export class RemoteSessions {
+  private readonly auth: Credentials;
+  private readonly clock: () => number;
+  private readonly devices = new Map<string, Access>();
+  private readonly attempts: number[] = [];
+  private current: { id: string; digest: string; expiresAt: number } | undefined;
+  private generation = 0;
+  private closed = false;
+
+  constructor(auth: Credentials, clock: () => number) {
+    this.auth = auth;
+    this.clock = clock;
+  }
+  private forget() {
+    const old = this.current;
+    this.current = undefined;
+    if (old) void this.auth.revoke(old.id).catch(() => undefined);
+  }
+  async pair(signal?: AbortSignal) {
+    this.sweep();
+    need(!signal?.aborted && this.auth.allowed && !this.closed && this.devices.size < 8, denied);
+    const generation = ++this.generation;
+    this.forget();
+    const grant = await this.auth.issue();
+    const now = this.clock();
+    if (
+      this.closed ||
+      signal?.aborted ||
+      generation !== this.generation ||
+      grant.expiresAt <= now ||
+      grant.expiresAt > now + pairLifetime ||
+      !/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(grant.code)
+    ) {
+      void this.auth.revoke(grant.id).catch(() => undefined);
+      need(false, denied);
+    }
+    this.current = { id: grant.id, digest: hash(grant.code), expiresAt: grant.expiresAt };
+    this.attempts.length = 0;
+    return { code: grant.code, expiresAt: grant.expiresAt };
+  }
+  get expiresAt() {
+    this.sweep();
+    return this.current?.expiresAt;
+  }
+  async exchange(value: unknown, peer: string, agent: string) {
+    this.sweep();
+    const p = this.current;
+    need(p && !this.closed && this.devices.size < 8, denied);
+    spend(this.attempts, this.clock(), 24);
+    need(typeof value === "string" && /^[A-Za-z2-9 -]{12,16}$/u.test(value), denied);
+    const code = value.replace(/[ -]/gu, "").toUpperCase();
+    need(NodeCrypto.timingSafeEqual(Buffer.from(hash(code)), Buffer.from(p.digest)), denied);
+    // Reserve before yielding. A concurrent rotation, shutdown, expiry or failed
+    // database consume must not allow even this correct code to mint a bearer.
+    this.current = undefined;
+    const generation = this.generation;
+    const spent = await this.auth.consume(code);
+    const now = this.clock();
+    need(spent && !this.closed && this.generation === generation && now < p.expiresAt, denied);
+    const token = NodeCrypto.randomBytes(32).toString("base64url");
+    const digest = hash(token);
+    const device = {
+      id: NodeCrypto.randomUUID(),
+      name: /iPhone/u.test(agent)
+        ? "iPhone"
+        : /iPad/u.test(agent)
+          ? "iPad"
+          : /Android/u.test(agent)
+            ? "Android"
+            : "移动设备",
+      createdAt: now,
+      expiresAt: now + deviceLifetime,
+    };
+    this.devices.set(digest, { device, peer, digest, abort: new AbortController(), requests: [] });
+    return { token, device: device.id.slice(0, 6), expiresAt: device.expiresAt };
+  }
+  devicesView() {
+    this.sweep();
+    return Array.from(this.devices.values(), (access) => ({ ...access.device }));
+  }
+  check(access: Access) {
+    const now = this.clock();
+    need(
+      !this.closed &&
+        access === this.devices.get(access.digest) &&
+        now >= access.device.createdAt &&
+        now < access.device.expiresAt,
+      denied,
+    );
+  }
+  async authenticate(header: string, nonce: string, peer: string) {
+    const token = tokenPattern.exec(header)?.[1];
+    const match = noncePattern.exec(nonce);
+    const now = this.clock();
+    need(token && match && fresh(now, Number(match[1])), denied);
+    const access = this.devices.get(hash(token));
+    need(access && peer === access.peer, denied);
+    this.check(access);
+    spend(access.requests, now, 90);
+    // Key by the random component, not by the user-controlled wall clock.
+    need(await this.auth.mark(hash(`${access.device.id}:${match[2]}`)), denied);
+    this.check(access);
+    need(fresh(this.clock(), Number(match[1])), denied);
+    return access;
+  }
+  private drop(access: Access) {
+    this.devices.delete(access.digest);
+    access.abort.abort();
+    access.stream?.close();
+  }
+  revoke(id: string) {
+    const d = Array.from(this.devices.values()).find((x) => x.device.id === id);
+    need(d, denied);
+    this.drop(d);
+  }
+  sweep() {
+    const now = this.clock();
+    if (
+      this.current &&
+      (this.current.expiresAt <= now || this.current.expiresAt > now + pairLifetime)
+    )
+      this.forget();
+    for (const d of this.devices.values())
+      if (now < d.device.createdAt || now >= d.device.expiresAt) this.drop(d);
+      else if (d.stream && now - d.stream.at >= 10000) {
+        d.stream.at = now;
+        d.stream.send();
+      }
+  }
+  close() {
+    this.closed = true;
+    this.forget();
+    for (const d of this.devices.values()) this.drop(d);
+  }
+}

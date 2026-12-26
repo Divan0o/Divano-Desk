@@ -21,6 +21,8 @@ import {
  * Keep peer-link subjects under the same prefix so older servers refuse them too.
  */
 export const MCP_APPROVAL_SUBJECT_PREFIX = "mcp-approval:";
+// Keep mobile codes purpose-bound even if this database is reopened by an older server.
+export const SINE_APPROVAL_SUBJECT = `${MCP_APPROVAL_SUBJECT_PREFIX}sine-mobile-approval`;
 export const PEER_LINK_PAIRING_SUBJECT_PREFIX = `${MCP_APPROVAL_SUBJECT_PREFIX}peer-link:`;
 
 const SqliteFlag = Schema.Literals([0, 1]);
@@ -244,7 +246,8 @@ export const make = Effect.gen(function* () {
           AND consumed_at IS NULL
           AND expires_at > ${now}
           AND (
-            subject NOT LIKE ${`${MCP_APPROVAL_SUBJECT_PREFIX}%`}
+            (subject NOT LIKE ${`${MCP_APPROVAL_SUBJECT_PREFIX}%`}
+             AND ${allowedSubject === SINE_APPROVAL_SUBJECT ? 0 : 1} = 1)
             OR subject = ${allowedSubject ?? null}
           )
           AND (

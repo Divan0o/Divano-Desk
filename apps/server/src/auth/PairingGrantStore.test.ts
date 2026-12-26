@@ -15,7 +15,10 @@ import {
 } from "@t3tools/shared/desktopBootstrapToken";
 
 import * as ServerConfig from "../config.ts";
-import { MCP_APPROVAL_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
+import {
+  MCP_APPROVAL_SUBJECT_PREFIX,
+  SINE_APPROVAL_SUBJECT,
+} from "../persistence/AuthPairingLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 
@@ -208,6 +211,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "isolates Sine mobile approvals from desktop and other pairing grants in both directions",
+    () =>
+      Effect.gen(function* () {
+        const grants = yield* PairingGrantStore.PairingGrantStore;
+        const phone = yield* grants.issueOneTimeToken({
+          subject: SINE_APPROVAL_SUBJECT,
+          scopes: [],
+        });
+        const ordinary = yield* grants.issueOneTimeToken();
+        const mobile = { allowedSubject: SINE_APPROVAL_SUBJECT };
+        yield* Effect.flip(grants.consume(phone.credential));
+        yield* Effect.flip(
+          grants.consume(phone.credential, {
+            allowedSubject: `${MCP_APPROVAL_SUBJECT_PREFIX}auto`,
+          }),
+        );
+        yield* Effect.flip(grants.consume(ordinary.credential, mobile));
+        expect((yield* grants.consume(ordinary.credential)).subject).toBe("one-time-token");
+        const granted = yield* grants.consume(phone.credential, mobile);
+        expect(granted.scopes).toEqual([]);
+        expect(granted.subject).toBe(SINE_APPROVAL_SUBJECT);
+        yield* Effect.flip(grants.consume(phone.credential, mobile));
+      }).pipe(Effect.provide(layerPairingGrantStore())),
   );
 
   it.effect("keeps credentials out of pairing lists and change events", () =>
