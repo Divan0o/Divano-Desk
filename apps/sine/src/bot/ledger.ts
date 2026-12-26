@@ -1,35 +1,64 @@
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { authorized, tier, type Action, type Job, type Provider } from "./domain.ts";
+import { authorized, tier, isTrialJob, type Action, type Job, type Provider } from "./domain.ts";
 import { hash, invalid, need, stale } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
 type Kind =
   | "provider.send"
+  | "harness.probe"
+  | "experience.append"
+  | "skill.draft"
+  | "routine.prompt"
   | "handoff_escalation"
   | "memory.append"
   | "sandbox.run"
   | "worktree.merge";
 const autoPayload = (j: Job) => JSON.stringify({ scope: hash(j.scope_json) });
 
-// The only ticketless action. The payload shape is distinct from a ticket
-// whose FK was cleared. The original scope and current tier are both required.
-export function stageSandbox(s: BotStore, j: Job, now: number) {
-  need(
-    s.db.isTransaction &&
-      j.workspace_mode === "git_worktree" &&
-      tier(s, j) === "L1B_SANDBOX_EXEC" &&
-      validCheckpoint(s, j),
-    invalid,
+// A read-only probe can never be exchanged for a worktree or provider
+// action. An orphaned action whose ticket FK was cleared is not automatic.
+function automatic(s: BotStore, j: Job, kind: Kind) {
+  if (kind === "sandbox.run")
+    return (
+      !isTrialJob(j) && j.workspace_mode === "git_worktree" && tier(s, j) === "L1B_SANDBOX_EXEC"
+    );
+  if (kind !== "harness.probe" || !isTrialJob(j)) return false;
+  const scope = JSON.parse(j.scope_json);
+  return (
+    j.depth === 1 &&
+    j.parent_job_id === j.root_job_id &&
+    j.workspace_mode === "task_folder" &&
+    scope.effective === "L0_READONLY" &&
+    s.get(
+      `SELECT 1 FROM harness_trials WHERE trial_id=? AND root_job_id=? AND bot_id=? AND status='running'
+     AND CASE ? WHEN 'reference' THEN ref_job_id WHEN 'general' THEN json_extract(candidate_ids_json,'$[0]')
+     WHEN 'domain' THEN json_extract(candidate_ids_json,'$[1]') END=?`,
+      scope.harness,
+      j.root_job_id,
+      j.bot_id,
+      scope.role,
+      j.job_id,
+    )
   );
+}
+export function stageSandbox(s: BotStore, j: Job, now: number) {
+  return stage(s, j, now, "sandbox.run");
+}
+export function stageProbe(s: BotStore, j: Job, now: number) {
+  return stage(s, j, now, "harness.probe");
+}
+function stage(s: BotStore, j: Job, now: number, kind: "sandbox.run" | "harness.probe") {
+  need(s.db.isTransaction && automatic(s, j, kind) && validCheckpoint(s, j), invalid);
   const key = NodeCrypto.randomUUID(),
     payload = autoPayload(j);
   const action = s.get<Action>(
     `INSERT INTO action_executions(action_id,job_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,created_at,updated_at)
-     VALUES(?,?,?,'sandbox.run',?,?,?,?,?,'pending_exec',?,?) RETURNING *`,
+     VALUES(?,?,?,?,?,?,?,?,?,'pending_exec',?,?) RETURNING *`,
     key,
     j.job_id,
     j.bot_id,
+    kind,
     j.input_prompt,
     payload,
     hash(payload),
@@ -58,20 +87,14 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
     stale,
   );
   if (a.ticket_id === null) {
-    need(
-      kind === "sandbox.run" &&
-        j.workspace_mode === "git_worktree" &&
-        tier(s, j) === "L1B_SANDBOX_EXEC" &&
-        a.payload_json === autoPayload(j),
-      stale,
-    );
+    need(automatic(s, j, kind) && a.payload_json === autoPayload(j), stale);
     return;
   }
   need(
     s.get(
       `SELECT 1 FROM approval_tickets WHERE ticket_id=? AND job_id=? AND bot_id=? AND auth_generation=?
      AND action_kind=? AND status='approved' AND payload_sha256=? AND payload_json=?
-     AND (action_kind!='memory.append' OR base_file_sha256=json_extract(payload_json,'$.base'))`,
+     AND (action_kind NOT IN ('memory.append','experience.append','routine.prompt') OR base_file_sha256=json_extract(payload_json,'$.base'))`,
       a.ticket_id,
       j.job_id,
       j.bot_id,
@@ -82,7 +105,23 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
     ),
     stale,
   );
-  if (kind !== "provider.send" && kind !== "memory.append")
+  if (isTrialJob(j)) {
+    const scope = JSON.parse(j.scope_json);
+    need(
+      scope.role === "coordinator" &&
+        scope.offer?.kind === kind &&
+        ["memory.append", "experience.append", "routine.prompt", "skill.draft"].includes(kind) &&
+        s.get(
+          "SELECT 1 FROM harness_trials WHERE root_job_id=? AND trial_id=? AND bot_id=? AND status='completed' AND proposal_ticket_id=? AND adopted_variant!='reference'",
+          j.job_id,
+          scope.harness,
+          j.bot_id,
+          a.ticket_id,
+        ),
+      stale,
+    );
+  }
+  if (isTrialJob(j) || (kind !== "provider.send" && kind !== "memory.append"))
     need(JSON.parse(a.payload_json).scope === hash(j.scope_json), stale);
 }
 

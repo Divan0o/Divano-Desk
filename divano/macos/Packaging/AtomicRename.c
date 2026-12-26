@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     if (!bundle) {
         if (from.st_dev != to.st_dev || from.st_ino != to.st_ino ||
             (from.st_mode & 07777) != 0700 || !stage(argv[2]) ||
-            strcmp(argv[3], "MEMORY.md")) return 1;
+            (strcmp(argv[3], "MEMORY.md") && strcmp(argv[3], "EXPERIENCE.md"))) return 1;
     }
     if (!owned(3, argv[2], bundle) || (swap && !owned(4, argv[3], bundle))) return 1;
     return renameatx_np(3, argv[2], 4, argv[3], swap ? RENAME_SWAP : RENAME_EXCL) == 0 ? 0 : 1;

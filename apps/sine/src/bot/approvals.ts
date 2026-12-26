@@ -1,6 +1,6 @@
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { authorized, jobFor, transition, type Job, type Provider } from "./domain.ts";
+import { authorized, jobFor, isTrialJob, transition, type Job, type Provider } from "./domain.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -17,10 +17,14 @@ type Ticket = {
 };
 export type Decision = { ticketId: string; token: string; decision: "approve" | "reject" };
 export type LocalAction = {
-  kind: "handoff_escalation" | "worktree.merge" | "sandbox.run";
+  kind: keyof typeof titles;
   preview: string;
 };
 const titles = {
+  "experience.append": "将本次实测经验追加到 EXPERIENCE.md？",
+  "memory.append": "将本次实测经验追加到 MEMORY.md？",
+  "skill.draft": "将本次实测步骤保存为技能？",
+  "routine.prompt": "将本次实测步骤追加到例程提示词？",
   handoff_escalation: "允许本次委派增加权限？",
   "worktree.merge": "将以下改动合并到原分支？",
   "sandbox.run": "允许在强隔离环境中运行一次检查？",
@@ -43,7 +47,9 @@ export function requestApproval(
     objective: j.objective_digest,
   });
   const title = op
-    ? titles[op.kind]
+    ? change?.conflict
+      ? "内容已变化，请重新确认。" + titles[op.kind]
+      : titles[op.kind]
     : change
       ? change.conflict
         ? "记忆已变化，重新确认追加内容？"
@@ -89,6 +95,23 @@ export function requestApproval(
   );
   saveCheckpoint(s, j);
   transition(s, j, "needs_approval", now);
+  if (isTrialJob(j)) {
+    const scope = JSON.parse(j.scope_json);
+    need(
+      op &&
+        scope.role === "coordinator" &&
+        scope.offer?.kind === op.kind &&
+        s.run(
+          "UPDATE harness_trials SET proposal_ticket_id=?,updated_at=? WHERE root_job_id=? AND trial_id=? AND status='completed' AND adopted_variant!='reference'",
+          id,
+          now,
+          j.job_id,
+          scope.harness,
+        ) === 1,
+      invalid,
+    );
+    s.event("harness_trial", scope.harness, "proposal", now);
+  }
   s.event("ticket", id, "pending", now);
 }
 export function decide(s: BotStore, provider: Provider, input: Decision, clock: () => number) {
@@ -131,8 +154,23 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       return j.job_id;
     }
     const memory = t.action_kind === "memory.append";
-    const local = Object.hasOwn(titles, t.action_kind);
-    need(memory ? t.base_file_sha256 : local || t.action_kind === "provider.send", invalid);
+    const trial = isTrialJob(j);
+    const local = Object.hasOwn(titles, t.action_kind) && (!memory || trial);
+    const locked =
+      memory || t.action_kind === "experience.append" || t.action_kind === "routine.prompt";
+    need(locked ? t.base_file_sha256 : local || t.action_kind === "provider.send", invalid);
+    if (trial)
+      need(
+        local &&
+          JSON.parse(j.scope_json).offer?.kind === t.action_kind &&
+          s.get(
+            "SELECT 1 FROM harness_trials WHERE proposal_ticket_id=? AND bot_id=? AND root_job_id=? AND status='completed' AND adopted_variant!='reference'",
+            t.ticket_id,
+            j.bot_id,
+            j.job_id,
+          ),
+        stale,
+      );
     need(
       t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
@@ -144,7 +182,7 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
                   preview: hash(JSON.parse(t.preview_json).diff),
                 }
               : {}),
-            ...(memory
+            ...(locked
               ? { base: t.base_file_sha256, target: JSON.parse(t.payload_json).target }
               : {}),
             session: j.thread_id,

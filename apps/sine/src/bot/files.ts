@@ -246,7 +246,13 @@ function cleanupTmp(tmpPath: string, expected: Pin): void {
   }
 }
 
-export type MemoryExchange = (fd: number, stage: string, replace: boolean) => void;
+export type LibraryFile = "MEMORY.md" | "EXPERIENCE.md";
+export type MemoryExchange = (
+  fd: number,
+  stage: string,
+  replace: boolean,
+  name?: LibraryFile,
+) => void;
 
 export function nativeExchange(tool?: string) {
   const issue = "无法核实文件交换组件。";
@@ -280,23 +286,19 @@ export function nativeExchange(tool?: string) {
     });
     ready = identity;
   }
-  const exchange: MemoryExchange = (fd, stage, replace) => {
+  const exchange: MemoryExchange = (fd, stage, replace, name = "MEMORY.md") => {
     const { binary, identity } = resolve();
     need(identity === ready, issue);
-    NodeChildProcess.execFileSync(
-      binary,
-      [replace ? "exchange" : "exclusive", stage, "MEMORY.md"],
-      {
-        stdio: ["ignore", "ignore", "ignore", fd, fd],
-        env: {},
-        timeout: 1000,
-      },
-    );
+    NodeChildProcess.execFileSync(binary, [replace ? "exchange" : "exclusive", stage, name], {
+      stdio: ["ignore", "ignore", "ignore", fd, fd],
+      env: {},
+      timeout: 1000,
+    });
   };
   return { prepare, exchange };
 }
 
-type Publication = { action: string; exchange: MemoryExchange };
+type Publication = { action: string; exchange: MemoryExchange; name?: LibraryFile };
 function stagedName(action: string) {
   need(recordId(action), "无效的执行记录。");
   return ".memory-" + action + ".tmp";
@@ -307,7 +309,7 @@ function publish(root: string, pin: Pin, publication: Publication, replace: bool
   try {
     need(samePin(pin, NodeFS.fstatSync(fd, { bigint: true })), "目录已变化");
     fsRun(
-      () => publication.exchange(fd, stagedName(publication.action), replace),
+      () => publication.exchange(fd, stagedName(publication.action), replace, publication.name),
       "原子交换文件失败",
     );
   } finally {
@@ -323,7 +325,7 @@ export function reconcileMemory(
   base: string,
   target: string,
 ) {
-  const current = memory(root);
+  const current = memory(root, publication.name);
   const path = NodePath.join(root, stagedName(publication.action));
   const staged = checkTarget(root, path);
   if (!staged) return current;
@@ -339,7 +341,7 @@ export function reconcileMemory(
     // The editor saved after the final check. Put its version back without
     // deleting either inode. Discard only our own exact staged bytes.
     publish(root, current.pin, publication, true);
-    const restored = memory(root);
+    const restored = memory(root, publication.name);
     const displaced = checkTarget(root, path);
     need(
       restored.prior &&
@@ -357,7 +359,7 @@ export function reconcileMemory(
     throw localError("恢复时文件再次变化，请核对。");
   }
   fsyncDir(root, current.pin);
-  return memory(root);
+  return memory(root, publication.name);
 }
 
 function atomicWrite(
@@ -369,6 +371,7 @@ function atomicWrite(
   expectedPrior?: Pin | null,
   expectedDigest?: string,
   publication?: Publication,
+  exclusive = false,
 ): string {
   const digest = sha256(bytes);
   const dir = parents.length === 0 ? root : NodePath.join(root, ...parents);
@@ -420,7 +423,13 @@ function atomicWrite(
         "目标文件已变化",
       );
     if (publication) {
-      need(leaf === "MEMORY.md" && root === dir && expectedDigest !== undefined, "目标文件无效");
+      need(
+        (leaf === "MEMORY.md" || leaf === "EXPERIENCE.md") &&
+          leaf === (publication.name ?? "MEMORY.md") &&
+          root === dir &&
+          expectedDigest !== undefined,
+        "目标文件无效",
+      );
       try {
         publish(root, rootPin, publication, prior !== null);
       } catch (error) {
@@ -429,6 +438,9 @@ function atomicWrite(
         const result = checkTarget(root, target);
         if (!result || !samePin(result, tmpPin)) throw error;
       }
+    } else if (exclusive) {
+      fsRun(() => NodeFS.linkSync(tmpPath, target), "保存技能失败。");
+      fsRun(() => NodeFS.unlinkSync(tmpPath), "清理技能临时文件失败。");
     } else fsRun(() => NodeFS.renameSync(tmpPath, target), "原子替换文件失败");
     renamed = true;
     verifyPins(root, rootPin, pins);
@@ -461,6 +473,20 @@ export function writeIsolated(root: string, relative: string, text: string): str
   return atomicWrite(root, rootPin, parents, leaf, Buffer.from(text, "utf8"));
 }
 
+// Skill identifiers are daemon-generated. Publishing via link never
+// replaces an existing draft, even if an editor wins the final race.
+export function createSkillFile(root: string, id: string, body: string, resume = false) {
+  need(protocolUUID(id), "技能编号格式无效");
+  checkedText(body, 3600, true);
+  const pin = pinRoot(root),
+    name = id + ".md";
+  const digest = sha256(Buffer.from(body));
+  if (resume && checkTarget(root, NodePath.join(root, name))) {
+    need(readIsolated(root, name) === body, "技能内容已变化。");
+    return digest;
+  }
+  return atomicWrite(root, pin, [], name, Buffer.from(body), null, undefined, undefined, true);
+}
 export function appendRunlog(root: string, jobId: string, entry: string): string {
   need(protocolUUID(jobId), "任务编号格式无效");
   need(
@@ -510,7 +536,7 @@ export function appendRunlog(root: string, jobId: string, entry: string): string
   return entryHash;
 }
 
-// Both protected files in a vault share one queue. A failed write does not
+// Protected files in a vault share one queue. A failed write does not
 // poison the next writer. The operation itself also owns BEGIN IMMEDIATE.
 export class VaultWriters {
   private tails = new Map<string, Promise<void>>();
@@ -543,9 +569,12 @@ export function markdownDigests(root: string) {
   verifyPins(root, pin, []);
   return result;
 }
-export function memory(root: string) {
+export function memory(root: string, name: LibraryFile = "MEMORY.md") {
+  need(name === "MEMORY.md" || name === "EXPERIENCE.md", "目标文件无效");
   const pin = pinRoot(root);
-  const path = NodePath.join(root, "MEMORY.md");
+  const path = NodePath.join(root, name);
+  if (name === "EXPERIENCE.md")
+    need((lstatIfExists(path)?.size ?? 0n) <= 16384n, "经验库已达容量上限。");
   const prior = checkTarget(root, path);
   const bytes = prior ? readVerified(root, path, prior) : Buffer.alloc(0);
   verifyPins(root, pin, []);
@@ -563,7 +592,7 @@ export function commitMemory(
     root,
     base.pin,
     [],
-    "MEMORY.md",
+    publication.name ?? "MEMORY.md",
     Buffer.from(body),
     base.prior,
     base.digest,

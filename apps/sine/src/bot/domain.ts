@@ -150,6 +150,9 @@ export function transition(
   if (finished || next === "blocked" || next === "needs_verification")
     s.onEnd?.(j.job_id, next, now);
 }
+export function isTrialJob(j: Job) {
+  return Object.hasOwn(JSON.parse(j.scope_json), "harness");
+}
 export function sameBinding(a: Binding, b: Binding | undefined) {
   return (
     !!b &&
