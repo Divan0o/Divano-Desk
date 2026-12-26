@@ -1,4 +1,4 @@
-import { invalid, need, protocolUUID, text, unsafe } from "./guards.ts";
+import { invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
 
 export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
 type TrialMode = "sequential" | "parallel";
@@ -104,21 +104,6 @@ export function harnessText(value: unknown, max = 8192): string {
     unsafe,
   );
   return raw;
-}
-
-// Copy own enumerable data properties once into a null-proto record to block prototypes/accessors/TOCTOU.
-function strictObject(input: unknown, keys: ReadonlySet<string>): Record<string, unknown> {
-  need(typeof input === "object" && input !== null && !Array.isArray(input), invalid);
-  const proto = Object.getPrototypeOf(input);
-  need(proto === Object.prototype || proto === null, invalid);
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const k of Reflect.ownKeys(input)) {
-    need(typeof k === "string" && keys.has(k), invalid);
-    const d = Object.getOwnPropertyDescriptor(input, k);
-    need(d !== undefined && "value" in d && d.enumerable, invalid);
-    out[k] = d.value;
-  }
-  return out;
 }
 
 function strictArray(v: unknown, max: number): unknown[] {

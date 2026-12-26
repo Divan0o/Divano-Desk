@@ -1,9 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import { NodeHttps, NodeNet } from "../bot/platform.ts";
-import { localError, need, recordId, safeIssue, invalid } from "../bot/guards.ts";
+import { exact, localError, need, recordId, safeIssue, invalid } from "../bot/guards.ts";
 import { headers, remoteRequest, refuse, type Runtime } from "./http.ts";
-import { exact } from "./projection.ts";
 import { RemoteSessions, denied, type Credentials } from "./sessions.ts";
 import {
   MacTailnet,
@@ -277,13 +276,12 @@ export class RemoteApproval {
       }
       if (method === "revokeDevice") {
         if (input && typeof input === "object" && "all" in input) {
-          exact(input, "all");
-          need(input.all === true, invalid);
+          need(exact(input, "all").all === true, invalid);
           this.close();
         } else {
-          exact(input, "deviceId");
-          need(this.live && recordId(input.deviceId), invalid);
-          this.live.sessions.revoke(input.deviceId);
+          const { deviceId } = exact(input, "deviceId");
+          need(this.live && recordId(deviceId), invalid);
+          this.live.sessions.revoke(deviceId);
         }
         return this.status(true);
       }
@@ -291,8 +289,7 @@ export class RemoteApproval {
       // A forbidden device must not even request a certificate or probe the tunnel.
       need(this.auth.allowed, policy);
       if (!this.live) {
-        exact(input, "enable");
-        need(input.enable === true, invalid);
+        need(exact(input, "enable").enable === true, invalid);
         const listener = new Listener(this.runtime, this.auth, this.network, (reason) => {
           if (this.live === listener) {
             this.close();

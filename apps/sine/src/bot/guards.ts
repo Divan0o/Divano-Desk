@@ -73,3 +73,24 @@ export function directory(parent: string, ...parts: string[]) {
   }
   return path;
 }
+
+// Copy own enumerable data properties once into a null-proto record to block prototypes/accessors/TOCTOU.
+export function strictObject(input: unknown, keys: ReadonlySet<string>): Record<string, unknown> {
+  need(typeof input === "object" && input !== null && !Array.isArray(input), invalid);
+  const proto = Object.getPrototypeOf(input);
+  need(proto === Object.prototype || proto === null, invalid);
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Reflect.ownKeys(input)) {
+    need(typeof k === "string" && keys.has(k), invalid);
+    const d = Object.getOwnPropertyDescriptor(input, k);
+    need(d !== undefined && "value" in d && d.enumerable, invalid);
+    out[k] = d.value;
+  }
+  return out;
+}
+
+export function exact(input: unknown, ...keys: string[]) {
+  const record = strictObject(input, new Set(keys));
+  need(Object.keys(record).length === keys.length, invalid);
+  return record;
+}

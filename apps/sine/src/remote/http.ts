@@ -1,9 +1,18 @@
 import type { NodeHttp } from "../bot/platform.ts";
 import type { BotEngine } from "../bot/orchestrator.ts";
-import { invalid, localError, need, recordId, safeIssue, stale, unsafe } from "../bot/guards.ts";
+import {
+  exact,
+  invalid,
+  localError,
+  need,
+  recordId,
+  safeIssue,
+  stale,
+  unsafe,
+} from "../bot/guards.ts";
 import { mobileAsset } from "./assets.ts";
 import { denied, type RemoteSessions, type Access } from "./sessions.ts";
-import { exact, inbox, mobileDecision, mobileDispatch } from "./projection.ts";
+import { inbox, mobileWrite } from "./projection.ts";
 
 export const headers = {
   "Cache-Control": "no-store",
@@ -152,8 +161,7 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
     const path = url.slice(prefix.length);
     const { engine, sessions } = ctx;
     if (post && path === "pair/exchange") {
-      const body = await payload(req);
-      exact(body, "code");
+      const body = exact(await payload(req), "code");
       need(ctx.connected(), denied);
       const device = await sessions.exchange(body.code, peer, header(req, "user-agent"));
       need(ctx.connected(), denied);
@@ -193,15 +201,11 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
     const expired = () => json(res, 401, { issue: safeIssue(localError(denied)) });
     access.abort.signal.addEventListener("abort", expired, { once: true });
     res.once("close", () => access.abort.signal.removeEventListener("abort", expired));
-    const body = await payload(req);
+    const input = await payload(req);
     check();
-    let approve = false;
-    if (decision) {
-      exact(body, "decision", "revision");
-      approve = body.decision === "approve";
-    } else exact(body, "botId", "prompt", "key");
+    const write = mobileWrite(engine, access, check, decision ? decision[1] : undefined, input);
     status = 409;
-    if (!decision || approve) {
+    if (write.refresh) {
       const signal = AbortSignal.any([access.abort.signal, AbortSignal.timeout(12000)]);
       try {
         await ctx.refresh(signal);
@@ -212,9 +216,7 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
       need(!signal.aborted, denied);
     }
     check();
-    const result = decision
-      ? mobileDecision(engine, access, check, decision[1]!, body)
-      : mobileDispatch(engine, access, check, body);
+    const result = write.commit();
     // The transaction must commit the revocation before reporting the conflict.
     need(result.outcome !== "revoked", stale);
     json(res, 200, { ...result, ...engine.s.cursor() });

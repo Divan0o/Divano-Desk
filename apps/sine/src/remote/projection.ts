@@ -2,35 +2,50 @@ import { experienceDelta } from "../bot/memory.ts";
 import { jobFor } from "../bot/domain.ts";
 import type { BotEngine } from "../bot/orchestrator.ts";
 import { botViews, pendingReviews, recent } from "../bot/projections.ts";
-import { invalid, need, recordId, stale, text, unsafe } from "../bot/guards.ts";
+import { exact, invalid, need, recordId, stale, text, unsafe } from "../bot/guards.ts";
 import { NodeCrypto } from "../bot/platform.ts";
 import type { Access } from "./sessions.ts";
 
 type Ticket = ReturnType<typeof pendingReviews>[number];
-export function exact(input: unknown, ...keys: string[]): asserts input is Record<string, unknown> {
-  need(
-    typeof input === "object" &&
-      input !== null &&
-      !Array.isArray(input) &&
-      Object.keys(input).length === keys.length &&
-      keys.every((key) => Object.hasOwn(input, key)),
-    invalid,
-  );
+// Numeric counters are evidence. A relative path is only necessary in Git
+// metadata, and only for visible, non-traversing repository segments.
+function publicLine(line: string, patch: boolean) {
+  if (!line.includes("/")) return true;
+  if (patch) {
+    const header = /^(?:--- a\/|\+\+\+ b\/)(\S+)$/u.exec(line);
+    const files = /^diff --git a\/(\S+) b\/(\S+)$/u.exec(line);
+    const names = header ?? files;
+    if (names)
+      return names
+        .slice(1)
+        .every((name) =>
+          name.split("/").every((part) => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(part)),
+        );
+  }
+  return !line.replace(/(?<![a-z0-9_./-])\d{1,3}\/\d{1,3}(?![a-z0-9_./-])/giu, "").includes("/");
 }
 
 // Apply desktop privacy rules first. Fail closed on paths, environment references,
 // stack frames, concealed controls and protected targets. Never truncate a diff and
 // then offer an approval button for the undisplayed bytes.
-export function mobileText(value: unknown, max: number, multiline = false) {
+export function mobileText(value: unknown, max: number, multiline = false, patch = false) {
   const raw = text(value, max, multiline);
   const s = raw.normalize("NFKC");
-  const paths = /[\p{Cf}\\]|(?:^|[^a-z0-9_.-])\/|(?:^|[\s"'(])\.\.\/|%[0-9a-f]{2}|\/\//iu;
+  const paths =
+    /[\p{Cf}\\∕⁄]|%[0-9a-f]{2}|(?:^|[\s/])\.[a-z_]|(?:^|[\s/])(?:credentials?|id_rsa|id_ed25519|secrets?)(?:\.|\/|\s|$)/iu;
   const trace = /\b(?:[a-z]+Error|Traceback|error\s*:|stack\s*:|at\s+\S+\s*\()/iu;
   const secrets =
     /\b(?:process\.env|os\.environ|Bearer|Authorization|decision[_ -]?token|api[_ -]?key|private[_ -]?key|secret|password)\b|\$\{?[a-z_]\w*|\b[a-z_]\w*["']?\s*[=:]\s*\S|[a-z0-9_-]{40,}|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/iu;
   const locked =
     /(?:SOUL\.md|MEMORY\.md|rules\.json|autonomy_tier|capability_json|L3\s*GATE|(?:^|[/.])env\b)/iu;
-  need(!paths.test(s) && !trace.test(s) && !secrets.test(s) && !locked.test(s), unsafe);
+  need(
+    !paths.test(s) &&
+      s.split("\n").every((line) => publicLine(line, patch)) &&
+      !trace.test(s) &&
+      !secrets.test(s) &&
+      !locked.test(s),
+    unsafe,
+  );
   return raw;
 }
 function label(raw: unknown) {
@@ -73,6 +88,7 @@ function review(t: Ticket, access: Access) {
         t.kind === "experience.append" ? experienceDelta(t.prompt, t.addition) : t.prompt,
         16384,
         true,
+        t.kind === "worktree.merge",
       );
       const model = risk === "L3" ? mobileText(t.model, 100) : null;
       const conflict = !!t.conflict;
@@ -125,14 +141,33 @@ export function inbox(e: BotEngine, access: Access, check: () => void) {
   });
 }
 
-export function mobileDecision(
+// Snapshot the entire write request before any asynchronous provider refresh.
+// Only these two closed operations can consume a device's authority.
+export function mobileWrite(
+  e: BotEngine,
+  access: Access,
+  check: () => void,
+  id: string | undefined,
+  input: unknown,
+) {
+  if (id !== undefined) {
+    const body = exact(input, "decision", "revision");
+    return {
+      refresh: body.decision === "approve",
+      commit: () => mobileDecision(e, access, check, id, body),
+    };
+  }
+  const body = exact(input, "botId", "prompt", "key");
+  return { refresh: true, commit: () => mobileDispatch(e, access, check, body) };
+}
+
+function mobileDecision(
   e: BotEngine,
   access: Access,
   check: () => void,
   id: string,
-  input: unknown,
+  input: Record<string, unknown>,
 ) {
-  exact(input, "decision", "revision");
   const { decision, revision } = input;
   need(
     recordId(id) &&
@@ -148,8 +183,12 @@ export function mobileDecision(
   });
 }
 
-export function mobileDispatch(e: BotEngine, access: Access, check: () => void, input: unknown) {
-  exact(input, "botId", "prompt", "key");
+function mobileDispatch(
+  e: BotEngine,
+  access: Access,
+  check: () => void,
+  input: Record<string, unknown>,
+) {
   const { botId, prompt, key } = input;
   need(recordId(botId) && recordId(key), invalid);
   const jobId = e.dispatch(

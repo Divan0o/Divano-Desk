@@ -19,6 +19,7 @@ import {
   cert,
 } from "./remote-fixture.mjs";
 import { startTrial } from "../apps/sine/src/bot/harness.ts";
+import { mobileText } from "../apps/sine/src/remote/projection.ts";
 import { RemoteSessions } from "../apps/sine/src/remote/sessions.ts";
 import { guardNetwork } from "./macos/native/networkPolicy.mjs";
 import { safeIssue } from "./macos/native/store.mjs";
@@ -577,6 +578,15 @@ NodeTest.test(
     for (const hidden of [
       "/Users/secret/private.key",
       "/private/tmp/home",
+      "./notes/today.md",
+      "project/notes.md",
+      "docs/.draft/card",
+      "docs/../app",
+      "目录／.private／内部",
+      "assets/%2econfig",
+      "a/b/.ssh/id_ed25519",
+      "diff --git a/src/a.js b/src/a.js",
+      "核对 .env.local",
       "~/Documents/host",
       "C:\\Users\\secret",
       "Error: internal stack",
@@ -1057,5 +1067,68 @@ NodeTest.test(
     NodeAssert.equal((await r.manage("listDevices")).devices[0].id, device.id);
     await r.manage("revokeDevice", { deviceId: device.id });
     NodeAssert.equal((await r.call("inbox")).status, 401);
+  },
+);
+
+NodeTest.test(
+  "only safe repository headers in a real merge may include relative paths; counts stay readable",
+  () => {
+    const fraction = "重复 1→0，命中 0/2→2/2，补丁 0/0→0/0";
+    NodeAssert.equal(mobileText(fraction, 100), fraction);
+    const diff =
+      "diff --git a/src/lib/test.js b/src/lib/test.js\n--- a/src/lib/test.js\n+++ b/src/lib/test.js\n@@ -1 +1 @@\n-old\n+new";
+    NodeAssert.equal(mobileText(diff, 16384, true, true), diff);
+    NodeAssert.throws(() => mobileText(diff, 16384, true));
+    for (const path of [
+      ".config/private",
+      "src/../x",
+      "src/.hidden",
+      "~/.ssh/config",
+      "src/SOUL.md",
+      "src/rules.json",
+      "/Users/demo",
+      "src//key",
+      "src/.env.local",
+      "a/credentials.json",
+    ]) {
+      NodeAssert.throws(
+        () => mobileText(diff.replaceAll("src/lib/test.js", path), 16384, true, true),
+        path,
+      );
+    }
+    for (const content of [
+      "+ ./current",
+      "- notes/private.md",
+      "+ /etc/passwd",
+      "- settings/.secret",
+      "- docs/../../private",
+      "+ name∕file",
+    ])
+      NodeAssert.throws(() => mobileText(diff + "\n" + content, 16384, true, true), content);
+  },
+);
+
+NodeTest.test(
+  "remote administration rejects hidden fields and accessors without evaluating them",
+  async (t) => {
+    const r = rig(t);
+    let reads = 0;
+    const getter = Object.defineProperty({}, "enable", {
+      enumerable: true,
+      get: () => {
+        reads++;
+        return true;
+      },
+    });
+    for (const input of [
+      getter,
+      Object.assign(Object.create({ extra: "x" }), { enable: true }),
+      Object.defineProperty({ enable: true }, "extra", { value: true }),
+      { enable: true, [Symbol("extra")]: true },
+    ]) {
+      NodeAssert.equal((await r.manage("createPairSession", input)).ok, false);
+      NodeAssert.equal(reads, 0);
+      NodeAssert.equal(r.bindings.length, 0);
+    }
   },
 );
