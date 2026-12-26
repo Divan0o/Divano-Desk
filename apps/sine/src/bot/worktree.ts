@@ -218,7 +218,7 @@ export class Worktree {
     need(files, invalid);
     for (const name of files) {
       need(
-        !/(^|\/)(?:\.git(?:modules|attributes)?|\.env[^/]*|soul\.md|memory\.md|runlog\.md)(\/|$)/iu.test(
+        !/(^|\/)(?:\.git(?:modules|attributes)?|\.env[^/]*|soul\.md|memory\.md|experience\.md|runlog\.md)(\/|$)/iu.test(
           name,
         ),
         invalid,

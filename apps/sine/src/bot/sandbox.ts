@@ -1,4 +1,5 @@
 import { NodeChildProcess, NodeFS, NodePath, NodeOS } from "./platform.ts";
+import { probeText, type ProbePlan } from "./contrast.ts";
 import { invalid, need } from "./guards.ts";
 
 export type Check = "test" | "build" | "lint";
@@ -9,7 +10,7 @@ const denied = "隔离检查未通过，请核对后重试。";
 
 // No profile interpolation of user paths. Only the pinned Node binary can
 // exec. The loader's system library rules do not grant general file access.
-function profile(dir: string, args: string[]) {
+function profile(dir: string, args: string[], readOnly: boolean) {
   const parents: string[] = [];
   let parent = NodePath.dirname(dir);
   while (parent !== "/") {
@@ -22,12 +23,14 @@ function profile(dir: string, args: string[]) {
     "(version 1)",
     "(deny default)",
     '(import "dyld-support.sb")',
-    "(allow process-fork)",
+    readOnly ? "(deny process-fork)" : "(allow process-fork)",
     '(allow process-exec (literal (param "NODE")))',
     '(allow file-read* (subpath "/System/Library") (subpath "/usr/lib") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal (param "NODE")))',
     '(allow file-map-executable (literal (param "NODE")) (subpath "/System/Library") (subpath "/usr/lib"))',
-    '(allow file-read* file-write* (subpath (param "ROOT")))',
-    '(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|soul\\.md|memory\\.md|runlog\\.md)(/|$)"))',
+    readOnly
+      ? '(allow file-read-metadata (literal (param "ROOT")))'
+      : '(allow file-read* file-write* (subpath (param "ROOT")))',
+    '(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|soul\\.md|memory\\.md|experience\\.md|runlog\\.md)(/|$)"))',
     "(deny network*)",
     '(allow file-read-metadata (literal "/") (literal "/dev") (literal "/usr") (literal "/System") ' +
       parents.join(" ") +
@@ -35,7 +38,7 @@ function profile(dir: string, args: string[]) {
     "(allow sysctl-read)",
   ].join("\n");
 }
-function invocation(root: string, argv: string[]) {
+function invocation(root: string, argv: string[], readOnly: boolean) {
   need(
     NodeOS.platform() === "darwin" &&
       NodeFS.realpathSync.native(root) === root &&
@@ -46,7 +49,7 @@ function invocation(root: string, argv: string[]) {
   const st = NodeFS.lstatSync(root);
   need(st.isDirectory() && (st.mode & 0o777) === 0o700 && st.uid === process.getuid?.(), denied);
   const flags = ["-DROOT=" + root, "-DNODE=" + runtime, "-DGIT=" + NodePath.join(root, ".git")];
-  const policy = profile(root, flags);
+  const policy = profile(root, flags, readOnly);
   return [...flags, "-p", policy, runtime, ...argv];
 }
 const env = { PATH: "/nonexistent" };
@@ -71,7 +74,7 @@ export class Seatbelt {
   private running = new Map<string, () => void>();
   async available(root: string, id: string) {
     try {
-      return await this.launch(root, id, ["-e", probe], true);
+      return (await this.launch(root, id, ["-e", probe], "test")) === "ok";
     } catch {
       return false;
     }
@@ -81,7 +84,24 @@ export class Seatbelt {
     const args = commands[check];
     const st = NodeFS.lstatSync(NodePath.join(root, args.at(-1)!));
     need(st.isFile() && st.nlink === 1, denied);
-    return this.launch(root, id, args, false);
+    return (await this.launch(root, id, args, "check")) !== undefined;
+  }
+  async contrast(root: string, id: string, plan: ProbePlan) {
+    // Only the bundled transform is executable. No user text on argv,
+    // file access, network, subprocesses or fallback outside Seatbelt.
+    const program =
+      "const run=(" +
+      probeText.toString() +
+      ");process.stdout.write(run(JSON.parse(require('node:fs').readFileSync(0,'utf8'))));";
+    const result = await this.launch(
+      root,
+      id,
+      ["--no-addons", "--disallow-code-generation-from-strings", "-e", program],
+      "contrast",
+      JSON.stringify(plan),
+    );
+    need(result !== undefined && result === probeText(plan), denied);
+    return result;
   }
   stop(id: string) {
     this.running.get(id)?.();
@@ -89,15 +109,21 @@ export class Seatbelt {
   close() {
     for (const stop of this.running.values()) stop();
   }
-  private launch(root: string, id: string, argv: string[], testing: boolean): Promise<boolean> {
+  private launch(
+    root: string,
+    id: string,
+    argv: string[],
+    mode: "test" | "check" | "contrast",
+    input?: string,
+  ): Promise<string | undefined> {
     need(!this.running.has(id), invalid);
-    const flags = invocation(root, argv);
+    const flags = invocation(root, argv, mode === "contrast");
     const child = NodeChildProcess.spawn(launcher, flags, {
       cwd: root,
       env,
       shell: false,
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
     return new Promise((resolve) => {
       let result = "",
@@ -115,10 +141,15 @@ export class Seatbelt {
         group();
       };
       this.running.set(id, cancel);
-      const timer = AbortSignal.timeout(testing ? 6000 : 60000);
+      child.stdin.on("error", cancel);
+      child.stdin.end(input);
+      const timer = AbortSignal.timeout(mode === "check" ? 60000 : 6000);
       timer.addEventListener("abort", cancel, { once: true });
-      child.stdout.on("data", (buf) => {
-        if (testing && result.length < 16) result += String(buf);
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (buf: string) => {
+        if (mode === "check" || cancelled) return;
+        if (result.length + buf.length > 8192) cancel();
+        else result += buf;
       });
       child.stderr.resume();
       child.once("error", () => {
@@ -128,7 +159,7 @@ export class Seatbelt {
       child.once("close", (code) => {
         timer.removeEventListener("abort", cancel);
         this.running.delete(id);
-        resolve(!cancelled && code === 0 && (!testing || result === "ok"));
+        resolve(!cancelled && code === 0 ? result : undefined);
       });
     });
   }

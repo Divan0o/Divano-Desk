@@ -8,6 +8,7 @@ const ALLOWED_EXTS = new Set([".txt", ".md"]);
 const PROTECTED_FILES = new Set([
   "soul.md",
   "memory.md",
+  "experience.md",
   "runlog.md",
   "agents.md",
   "claude.md",
