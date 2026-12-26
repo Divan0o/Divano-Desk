@@ -7,7 +7,7 @@ import type { BotStore } from "./store.ts";
 // staged input. Once sent, the provider's thread ID comes from its receipt only.
 function checkpoint(s: BotStore, j: Job) {
   const b = botFor(s, j.bot_id);
-  const path = NodePath.join(s.root, b.vault_dir_rel, j.job_id);
+  const path = NodePath.join(s.vault(b), j.job_id);
   const stat = NodeFS.lstatSync(path, { bigint: true });
   need(
     j.thread_id &&

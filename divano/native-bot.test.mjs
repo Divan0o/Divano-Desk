@@ -74,8 +74,10 @@ function fixture(t, cliHome = false) {
     },
     approve: () => decide(e.s, provider, f.approval(), e.clock),
     restart: async () => {
+      const projects = e.projects;
       e.close();
       e = open();
+      e.projects = projects;
       e.recover();
       await Promise.all(e.active.values());
     },
@@ -1370,5 +1372,104 @@ NodeTest.test(
     NodeAssert.equal(data.generation, 3);
     NodeAssert.equal(data.fanout, 6);
     NodeAssert.equal(data.thinking_level, "high");
+  },
+);
+
+NodeTest.test(
+  "read-only code dispatch cannot allocate a checkout, branch or checkpoint",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      p = project(f);
+    e.configure({ ...settings, files: false }, f.botId, 1);
+    const state = () =>
+      ["worktree list --porcelain", "show-ref", "status --porcelain"].map((command) =>
+        NodeChildProcess.execFileSync("/usr/bin/git", command.split(" "), {
+          cwd: p.repo,
+          encoding: "utf8",
+        }),
+      );
+    const before = state();
+    const blocked = p.start();
+    await NodeAssert.rejects(blocked);
+    NodeAssert.deepEqual(state(), before);
+    NodeAssert.equal(e.snapshot().jobs.length, 0);
+    NodeAssert.equal(e.snapshot().tickets.length, 0);
+  },
+);
+
+NodeTest.test("Bot renames keep vault ownership across reuse and restart", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    a = f.run();
+  await approveLive(e, a);
+  const memory = e.proposeMemory(a, "只属于首位助手");
+  await approveLive(e, memory);
+  const first = NodePath.dirname(f.job(a).workspace_path);
+  const prior = NodeFS.readFileSync(NodePath.join(first, "RUNLOG.md"), "utf8");
+  e.configure({ ...settings, slug: "new-name" }, f.botId, 1);
+  const second = e.configure(settings);
+  await f.restart();
+  const other = f.engine().dispatch({ ...f.input, botId: second, key: NodeCrypto.randomUUID() });
+  await approveLive(f.engine(), other);
+  const next = NodePath.dirname(f.job(other).workspace_path);
+  NodeAssert.notEqual(next, first);
+  NodeAssert.equal(NodeFS.existsSync(NodePath.join(next, "MEMORY.md")), false);
+  NodeAssert.equal(NodeFS.readFileSync(NodePath.join(first, "RUNLOG.md"), "utf8"), prior);
+  const again = f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+  NodeAssert.equal(NodePath.dirname(f.job(again).workspace_path), first);
+  NodeAssert.match(
+    NodeFS.readFileSync(NodePath.join(first, "MEMORY.md"), "utf8"),
+    /只属于首位助手/u,
+  );
+  NodeAssert.throws(() =>
+    f.engine().s.run("UPDATE bots SET vault_dir_rel='demo' WHERE bot_id=?", second),
+  );
+});
+
+NodeTest.test("a pending checkout cannot resume under read-only authorization", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    p = project(f);
+  t.mock.method(e, "schedule", () => {});
+  const id = await p.start();
+  const before = NodeFS.readdirSync(f.job(id).workspace_path);
+  e.s.run("UPDATE bots SET autonomy_tier='L0_READONLY' WHERE bot_id=?", f.botId);
+  const resolve = t.mock.method(e.projects, "resolve");
+  await f.restart();
+  NodeAssert.equal(f.job(id).status, "blocked");
+  NodeAssert.equal(resolve.mock.callCount(), 0);
+  NodeAssert.deepEqual(NodeFS.readdirSync(f.job(id).workspace_path), before);
+  NodeAssert.equal(NodeFS.existsSync(NodePath.join(p.repo, ".git/worktrees")), false);
+});
+
+NodeTest.test("unclaimed and substituted vaults never become a Bot's memory", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    folder = NodePath.join(e.s.root, "legacy");
+  NodeFS.mkdirSync(folder, { mode: 0o700 });
+  const file = NodePath.join(folder, "MEMORY.md");
+  NodeFS.writeFileSync(file, "原始内容");
+  const next = e.configure({ ...settings, slug: "legacy" });
+  const id = e.dispatch({ ...f.input, botId: next });
+  NodeAssert.notEqual(NodePath.dirname(f.job(id).workspace_path), folder);
+  NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "原始内容");
+  const original = NodePath.join(e.s.root, "demo");
+  NodeFS.renameSync(original, original + "-old");
+  NodeFS.mkdirSync(original, { mode: 0o700 });
+  await f.restart();
+  NodeAssert.throws(() => f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() }));
+  NodeAssert.deepEqual(NodeFS.readdirSync(original), []);
+});
+
+NodeTest.test(
+  "wire UUIDs allow Swift uppercase but reject malformed separators before allocation",
+  (t) => {
+    const f = fixture(t);
+    NodeAssert.throws(() => f.engine().dispatch({ ...f.input, key: "a".repeat(36) }));
+    NodeAssert.equal(
+      f.job(f.engine().dispatch({ ...f.input, key: f.input.key.toUpperCase() })).status,
+      "needs_approval",
+    );
   },
 );

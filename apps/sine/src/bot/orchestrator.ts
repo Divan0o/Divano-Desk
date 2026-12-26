@@ -8,7 +8,7 @@ import { Routines } from "./scheduler.ts";
 import { skills } from "./skills.ts";
 import { vault, propose, applyMemory } from "./memory.ts";
 import { VaultWriters } from "./files.ts";
-import { NodeCrypto, NodePath } from "./platform.ts";
+import { NodeCrypto } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
 import { requestApproval, decide, type Decision } from "./approvals.ts";
@@ -26,7 +26,16 @@ import {
 } from "./domain.ts";
 import { Executions } from "./executions.ts";
 import { appendRunlog, readIsolated, writeIsolated } from "./files.ts";
-import { directory, hash, invalid, need, stale, text, unavailable } from "./guards.ts";
+import {
+  directory,
+  hash,
+  protocolUUID,
+  invalid,
+  need,
+  stale,
+  text,
+  unavailable,
+} from "./guards.ts";
 import { BotStore } from "./store.ts";
 
 export type Settings = {
@@ -131,7 +140,7 @@ export class BotEngine extends Executions {
         const b = botFor(s, id);
         need(generation === b.auth_generation, stale);
         const revoke =
-          b.vault_dir_rel !== slug ||
+          b.slug !== slug ||
           b.autonomy_tier !== tier ||
           b.thinking_level !== thinking ||
           (JSON.parse(b.budget_json).fanout ?? 4) !== limit ||
@@ -151,9 +160,8 @@ export class BotEngine extends Executions {
           this.stopBot(id, now, release);
         }
         s.run(
-          "UPDATE bots SET display_name=?,slug=?,vault_dir_rel=?,provider_id=?,model_id=?,connection_stamp=?,account_stamp=?,autonomy_tier=?,capability_json=?,auth_generation=auth_generation+?,updated_at=? WHERE bot_id=?",
+          "UPDATE bots SET display_name=?,slug=?,provider_id=?,model_id=?,connection_stamp=?,account_stamp=?,autonomy_tier=?,capability_json=?,auth_generation=auth_generation+?,updated_at=? WHERE bot_id=?",
           name,
-          slug,
           slug,
           input.provider,
           model,
@@ -166,13 +174,15 @@ export class BotEngine extends Executions {
           id,
         );
       } else {
+        const allocated = s.createVault(botId, slug);
         s.run(
-          `INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,provider_id,model_id,connection_stamp,account_stamp,autonomy_tier,capability_json,budget_json,created_at,updated_at)
-         VALUES(?,?,?,'active',?,?,?,?,?,?,?,'{"turns":1}',?,?)`,
+          `INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,vault_identity,provider_id,model_id,connection_stamp,account_stamp,autonomy_tier,capability_json,budget_json,created_at,updated_at)
+         VALUES(?,?,?,'active',?,?,?,?,?,?,?,?,'{"turns":1}',?,?)`,
           botId,
           slug,
           name,
-          slug,
+          allocated.name,
+          allocated.identity,
           input.provider,
           model,
           binding.connection_stamp,
@@ -199,7 +209,7 @@ export class BotEngine extends Executions {
     const s = this.s;
     const depth = input.depth ?? 0;
     need(Number.isInteger(depth) && depth >= 0 && depth <= 2, "任务层级超出限制。");
-    need(depth === 0 && /^[a-f0-9-]{36}$/iu.test(input.key), invalid);
+    need(depth === 0 && protocolUUID(input.key), invalid);
     const id = s.tx(() => this.enqueue(input));
     this.begin(id);
     return id;
@@ -238,7 +248,7 @@ export class BotEngine extends Executions {
     need(b.status === "active", invalid);
     const now = this.clock(),
       id = NodeCrypto.randomUUID();
-    const path = directory(s.root, b.vault_dir_rel, id);
+    const path = directory(s.vault(b), id);
     s.run(
       `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
        VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?)`,
@@ -388,7 +398,7 @@ export class BotEngine extends Executions {
             : actions.at(-1)?.action_kind === "memory.append"
               ? "MEMORY.md"
               : "已核对");
-        const digest = appendRunlog(NodePath.join(s.root, b.vault_dir_rel), j.job_id, entry);
+        const digest = appendRunlog(s.vault(b), j.job_id, entry);
         s.run(
           "INSERT INTO runlog_entries VALUES(?,?,?,?,?)",
           j.job_id,

@@ -73,7 +73,7 @@ export function saveSkill(s: BotStore, d: Draft, now: number) {
     const steps = text(d.steps, 3600, true);
     need(!steps.includes("〔已隐藏"), invalid);
     const id = NodeCrypto.randomUUID();
-    const folder = directory(s.root, bot.vault_dir_rel, "skills");
+    const folder = directory(s.vault(bot), "skills");
     const digest = writeIsolated(folder, id + ".md", steps);
     s.run(
       `INSERT INTO bot_skills(skill_id,bot_id,slug,title,file_path_rel,content_sha256,required_tools_json,max_risk_level,created_from_job_id,updated_at)
@@ -103,7 +103,7 @@ export function skillPrompt(s: BotStore, bot: Bot, id: string, files: boolean) {
   const tools = JSON.parse(k.tools);
   dryRun(bot, tools);
   need(!tools.includes("fs.read") || files, invalid);
-  const body = readIsolated(directory(s.root, bot.vault_dir_rel, "skills"), id + ".md");
+  const body = readIsolated(directory(s.vault(bot), "skills"), id + ".md");
   need(hash(body) === k.digest, invalid);
   return body;
 }

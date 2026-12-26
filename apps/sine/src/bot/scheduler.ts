@@ -1,7 +1,7 @@
 import * as Cron from "effect/Cron";
 import { NodeCrypto } from "./platform.ts";
 import { botFor, type Bot } from "./domain.ts";
-import { directory, invalid, need, stale, text } from "./guards.ts";
+import { directory, protocolUUID, invalid, need, stale, text } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { schedule, slots } from "./slots.ts";
 import { skillPrompt } from "./skills.ts";
@@ -101,7 +101,7 @@ export class Routines {
       need(files || p.trigger_type === "cron", invalid);
       if (files) {
         need(b.autonomy_tier !== "L0_READONLY", invalid);
-        directory(s.root, b.vault_dir_rel, "inbox");
+        directory(s.vault(b), "inbox");
       }
       const now = clock(),
         due = next(p, now);
@@ -191,7 +191,7 @@ export class Routines {
     return id;
   }
   triggerNow(id: string, key: string) {
-    need(/^[a-f0-9-]{36}$/iu.test(key), invalid);
+    need(protocolUUID(key), invalid);
     const job = this.engine.s.tx(() => this.enqueue(this.rule(id), "manual:" + key));
     need(job, invalid);
     this.engine.begin(job);
@@ -218,7 +218,7 @@ export class Routines {
       }
       if (this.watchers.has(r.id)) continue;
       try {
-        const w = new StableFiles(directory(s.root, b.vault_dir_rel, "inbox"), clock);
+        const w = new StableFiles(directory(s.vault(b), "inbox"), clock);
         w.start(() => this.drop(r.id));
         this.watchers.set(r.id, w);
       } catch {

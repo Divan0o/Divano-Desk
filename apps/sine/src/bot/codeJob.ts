@@ -3,6 +3,7 @@ import { requestApproval } from "./approvals.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import {
   actionsFor,
+  botFor,
   authorized,
   jobFor,
   tier,
@@ -10,7 +11,7 @@ import {
   type Action,
   type Job,
 } from "./domain.ts";
-import { hash, invalid, need, stale } from "./guards.ts";
+import { hash, protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Check } from "./sandbox.ts";
 import { checkout, merge, review, validateTarget, type Base, type Change } from "./worktree.ts";
@@ -19,10 +20,8 @@ type CodeScope = { repo: string; check: Check; base?: Base; change?: Change };
 type Input = { botId: string; key: string; repo: string; check: Check };
 const labels = { test: "运行测试 test.mjs", build: "构建 build.mjs", lint: "静态检查 index.js" };
 export function dispatchCode(e: BotEngine, input: Input) {
-  need(
-    e.projects && Object.hasOwn(labels, input.check) && /^[a-f0-9-]{36}$/iu.test(input.key),
-    invalid,
-  );
+  need(e.projects && Object.hasOwn(labels, input.check) && protocolUUID(input.key), invalid);
+  need(botFor(e.s, input.botId).autonomy_tier !== "L0_READONLY", invalid);
   validateTarget(input.repo);
   const { s, clock } = e;
   const id = s.tx(() => {
@@ -44,7 +43,7 @@ export function dispatchCode(e: BotEngine, input: Input) {
       id,
     );
     const job = jobFor(s, id);
-    need(authorized(s, job, e.provider), invalid);
+    need(tier(s, job) !== "L0_READONLY" && authorized(s, job, e.provider), invalid);
     transition(s, job, "running", clock());
     saveCheckpoint(s, job);
     return id;
@@ -55,7 +54,13 @@ export function dispatchCode(e: BotEngine, input: Input) {
 function current(e: BotEngine, id: string) {
   need(!e.closing, stale);
   const j = jobFor(e.s, id);
-  need(j.status === "running" && authorized(e.s, j, e.provider) && validCheckpoint(e.s, j), stale);
+  need(
+    tier(e.s, j) !== "L0_READONLY" &&
+      j.status === "running" &&
+      authorized(e.s, j, e.provider) &&
+      validCheckpoint(e.s, j),
+    stale,
+  );
   return j;
 }
 function claim(e: BotEngine, id: string, kind: "sandbox.run" | "worktree.merge", action?: Action) {

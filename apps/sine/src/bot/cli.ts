@@ -1,13 +1,12 @@
 import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodePath } from "./platform.ts";
 import { authorized, jobFor } from "./domain.ts";
 import { validCheckpoint } from "./checkpoint.ts";
-import { invalid, need, localError, safeIssue, assertSafeStoreFile } from "./guards.ts";
+import { recordId, invalid, need, localError, safeIssue, assertSafeStoreFile } from "./guards.ts";
 import { delegate } from "./handoff.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { Level } from "./policy.ts";
 
 const denied = "本机任务授权无效，请重新授权。";
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 export function checkUid(value: string) {
   need(process.getuid && value === String(process.getuid()) + "\n", denied);
 }
@@ -75,7 +74,7 @@ export class JobCli {
     });
   }
   private file(id: string) {
-    need(uuid.test(id), denied);
+    need(recordId(id), denied);
     return NodePath.join(this.e.s.root, id + ".cap");
   }
   private requireJob(id: string) {
@@ -121,7 +120,7 @@ export class JobCli {
     const [id, job_capability_token, verb, target, requested, ...rest] = line.split(" ");
     need(
       id &&
-        uuid.test(id) &&
+        recordId(id) &&
         job_capability_token &&
         /^[a-f0-9]{64}$/u.test(job_capability_token) &&
         !rest.length,
@@ -137,7 +136,7 @@ export class JobCli {
     const j = this.requireJob(id);
     need(grant.generation === j.auth_generation, denied);
     if (verb === "handoff") {
-      need(target && uuid.test(target), denied);
+      need(target && recordId(target), denied);
       return delegate(
         this.e,
         {

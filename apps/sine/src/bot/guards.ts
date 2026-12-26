@@ -9,6 +9,11 @@ export {
   accountStamp,
 } from "../../../../divano/macos/native/botShared.mjs";
 
+export {
+  protocolUUID,
+  recordId,
+} from "../../../../packages/client-runtime/src/divano/migration.ts";
+
 export const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 export const invalid = "任务内容或授权已变化，请重新核对。";
 export const unsafe = "任务包含无效字符或敏感内容，已停止处理。";

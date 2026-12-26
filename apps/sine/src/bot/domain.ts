@@ -15,6 +15,7 @@ export type Bot = Binding & {
   display_name: string;
   status: string;
   vault_dir_rel: string;
+  vault_identity: string | null;
   auth_generation: number;
   autonomy_tier: Level | "L2_CONTROLLED";
   thinking_level: string;

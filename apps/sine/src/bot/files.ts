@@ -1,5 +1,5 @@
 import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
-import { localError, need, text as checkedText } from "./guards.ts";
+import { localError, protocolUUID, need, text as checkedText } from "./guards.ts";
 
 type Pin = { readonly dev: bigint; readonly ino: bigint };
 
@@ -32,7 +32,6 @@ const BLOCKED_DIR_EXTS = new Set([
 ]);
 const BAD_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
 const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPEN_READ =
   NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const OPEN_DIR =
@@ -119,6 +118,18 @@ function pinRoot(root: string): Pin {
   need(typeof root === "string" && root.length > 0 && !BAD_CHAR_RE.test(root), "根目录参数无效");
   need(NodePath.isAbsolute(root) && root !== NodePath.sep, "根目录必须为非根绝对路径");
   return pinDir(root);
+}
+
+export function privateDirectoryId(root: string): string {
+  const pin = pinRoot(root);
+  const st = NodeFS.lstatSync(root, { bigint: true });
+  need(
+    samePin(pin, st) &&
+      st.uid === BigInt(process.getuid?.() ?? -1) &&
+      (st.mode & 0o7777n) === 0o700n,
+    "隔离目录身份或权限已变更。",
+  );
+  return pin.dev + "-" + pin.ino;
 }
 
 function pinParents(
@@ -320,7 +331,7 @@ export function writeIsolated(root: string, relative: string, text: string): str
 }
 
 export function appendRunlog(root: string, jobId: string, entry: string): string {
-  need(typeof jobId === "string" && UUID_RE.test(jobId), "任务编号格式无效");
+  need(protocolUUID(jobId), "任务编号格式无效");
   need(
     typeof entry === "string" &&
       entry.length > 0 &&

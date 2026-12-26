@@ -37,7 +37,9 @@ struct BotEditor: View {
         Button("手动派发") { bots.dispatch(model) }
           .buttonStyle(QuietButton(prominent: true, pad: 14))
           .disabled(bots.prompt.trimmed.isEmpty || bots.prompt.utf16.count > 4096)
-        CodeJobControl(model: model, bots: bots, bot: selected).id(selected.id)
+        if selected.trackGate != .read {
+          CodeJobControl(model: model, bots: bots, bot: selected).id(selected.id)
+        }
         RoutineControls(model: model, bots: bots, bot: selected).id(selected.id)
       } else if !bots.bots.isEmpty {
         Text("选择一个 Bot 即可派发任务。").foregroundStyle(Ink.sub)
@@ -60,7 +62,7 @@ private struct BotSettings: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       TextField("Bot 名称", text: $name).sineField()
-      TextField("隔离目录名，小写字母、数字、下划线或短横线", text: $slug).sineField()
+      TextField("助手标识，小写字母、数字、下划线或短横线", text: $slug).sineField()
       Picker("Codex 模型", selection: $selection) {
         Text("请选择").tag("")
         ForEach(choices) { item in Text(verbatim: item["name"]).tag(item["model"]) }
@@ -73,7 +75,7 @@ private struct BotSettings: View {
       LockedDelivery()
       Stepper("每个根任务最多委派 "+String(fanout)+" 次", value: $fanout, in: 1...8)
       if !current.id.isEmpty {
-        Text("更改目录、权限、预算、账号或模型会停止在途任务、撤销审批并关闭自动触发。").foregroundStyle(Ink.warning)
+        Text("修改标识会保留原隔离目录。更改标识、权限、预算、账号或模型会停止在途任务、撤销审批并关闭自动触发。").foregroundStyle(Ink.warning)
       }
       HStack {
         Button("取消") { bots.editor = nil }.buttonStyle(QuietButton())

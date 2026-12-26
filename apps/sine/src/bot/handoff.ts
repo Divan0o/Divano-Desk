@@ -11,7 +11,7 @@ import {
   type Action,
   type Job,
 } from "./domain.ts";
-import { hash, invalid, need, stale } from "./guards.ts";
+import { hash, protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { planHandoff, type Level } from "./policy.ts";
 
@@ -30,7 +30,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     const root = jobFor(s, parent.root_job_id);
     const target = botFor(s, botId);
     need(
-      /^[a-f0-9-]{36}$/iu.test(key) &&
+      protocolUUID(key) &&
         ["running", "needs_approval"].includes(parent.status) &&
         botFor(s, parent.bot_id).status === "active" &&
         authorized(s, parent, e.provider) &&

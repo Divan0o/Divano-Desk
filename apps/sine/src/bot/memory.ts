@@ -1,4 +1,3 @@
-import { NodePath } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import {
   authorized,
@@ -15,7 +14,7 @@ import type { BotStore } from "./store.ts";
 import { requestApproval } from "./approvals.ts";
 
 export function vault(s: BotStore, j: Job) {
-  return NodePath.join(s.root, botFor(s, j.bot_id).vault_dir_rel);
+  return s.vault(botFor(s, j.bot_id));
 }
 function proposal(body: string, addition: string) {
   const prefix = body && !body.endsWith("\n") ? body + "\n" : body;
