@@ -184,7 +184,7 @@ export function modelState(s: BotStore, root: Job, submission?: { id: string; re
         typeof r.reply === "string" &&
         r.output === hash(r.reply) &&
         typeof r.id === "string" &&
-        /^[a-zA-Z0-9_-]{1,100}$/u.test(r.id),
+        /^[a-f0-9]{64}$/u.test(r.id),
       stale,
     );
     if (phase === "reference" || phase === "general" || phase === "domain")

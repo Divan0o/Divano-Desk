@@ -2435,6 +2435,8 @@ NodeTest.test(
     for (const event of [
       { type: "item.completed", item: { type: "command_execution" } },
       { type: "thread.started", thread_id: "other" },
+      { type: "turn.completed" },
+      { type: "tool_call" },
     ]) {
       const stub = NodePath.join(f.home, "offline-text");
       NodeFS.writeFileSync(

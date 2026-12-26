@@ -107,7 +107,10 @@ function record(
     typeof receipt.id === "string" &&
     /^[a-zA-Z0-9_-]{1,100}$/u.test(receipt.id)
   ) {
-    const { id, reply } = receipt;
+    // Ephemeral trial threads are never resumed. A digest binds the
+    // provider's opaque identifier without persisting it as display text.
+    const id = hash(receipt.id);
+    const { reply } = receipt;
     const output = typeof reply === "string" ? hash(reply) : undefined;
     data = JSON.stringify({ id, input, output, outcome: "failed" });
     if (receipt.outcome === "success" && typeof reply === "string") {

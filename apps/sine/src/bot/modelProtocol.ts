@@ -170,8 +170,11 @@ function assess(plan: ModelPlan, answers: Answers, raw: string) {
   const base = observe(input, reference);
   const sources = new Set(plan.material.split("\n").filter((l) => l.trim()));
   const winners = new Set(claims.map((c) => c.variant));
-  if (chosen === "combined" ? winners.size !== 2 : winners.size !== 1 || !winners.has(chosen))
-    return fallback;
+  if (chosen === "combined") {
+    // A shared addition is not independent evidence for combining strategies.
+    if (winners.size !== 2 || new Set(claims.map((c) => c.quote.trim())).size !== claims.length)
+      return fallback;
+  } else if (winners.size !== 1 || !winners.has(chosen)) return fallback;
   const first = claims[0]!;
   if (first.check === "清单结构") {
     if (

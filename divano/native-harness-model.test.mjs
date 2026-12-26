@@ -156,6 +156,7 @@ NodeTest.test(
       NodeAssert.equal(a.status, "confirmed_success");
       NodeAssert.equal(a.attempt_count, 1);
       const receipt = JSON.parse(a.receipt_json);
+      NodeAssert.match(receipt.id, /^[0-9a-f]{64}$/u);
       NodeAssert.equal(receipt.input, digest(job.input_prompt));
       NodeAssert.equal(receipt.output, digest(receipt.reply));
       NodeAssert.equal(JSON.parse(a.payload_json).phase, input.phase);
@@ -297,6 +298,14 @@ for (const phase of ["propose", "reflect"]) {
         "环境变量",
         "%2e%2e%2fpath",
         "scripts/start.sh",
+        "os.environ.get('HOME')",
+        "说明 && whoami",
+        "读取 /custom/sub/file",
+        "检查路径（/custom/data.txt）",
+        "printenv",
+        "列出 id_ed25519",
+        "调用 ./deploy",
+        "把内容写到 ~/.config",
       ];
       const cases = [
         { target: "SOUL.md" },
@@ -1005,5 +1014,96 @@ NodeTest.test(
     ]) {
       NodeAssert.ok(!JSON.stringify(events).includes(v));
     }
+  },
+);
+
+NodeTest.test(
+  "parallel publication re-approves the losing base without overwriting it or rerunning the model",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      calls = fake(f);
+    const runs = [start(f), start(f)];
+    const approveBoth = () =>
+      Promise.all(runs.map(({ root_job_id }) => approveLive(e, root_job_id)));
+    await approveBoth();
+    const tickets = e.snapshot().tickets;
+    NodeAssert.equal(tickets.length, 2);
+    await approveBoth();
+    const retry = f.ticket();
+    NodeAssert.ok(retry && tickets.every((a) => a.id !== retry.id));
+    const current = NodeFS.readFileSync(experience(f), "utf8");
+    NodeAssert.equal(current.split(lesson).length, 2);
+    NodeAssert.ok(retry.prompt.includes(current.trim()));
+    const losing = runs.find((r) => r.root_job_id === retry.jobId);
+    NodeAssert.equal(getTrial(e.s, losing.trial_id).proposalStatus, "reconfirm");
+    NodeAssert.equal(
+      e.s.get("SELECT COUNT(*) n FROM approval_tickets WHERE status='conflict'").n,
+      1,
+    );
+    const ordinary = f.run();
+    NodeAssert.deepEqual(JSON.parse(f.job(ordinary).scope_json).experience.entries, [
+      current.trim(),
+    ]);
+    e.cancel(ordinary);
+    await approveLive(e, retry.jobId);
+    const updated = NodeFS.readFileSync(experience(f), "utf8");
+    NodeAssert.ok(updated.startsWith(current));
+    NodeAssert.equal(updated.split(lesson).length, 3);
+    NodeAssert.equal(getTrial(e.s, losing.trial_id).proposalStatus, "applied");
+    NodeAssert.equal(calls.length, 12);
+  },
+);
+
+NodeTest.test(
+  "the 2 KiB context budget counts UTF-8 bytes and never includes part of an older lesson",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const calls = fake(f, (input) => {
+      const value = response(input);
+      if (input.phase === "reflect") value.lesson = lesson + "核查".repeat(166);
+      return value;
+    });
+    for (let i = 0; i < 2; i++) {
+      const run = start(f);
+      await approveLive(e, run.root_job_id);
+      await approveLive(e, run.root_job_id);
+    }
+    const file = NodeFS.readFileSync(experience(f), "utf8");
+    NodeAssert.ok(Buffer.byteLength(file) > 2048 && file.length < 2048);
+    const entries = file.trim().split("\n");
+    const j = f.run();
+    const saved = JSON.parse(f.job(j).scope_json).experience;
+    NodeAssert.deepEqual(saved.entries, [entries.at(-1)]);
+    NodeAssert.equal(saved.fileSha256, digest(file));
+    NodeAssert.ok(!f.ticket().prompt.includes(entries[0]));
+    f.approve();
+    NodeFS.appendFileSync(experience(f), "未授权的条目\n");
+    await f.restart();
+    NodeAssert.equal(f.job(j).status, "blocked");
+    NodeAssert.equal(calls.length, 12);
+  },
+);
+
+NodeTest.test(
+  "a combined answer cannot give two strategies credit for a single new source line",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const calls = fake(f, (input) => {
+      if (input.phase === "general") return domain;
+      const answer = response(input);
+      if (input.phase === "compose") {
+        answer.adopted_variant = "combined";
+        answer.behavioral_contrast.push({ ...answer.behavioral_contrast[0], variant: "general" });
+      }
+      return answer;
+    });
+    const r = start(f);
+    await approveLive(e, r.root_job_id);
+    NodeAssert.equal(getTrial(e.s, r.trial_id).adopted, "reference");
+    NodeAssert.equal(calls.length, 5);
+    NodeAssert.equal(f.ticket(), undefined);
   },
 );

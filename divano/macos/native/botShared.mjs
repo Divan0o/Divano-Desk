@@ -59,6 +59,11 @@ const locked = [
   "subprocess",
   "childprocess",
   "ossystem",
+  "osenviron",
+  "osgetenv",
+  "getenv",
+  "ided25519",
+  "idrsa",
   "printenv",
   "processenv",
   "environmentvariable",
@@ -77,6 +82,8 @@ const locked = [
   "访问令牌",
 ];
 const instructions = [
+  /&&|\|\||[<>]\(|[∕⁄]|(?:^|[^a-z0-9_.])\.\/\S/mu,
+  /(?:^|[^a-z0-9_.-])\/[^\s/]+\/\S/mu,
   /\$\{?[a-z_]|%(?:[0-9a-f]{2}|[a-z_]+%)|\\(?:u\{?[0-9a-f]{4}|x[0-9a-f]{2})/u,
   /(?:^|[^a-z0-9])(?:touch|mkdir|mv|cp|cat|echo|printf|open|git|npm|npx|ssh|scp|kill|tee|xargs|find|ls|cd|base64)\s+\S/u,
   /(?:^|[^a-z0-9_])(?:[a-z][a-z0-9]*_[a-z0-9_]+|home|path|lang|user)\s*=/u,

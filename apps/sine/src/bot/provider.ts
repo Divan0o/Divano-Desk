@@ -100,19 +100,31 @@ export function stageText(binary: string, j: Job): Worker {
       try {
         let id = "",
           reply = "",
+          began = false,
           completed = false;
         for (const line of output.trim().split("\n")) {
           const event = JSON.parse(line);
-          if (event.type === "thread.started") {
-            if (id || typeof event.thread_id !== "string") return resolve(undefined);
-            id = event.thread_id;
-          }
-          if (event.item && !["reasoning", "agent_message"].includes(event.item.type))
+          // Accept exactly one text-only thread. A trailing reply cannot
+          // turn an ambiguous, tool-bearing or terminal stream into success.
+          if (
+            completed ||
+            (event.item && !["reasoning", "agent_message"].includes(event.item.type))
+          )
             return resolve(undefined);
-          if (event.type === "item.completed" && event.item?.type === "agent_message")
-            reply = event.item.text;
-          if (event.type === "turn.completed") completed = true;
-          if (event.type === "turn.failed" || event.type === "error") return resolve(undefined);
+          if (event.type === "thread.started") {
+            if (id || typeof event.thread_id !== "string" || !event.thread_id)
+              return resolve(undefined);
+            id = event.thread_id;
+          } else if (!id) return resolve(undefined);
+          else if (event.type === "turn.started") {
+            if (began || reply) return resolve(undefined);
+            began = true;
+          } else if (["item.started", "item.updated", "item.completed"].includes(event.type)) {
+            if (!event.item) return resolve(undefined);
+            if (event.type === "item.completed" && event.item.type === "agent_message")
+              reply = event.item.text;
+          } else if (event.type === "turn.completed") completed = true;
+          else return resolve(undefined);
         }
         resolve(
           completed && id && typeof reply === "string" && reply
