@@ -1,3 +1,4 @@
+import { jobFor } from "../bot/domain.ts";
 import type { BotEngine } from "../bot/orchestrator.ts";
 import { botViews, pendingReviews, recent } from "../bot/projections.ts";
 import { invalid, need, recordId, stale, text, unsafe } from "../bot/guards.ts";
@@ -135,8 +136,18 @@ export function mobileDispatch(e: BotEngine, access: Access, check: () => void, 
   exact(input, "botId", "prompt", "key");
   const { botId, prompt, key } = input;
   need(recordId(botId) && recordId(key), invalid);
-  return e.dispatch(
+  const jobId = e.dispatch(
     { botId, prompt: mobileText(prompt, 2048, true), key },
     { deviceId: access.device.id, check },
   );
+  const status = jobFor(e.s, jobId).status;
+  return {
+    jobId,
+    outcome:
+      status === "needs_approval"
+        ? "needs_approval"
+        : status === "blocked"
+          ? "blocked"
+          : "received",
+  };
 }

@@ -24,7 +24,7 @@ import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import { TextProvider } from "./provider.ts";
-import { badCheckpoint, invalid, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
+import { badCheckpoint, invalid, need, safeIssue, stale, unavailable, unsafe } from "./guards.ts";
 
 import { credentials } from "../remote/credentials.ts";
 import { RemoteApproval } from "../remote/listener.ts";
@@ -179,7 +179,12 @@ export function botHandlers(
       "jobs.grantCli": (input) => run((e) => e.grantCli(input.jobId)),
       "jobs.dispatch": (input) => run((e) => e.dispatch(input)),
       "jobs.cancel": (input) => run((e) => e.cancel(input.jobId), false),
-      "approvals.decide": (input) => run((e) => e.decide(input), input.decision === "approve"),
+      "approvals.decide": (input) =>
+        run((e) => {
+          const result = e.decide(input);
+          need(result.outcome !== "revoked", stale);
+          return result.jobId;
+        }, input.decision === "approve"),
       "jobs.verifyUnknownAction": (input) =>
         run(
           (e, signal) =>

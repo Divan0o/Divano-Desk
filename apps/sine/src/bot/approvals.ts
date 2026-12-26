@@ -153,7 +153,7 @@ export function decide(
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
-      return j.job_id;
+      return { jobId: j.job_id, outcome: "rejected" as const };
     }
     if (
       !authorized(s, j, provider) ||
@@ -166,7 +166,7 @@ export function decide(
       );
       s.event("ticket", t.ticket_id, "revoked", now);
       transition(s, j, "blocked", now, "checkpoint");
-      return j.job_id;
+      return { jobId: j.job_id, outcome: "revoked" as const };
     }
     const memory = t.action_kind === "memory.append";
     const trial = isTrialJob(j);
@@ -227,6 +227,6 @@ export function decide(
     transition(s, j, "running", now);
     s.event("action", id, "pending_exec", now);
     saveCheckpoint(s, j);
-    return j.job_id;
+    return { jobId: j.job_id, outcome: "approved" as const };
   });
 }

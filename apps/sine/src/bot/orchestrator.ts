@@ -406,9 +406,9 @@ export class BotEngine extends Executions {
     });
   }
   decide(input: DecisionRequest) {
-    const id = decide(this.s, this.provider, input, this.clock);
-    if (jobFor(this.s, id).status === "running") this.schedule(id);
-    return id;
+    const result = decide(this.s, this.provider, input, this.clock);
+    if (result.outcome === "approved") this.schedule(result.jobId);
+    return result;
   }
   finish(j: Job) {
     const s = this.s;

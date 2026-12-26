@@ -677,7 +677,7 @@ NodeTest.test(
             cancelTrial(e, p.trialId);
             return { ok: true };
           }
-          if (method === "approvals.decide") return { ok: true, id: e.decide(p) };
+          if (method === "approvals.decide") return { ok: true, id: e.decide(p).jobId };
           NodeAssert.fail("unexpected operation");
         },
       },

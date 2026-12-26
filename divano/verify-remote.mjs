@@ -136,6 +136,22 @@ NodeTest.test(
     await find(".tag.completed").waitFor();
     NodeAssert.equal(await find("#jobs article").count(), 3);
     await capture("Activity");
+    await find("[data-page=inbox]").click();
+    const stale = send();
+    await find(".approve").click();
+    const binding = r.f.binding;
+    r.refresh = async () => {
+      r.f.binding = undefined;
+    };
+    await find("#commit").click();
+    await page.getByText("请求无效或状态已变化", { exact: false }).waitFor();
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(r.f.job(stale).status, "blocked");
+    NodeAssert.equal(r.f.sent.length, 1);
+    NodeAssert.doesNotMatch(await find("#notice").textContent(), /已批准/u);
+    await capture("Revoked");
+    r.f.binding = binding;
+    r.refresh = async () => {};
     const compact = await context.browser().newPage({
       viewport: { width: 320, height: 640 },
       deviceScaleFactor: 2,
@@ -165,7 +181,7 @@ NodeTest.test(
     NodeAssert.equal(await find("#code").inputValue(), "");
     NodeAssert.equal(
       routes.filter(([method, path]) => method === "POST" && path.endsWith("/decide")).length,
-      2,
+      3,
     );
     NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 1);
     NodeAssert.deepEqual(errors, []);

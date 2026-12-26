@@ -306,18 +306,27 @@ async function submit(path, body) {
   buttons();
   notice();
   try {
-    await request(path, body, AbortSignal.timeout(18000));
+    const { outcome } = await request(path, body, AbortSignal.timeout(18000));
     if (session !== grant) return;
     if (path === "jobs") {
       lastJob = undefined;
       prompt.value = "";
       $("#length").textContent = "0 / 2048";
       page("inbox");
-      notice("已派单，请核对待审批内容。");
-    } else
       notice(
-        body.decision === "approve" ? "已批准一次，请在动态中查看执行结果。" : "已拒绝本次请求。",
+        outcome === "needs_approval"
+          ? "已派单，请核对待审批内容。"
+          : outcome === "blocked"
+            ? "任务已暂停，请在 Mac 上核对原账号和模型。"
+            : "请在动态中核对任务状态。",
       );
+    } else if (outcome === "approved" && body.decision === "approve") {
+      notice("已批准一次，请在动态中查看执行结果。");
+    } else if (outcome === "rejected" && body.decision === "reject") {
+      notice("已拒绝本次请求。");
+    } else {
+      notice("未收到确认，未自动重发。请先核对任务动态。");
+    }
   } catch (error) {
     if (session !== grant) return;
     if (error.message === "denied") return forget();

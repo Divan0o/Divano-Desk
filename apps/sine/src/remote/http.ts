@@ -190,10 +190,12 @@ export async function remoteRequest(ctx: Channel, req: Request, res: Response, p
       need(!signal.aborted, denied);
     }
     check();
-    const jobId = decision
+    const result = decision
       ? mobileDecision(engine, access, check, decision[1]!, body)
       : mobileDispatch(engine, access, check, body);
-    json(res, 200, { jobId, ...engine.s.cursor() });
+    // The transaction must commit the revocation before reporting the conflict.
+    need(result.outcome !== "revoked", stale);
+    json(res, 200, { ...result, ...engine.s.cursor() });
   } catch (error) {
     const reason = safeIssue(error);
     if (reason === denied || status === 401) status = 401;

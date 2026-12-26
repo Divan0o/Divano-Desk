@@ -465,6 +465,7 @@ NodeTest.test(
     }
     const res = await r.call("jobs", f.input);
     NodeAssert.equal(res.status, 200);
+    NodeAssert.equal(res.body.outcome, "needs_approval");
     privateHeaders(res);
     const id = res.body.jobId;
     NodeAssert.equal((await r.call("jobs", f.input)).body.jobId, id);
@@ -492,6 +493,7 @@ NodeTest.test(
     const result = await choose(r, ticket);
     privateHeaders(result);
     NodeAssert.equal(result.status, 200);
+    NodeAssert.equal(result.body.outcome, "approved");
     await Promise.all(e.active.values());
     const first = await stream.next();
     NodeAssert.equal(first.events[0].seq, before.cursor_seq + 1);
@@ -749,5 +751,63 @@ NodeTest.test(
       1,
     );
     NodeAssert.equal(r.f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "mobile reports committed revocation after account, checkpoint or trial evidence changes",
+  async (t) => {
+    const r = rig(t),
+      { f } = r,
+      e = f.engine();
+    await r.pair();
+    for (const reason of ["account", "checkpoint", "evidence", "skill"]) {
+      const prev = f.binding;
+      let id;
+      if (reason === "evidence" || reason === "skill") {
+        const trialId = startTrial(e, {
+          botId: f.botId,
+          generation: 1,
+          key: NodeCrypto.randomUUID(),
+          once: true,
+          draft: "- 复核\n- 复核",
+          target: reason === "skill" ? "skills/*.md" : "EXPERIENCE.md",
+        });
+        id = e.s.get("SELECT root_job_id id FROM harness_trials WHERE trial_id=?", trialId).id;
+        await e.active.get(id);
+      } else {
+        id = e.dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+      }
+      const card = (await r.call("inbox")).body.tickets.find((t) => t.jobId === id);
+      NodeAssert.ok(card.revision);
+      r.refresh = async () => {
+        if (reason === "account") f.binding = undefined;
+        if (reason === "checkpoint")
+          e.s.run("UPDATE job_runs SET checkpoint_json=NULL WHERE job_id=?", id);
+        if (reason === "evidence" || reason === "skill")
+          e.s.run(
+            "UPDATE harness_trials SET contrast_summary_md='记录已变更' WHERE root_job_id=?",
+            id,
+          );
+      };
+      const result = await choose(r, card);
+      r.refresh = async () => {};
+      f.binding = prev;
+      const row = e.s.get(
+        "SELECT status, decided_via FROM approval_tickets WHERE ticket_id=?",
+        card.id,
+      );
+      NodeAssert.equal(row.status, "revoked");
+      NodeAssert.equal(row.decided_via, "system_revoke");
+      NodeAssert.equal(f.job(id).status, "blocked");
+      NodeAssert.equal(
+        e.s.get("SELECT count(*) n FROM action_executions WHERE ticket_id=?", card.id).n,
+        0,
+      );
+      NodeAssert.equal(result.status, 409);
+      NodeAssert.equal((await choose(r, card)).status, 409);
+      NodeAssert.ok(!(await r.call("inbox")).body.tickets.some((t) => t.id === card.id));
+    }
+    NodeAssert.equal(f.sent.length, 0);
   },
 );
