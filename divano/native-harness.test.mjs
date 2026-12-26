@@ -900,3 +900,47 @@ NodeTest.test(
     NodeAssert.equal(f.sent.length, 0);
   },
 );
+
+NodeTest.test(
+  "the macOS probe profile denies task reads, edits, forks and even loopback sockets",
+  async (t) => {
+    const f = fixture(t);
+    const box = new Seatbelt();
+    t.after(() => box.close());
+    const root = vault(f);
+    const sample = NodePath.join(root, "fixture.md");
+    NodeFS.writeFileSync(sample, "虚构材料", { mode: 0o600 });
+    // Exercise the exact probe profile with a fixed offline test program.
+    // A missing path, unavailable command or refused socket is not a kernel denial.
+    const program = String.raw`
+    const fs = require("node:fs");
+    const cp = require("node:child_process");
+    const denied = (op) => {
+      try { op(); } catch (err) {
+        if (err.code === "EPERM" || err.code === "EACCES") return;
+      }
+      process.exit(19);
+    };
+    if (Object.keys(process.env).some(k=>!["PATH","__CF_USER_TEXT_ENCODING"].includes(k))) process.exit(20);
+    denied(()=>fs.readFileSync("fixture.md"));
+    denied(()=>fs.writeFileSync("new.md","fixture",{flag:"wx"}));
+    denied(()=>fs.unlinkSync("fixture.md"));
+    denied(()=>{const sub=cp.spawnSync(process.execPath,["-e","process.exit(0)"]);if(sub.error)throw sub.error;});
+    const attempt = require("node:net").connect(9,"127.0.0.1");
+    attempt.once("connect",()=>process.exit(21));
+    attempt.once("error",err=>{
+      denied(()=>{throw err;});
+      process.stdout.write("isolated");
+    });
+   `;
+    const result = await box.launch(
+      root,
+      NodeCrypto.randomUUID(),
+      ["--no-addons", "--disallow-code-generation-from-strings", "-e", program],
+      "contrast",
+    );
+    NodeAssert.equal(result, "isolated");
+    NodeAssert.equal(NodeFS.readFileSync(sample, "utf8"), "虚构材料");
+    NodeAssert.deepEqual(NodeFS.readdirSync(root), ["fixture.md"]);
+  },
+);
