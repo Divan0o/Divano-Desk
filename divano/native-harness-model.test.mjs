@@ -13,6 +13,17 @@ import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
 import { startTrial, cancelTrial, setEvoEnabled } from "../apps/sine/src/bot/harness.ts";
 import { migrationV2 } from "../apps/sine/src/bot/migration.ts";
 import { getTrial } from "../apps/sine/src/bot/projections.ts";
+import {
+  check,
+  quote,
+  goal,
+  reference,
+  domain,
+  patches,
+  lesson,
+  modelRequest,
+  response,
+} from "./harness-fixture.mjs";
 import { fixture, approveLive, settings, plan } from "./bot-fixture.mjs";
 
 NodeTest.test(
@@ -74,55 +85,6 @@ NodeTest.test(
   },
 );
 
-const check = "回退步骤";
-const quote = "- 回退步骤须由值班同事复核";
-const goal = "按清单整理发布说明，逐项核查。";
-const reference = "- 记录发布范围";
-const domain = reference + "\n" + quote;
-const patches = {
-  general: "先按主题分组并复查顺序",
-  domain: "逐条核对发布范围和回退步骤",
-};
-const lesson = "交付发布清单前，按原文逐项核对回退责任。";
-const modelRequest = (f, changes = {}) => ({
-  botId: f.botId,
-  generation: 1,
-  key: NodeCrypto.randomUUID(),
-  once: true,
-  engine: "model",
-  goal,
-  material: quote,
-  checks: [check],
-  ...changes,
-});
-function response(input) {
-  const { phase, target } = input;
-  switch (phase) {
-    case "propose":
-      return {
-        general: { target, patch: patches.general },
-        domain: { target, patch: patches.domain },
-      };
-    case "reference":
-      return reference;
-    case "general":
-      return reference + "\n- 分组核查";
-    case "domain":
-      return domain;
-    case "compose":
-      return {
-        behavioral_contrast: [
-          { variant: "domain", check, quote, observation: "领域版补全了回退责任的核对要求。" },
-        ],
-        adopted_variant: "domain",
-        composed_md: domain,
-      };
-    case "reflect":
-      return { target, strategy: patches.domain, quote, lesson };
-    default:
-      throw new Error("unexpected turn");
-  }
-}
 function fake(f, run = response) {
   const calls = [];
   f.provider.prepare = (job) => {
