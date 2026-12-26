@@ -473,6 +473,20 @@ async function verifyStartup(hasCodex, hasAgy) {
     }
     if (!hasCodex && !hasAgy) {
       await verifyLocalIdentityAndHttp(home);
+      assert.equal((await rpc.request("remote.getStatus")).enabled, false);
+      assert.deepEqual((await rpc.request("remote.listDevices")).devices, []);
+      assert.equal(
+        (await rpc.request("remote.createPairSession", { enable: true, lan: true })).issue,
+        "request",
+      );
+      assert.equal((await rpc.request("remote.revokeDevice", { all: true })).enabled, false);
+      assert.equal(
+        (await fetch("http://127.0.0.1:" + port + "/remote-approval/v1/inbox")).status,
+        404,
+      );
+      console.log(
+        "PASS local-only remote management RPC, off by default, no phone API on loopback",
+      );
       // A valid generic client RPC must be absent from the Sine transport.
       await assert.rejects(rpc.request("server.getSettings"), (err) =>
         /Unknown request tag: server\.getSettings/.test(String(err)),
@@ -989,6 +1003,11 @@ try {
   const args = ["--base-dir", work, "--host", "127.0.0.1", "--port", String(port), "--no-browser"];
   for (const [a, env] of [
     [["--help"], {}],
+    [[...args, "--lan"], {}],
+    [args.map((v) => (v === "127.0.0.1" ? "0.0.0.0" : v)), {}],
+    [args.map((v) => (v === "127.0.0.1" ? "::" : v)), {}],
+    [args, { T3CODE_HOST: "0.0.0.0" }],
+    [args, { SINE_BIND_ADDRESS: "::" }],
     [args.slice(0, -1), {}],
     [args, { DIVANO_DESK: "off" }],
     [args, { T3CODE_LAN: "1" }],
@@ -1003,6 +1022,57 @@ try {
     });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Sine local service/);
+  }
+  for (const script of ["divano/start.mjs", "divano/macos/host.mjs"]) {
+    const result = NodeChildProcess.spawnSync(process.execPath, [join(root, script), "--lan"], {
+      cwd: work,
+      env: { HOME: work },
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /网络设置不安全/u);
+    assert.ok(!result.stderr.includes(work));
+  }
+  const native = join(app, "Contents/MacOS/DivanoDesk");
+  for (const [argv, flags] of [
+    [["--lan"], {}],
+    [["--host=0.0.0.0"], {}],
+    [[], { SINE_REMOTE_BIND: "::" }],
+    [[], { T3CODE_LAN: "1" }],
+  ]) {
+    const result = NodeChildProcess.spawnSync(native, argv, {
+      cwd: work,
+      env: { HOME: work, CFFIXED_USER_HOME: work, ...flags },
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /网络设置不安全/u);
+    assert.ok(!result.stderr.includes(work));
+  }
+  console.log(
+    "PASS native launcher rejects unsafe network arguments before child environment filtering",
+  );
+  const unsafeHome = NodeFS.mkdtempSync(join(work, "bad-config-"));
+  NodeFS.mkdirSync(join(unsafeHome, "userdata"));
+  for (const config of [{ host: "0.0.0.0" }, { network: { bind: "::" } }, { lan: true }]) {
+    NodeFS.writeFileSync(join(unsafeHome, "userdata/settings.json"), JSON.stringify(config), {
+      mode: 0o600,
+    });
+    const check = NodeChildProcess.spawnSync(
+      process.execPath,
+      [entry, ...args.map((v) => (v === work ? unsafeHome : v))],
+      {
+        cwd: work,
+        env: { HOME: unsafeHome, DIVANO_DESK: "local" },
+        encoding: "utf8",
+        timeout: 6000,
+      },
+    );
+    assert.equal(check.status, 1);
+    assert.match(check.stderr, /网络设置不安全/u);
+    assert.ok(!check.stderr.includes(unsafeHome));
   }
   console.log("PASS rejects other commands and remote listener settings");
   const home = NodeFS.mkdtempSync(join(work, "cancel-"));

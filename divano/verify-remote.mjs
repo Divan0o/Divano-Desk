@@ -1,0 +1,173 @@
+// Offline check of the actual mobile shell. Uses a disposable browser profile,
+// a pinned synthetic certificate, and the same TLS/SQLite rig as the Node tests.
+import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
+import * as NodeModule from "node:module";
+import * as NodeTest from "node:test";
+import * as NodePath from "node:path";
+import { privatePort } from "../apps/sine/src/remote/listener.ts";
+import { rig, cert, dns } from "./remote-fixture.mjs";
+
+const { chromium } = NodeModule.createRequire(new URL("../apps/web/package.json", import.meta.url))(
+  "playwright",
+);
+NodeTest.test(
+  "mobile PWA • same-origin pairing, offline resync, one decision, dispatch, revoke",
+  { timeout: 60000 },
+  async (t) => {
+    const r = rig(t);
+    const first = await r.enable();
+    const origin = `https://${dns}:${privatePort}`;
+    const pin = NodeCrypto.createHash("sha256")
+      .update(
+        new NodeCrypto.X509Certificate(cert).publicKey.export({ type: "spki", format: "der" }),
+      )
+      .digest("base64");
+    // A fresh non-incognito profile lets Chrome evaluate installability. Playwright deletes it on close.
+    const context = await chromium.launchPersistentContext("", {
+      channel: "chrome",
+      headless: true,
+      args: [
+        "--disable-background-networking",
+        "--no-proxy-server",
+        "--host-resolver-rules=MAP " + dns + " 127.0.0.1:" + r.port + ", MAP * ~NOTFOUND",
+        "--ignore-certificate-errors-spki-list=" + pin,
+      ],
+      locale: "zh-CN",
+      timezoneId: "Asia/Shanghai",
+      isMobile: true,
+      hasTouch: true,
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+    });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    page.setDefaultTimeout(7500);
+    const errors = [],
+      routes = [];
+    page.on("pageerror", (err) => errors.push(err.name));
+    page.on("console", (msg) => {
+      if (/content.security.policy/iu.test(msg.text())) errors.push("CSP");
+    });
+    context.on("request", (req) => {
+      const u = new URL(req.url());
+      NodeAssert.equal(u.origin, origin);
+      if (u.hash || u.searchParams.has("token")) errors.push("unsafe address");
+      if (u.pathname.startsWith("/remote-approval/v1/")) routes.push([req.method(), u.pathname]);
+    });
+    await page.clock.setFixedTime(r.f.now);
+    const capture = async (name, surface = page) => {
+      const fit = await surface.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+      NodeAssert.ok(fit);
+      if (process.env.SINE_TEST_SCREENSHOTS)
+        await surface.screenshot({
+          path: NodePath.join(process.env.SINE_TEST_SCREENSHOTS, name + ".png"),
+        });
+    };
+    const e = r.f.engine();
+    r.f.binding.model_id = "gpt-5.4";
+    const botId = e.configure({
+      name: "发布协调",
+      slug: "release",
+      model: "gpt-5.4",
+      provider: "codex",
+      files: false,
+    });
+    const send = () =>
+      e.dispatch({
+        botId,
+        key: NodeCrypto.randomUUID(),
+        prompt: "对照本周发布清单，整理已通过的验收项，标注仍需人工核对的部分。",
+      });
+    const old = send();
+    await page.goto(origin + "/#pair=" + first.code);
+    const find = (selector) => page.locator(selector);
+    await find("#pair-form button").waitFor();
+    NodeAssert.equal(page.url(), origin + "/");
+    NodeAssert.equal(await find("#code").inputValue(), first.code);
+    await find("#pair-form button").click();
+    await find(".approve").waitFor();
+    NodeAssert.ok(await page.evaluate(() => window.isSecureContext));
+    NodeAssert.equal(
+      await page.evaluate(async () => Boolean((await navigator.serviceWorker.ready).active)),
+      true,
+    );
+    const cdp = await context.newCDPSession(page);
+    const { installabilityErrors } = await cdp.send("Page.getInstallabilityErrors");
+    NodeAssert.deepEqual(
+      installabilityErrors.map((issue) => issue.errorId),
+      [],
+    );
+    await cdp.detach();
+    NodeAssert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+    NodeAssert.deepEqual(await page.evaluate(() => caches.keys()), []);
+    NodeAssert.ok(!(await page.content()).includes(first.code));
+    NodeAssert.ok(!(await page.content()).includes(r.f.ticket().token));
+    await find(".approve").click();
+    await find("dialog").waitFor();
+    await context.setOffline(true);
+    await page.getByText("已断线", { exact: false }).waitFor();
+    NodeAssert.equal(await find(".approve").count(), 0);
+    NodeAssert.equal(await find("dialog").isVisible(), false);
+    e.cancel(old);
+    await context.setOffline(false);
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(await find(".approve").count(), 0);
+    const id = send();
+    await find(".approve").waitFor();
+    await capture("Mobile");
+    await find(".approve").click();
+    NodeAssert.equal(r.f.sent.length, 0);
+    await find("#commit").click();
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(r.f.sent.length, 1);
+    NodeAssert.equal(r.f.job(id).status, "completed");
+    await find("[data-page=dispatch]").click();
+    await find("#bot").selectOption(botId);
+    await find("#prompt").fill("为下一次例会准备三个讨论提纲。");
+    await capture("Dispatch");
+    await find("#job-form button").click();
+    await find(".reject").waitFor();
+    await find(".reject").click();
+    await find("#commit").click();
+    await page.getByText("已全部处理").waitFor();
+    NodeAssert.equal(r.f.sent.length, 1);
+    await find("[data-page=activity]").click();
+    await find(".tag.completed").waitFor();
+    NodeAssert.equal(await find("#jobs article").count(), 3);
+    await capture("Activity");
+    const compact = await context.browser().newPage({
+      viewport: { width: 320, height: 640 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+      colorScheme: "dark",
+      locale: "zh-CN",
+      timezoneId: "Asia/Shanghai",
+    });
+    compact.setDefaultTimeout(7500);
+    await compact.clock.setFixedTime(r.f.now);
+    const second = await r.manage("createPairSession");
+    await compact.goto(origin);
+    await compact.locator("#pair-form button").waitFor();
+    await capture("Pairing", compact);
+    await compact.locator("#code").fill(second.pair.code.toLowerCase());
+    await compact.locator("#pair-form button").click();
+    await compact.getByText("已全部处理").waitFor();
+    await compact.locator("[data-page=activity]").click();
+    await compact.locator(".tag.completed").waitFor();
+    await capture("Compact", compact);
+    await compact.close();
+    const device = (await r.manage("listDevices")).devices[0];
+    NodeAssert.ok((await find("#session").textContent()).includes(device.id.slice(0, 6)));
+    await r.manage("revokeDevice", { deviceId: device.id });
+    await find("#pair-form button").waitFor();
+    NodeAssert.equal(await find("#code").inputValue(), "");
+    NodeAssert.equal(
+      routes.filter(([method, path]) => method === "POST" && path.endsWith("/decide")).length,
+      2,
+    );
+    NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 1);
+    NodeAssert.deepEqual(errors, []);
+  },
+);
