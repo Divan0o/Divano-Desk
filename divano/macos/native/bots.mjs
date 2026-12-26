@@ -395,9 +395,95 @@ export function openBots(c) {
   c.extra.add(() => inbox.stop?.());
   return inbox.queue(() => inbox.snapshot(true));
 }
+const remoteMethods = new Set([
+  "remote.getStatus",
+  "remote.createPairSession",
+  "remote.listDevices",
+  "remote.revokeDevice",
+]);
+const remoteIssues = {
+  policy: "本机管理策略不允许远程审批。",
+  network: "当前无法核实 Tailscale 私网。请检查 Mac 客户端和网络。",
+  bind: "无法锁定私网接口，请核对 Tailscale 或端口占用。",
+  certificate: "无法取得私网证书，请检查 MagicDNS、HTTPS 和证书权限。",
+  request: "远程审批状态已变化，请刷新后再试。",
+  pair: "配对已失效或设备已满，请刷新设备列表。",
+  unavailable: messages.unavailable,
+};
+async function manageRemote(c, a) {
+  const { op: _op, method, requestId: _id, ...payload } = a;
+  const keys = Object.keys(payload);
+  need(
+    method === "remote.revokeDevice"
+      ? keys.length === 1 && (payload.all === true || isUUID(payload.deviceId))
+      : keys.length === 0 ||
+          (method === "remote.createPairSession" && keys.length === 1 && payload.enable === true),
+    messages[0],
+  );
+  const result = await c.rpc.request(method, payload);
+  need(
+    result?.ok === true && typeof result.enabled === "boolean",
+    Object.hasOwn(remoteIssues, result?.issue) ? remoteIssues[result.issue] : failed,
+  );
+  const { enabled, origin, pairExpiresAt, devices, pair, problem } = result;
+  if (!enabled)
+    return {
+      enabled,
+      devices: [],
+      notice: Object.hasOwn(remoteIssues, problem) ? remoteIssues[problem] : "",
+    };
+  need(
+    typeof origin === "string" &&
+      origin.length <= 270 &&
+      /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,4}ts\.net:41874$/u.test(origin),
+    failed,
+  );
+  const display = { enabled, origin };
+  if (pairExpiresAt !== undefined) {
+    need(Number.isSafeInteger(pairExpiresAt), failed);
+    display.pairExpiresAt = pairExpiresAt;
+  }
+  if (method === "remote.createPairSession") {
+    need(
+      typeof pair?.code === "string" &&
+        /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$/u.test(pair.code) &&
+        Number.isSafeInteger(pairExpiresAt) &&
+        pair.expiresAt === pairExpiresAt,
+      remoteIssues.pair,
+    );
+    display.code = pair.code;
+  }
+  if (method !== "remote.getStatus") {
+    need(Array.isArray(devices) && devices.length <= 8, failed);
+    display.devices = devices.map(({ id, name, createdAt, expiresAt }) => {
+      need(
+        isUUID(id) &&
+          ["iPhone", "iPad", "Android", "移动设备"].includes(name) &&
+          Number.isSafeInteger(createdAt) &&
+          Number.isSafeInteger(expiresAt) &&
+          expiresAt > createdAt,
+        failed,
+      );
+      return { id, name, createdAt, expiresAt };
+    });
+  }
+  return display;
+}
 export async function handleBot(c, a) {
   const inbox = connections.get(c);
   if (!isUUID(a.requestId)) return;
+  // Certificate acquisition must never stall approval deltas or a local stop.
+  if (remoteMethods.has(a.method)) {
+    let remote, issue;
+    try {
+      need(inbox && !c.closed && !c.waitingForHello, messages.unavailable);
+      remote = await manageRemote(c, a);
+    } catch (error) {
+      issue = safeIssue(error);
+    }
+    if (!c.closed) c.emit("botResult", { requestId: a.requestId, remote, issue });
+    return;
+  }
   let id, issue;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);

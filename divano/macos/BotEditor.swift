@@ -9,6 +9,7 @@ struct BotEditor: View {
       BotSettings(model: model, bots: bots, current: editor).id(editor.id)
     } else {
       ResidentControl(model: model, bots: bots)
+      RemoteApprovalControl(model:model, remote:bots.remote)
       Button("新建 Bot") { bots.editor = SineItem() }.buttonStyle(QuietButton(hot: true))
       ForEach(bots.bots) { bot in
         HStack {

@@ -249,3 +249,80 @@ NodeTest.test(
     NodeAssert.ok(!JSON.stringify(events).includes(token));
   },
 );
+
+NodeTest.test(
+  "local pairing bridge restricts request and presentation fields and never republishes a pairing code",
+  async () => {
+    const calls = [],
+      results = [];
+    const device = NodeCrypto.randomUUID();
+    const origin = "https://mac.demo.ts.net:41874";
+    const pair = { code: "ABCD2345EFGH", expiresAt: 1700000120000 };
+    const result = {
+      ok: true,
+      enabled: true,
+      origin,
+      pair,
+      pairExpiresAt: pair.expiresAt,
+      token: "not-for-display",
+      devices: [
+        {
+          id: device,
+          name: "iPhone",
+          createdAt: 1700000000000,
+          expiresAt: 1700000900000,
+          secret: "not-for-display",
+        },
+      ],
+    };
+    const c = {
+      extra: new Set(),
+      emit: (event, data) => {
+        if (event === "botResult") results.push(data);
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        async request(method, payload) {
+          if (method === "jobs.getTrackSnapshot")
+            return { daemon_epoch: NodeCrypto.randomUUID(), cursor_seq: 1, data: { tickets: [] } };
+          calls.push({ method, payload });
+          return result;
+        },
+      },
+    };
+    await openBots(c);
+    const send = async (method, extra = {}) => {
+      await handleBot(c, {
+        op: "bot",
+        requestId: NodeCrypto.randomUUID(),
+        method: "remote." + method,
+        ...extra,
+      });
+      return results.at(-1);
+    };
+    for (const args of [
+      ["getStatus", { host: "::" }],
+      ["createPairSession", { enable: true, lan: true }],
+      ["revokeDevice", { all: true, deviceId: device }],
+      ["listDevices", { token: "x" }],
+    ])
+      NodeAssert.ok((await send(...args)).issue);
+    NodeAssert.equal(calls.length, 0);
+    const paired = await send("createPairSession", { enable: true });
+    NodeAssert.equal(paired.remote.code, pair.code);
+    NodeAssert.deepEqual(calls[0].payload, { enable: true });
+    NodeAssert.equal((await send("getStatus")).remote.code, undefined);
+    const list = await send("listDevices");
+    NodeAssert.ok(!JSON.stringify(list).includes(pair.code));
+    NodeAssert.equal(list.remote.devices[0].id, device);
+    await send("revokeDevice", { deviceId: device });
+    NodeAssert.deepEqual(calls.at(-1).payload, { deviceId: device });
+    result.origin = "https://malformed.invalid/?private-not-for-display";
+    NodeAssert.ok((await send("getStatus")).issue);
+    result.origin = origin;
+    result.devices[0].name = "/private/Users/not-for-display";
+    NodeAssert.ok((await send("listDevices")).issue);
+    NodeAssert.ok(!JSON.stringify(results).includes("not-for-display"));
+  },
+);

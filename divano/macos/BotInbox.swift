@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
+  let remote = RemotePairing()
   private struct Projection {
     var tickets = [SineItem]()
     var jobs = [SineItem]()
@@ -80,6 +81,7 @@ import SwiftUI
     reading = ""
   }
   func disconnected() {
+    remote.clear()
     clearReader()
     comparing = false
     clearTrials()
@@ -91,6 +93,7 @@ import SwiftUI
   }
   func receive(_ event: String, _ data: SineItem, model: SineSession) {
     if event == "botResult" {
+      if remote.receive(data) { return }
       guard busy, data["requestId"] == pending else { return }
       pending = ""
       issue = data["issue"]
@@ -151,6 +154,7 @@ import SwiftUI
       return
     }
     if data.flag("reset") || !data["issue"].isEmpty {
+      remote.clear()
       clearReader()
       comparing = false
       clearTrials()
