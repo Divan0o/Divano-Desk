@@ -10,6 +10,7 @@ export function modelConsent(root: Job, plan: ModelPlan) {
   return text(
     [
       "L3 · " + root.model_id + " · " + plan.k + " 轮 · 预计 " + calls + " 次模型调用",
+      "沿用原账号和模型，通过 Codex · OpenAI 单次请求发送，中断后不自动重发。",
       "每轮提出策略、生成三份回答并对照。仅在有实测改进且允许提案时再反思一次。",
       "仅向上列模型发送下方输入与本次中间结果。仅用临时只读沙箱（--sandbox read-only），禁用外网、搜索和全部工具。",
       "本次不写入改进。" + plan.target + " 的变更须另行审批。",

@@ -4978,7 +4978,7 @@ import SwiftUI
     grant["title"] = title
     grant["card"] = live["card"].replacingOccurrences(of:live["title"],with:title)
     grant["rationale"] = "仅授权本次模型对照，预计每轮消耗普通任务 3–4 倍额度。"
-    grant["prompt"] = "L3 · 离线测试模型 · 1 轮 · 预计 5–6 次模型调用\n临时只读沙箱（--sandbox read-only），禁用外网、搜索和全部工具。\n任务目标\n" + goal
+    grant["prompt"] = "L3 · 离线测试模型 · 1 轮 · 预计 5–6 次模型调用\n沿用原账号和模型，通过 Codex · OpenAI 单次请求发送，中断后不自动重发。\n临时只读沙箱（--sandbox read-only），禁用外网、搜索和全部工具。\n任务目标\n" + goal
     fixture["trials"] = [trial]
     fixture["tickets"] = [grant]
     model.receive("botInbox",fixture)

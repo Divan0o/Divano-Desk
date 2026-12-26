@@ -64,7 +64,11 @@ export function stageText(binary: string, j: Job): Worker {
     // Only the approved stdin may supply private context. The CLI can
     // otherwise append the workspace, skill catalog and host memories.
     ...[
-      'model_provider="openai"',
+      // The CLI's built-in transport can silently replay a dropped stream
+      // before reporting an error. Keep OpenAI's native login and endpoint
+      // selection, with no socket fallback or HTTP / stream retries.
+      'model_provider="sine_openai_once"',
+      'model_providers.sine_openai_once={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false,request_max_retries=0,stream_max_retries=0}',
       "model_reasoning_effort=" + JSON.stringify(j.thinking_level),
       "sandbox_workspace_write.network_access=false",
       "mcp_servers={}",

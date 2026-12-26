@@ -76,7 +76,8 @@ export function assertTextCommand(args, model) {
   ])
     NodeAssert.ok(args.includes(flag));
   for (const config of [
-    'model_provider="openai"',
+    'model_provider="sine_openai_once"',
+    'model_providers.sine_openai_once={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false,request_max_retries=0,stream_max_retries=0}',
     "project_doc_max_bytes=0",
     "mcp_servers={}",
     "include_environment_context=false",

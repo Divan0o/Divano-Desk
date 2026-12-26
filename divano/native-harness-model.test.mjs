@@ -136,7 +136,17 @@ NodeTest.test(
     NodeAssert.equal(f.job(root).status, "needs_approval");
     NodeAssert.equal(f.ticket().kind, "harness.authorize");
     NodeAssert.equal(e.s.get("SELECT risk_level FROM approval_tickets").risk_level, "L3");
-    for (const part of ["5–6", goal, quote, "只读", "--sandbox read-only", "工具", "外网"])
+    for (const part of [
+      "5–6",
+      goal,
+      quote,
+      "只读",
+      "--sandbox read-only",
+      "工具",
+      "外网",
+      "Codex · OpenAI",
+      "不自动重发",
+    ])
       NodeAssert.ok(f.ticket().prompt.includes(part), part);
     NodeAssert.equal(e.s.all("SELECT * FROM action_executions").length, 0);
     f.provider.binding = binding;
