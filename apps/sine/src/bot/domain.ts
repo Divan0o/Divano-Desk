@@ -11,6 +11,7 @@ export type Binding = {
 export type Bot = Binding & {
   bot_id: string;
   auto_trigger_enabled: number;
+  evo_enabled: number;
   slug: string;
   display_name: string;
   status: string;

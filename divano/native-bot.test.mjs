@@ -4,6 +4,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import * as NodeSqlite from "node:sqlite";
+import { migrationV1 } from "../apps/sine/src/bot/migration.ts";
+import { BotStore } from "../apps/sine/src/bot/store.ts";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
 import { extract, saveSkill } from "../apps/sine/src/bot/skills.ts";
@@ -127,13 +130,71 @@ function fixture(t, cliHome = false) {
 }
 
 NodeTest.test(
-  "empty v1 initializes all dependencies and directly dispatches a manual job",
+  "upgrade real v1 in place twice without losing a job, approval, receipt or cursor",
+  (t) => {
+    const home = NodeFS.mkdtempSync(
+      NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-v1-"),
+    );
+    t.after(() => NodeFS.rmSync(home, { recursive: true, force: true }));
+    const dir = NodePath.join(home, "sine-daemon");
+    NodeFS.mkdirSync(dir, { mode: 0o700 });
+    const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "sine-daemon.sqlite"));
+    db.exec(migrationV1);
+    db.exec(`
+  INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at)
+    VALUES('first','bot','b','created','{}',1);
+  INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,provider_id,model_id,autonomy_tier,capability_json,budget_json,created_at,updated_at)
+    VALUES('b','legacy','原助手','active','legacy','codex','test','L0_READONLY','{}','{}',1,1);
+  INSERT INTO job_runs(job_id,bot_id,root_job_id,trigger_source,status,title,input_prompt,objective_digest,workspace_mode,auth_generation,provider_id,model_id,created_at,updated_at)
+    VALUES('j','b','j','desktop_chat','completed','手动任务','历史输入','digest','task_folder',1,'codex','test',2,3);
+  INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,preview_json,options_json,status,decision_token,auth_generation,expires_at,created_at)
+    VALUES('t','j','b','L3','provider.send','批准一次','已同意','{}','hash','{}','[]','approved','offline',1,3,2);
+  INSERT INTO action_executions(action_id,job_id,ticket_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,receipt_json,created_at,updated_at)
+    VALUES('a','j','t','b','provider.send','test','{}','hash','key',1,'confirmed_success','{"id":"done"}',2,3);`);
+    const rows = new Map(
+      ["bots", "job_runs", "approval_tickets", "action_executions", "daemon_events"].map((name) => [
+        name,
+        db.prepare("SELECT * FROM " + name).get(),
+      ]),
+    );
+    db.close();
+    for (let turn = 0; turn < 2; turn++) {
+      const s = new BotStore(home);
+      try {
+        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 2);
+        NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
+        NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
+        NodeAssert.equal(s.get("SELECT evo_enabled FROM bots").evo_enabled, 0);
+        for (const [name, row] of rows)
+          NodeAssert.deepEqual(
+            s.get("SELECT " + Object.keys(row).join(",") + " FROM " + name),
+            row,
+          );
+        const insert = (k, root = "j") =>
+          s.run(
+            "INSERT INTO harness_trials(trial_id,root_job_id,bot_id,mode,budget_k,status,candidate_ids_json,created_at,updated_at) VALUES('trial',?,'b','parallel',?,'queued','[]',1,1)",
+            root,
+            k,
+          );
+        for (const k of [0, 1.5, 3]) NodeAssert.throws(() => insert(k), /CHECK/);
+        NodeAssert.throws(() => insert(1, "gone"), /FOREIGN KEY/);
+        NodeAssert.equal(insert(2), 1);
+        s.run("DELETE FROM harness_trials");
+      } finally {
+        s.db.close();
+      }
+    }
+  },
+);
+
+NodeTest.test(
+  "empty v2 initializes all dependencies and directly dispatches a manual job",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
       s = e.s;
     const before = s.get("PRAGMA user_version");
-    NodeAssert.equal(before.user_version, 1);
+    NodeAssert.equal(before.user_version, 2);
     for (const [p, n] of Object.entries({
       foreign_keys: 1,
       busy_timeout: 4000,
@@ -156,6 +217,7 @@ NodeTest.test(
         "bots",
         "daemon_events",
         "handoff_edges",
+        "harness_trials",
         "job_runs",
         "runlog_entries",
       ],
