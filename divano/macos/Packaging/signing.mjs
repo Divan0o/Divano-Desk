@@ -106,6 +106,7 @@ function sign(app) {
     "MacOS/DeskNotes",
     "MacOS/sine",
     "MacOS/SineRename",
+    "MacOS/SineTailnet",
     "Resources/divano/release.json",
   ]) {
     const path = join(contents, relative);
@@ -143,6 +144,12 @@ function sign(app) {
     "--identifier",
     identifier + ".rename",
     join(contents, "MacOS/SineRename"),
+  ]);
+  run("/usr/bin/codesign", [
+    ...opts,
+    "--identifier",
+    identifier + ".tailnet",
+    join(contents, "MacOS/SineTailnet"),
   ]);
   run("/usr/bin/codesign", [...opts, app]);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
