@@ -41,7 +41,7 @@ function advance(e: BotEngine, rootId: string) {
   const { s } = e,
     now = e.clock(),
     root = live(e, rootId);
-  const { plan, jobs, result, next } = modelState(s, root);
+  const { plan, result, next, jobs } = modelState(s, root);
   if (result) {
     for (const worker of plan.workers) {
       const control = live(e, worker.analysis);
@@ -59,17 +59,28 @@ function advance(e: BotEngine, rootId: string) {
     );
     return [];
   }
-  // Staging and claim share the transaction. An existing unfinished row
-  // therefore has unknown delivery after a crash and must never be retried.
-  need(next.every((t) => !t.action) && sameExperience(s, root.bot_id, plan.prior), stale);
-  return next.map((turn) => {
-    const job = jobs.get(turn.jobId);
-    need(job && validCheckpoint(s, job), stale);
-    if (job.status === "queued") transition(s, job, "running", now);
-    const j = live(e, turn.jobId);
-    const action = claimModel(s, j, e.provider, turn, now);
-    return { turn, action };
-  });
+  // A durable unfinished claim may have reached the provider. Never retry it.
+  need(
+    next.every((t) => {
+      const job = jobs.get(t.jobId);
+      return !t.action && job && validCheckpoint(s, job);
+    }) && sameExperience(s, root.bot_id, plan.prior),
+    stale,
+  );
+  return next;
+}
+
+// Claim only this turn, immediately before preparing its process. A synchronous
+// failure can cancel the rest of the batch before they acquire ledger rows.
+function claimTurn(e: BotEngine, turn: ModelTurn) {
+  const s = e.s;
+  const job = jobFor(s, turn.jobId);
+  if (job.status === "cancelled") return;
+  const now = e.clock();
+  need(validCheckpoint(s, job), stale);
+  if (job.status === "queued") transition(s, job, "running", now);
+  const j = live(e, turn.jobId);
+  return { j, action: claimModel(s, j, e.provider, turn, now) };
 }
 
 function fail(e: BotEngine, rootId: string) {
@@ -140,9 +151,19 @@ function record(
   }
 }
 
-async function send(e: BotEngine, turn: ModelTurn, action: Action) {
+async function send(e: BotEngine, rootId: string, turn: ModelTurn) {
   const { s } = e;
-  const j = live(e, turn.jobId);
+  if (e.closing) return;
+  let claimed;
+  try {
+    claimed = s.tx(() => claimTurn(e, turn));
+  } catch {
+    // Stop siblings now, before Promise.all observes a rejected promise.
+    s.tx(() => fail(e, rootId));
+    return;
+  }
+  if (!claimed) return;
+  const { j, action } = claimed;
   let receipt: Receipt | undefined;
   let started = false;
   try {
@@ -174,7 +195,7 @@ export async function runModel(e: BotEngine, a: Action) {
     while (!e.closing) {
       const batch = s.tx(() => advance(e, a.job_id));
       if (!batch.length) return;
-      await Promise.all(batch.map(({ turn, action }) => send(e, turn, action)));
+      await Promise.all(batch.map((turn) => send(e, a.job_id, turn)));
     }
   } catch {
     // The existing descendant stop path converts every unreceipted send

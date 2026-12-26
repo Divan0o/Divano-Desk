@@ -1360,3 +1360,55 @@ NodeTest.test(
     NodeAssert.equal(calls.length, 0);
   },
 );
+
+NodeTest.test(
+  "a failed prepare never claims later probes or invents an uncertain send",
+  async (t) => {
+    for (const mode of ["sequential", "parallel"])
+      for (const position of ["reference", "general", "domain", "missing"]) {
+        const f = fixture(t),
+          e = f.engine(),
+          calls = fake(f);
+        const prepare = f.provider.prepare;
+        f.provider.prepare = (job) => {
+          if (position === "missing")
+            return stageText(NodePath.join(f.root, "absent-model-executable"), job);
+          if (JSON.parse(job.input_prompt).phase === position)
+            throw new Error("fixture preparation error");
+          return prepare(job);
+        };
+        const r = start(f, { mode });
+        await approveLive(e, r.root_job_id);
+        const probes = ["reference", "general", "domain"],
+          n = position === "missing" ? 0 : probes.indexOf(position);
+        const sent = position === "missing" ? [] : ["propose", ...probes.slice(0, n)];
+        const checkState = () => {
+          NodeAssert.deepEqual(
+            calls.map((c) => c.input.phase),
+            sent,
+          );
+          const rows = allCalls(f);
+          NodeAssert.deepEqual(
+            rows.map((a) => JSON.parse(a.payload_json).phase),
+            [...sent, position === "missing" ? "propose" : position],
+          );
+          const last = rows.at(-1);
+          NodeAssert.equal(last.status, "confirmed_failed");
+          NodeAssert.equal(JSON.parse(last.receipt_json).outcome, "not_sent");
+          const unknown = rows.filter((a) => a.status === "outcome_unknown");
+          NodeAssert.equal(unknown.length, mode === "parallel" ? n : 0);
+          NodeAssert.equal(
+            f
+              .engine()
+              .snapshot()
+              .jobs.filter((j) => j.status === "needs_verification").length,
+            unknown.length,
+          );
+          NodeAssert.equal(f.engine().workers.size, 0);
+        };
+        checkState();
+        await f.restart();
+        checkState();
+      }
+  },
+);

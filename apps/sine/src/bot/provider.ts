@@ -118,6 +118,12 @@ export function stageText(binary: string, j: Job): Worker {
     detached: true,
     env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: process.env.LANG, NO_COLOR: "1" },
   });
+  // A failed spawn has no pid and cannot have received any stdin. Absorb
+  // Node's deferred error event, and fail preparation before send is entered.
+  if (child.pid === undefined) {
+    child.once("error", () => {});
+    need(false, unavailable);
+  }
   let sent = false,
     released = false;
   let timeout: AbortSignal | undefined;
