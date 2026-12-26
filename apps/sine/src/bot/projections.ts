@@ -1,3 +1,8 @@
+import { trialLimits } from "../../../../packages/contracts/src/sineHarness.ts";
+import type { Variant } from "./contrast.ts";
+import { modelProgress } from "./modelProof.ts";
+import { sourceStatusSql, harnessText } from "./harnessInput.ts";
+import { roundVariants } from "./modelProtocol.ts";
 import type { BotSnapshot } from "@t3tools/contracts";
 import { checkedTrialProof } from "./trialProof.ts";
 import { botFor, jobFor } from "./domain.ts";
@@ -33,6 +38,7 @@ export function botViews(s: BotStore, id?: string) {
 export function pending(s: BotStore, now: number) {
   return pendingReviews(s, now).map(
     ({
+      localOnly: _localOnly,
       risk: _risk,
       active: _active,
       binding: _binding,
@@ -46,6 +52,7 @@ export function pending(s: BotStore, now: number) {
 export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
   return s.all<
     Snapshot["tickets"][number] & {
+      localOnly: number;
       risk: "L2" | "L3";
       active: number;
       binding: string;
@@ -55,6 +62,7 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
   >(
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
        t.payload_sha256 binding,
+       (json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL) localOnly,
        EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
        CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
        t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
@@ -74,13 +82,14 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
    COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,
    j.thread_id threadId, EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,
    j.created_at createdAt,j.updated_at updatedAt,j.routine_id routineId,
-   json_extract(j.scope_json,'$.harness') trialId,json_extract(j.scope_json,'$.role') variant,
+   json_extract(j.scope_json,'$.harness') trialId,json_extract(j.scope_json,'$.round') trialRound,json_extract(j.scope_json,'$.role') variant,
    CASE WHEN json_extract(j.artifacts_json,'$[0].name')='result.md' THEN 'result.md'
      WHEN j.status='completed' AND a.action_kind='worktree.merge' THEN '已合并改动'
      WHEN j.status='completed' AND a.action_kind='experience.append' THEN 'EXPERIENCE.md'
      WHEN j.status='completed' AND a.action_kind='skill.draft' THEN '实测技能'
      WHEN j.status='completed' AND a.action_kind='routine.prompt' THEN '例程提示词'
      WHEN j.status='completed' AND a.action_kind='memory.append' THEN 'MEMORY.md' ELSE NULL END artifact,
+   ${sourceStatusSql} sourceStatus,
    j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
    a.action_id actionId,a.action_kind actionKind,a.attempt_count attempt,a.status execution,${receipt} receipt,
    CASE WHEN a.action_kind='provider.send' AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via') IS NULL
@@ -89,10 +98,21 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
 function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
-  return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => ({
-    ...j,
-    providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
-  }));
+  return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => {
+    let sourceStatus = j.sourceStatus;
+    if (sourceStatus === "available") {
+      try {
+        harnessText(j.reply, trialLimits.input);
+      } catch {
+        sourceStatus = "unverified";
+      }
+    }
+    return {
+      ...j,
+      sourceStatus,
+      providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
+    };
+  });
 }
 function logged(items: readonly JobView[]) {
   return [
@@ -241,8 +261,16 @@ function trialViews(s: BotStore, where: string, ...args: (string | number)[]): T
     .all<StoredView>(
       `SELECT t.trial_id id,t.bot_id botId,t.root_job_id rootJobId,
     t.ref_job_id refJobId,t.candidate_ids_json candidateIds,t.mode,t.budget_k k,t.status,
-    t.adopted_variant adopted,t.created_at createdAt,t.updated_at updatedAt FROM harness_trials t ` +
-        where,
+    t.engine,g.status authorizationStatus,p.action_kind proposalKind,
+    CASE WHEN p.status='pending' AND EXISTS(SELECT 1 FROM approval_tickets prior WHERE prior.job_id=t.root_job_id AND prior.status='conflict') THEN 'reconfirm'
+      WHEN p.status='approved' AND r.status='completed' AND a.status='confirmed_success' THEN 'applied'
+      WHEN p.status='approved' AND r.status IN ('failed','blocked','cancelled','needs_verification') THEN r.status
+      ELSE p.status END proposalStatus,
+    t.adopted_variant adopted,t.created_at createdAt,t.updated_at updatedAt FROM harness_trials t
+    JOIN job_runs r ON r.job_id=t.root_job_id
+    LEFT JOIN approval_tickets g ON g.ticket_id=t.authorization_ticket_id AND g.job_id=t.root_job_id
+    LEFT JOIN approval_tickets p ON p.ticket_id=t.proposal_ticket_id AND p.job_id=t.root_job_id
+    LEFT JOIN action_executions a ON a.ticket_id=p.ticket_id AND a.job_id=t.root_job_id ` + where,
       ...args,
     )
     .map((row) => {
@@ -287,8 +315,34 @@ export function listTrials(s: BotStore, p: Pick<List, "botId" | "beforeId" | "li
 export function getTrial(s: BotStore, id: string) {
   const [t] = trialViews(s, "WHERE t.trial_id=?", id);
   need(t, invalid);
-  const variants: { id: "reference" | "general" | "domain" | "combined"; output: string }[] = [];
-  if (t.status !== "completed") return { ...t, summary: null, variants };
+  const variants: { id: Variant; output: string }[] = [];
+  if (t.status !== "completed") {
+    const partial = t.engine === "model" && (t.status === "failed" || t.status === "cancelled");
+    return {
+      ...t,
+      adopted: null,
+      summary: null,
+      variants,
+      rounds: [],
+      lesson: null,
+      ...(partial ? { progress: modelProgress(s, jobFor(s, t.rootJobId)) } : {}),
+    };
+  }
   const proof = checkedTrialProof(s, jobFor(s, t.rootJobId));
-  return { ...t, summary: proof.summary, variants: proof.variants };
+  const rounds = (proof.rounds ?? []).map((r) => ({
+    round: r.round,
+    general: r.strategies.general,
+    domain: r.strategies.domain,
+    adopted: r.adopted,
+    rationale: r.rationale,
+    variants: roundVariants(r),
+  }));
+  return {
+    ...t,
+    summary: proof.summary,
+    variants: proof.variants,
+    rounds,
+    ...(proof.selectedRound ? { selectedRound: proof.selectedRound } : {}),
+    lesson: proof.lesson || null,
+  };
 }

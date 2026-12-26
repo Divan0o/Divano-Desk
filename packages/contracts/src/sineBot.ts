@@ -1,3 +1,4 @@
+import { trialVariants, trialRounds, modelPhases, turnStates } from "./sineHarness.ts";
 import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
@@ -90,6 +91,7 @@ const jobView = Schema.Struct({
   updatedAt: Schema.Int,
   routineId: optionalText,
   trialId: optionalText,
+  trialRound: Schema.NullOr(Schema.Int),
   variant: optionalText,
   artifact: optionalText,
   depth: Schema.Int,
@@ -105,6 +107,9 @@ const jobView = Schema.Struct({
   issue: optionalText,
   actionId: optionalText,
   actionKind: optionalText,
+  sourceStatus: Schema.optional(
+    Schema.NullOr(Schema.Literals(["available", "stale", "unverified"])),
+  ),
   providerThreadId: optionalText,
   attempt: Schema.NullOr(Schema.Number),
   execution: optionalText,
@@ -142,7 +147,19 @@ const jobPage = Schema.Struct({
   beforeId: optionalText,
   loggedThreads: Schema.Array(Schema.String),
 });
+const variantName = Schema.Literals(trialVariants);
+const outputs = Schema.Array(Schema.Struct({ id: variantName, output: Schema.String }));
+export const HarnessProgress = Schema.Struct({
+  round: Schema.Literals(trialRounds),
+  phase: Schema.Literals(modelPhases),
+  status: Schema.Literals(turnStates),
+  output: Schema.optional(Schema.String),
+});
 const trialFields = {
+  engine: Schema.Literals(["deterministic", "model"]),
+  authorizationStatus: optionalText,
+  proposalStatus: optionalText,
+  proposalKind: optionalText,
   id: Schema.String,
   botId: Schema.String,
   rootJobId: Schema.String,
@@ -251,10 +268,18 @@ export const SineBotRpcGroup = RpcGroup.make(
       Schema.Struct({
         ...trialFields,
         summary: optionalText,
-        variants: Schema.Array(
+        variants: outputs,
+        lesson: optionalText,
+        selectedRound: Schema.optional(Schema.Int),
+        progress: Schema.optional(Schema.Array(HarnessProgress)),
+        rounds: Schema.Array(
           Schema.Struct({
-            id: Schema.Literals(["reference", "general", "domain", "combined"]),
-            output: Schema.String,
+            round: Schema.Int,
+            general: Schema.String,
+            domain: Schema.String,
+            adopted: variantName,
+            rationale: Schema.String,
+            variants: outputs,
           }),
         ),
       }),

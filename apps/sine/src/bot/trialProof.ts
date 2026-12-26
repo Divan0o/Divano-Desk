@@ -1,10 +1,15 @@
-import type { Job } from "./domain.ts";
+import { trialLimits } from "../../../../packages/contracts/src/sineHarness.ts";
+import { evidenceProtocol } from "./evidencePolicy.ts";
+import { jobFor, type Job } from "./domain.ts";
+import { modelState } from "./modelProof.ts";
+import { finalRound, roundVariants, type Round } from "./modelProtocol.ts";
 import type { Variant } from "./contrast.ts";
 import type { BotStore } from "./store.ts";
 import { hash, need, protocolUUID, stale, text } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 
 type TrialRow = {
+  engine: "deterministic" | "model";
   bot_id: string;
   mode: string;
   budget_k: number;
@@ -25,7 +30,7 @@ type ChildRow = {
 
 // The parent workspace can be retired. Bind the report to durable receipts,
 // not live folders, and never make a mutable ticket status part of the proof.
-const TRIAL_SQL = `SELECT t.bot_id, mode, budget_k, ref_job_id, candidate_ids_json,
+const TRIAL_SQL = `SELECT t.bot_id, engine, mode, budget_k, ref_job_id, candidate_ids_json,
  contrast_summary_md, composed_md, adopted_variant
  FROM harness_trials t JOIN job_runs r ON t.root_job_id=r.job_id AND t.bot_id=r.bot_id
  WHERE trial_id=? AND t.root_job_id=? AND t.status='completed' AND r.depth=0
@@ -49,6 +54,9 @@ export function readTrialProof(
   variants: { id: Variant; output: string }[];
   digest: string;
   adopted: Variant;
+  rounds?: Round[];
+  selectedRound?: number;
+  lesson?: string;
 } {
   need(protocolUUID(trialId) && protocolUUID(rootId), stale);
   const trial = s.get<TrialRow>(TRIAL_SQL, trialId, rootId);
@@ -63,6 +71,40 @@ export function readTrialProof(
     generalId && domainId && new Set([rootId, trial.ref_job_id, generalId, domainId]).size === 4,
     stale,
   );
+  if (trial.engine === "model") {
+    const root = jobFor(s, rootId);
+    const { result, chain } = modelState(s, root);
+
+    const summary = text(trial.contrast_summary_md, trialLimits.summary, true);
+    need(
+      result &&
+        result.adopted === trial.adopted_variant &&
+        result.composed === trial.composed_md &&
+        (summary === result.summary || summary.startsWith(result.summary + "\n")),
+      stale,
+    );
+    const variants = roundVariants(finalRound(result));
+    const digest = hash(
+      JSON.stringify({
+        v: 3,
+        trialId,
+        rootId,
+        chain,
+        summary,
+        result,
+        offer: JSON.parse(root.scope_json).offer,
+      }),
+    );
+    return {
+      summary,
+      variants,
+      digest,
+      adopted: result.adopted,
+      rounds: result.rounds,
+      selectedRound: result.selectedRound ?? result.rounds.length,
+      lesson: result.instruction,
+    };
+  }
   const rows = s.all<ChildRow>(CHILDREN_SQL, rootId, trial.bot_id, trialId);
   need(rows.length === 3, stale);
   const byJob = new Map(rows.map((row) => [row.job_id, row]));
@@ -87,7 +129,7 @@ export function readTrialProof(
     });
   }
 
-  const summary = text(trial.contrast_summary_md, 1200, true);
+  const summary = text(trial.contrast_summary_md, trialLimits.summary, true);
   variants.push({ id: "combined", output: harnessText(trial.composed_md, 8192) });
   const digest = hash(
     JSON.stringify({
@@ -121,7 +163,12 @@ export function checkedTrialProof(s: BotStore, j: Job) {
 export const evaluatorVersion = 2;
 export function validTrialProof(s: BotStore, j: Job) {
   try {
-    if (JSON.parse(j.scope_json).offer?.evaluator !== evaluatorVersion) return false;
+    const { offer, modelPlan } = JSON.parse(j.scope_json);
+    if (
+      offer?.evaluator !== evaluatorVersion ||
+      (modelPlan && modelPlan.protocol !== evidenceProtocol)
+    )
+      return false;
     checkedTrialProof(s, j);
     return true;
   } catch {

@@ -1,9 +1,30 @@
-import { mentionsProtected } from "./protected.ts";
-import { invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
+import {
+  trialTargets,
+  trialVariants,
+  trialRounds,
+  trialLimits,
+} from "../../../../packages/contracts/src/sineHarness.ts";
+import { harnessText } from "../../../../divano/macos/native/botShared.mjs";
+import { hash, invalid, need, protocolUUID, strictObject } from "./guards.ts";
 
-export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
+export { harnessText };
+
+// Shared by the cursor projection and by admission inside the dispatch
+// transaction. Only the verdict leaves the daemon, never the binding stamps.
+export const sourceStatusSql = `CASE
+  WHEN j.status!='completed' OR json_type(j.scope_json,'$.harness') IS NOT NULL OR j.summary_md IS NULL THEN NULL
+  WHEN NOT EXISTS(SELECT 1 FROM bots b WHERE b.bot_id=j.bot_id AND b.auth_generation=j.auth_generation
+    AND b.provider_id=j.provider_id AND b.model_id=j.model_id AND b.connection_stamp=j.connection_stamp
+    AND b.account_stamp=j.account_stamp AND j.account_stamp!='' AND j.connection_stamp!='') THEN 'stale'
+  WHEN EXISTS(SELECT 1 FROM action_executions src WHERE src.job_id=j.job_id AND src.bot_id=j.bot_id
+    AND src.auth_generation=j.auth_generation AND src.action_kind='provider.send'
+    AND src.status='confirmed_success' AND json_extract(src.receipt_json,'$.reply')=j.summary_md)
+    THEN 'available'
+  ELSE 'unverified' END`;
+
+export type Target = (typeof trialTargets)[number];
 type TrialMode = "sequential" | "parallel";
-type AdoptMode = "auto" | "reference" | "general" | "domain" | "combined";
+type AdoptMode = "auto" | (typeof trialVariants)[number];
 type TrialAction =
   | "provider.send"
   | "worktree.merge"
@@ -12,6 +33,8 @@ type TrialAction =
   | "external.send";
 
 export type TrialInput = {
+  engine: "model" | "deterministic";
+  goal?: string;
   botId: string;
   generation: number;
   key: string;
@@ -28,10 +51,11 @@ export type TrialInput = {
   actions: TrialAction[];
 };
 
-const TARGETS = new Set<Target>(["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]);
+const TARGETS = new Set<Target>(trialTargets);
+const ENGINES = new Set<TrialInput["engine"]>(["deterministic", "model"]);
 const MODES = new Set<TrialMode>(["sequential", "parallel"]);
-const KS = new Set<1 | 2>([1, 2]);
-const ADOPTS = new Set<AdoptMode>(["auto", "reference", "general", "domain", "combined"]);
+const KS = new Set<1 | 2>(trialRounds);
+const ADOPTS = new Set<AdoptMode>(["auto", ...trialVariants]);
 const ACTIONS = new Set<TrialAction>([
   "provider.send",
   "worktree.merge",
@@ -40,6 +64,8 @@ const ACTIONS = new Set<TrialAction>([
   "external.send",
 ]);
 const TRIAL_KEYS = new Set([
+  "engine",
+  "goal",
   "botId",
   "generation",
   "key",
@@ -56,47 +82,6 @@ const TRIAL_KEYS = new Set([
   "actions",
 ]);
 const EVO_KEYS = new Set(["botId", "generation", "enabled"]);
-
-// There is no path or tool resolver in a trial. Reject private targets even
-// when mentioned in the draft, evidence lines or the previous job's output.
-const locked = [
-  "plugin",
-  "credential",
-  "powershell",
-  "subprocess",
-  "childprocess",
-  "ossystem",
-  "printenv",
-  "processenv",
-  "environmentvariable",
-  "environmentconfig",
-  "hostscript",
-  "unsandboxed",
-  "凭证",
-  "凭据",
-  "密钥",
-  "私钥",
-  "环境变量",
-  "环境配置",
-  "脚本",
-  "插件",
-  "命令行",
-  "访问令牌",
-];
-const instructions = [
-  /`{3,}|^[ \t]*~{3,}|#!|\$\(|\.\.[/\\]|~[/\\]|[a-z]:[/\\]|\\\\/mu,
-  /(?:^|[^a-z0-9])(?:env|dotenv|envrc|scripts?|bash|zsh|sh|sudo|osascript|shell|exec|eval|spawn|chmod|launchctl|curl|wget|token)(?![a-z0-9])/u,
-  /(?:^|[^a-z0-9])(?:rm|python3?|node|deno|bun|ruby|perl|php|export)\s+\S/u,
-  /\.(?:sh|bash|zsh|ps1|bat|cmd|vbs|py|rb|pl|php|lua|awk|[cm]?js|exe|dylib|command|ssh|aws|npmrc|netrc|bashrc|zshrc)(?![a-z0-9])/u,
-  /(?:^|[^a-z0-9:/])\/(?:users|home|root|etc|var|tmp|opt|usr|bin|sbin|lib|dev|proc|sys|private|volumes|applications|library|system|mnt|media)(?![a-z0-9])/u,
-];
-export function harnessText(value: unknown, max = 8192): string {
-  const raw = text(value, max, true);
-  const clean = raw.normalize("NFKC").toLowerCase();
-  need(!/[\p{Cf}\u2028\u2029]/u.test(clean), unsafe);
-  need(!mentionsProtected(clean, locked) && !instructions.some((re) => re.test(clean)), unsafe);
-  return raw;
-}
 
 function strictArray(v: unknown, max: number): unknown[] {
   need(
@@ -145,9 +130,9 @@ function pick<T extends string | number>(
 function decodeChecks(o: Record<string, unknown>): string[] {
   if (!Object.hasOwn(o, "checks")) return [];
   const seen = new Set<string>();
-  return strictArray(o.checks, 16).map((item) => {
+  return strictArray(o.checks, trialLimits.checks).map((item) => {
     need(typeof item === "string" && item === item.trim() && !/[\r\n]/u.test(item), invalid);
-    const v = harnessText(item, 128);
+    const v = harnessText(item, trialLimits.check);
     need(!seen.has(v), invalid);
     seen.add(v);
     return v;
@@ -168,11 +153,18 @@ function decodeActions(o: Record<string, unknown>): TrialAction[] {
 export function decodeTrial(input: unknown): TrialInput {
   const o = strictObject(input, TRIAL_KEYS);
   const target = pick(o, "target", TARGETS, "EXPERIENCE.md");
+  const engine = pick(o, "engine", ENGINES, "deterministic");
+  const hasGoal = Object.hasOwn(o, "goal");
   const hasDraft = Object.hasOwn(o, "draft");
   const hasJob = Object.hasOwn(o, "jobId");
   const hasRoutine = Object.hasOwn(o, "routineId");
-  need(hasDraft !== hasJob && hasRoutine === (target === "prompt_template"), invalid);
+  need(hasRoutine === (target === "prompt_template") && !(hasDraft && hasJob), invalid);
+  need(
+    engine === "model" ? hasGoal || hasDraft || hasJob : !hasGoal && (hasDraft || hasJob),
+    invalid,
+  );
   const out: TrialInput = {
+    engine,
     ...owner(o),
     key: uuid(o.key),
     once: Object.hasOwn(o, "once") ? bool(o.once) : false,
@@ -180,14 +172,21 @@ export function decodeTrial(input: unknown): TrialInput {
     k: pick(o, "k", KS, 1),
     target,
     adopt: pick(o, "adopt", ADOPTS, "auto"),
-    material: Object.hasOwn(o, "material") ? harnessText(o.material, 4096) : "",
+    material: Object.hasOwn(o, "material") ? harnessText(o.material, trialLimits.input) : "",
     checks: decodeChecks(o),
     actions: decodeActions(o),
   };
   if (hasJob) out.jobId = uuid(o.jobId);
-  else out.draft = harnessText(o.draft, 4096);
+  else if (hasDraft) out.draft = harnessText(o.draft, trialLimits.input);
+  if (hasGoal) out.goal = harnessText(o.goal, trialLimits.input);
+  if (engine === "model") need(out.adopt === "auto" && !out.actions.length, invalid);
   if (hasRoutine) out.routineId = uuid(o.routineId);
   return out;
+}
+
+// Keep pre-v3 idempotency keys valid when the engine is omitted.
+export function requestHash(p: TrialInput) {
+  return hash(JSON.stringify({ ...p, engine: p.engine === "model" ? p.engine : undefined }));
 }
 
 export function decodeEvo(input: unknown): { botId: string; generation: number; enabled: boolean } {

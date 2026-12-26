@@ -6,6 +6,7 @@ import SwiftUI
   let remote = RemotePairing()
   private struct Projection {
     var tickets = [SineItem]()
+    var ticketNotice = ""
     var jobs = [SineItem]()
     var bots = [SineItem]()
     var routines = [SineItem]()
@@ -18,6 +19,7 @@ import SwiftUI
   }
   @Published private var projection = Projection()
   var tickets: [SineItem] { projection.tickets }
+  var ticketNotice: String { projection.ticketNotice }
   var jobs: [SineItem] { projection.jobs }
   var bots: [SineItem] { projection.bots }
   var routines: [SineItem] { projection.routines }
@@ -48,7 +50,7 @@ import SwiftUI
       let current = trials.first(where: { $0.id == focusTrial }),
       !["queued", "running"].contains(current["status"]) else { return }
     focusTrial = ""
-    if current["status"] == "completed" {
+    if current.hasTrialReport {
       send(model, "harness.getTrial", ["trialId": current.id])
     }
   }
@@ -165,7 +167,7 @@ import SwiftUI
       return
     }
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
-    projection = Projection(tickets: data.items("tickets"), jobs: data.items("jobs"),
+    projection = Projection(tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
@@ -282,8 +284,9 @@ struct BotPanel: View {
       if mode == "bots" {
         BotEditor(model: model, bots: bots)
       } else if mode == "botInbox" {
+        if !bots.ticketNotice.isEmpty { Text(verbatim: bots.ticketNotice).font(.callout).foregroundStyle(Ink.warning) }
         let conversations = rooms.directory.inboxRooms
-        if conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
+        if bots.ticketNotice.isEmpty && conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
         if let selected = bots.jobs.first(where: { $0.id == bots.target }),
            bots.tickets.contains(where: { $0["jobId"] == selected.id }) || selected["status"] == "needs_verification" {
           ConversationStream.botContext(model, selected)

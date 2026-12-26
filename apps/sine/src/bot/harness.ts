@@ -1,5 +1,11 @@
+import { trialLimits, probeRoles } from "../../../../packages/contracts/src/sineHarness.ts";
+import { evidenceProtocol } from "./evidencePolicy.ts";
+import { requestApproval } from "./approvals.ts";
+import { library, type Experience } from "./experience.ts";
+import { modelConsent } from "./modelProof.ts";
+import type { ModelPlan, Role, ProbeRole } from "./modelProtocol.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { prepareProbe, type ProbeInput } from "./contrast.ts";
+import { prepareProbe, type ProbeInput, variantLabels } from "./contrast.ts";
 import { actionsFor, authorized, botFor, jobFor, sameBinding, transition } from "./domain.ts";
 import {
   hash,
@@ -11,18 +17,22 @@ import {
   safeIssue,
   experienceFull,
 } from "./guards.ts";
-import { decodeEvo, decodeTrial, harnessText } from "./harnessInput.ts";
+import {
+  decodeEvo,
+  decodeTrial,
+  harnessText,
+  requestHash,
+  sourceStatusSql,
+} from "./harnessInput.ts";
 import { assertAction, claimAction, settle, stageProbe } from "./ledger.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { NodeCrypto } from "./platform.ts";
 import { fitsBudget } from "./policy.ts";
-import { approvedRecipes, composeTrial } from "./reflection.ts";
+import { composeTrial } from "./reflection.ts";
 
-type Variant = "reference" | "general" | "domain";
 type TrialInput = ReturnType<typeof decodeTrial>;
 type ProbePlan = ReturnType<typeof prepareProbe>;
 type TrialRow = { trial_id: string; root_job_id: string; status: string };
-type ChildSpec = { variant: Variant; role: Variant; title: string };
 type RunCtx = {
   trialId: string;
   rootId: string;
@@ -35,11 +45,6 @@ type RunCtx = {
 };
 
 const PROBE_KIND = "harness.probe";
-const SPECS: readonly ChildSpec[] = [
-  { variant: "reference", role: "reference", title: "Ref" },
-  { variant: "general", role: "general", title: "通用" },
-  { variant: "domain", role: "domain", title: "领域" },
-];
 
 function parseObject(raw: string): Record<string, unknown> | undefined {
   try {
@@ -72,7 +77,7 @@ function isCoordScope(raw: string, trialId: string): boolean {
   return sc?.harness === trialId && sc.role === "coordinator" && sc.effective === "L0_READONLY";
 }
 
-function isChildScope(raw: string, trialId: string, role: Variant, planHash: string): boolean {
+function isChildScope(raw: string, trialId: string, role: ProbeRole, planHash: string): boolean {
   const sc = parseObject(raw);
   return (
     sc?.harness === trialId &&
@@ -82,28 +87,27 @@ function isChildScope(raw: string, trialId: string, role: Variant, planHash: str
   );
 }
 
-function sourceDraft(e: BotEngine, botId: string, gen: number, jobId: string | undefined): string {
+function sourceDraft(
+  e: BotEngine,
+  botId: string,
+  gen: number,
+  jobId: string | undefined,
+  model: boolean,
+): string {
   need(jobId, invalid);
   const src = jobFor(e.s, jobId);
-  const sc = src.scope_json ? parseObject(src.scope_json) : {};
+  const source = e.s.get<{ state: string | null }>(
+    `SELECT ${sourceStatusSql} state FROM job_runs j WHERE j.job_id=?`,
+    jobId,
+  );
   need(
     src.bot_id === botId &&
       src.auth_generation === gen &&
-      src.status === "completed" &&
-      sc !== undefined &&
-      sc.harness === undefined &&
-      authorized(e.s, src, e.provider),
+      source?.state === "available" &&
+      (model ? sameBinding(src, botFor(e.s, botId)) : authorized(e.s, src, e.provider)),
     stale,
   );
-  const sent = actionsFor(e.s, src.job_id).some(
-    (a) =>
-      a.action_kind === "provider.send" &&
-      a.status === "confirmed_success" &&
-      typeof a.receipt_json === "string" &&
-      parseObject(a.receipt_json)?.reply === src.summary_md,
-  );
-  need(sent, stale);
-  return harnessText(src.summary_md, 4096);
+  return harnessText(src.summary_md, trialLimits.input);
 }
 
 function failTrial(e: BotEngine, rootId: string) {
@@ -126,7 +130,7 @@ function currentRoot(e: BotEngine, ctx: RunCtx) {
 
 function currentChild(e: BotEngine, ctx: RunCtx, i: number) {
   const id = ctx.childIds[i],
-    spec = SPECS[i],
+    spec = probeRoles[i],
     digest = ctx.planHashes[i];
   need(id && spec && digest, invalid);
   const child = jobFor(e.s, id);
@@ -135,7 +139,7 @@ function currentChild(e: BotEngine, ctx: RunCtx, i: number) {
       child.parent_job_id === ctx.rootId &&
       child.root_job_id === ctx.rootId &&
       child.depth === 1 &&
-      isChildScope(child.scope_json, ctx.trialId, spec.role, digest) &&
+      isChildScope(child.scope_json, ctx.trialId, spec, digest) &&
       authorized(e.s, child, e.provider) &&
       validCheckpoint(e.s, child),
     stale,
@@ -188,7 +192,7 @@ function finalizeTrial(e: BotEngine, ctx: RunCtx, outputs: readonly string[]) {
         stale,
       );
     }
-    need(outputs.length === SPECS.length, invalid);
+    need(outputs.length === probeRoles.length, invalid);
     composeTrial(e, root, ctx.p, ctx.input, outputs, e.clock(), ctx.overCapacity);
   });
 }
@@ -210,7 +214,7 @@ async function runTrial(e: BotEngine, ctx: RunCtx) {
       );
       e.s.event("harness_trial", ctx.trialId, "running", now);
     });
-    for (const i of SPECS.keys()) {
+    for (const i of probeRoles.keys()) {
       const task = runChild(e, ctx, i);
       inFlight.push(task);
       if (ctx.p.mode === "sequential") await task;
@@ -253,7 +257,7 @@ export function startTrial(e: BotEngine, raw: unknown): string {
   const p = decodeTrial(raw);
   const res = e.s.tx(() => {
     need(!e.closing, unavailable);
-    const req = hash(JSON.stringify(p));
+    const req = requestHash(p);
     const b = botFor(e.s, p.botId);
     need(b.status === "active" && b.auth_generation === p.generation, stale);
     need(b.evo_enabled === 1 || p.once, invalid);
@@ -270,9 +274,17 @@ export function startTrial(e: BotEngine, raw: unknown): string {
           protocolUUID(sc.harness),
         invalid,
       );
-      return { duplicate: true as const, trialId: sc.harness as string };
+      return { deferred: true as const, trialId: sc.harness as string };
     }
-    need(fitsBudget(1, 0, fanoutLimit(b.budget_json), SPECS.length), invalid);
+    need(
+      fitsBudget(
+        1,
+        0,
+        fanoutLimit(b.budget_json),
+        p.engine === "model" ? trialLimits.workersPerRound * p.k : probeRoles.length,
+      ),
+      invalid,
+    );
     if (p.target === "prompt_template") {
       need(p.routineId, invalid);
       need(
@@ -285,100 +297,138 @@ export function startTrial(e: BotEngine, raw: unknown): string {
         stale,
       );
     }
-    need(sameBinding(b, e.provider.binding(b.provider_id, b.model_id)), unavailable);
-    const draft =
-      p.draft !== undefined
-        ? harnessText(p.draft)
-        : sourceDraft(e, b.bot_id, b.auth_generation, p.jobId);
+    // Model trials collect consent against the stored binding only. A live
+    // provider connection is neither queried nor prepared at enrollment.
+    const model = p.engine === "model";
+    need(sameBinding(b, model ? b : e.provider.binding(b.provider_id, b.model_id)), unavailable);
+    const source = p.jobId ? sourceDraft(e, b.bot_id, b.auth_generation, p.jobId, model) : p.draft;
     let prior: ProbeInput["prior"] = [],
+      experience: Experience | null = null,
+      omittedExperience = false,
       overCapacity = false;
     if (b.autonomy_tier !== "L0_READONLY") {
       try {
-        prior = approvedRecipes(e, b.bot_id);
+        const approved = library(e.s, b.bot_id, !model);
+        omittedExperience = approved.omitted;
+        prior = approved.recipes;
+        experience = approved.prior;
       } catch (error) {
         if (safeIssue(error) !== experienceFull) throw error;
         overCapacity = true;
       }
     }
+    const trialId = NodeCrypto.randomUUID(),
+      now = e.clock();
+    const rootId = e.enqueue({ botId: b.bot_id, key: p.key, prompt: "行为对照" });
+    const scope = {
+      harness: trialId,
+      role: "coordinator",
+      effective: "L0_READONLY",
+      request: req,
+      target: p.target,
+      ...(omittedExperience ? { omittedExperience } : {}),
+      ...(!model && prior.length ? { experienceDigest: experience?.fileSha256 } : {}),
+    };
+    const child = (role: Role, title: string, proof: { round: number } | { plan: string }) => {
+      const id = e.enqueue({ botId: b.bot_id, key: NodeCrypto.randomUUID(), prompt: title });
+      e.s.run(
+        "UPDATE job_runs SET scope_json=?,parent_job_id=?,root_job_id=?,depth=1 WHERE job_id=?",
+        JSON.stringify({ harness: trialId, role, effective: "L0_READONLY", ...proof }),
+        rootId,
+        rootId,
+        id,
+      );
+      const j = jobFor(e.s, id);
+      need(model ? sameBinding(j, b) : authorized(e.s, j, e.provider), stale);
+      saveCheckpoint(e.s, j);
+      return id;
+    };
+    const queue = (ids: string[], modelPlan?: ModelPlan) => {
+      need(ids[0] && ids.length === 3, invalid);
+      e.s.run(
+        "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+        JSON.stringify({ ...scope, modelPlan }),
+        rootId,
+      );
+      let root = jobFor(e.s, rootId);
+      need(model ? sameBinding(root, b) : authorized(e.s, root, e.provider), stale);
+      transition(e.s, root, "running", now);
+      root = jobFor(e.s, rootId);
+      saveCheckpoint(e.s, root);
+      e.s.run(
+        "INSERT INTO harness_trials (trial_id,root_job_id,bot_id,mode,budget_k,status,ref_job_id,candidate_ids_json,created_at,updated_at,engine) VALUES (?,?,?,?,?,'queued',?,?,?,?,?)",
+        trialId,
+        rootId,
+        b.bot_id,
+        p.mode,
+        p.k,
+        ids[0],
+        JSON.stringify(ids.slice(1)),
+        now,
+        now,
+        p.engine,
+      );
+      e.s.event("harness_trial", trialId, "queued", now);
+      if (modelPlan)
+        requestApproval(e.s, root, now, undefined, {
+          kind: "harness.authorize",
+          preview: modelConsent(root, modelPlan),
+        });
+    };
+    if (p.engine === "model") {
+      const goal = harnessText(
+        p.goal ?? (p.jobId ? jobFor(e.s, p.jobId).input_prompt : source),
+        trialLimits.input,
+      );
+      const history = p.jobId || p.goal ? (source ?? "") : "";
+      const workers = Array.from({ length: p.k }, (_, i) => {
+        const round = i + 1;
+        const lane = (role: Role, title: string) =>
+          child(role, title + " · 第 " + round + " 轮", { round });
+        return {
+          analysis: lane("analysis", "策略与核对"),
+          reference: lane("reference", variantLabels.reference),
+          general: lane("general", variantLabels.general),
+          domain: lane("domain", variantLabels.domain),
+        };
+      });
+      const last = workers.at(-1)!;
+      queue([last.reference, last.general, last.domain], {
+        protocol: evidenceProtocol,
+        goal,
+        history,
+        material: p.material,
+        checks: p.checks,
+        prior: experience,
+        writable: b.autonomy_tier !== "L0_READONLY",
+        overCapacity,
+        target: p.target,
+        ...(p.routineId ? { routineId: p.routineId } : {}),
+        mode: p.mode,
+        k: p.k,
+        workers,
+      });
+      return { deferred: true as const, trialId };
+    }
     const input: ProbeInput = {
-      draft,
+      draft: harnessText(source),
       material: p.material,
       checks: p.checks,
       prior,
     };
-    const plans = SPECS.map((spec) => prepareProbe(input, spec.variant, p.k));
-    const trialId = NodeCrypto.randomUUID();
-    const now = e.clock();
-    const rootId = e.enqueue({ botId: b.bot_id, key: p.key, prompt: "行为对照" });
-    e.s.run(
-      "UPDATE job_runs SET scope_json=? WHERE job_id=?",
-      JSON.stringify({
-        harness: trialId,
-        role: "coordinator",
-        effective: "L0_READONLY",
-        request: req,
-        target: p.target,
-      }),
-      rootId,
+    const plans = probeRoles.map((spec) => prepareProbe(input, spec, p.k));
+    const planHashes = plans.map((plan) => hash(JSON.stringify(plan)));
+    const childIds = probeRoles.map((spec, i) =>
+      child(spec, variantLabels[spec], { plan: planHashes[i]! }),
     );
-    let root = jobFor(e.s, rootId);
-    need(authorized(e.s, root, e.provider), stale);
-    transition(e.s, root, "running", now);
-    root = jobFor(e.s, rootId);
-    saveCheckpoint(e.s, root);
-    const childIds: string[] = [];
-    const planHashes: string[] = [];
-    for (let i = 0; i < SPECS.length; i++) {
-      const spec = SPECS[i];
-      const plan = plans[i];
-      need(spec && plan, invalid);
-      const planHash = hash(JSON.stringify(plan));
-      const childId = e.enqueue({
-        botId: b.bot_id,
-        key: NodeCrypto.randomUUID(),
-        prompt: spec.title,
-      });
-      e.s.run(
-        "UPDATE job_runs SET scope_json=?, parent_job_id=?, root_job_id=?, depth=1 WHERE job_id=?",
-        JSON.stringify({
-          harness: trialId,
-          role: spec.role,
-          effective: "L0_READONLY",
-          plan: planHash,
-        }),
-        rootId,
-        rootId,
-        childId,
-      );
-      const child = jobFor(e.s, childId);
-      need(authorized(e.s, child, e.provider), stale);
-      saveCheckpoint(e.s, child);
-      childIds.push(childId);
-      planHashes.push(planHash);
-    }
-    const refJobId = childIds[0];
-    need(refJobId && childIds.length === 3, invalid);
-    e.s.run(
-      "INSERT INTO harness_trials (trial_id, root_job_id, bot_id, mode, budget_k, status, ref_job_id, candidate_ids_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      trialId,
-      rootId,
-      b.bot_id,
-      p.mode,
-      p.k,
-      "queued",
-      refJobId,
-      JSON.stringify(childIds.slice(1)),
-      now,
-      now,
-    );
-    e.s.event("harness_trial", trialId, "queued", now);
+    queue(childIds);
     return {
-      duplicate: false as const,
+      deferred: false as const,
       trialId,
       ctx: { trialId, rootId, childIds, planHashes, plans, input, overCapacity, p },
     };
   });
-  if (!res.duplicate) {
+  if (!res.deferred) {
     // All child workspace leases outlive composition and its receipt checks.
     const ids = [res.ctx.rootId, ...res.ctx.childIds];
     const work = Promise.resolve()
@@ -411,8 +461,17 @@ export function cancelTrial(e: BotEngine, trialId: string): void {
 // probe as a normal provider job, or replay it on the user's behalf.
 export function recoverTrials(e: BotEngine) {
   e.s.tx(() => {
+    // Old approvals did not bind a constrained reflection. Keep completed
+    // history readable but never continue a superseded model plan.
+    for (const row of e.s.all<{ root_job_id: string }>(
+      `SELECT t.root_job_id FROM harness_trials t JOIN job_runs j ON j.job_id=t.root_job_id
+       WHERE t.engine='model' AND json_extract(j.scope_json,'$.modelPlan.protocol') IS NOT ?
+       AND (j.status='needs_approval' OR (j.status='running' AND t.status IN ('queued','running')))`,
+      evidenceProtocol,
+    ))
+      if (!e.active.has(row.root_job_id)) e.stop(row.root_job_id, e.clock());
     for (const row of e.s.all<TrialRow>(
-      "SELECT root_job_id FROM harness_trials WHERE status IN ('queued','running')",
+      "SELECT root_job_id FROM harness_trials WHERE engine='deterministic' AND status IN ('queued','running')",
     ))
       if (!e.active.has(row.root_job_id)) failTrial(e, row.root_job_id);
   });

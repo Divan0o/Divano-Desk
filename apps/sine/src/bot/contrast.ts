@@ -1,4 +1,11 @@
-export type Variant = "reference" | "general" | "domain" | "combined";
+import type { trialVariants } from "../../../../packages/contracts/src/sineHarness.ts";
+export type Variant = (typeof trialVariants)[number];
+export const variantLabels: Record<Variant, string> = {
+  reference: "Ref",
+  general: "通用",
+  domain: "领域",
+  combined: "组合",
+};
 export type Recipe = "dedupe" | "coverage";
 export type ProbeInput = {
   draft: string;

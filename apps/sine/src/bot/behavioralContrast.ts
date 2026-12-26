@@ -1,4 +1,6 @@
+import { trialVariants as VARIANTS } from "../../../../packages/contracts/src/sineHarness.ts";
 import {
+  variantLabels as LABEL,
   improves,
   observe,
   prepareProbe,
@@ -11,14 +13,6 @@ import {
 import { invalid, need, text } from "./guards.ts";
 import { harnessText, type TrialInput } from "./harnessInput.ts";
 
-const VARIANTS: readonly Variant[] = ["reference", "general", "domain", "combined"];
-const LABEL: Record<Variant, string> = {
-  reference: "Ref",
-  general: "通用",
-  domain: "领域",
-  combined: "组合",
-};
-const RANK: Record<Variant, number> = { reference: 0, general: 1, domain: 2, combined: 3 };
 const RECIPE_LABEL: Record<Recipe, string> = { dedupe: "去重", coverage: "补漏" };
 // Group only measured counters. Raw drafts, material and outputs always
 // pass the unchanged privacy checks, including the four-digit code rule.
@@ -77,7 +71,7 @@ export function behavioralContrast(
     (a, b) =>
       metrics[b].covered - metrics[a].covered ||
       metrics[a].duplicates - metrics[b].duplicates ||
-      RANK[a] - RANK[b],
+      VARIANTS.indexOf(a) - VARIANTS.indexOf(b),
   );
 
   const best = candidates[0];

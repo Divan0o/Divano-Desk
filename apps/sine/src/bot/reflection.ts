@@ -1,9 +1,13 @@
-import { evaluatorVersion, readTrialProof, validTrialProof } from "./trialProof.ts";
+import {
+  trialWrites as kinds,
+  trialLimits,
+} from "../../../../packages/contracts/src/sineHarness.ts";
+import { evaluatorVersion, readTrialProof } from "./trialProof.ts";
 import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
 import { botFor, jobFor, transition, type Job, type Action } from "./domain.ts";
-import { memory } from "./files.ts";
+import { library, contextBudget, partialContext } from "./experience.ts";
 import {
   hash,
   invalid,
@@ -13,21 +17,16 @@ import {
   text,
   unsafe,
   routineUnavailable,
+  localError,
   libraryFull,
   experienceFull,
 } from "./guards.ts";
-import { harnessText, type TrialInput, type Target } from "./harnessInput.ts";
+import { harnessText, requestHash, type TrialInput, type Target } from "./harnessInput.ts";
 import { assertAction, claimAction, localReceipt } from "./ledger.ts";
 import { previewAppend, reapprove } from "./memory.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { dryRun, installDraft } from "./skills.ts";
 
-const kinds = {
-  "EXPERIENCE.md": "experience.append",
-  "MEMORY.md": "memory.append",
-  "skills/*.md": "skill.draft",
-  prompt_template: "routine.prompt",
-} as const;
 type Offer = {
   evaluator: typeof evaluatorVersion;
   kind: (typeof kinds)[Target];
@@ -36,48 +35,8 @@ type Offer = {
   routineId?: string;
 };
 
-// Text edited by a human, even if phrased as an instruction, never becomes
-// executable. Reuse only the two built-in transforms proven by this bot's
-// approved and receipted entries still present verbatim in the library.
 export function approvedRecipes(e: BotEngine, id: string): Recipe[] {
-  const { s } = e;
-  const bot = botFor(s, id);
-  const { body } = memory(s.vault(bot), "EXPERIENCE.md");
-  if (!body) return [];
-  const entries = new Set(harnessText(body, 16384).split("\n"));
-  const result = new Set<Recipe>();
-  for (const row of s.all<{
-    root: string;
-    scope: string;
-    digest: string;
-    receipt: string;
-    action: string;
-  }>(
-    `SELECT j.job_id root,j.scope_json scope,json_extract(a.payload_json,'$.scope') digest,
-      json_extract(a.receipt_json,'$.id') receipt,a.action_id action
-     FROM harness_trials t JOIN job_runs j ON j.job_id=t.root_job_id
-     JOIN approval_tickets p ON p.ticket_id=t.proposal_ticket_id AND p.job_id=j.job_id AND p.status='approved'
-     JOIN action_executions a ON a.ticket_id=p.ticket_id AND a.job_id=j.job_id AND a.payload_sha256=p.payload_sha256
-     WHERE t.bot_id=? AND t.status='completed' AND t.adopted_variant!='reference'
-       AND j.status='completed' AND j.auth_generation=? AND a.action_kind='experience.append'
-       AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via')='desktop'
-     ORDER BY t.created_at DESC LIMIT 128`,
-    id,
-    bot.auth_generation,
-  )) {
-    if (row.receipt !== row.action || hash(row.scope) !== row.digest) continue;
-    const offer: Offer = JSON.parse(row.scope).offer;
-    if (
-      offer.kind !== "experience.append" ||
-      !entries.has(offer.addition) ||
-      !validTrialProof(s, jobFor(s, row.root))
-    )
-      continue;
-    for (const rule of offer.recipes)
-      if (rule === "dedupe" || rule === "coverage") result.add(rule);
-    if (result.size === 2) break;
-  }
-  return [...result];
+  return library(e.s, id).recipes;
 }
 
 function skill(j: Job, offer: Offer) {
@@ -163,14 +122,23 @@ export function composeTrial(
   now: number,
   overCapacity: boolean,
 ) {
+  need(JSON.parse(j.scope_json).request === requestHash(p) && j.bot_id === p.botId, stale);
+  publishTrial(e, j, p, behavioralContrast(p, input, outputs), outputs, now, overCapacity);
+}
+
+export function publishTrial(
+  e: BotEngine,
+  j: Job,
+  p: Pick<TrialInput, "target" | "routineId">,
+  result: ReturnType<typeof behavioralContrast>,
+  outputs: readonly string[],
+  now: number,
+  overCapacity: boolean,
+) {
   const { s } = e;
   const scope = JSON.parse(j.scope_json);
-  const result = behavioralContrast(p, input, outputs);
   const { adopted, recipes, instruction, evidence } = result;
-  need(
-    s.db.isTransaction && scope.request === hash(JSON.stringify(p)) && j.bot_id === p.botId,
-    stale,
-  );
+  need(s.db.isTransaction && scope.target === p.target, stale);
   const number = s.get<{ n: number }>(
     "SELECT rowid n FROM harness_trials WHERE trial_id=?",
     scope.harness,
@@ -181,7 +149,7 @@ export function composeTrial(
   );
   const readonly = botFor(s, j.bot_id).autonomy_tier === "L0_READONLY";
   let offer: Offer | undefined =
-    recipes.length && evidence && instruction && !readonly && !overCapacity
+    (recipes.length || scope.modelPlan) && evidence && instruction && !readonly && !overCapacity
       ? {
           evaluator: evaluatorVersion,
           kind: kinds[p.target],
@@ -195,13 +163,19 @@ export function composeTrial(
   let file: ReturnType<typeof previewAppend> | undefined;
   let draft: ReturnType<typeof prompt>;
   let notice = overCapacity ? experienceFull : readonly ? "当前为只读档位，不生成写入提案。" : "";
+  if (offer?.kind === "experience.append" && Buffer.byteLength(offer.addition) > contextBudget) {
+    notice = safeIssue(localError("本条经验超过 2,048 字节，无法整条复用，未生成写入提案。"));
+    offer = undefined;
+  }
   if (offer && (p.target === "EXPERIENCE.md" || p.target === "MEMORY.md")) {
     try {
       file = previewAppend(s, j, p.target, offer.addition);
     } catch (error) {
       const issue = safeIssue(error);
-      if (issue !== libraryFull && issue !== experienceFull) throw error;
-      notice = issue;
+      if (p.target === "EXPERIENCE.md" && issue === unsafe)
+        notice = safeIssue(localError("经验库未通过写入检查，已保留对照报告，未生成写入提案。"));
+      else if (issue === libraryFull || issue === experienceFull) notice = issue;
+      else throw error;
       offer = undefined;
     }
   }
@@ -212,7 +186,11 @@ export function composeTrial(
       offer = undefined;
     }
   }
-  const summary = text([result.summary, notice].filter(Boolean).join("\n"), 1200, true);
+  const summary = text(
+    [result.summary, scope.omittedExperience && partialContext, notice].filter(Boolean).join("\n"),
+    trialLimits.summary,
+    true,
+  );
   need(
     s.run(
       `UPDATE harness_trials SET status='completed',contrast_summary_md=?,adopted_variant=?,composed_md=?,updated_at=?
@@ -233,6 +211,12 @@ export function composeTrial(
       ? result.composed
       : outputs[adopted === "reference" ? 0 : adopted === "general" ? 1 : 2];
   need(selected, invalid);
+  if (scope.modelPlan && offer)
+    s.run(
+      "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+      JSON.stringify({ ...scope, offer }),
+      j.job_id,
+    );
   s.run(
     "UPDATE job_runs SET summary_md=?,scope_json=? WHERE job_id=?",
     selected,
