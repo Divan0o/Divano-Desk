@@ -4746,6 +4746,156 @@ import SwiftUI
       "toJob":"j1-0","updatedAt":time,"status":"accepted"]
     return ["bots":bots,"jobs":jobs,"tickets":[ticket],"handoffs":[edge],"routines":[rule]]
   }
+  static func harnessFixture() -> DeskObject {
+    var data = studioFixture()
+    var bots = data["bots"] as! [DeskObject]
+    bots[0]["evo_enabled"] = 1
+    data["bots"] = bots
+    var jobs = data["jobs"] as! [DeskObject]
+    jobs[0]["status"] = "completed"
+    let time = 1_798_200_500_000.0
+    for (role, name) in [("reference", "Ref"), ("domain", "领域"), ("coordinator", "行为对照"), ("general", "通用")] {
+      let root = role == "coordinator"
+      let job: DeskObject = ["id": role, "botId":"b0", "trialId":"trial", "variant":role,
+        "prompt":name, "status":root ? "needs_approval" : "completed", "name":"发布协调",
+        "model":"offline", "createdAt":time, "updatedAt":time, "depth":root ? 0 : 1,
+        "reply":root ? "复核发版清单，采用组合修订" : "核对清单", "effective":"L0_READONLY"]
+      jobs.insert(job, at:0)
+    }
+    data["jobs"] = jobs
+    let report: DeskObject = ["id":"trial", "botId":"b0", "rootJobId":"coordinator", "status":"completed",
+      "refJobId":"reference", "candidateIds":["general","domain"], "k":1, "mode":"parallel",
+      "adopted":"combined", "createdAt":time, "updatedAt":time]
+    data["trials"] = [report]
+    var tickets = data["tickets"] as! [DeskObject]
+    let card = #"{"version":"1.0","createSurface":{"surfaceId":"approval","catalogId":"sine.cards.v1","components":[{"id":"root","component":"Choice","title":"将本次实测经验追加到 EXPERIENCE.md？","items":["批准一次","拒绝"]}]}}"#
+    let ticket: DeskObject = ["id":"experience", "jobId":"coordinator", "kind":"experience.append",
+      "title":"将本次实测经验追加到 EXPERIENCE.md？", "name":"发布协调", "card":card,
+      "rationale":"仅写入当前 Bot 的隔离经验库。", "prompt":"Ref → 组合 · 重复 1→0，命中 0/1→1/1，补丁 0/0→0/0\n\n+ 删除同一清单内重复的条目，保留首次出现的位置。\n+ 仅用材料中的原句补齐遗漏的检查项。",
+      "ref":"private-reference", "expires": Date().addingTimeInterval(300).timeIntervalSince1970 * 1000]
+    tickets.insert(ticket, at:0)
+    data["tickets"] = tickets
+    return data
+  }
+
+  static func harnessReport() -> DeskObject {
+    var detail = (harnessFixture()["trials"] as! [DeskObject])[0]
+    detail["summary"] = """
+      并行，k=1 · 复用已批准经验 否
+      Ref（无额外步骤） · 命中 0/1，重复 1，补丁 0/0，原文保留，2 行
+      通用（去重） · 命中 0/1，重复 0，补丁 0/0，原文保留，1 行
+      领域（补漏） · 命中 1/1，重复 1，补丁 0/0，原文保留，3 行
+      组合（本地组合修订） · 命中 1/1，重复 0，补丁 0/0，原文保留，2 行
+      建议采用组合结果
+      """
+    let a = "- 核对发布清单", b = "\n- 记录回退步骤"
+    detail["variants"] = [
+      ["id":"reference", "output":a + "\n" + a], ["id":"general", "output":a],
+      ["id":"domain", "output":a + "\n" + a + b], ["id":"combined", "output":a + b]]
+    return detail
+  }
+
+  static func checkHarness() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox",studioFixture())
+    let off = bots.bots[0]
+    precondition(off.count("evo_enabled") == 0)
+    let enable = EvoControl(off,enabled:true)
+    precondition(enable.message.contains("3–4 倍") && enable.message.contains("单独审批"))
+    precondition(Set(enable.fields.keys) == Set(["botId","generation","enabled"]))
+    bots.send(model,"bots.setEvoEnabled",enable.fields)
+    precondition(posted.count == 1 && posted[0]["method"] == "bots.setEvoEnabled" && posted[0].flag("enabled"))
+    precondition(posted[0].count("generation") == 7 && bots.bots[0].count("evo_enabled") == 0)
+    model.receive("botResult",["requestId":bots.pending, "id":"b0"])
+    var data = harnessFixture()
+    model.receive("botInbox",data)
+    model.switchStudio(true)
+    precondition(bots.bots[0].count("evo_enabled") == 1 && bots.trials.first?.id == "trial")
+    precondition(EvoControl(bots.bots[0],enabled:false).message.contains("撤回"))
+    let groups = BotStudio.clipGroups(bots.jobs.filter { $0["botId"] == "b0" })
+    precondition(groups.count == 4 && groups.first?.id == "coordinator")
+    let children = groups[0].children
+    precondition(children.map { TrialClips.label($0["variant"]) } == ["Ref","通用","领域"])
+    let live = bots.tickets[0]
+    precondition(bots.needsAttention(groups[0].id) && !bots.needsAttention(children[0].id))
+    precondition(live["kind"] == "experience.append" && live["jobId"] == groups[0].id)
+    precondition(BotApprovalCard.preview(live)?.title.contains("EXPERIENCE.md") == true)
+    let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:1340,height:900),
+      styleMask:[.borderless],backing:.buffered,defer:false)
+    host.window = window
+    func render<V: View>(_ v: V, width: CGFloat, height: CGFloat) {
+      window.setContentSize(NSSize(width:width,height:height))
+      let view = NSHostingView(rootView:v.frame(width:width,height:height))
+      window.contentView = view
+      RunLoop.main.run(until:Date().addingTimeInterval(0.06))
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      let image = view.bitmapImageRepForCachingDisplay(in:view.bounds)!
+      view.cacheDisplay(in:view.bounds,to:image)
+      precondition(image.pixelsWide >= Int(width) && image.pixelsHigh >= Int(height))
+    }
+    window.setVisibility(true)
+    ScopeView.frames = 0
+    render(BotStudio(model:model,bots:bots),width:1340,height:900)
+    precondition(bots.tracks(solo:"").count == 6 && ScopeView.frames == 0 && posted.count == 1)
+    render(BotApprovalCard(model:model,bots:bots,ticket:live),width:540,height:440)
+    print("PASS EVO opt-in receipt, cost, ordered Ref/general/domain clips, six idle tracks = 0 frames")
+    bots.comparing = true
+    let form: DeskObject = ["botId":"b0","generation":7,"once":true,"draft":"- 检查\n- 检查"]
+    bots.send(model,"harness.startTrial",form)
+    let key = posted.last!["key"]
+    precondition(UUID(uuidString:key) != nil)
+    model.receive("botResult",["requestId":bots.pending, "issue":"操作未确认，请刷新核对。没有自动重发。"])
+    precondition(posted.count == 2)
+    bots.send(model,"harness.startTrial",form)
+    precondition(posted.last?["key"] == key)
+    model.receive("botResult",["requestId":bots.pending, "id":"trial"])
+    precondition(posted.last?["method"] == "harness.getTrial" && posted.last?["trialId"] == "trial")
+    model.receive("botResult",["requestId":bots.pending, "trial":["id":"old"]])
+    precondition(bots.trial == nil)
+    bots.send(model,"harness.getTrial",["trialId":"trial"])
+    model.receive("botResult",["requestId":bots.pending, "trial":harnessReport()])
+    precondition(bots.trial?.items("variants").map(\.id) == ["reference","general","domain","combined"])
+    let history = (0..<32).map { ["id":"trial\($0)","botId":"b0","status":"completed"] }
+    bots.send(model,"harness.listTrials",["botId":"b0"])
+    model.receive("botResult",["requestId":bots.pending,"trialHistory":history])
+    precondition(bots.trialHistory.count == 32 && bots.nextTrial == "trial31")
+    bots.send(model,"harness.listTrials",["botId":"b0","beforeId":bots.nextTrial])
+    model.receive("botResult",["requestId":bots.pending,"trialHistory":[["id":"older","botId":"b0"]]])
+    precondition(bots.trialHistory.count == 33 && bots.nextTrial.isEmpty)
+    render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:780,height:555)
+    window.contentView = nil
+    window.setVisibility(false)
+    bots.comparing = false
+    bots.clearTrials()
+    bots.openClip(model,"general")
+    precondition(model.panel?.id == "botJobs" && posted.last?["jobId"] == "general")
+    model.receive("botResult",["requestId":bots.pending])
+    model.closePanel()
+    model.switchStudio(true)
+    bots.openClip(model,"coordinator")
+    precondition(model.panel?.id == "botInbox" && bots.target == "coordinator")
+    bots.decide(model,live,"approve")
+    precondition(posted.last?["method"] == "approvals.decide" && posted.last?["ref"] == live["ref"])
+    precondition(posted.allSatisfy { $0.raw["token"] == nil && $0.raw["decision_token"] == nil })
+    let count = posted.count
+    model.receive("botResult",["requestId":bots.pending])
+    data["tickets"] = [DeskObject]()
+    model.receive("botInbox",data)
+    bots.decide(model,live,"approve")
+    precondition(posted.count == count && !bots.needsAttention("coordinator"))
+    bots.comparing = true
+    bots.send(model,"harness.listTrials",["botId":"b0"])
+    model.receive("botInbox",["reset":true])
+    model.receive("botResult",["requestId":bots.pending,"trialHistory":history])
+    precondition(!bots.comparing && bots.trials.isEmpty && bots.trialHistory.isEmpty && bots.trial == nil)
+    print("PASS report pagination, ambiguous trial retry, EXPERIENCE.md card, private refs, revocation and reset")
+  }
+
   static func checkStudio() {
     let host = Workbench()
     let model = host.session
@@ -4875,6 +5025,7 @@ import SwiftUI
     checkBotReader()
     checkRoutineRenewal()
     checkStudio()
+    checkHarness()
     checkSwitchAndReconnect(host)
     checkChoiceReceipts(host)
     checkRecoveryAndIdentity(host)

@@ -206,7 +206,13 @@ struct BotApprovalCard: View {
       Label("需要批准 · " + ticket["name"], systemImage: "shield")
         .foregroundStyle(Ink.green)
       ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
-      if ticket["kind"] == "memory.append" {
+      if ticket["kind"] == "experience.append" {
+        Label("实测经验 · EXPERIENCE.md", systemImage: "list.bullet.clipboard")
+      } else if ticket["kind"] == "skill.draft" {
+        Label("实测技能 · 仅在本机保存", systemImage: "doc.text")
+      } else if ticket["kind"] == "routine.prompt" {
+        Label("例程 · 仅更新提示词", systemImage: "text.append")
+      } else if ticket["kind"] == "memory.append" {
         Label("本机记忆 · MEMORY.md", systemImage: "doc.text")
       } else if ticket["kind"] == "worktree.merge" {
         Label("本机分支 · 完整改动", systemImage: "arrow.triangle.merge")
