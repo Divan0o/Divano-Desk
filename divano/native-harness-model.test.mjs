@@ -4,6 +4,7 @@ import * as NodeTest from "node:test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { botFor, actionsFor } from "../apps/sine/src/bot/domain.ts";
+import { initialize } from "../apps/sine/src/bot/initialize.ts";
 import { stageText } from "../apps/sine/src/bot/provider.ts";
 import { desktopPacket } from "./macos/host.mjs";
 import { handleBot, openBots } from "./macos/native/bots.mjs";
@@ -171,7 +172,7 @@ NodeTest.test(
     NodeAssert.equal(f.job(root).status, "needs_approval");
     NodeAssert.equal(f.ticket().kind, "harness.authorize");
     NodeAssert.equal(e.s.get("SELECT risk_level FROM approval_tickets").risk_level, "L3");
-    for (const part of ["5–6", goal, quote, "只读", "工具", "外网"])
+    for (const part of ["5–6", goal, quote, "只读", "--sandbox read-only", "工具", "外网"])
       NodeAssert.ok(f.ticket().prompt.includes(part), part);
     NodeAssert.equal(e.s.all("SELECT * FROM action_executions").length, 0);
     f.provider.binding = binding;
@@ -397,6 +398,28 @@ NodeTest.test(
       NodeAssert.equal(calls.length, 5);
       NodeAssert.equal(f.ticket(), undefined);
     }
+  },
+);
+
+NodeTest.test(
+  "cold recovery of a model trial awaiting consent needs neither a registry refresh nor a provider binding",
+  async (t) => {
+    const f = fixture(t);
+    const pending = start(f),
+      before = f.approval();
+    const binding = f.provider.binding;
+    f.provider.binding = () => NodeAssert.fail("pre-consent binding");
+    const refresh = async () => NodeAssert.fail("pre-consent refresh");
+    await initialize(f.engine(), {}, "", refresh, new AbortController().signal);
+    await f.restart();
+    NodeAssert.deepEqual(f.approval(), before);
+    NodeAssert.equal(f.prepared, 0);
+    NodeAssert.equal(allCalls(f).length, 0);
+    f.provider.binding = binding;
+    f.binding = undefined;
+    NodeAssert.equal(f.engine().decide(before).outcome, "revoked");
+    NodeAssert.equal(f.job(pending.root_job_id).status, "blocked");
+    NodeAssert.equal(f.sent.length, 0);
   },
 );
 

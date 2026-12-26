@@ -26,6 +26,7 @@ import {
   botFor,
   jobFor,
   isTrialJob,
+  pinnedOwner,
   sameBinding,
   tier as effectiveTier,
   transition,
@@ -633,8 +634,16 @@ export class BotEngine extends Executions {
     )) {
       if (j.status === "queued") this.begin(j.job_id);
       else if (j.status === "needs_approval") {
-        if (!authorized(this.s, j, this.provider) || !validCheckpoint(this.s, j))
-          this.block(j.job_id);
+        const awaitingConsent =
+          isTrialJob(j) &&
+          this.s.get(
+            "SELECT 1 FROM harness_trials WHERE root_job_id=? AND engine='model' AND status='queued'",
+            j.job_id,
+          );
+        const bound = awaitingConsent
+          ? pinnedOwner(this.s, j)
+          : authorized(this.s, j, this.provider);
+        if (!bound || !validCheckpoint(this.s, j)) this.block(j.job_id);
       } else this.schedule(j.job_id);
     }
   }
