@@ -34,10 +34,16 @@ struct HarnessSheet: View {
   }
   private var evoEnabled: Bool { (bot?.count("evo_enabled") ?? 0) > 0 }
   private var eligibleJobs: [SineItem] {
-    bots.jobs.filter {
-      $0["botId"] == botId && $0["status"] == "completed" && $0["actionKind"] == "provider.send"
-        && !$0["reply"].trimmed.isEmpty
+    bots.jobs.filter { $0.usableTrialSource(for: botId) }
+  }
+  private var sourceNotice: String? {
+    let history = bots.jobs.filter {
+      $0["botId"] == botId && $0["actionKind"] == "provider.send" && $0["status"] == "completed"
     }
+    if history.contains(where: { $0["sourceStatus"] == "stale" }) {
+      return "权限、模型或账号已变更，已隐藏旧任务。"
+    }
+    return history.count > eligibleJobs.count ? "已隐藏无法核实或不适合对照的回复。" : nil
   }
   private var eligibleRoutines: [SineItem] { bots.routines.filter { $0["botId"] == botId } }
   private var parsedChecks: [String] {
@@ -97,6 +103,9 @@ struct HarnessSheet: View {
         reportColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }.frame(width: 836, height: 604).background(StudioInk.desk).preferredColorScheme(.dark)
+      .onChange(of: eligibleJobs.map(\.id)) { _, ids in
+        if !jobId.isEmpty && !ids.contains(jobId) { jobId = "" }
+      }
   }
 
   private var headerBar: some View {
@@ -165,6 +174,9 @@ struct HarnessSheet: View {
         Text("已完成任务").tag(true)
       }.pickerStyle(.segmented).labelsHidden()
       if useJob {
+        if let notice = sourceNotice {
+          Text(notice).font(.caption).foregroundStyle(StudioInk.amber)
+        }
         if eligibleJobs.isEmpty {
           Text("暂无可用已完成任务").font(.caption).foregroundStyle(StudioInk.sub)
         } else {

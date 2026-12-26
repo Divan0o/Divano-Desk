@@ -1,3 +1,4 @@
+import { sourceStatusSql, harnessText } from "./harnessInput.ts";
 import { roundVariants } from "./modelProtocol.ts";
 import type { BotSnapshot } from "@t3tools/contracts";
 import { checkedTrialProof } from "./trialProof.ts";
@@ -85,6 +86,7 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
      WHEN j.status='completed' AND a.action_kind='skill.draft' THEN '实测技能'
      WHEN j.status='completed' AND a.action_kind='routine.prompt' THEN '例程提示词'
      WHEN j.status='completed' AND a.action_kind='memory.append' THEN 'MEMORY.md' ELSE NULL END artifact,
+   ${sourceStatusSql} sourceStatus,
    j.trigger_source source,j.input_prompt prompt,j.title name,j.model_id model,j.status,j.summary_md reply,j.error_code issue,
    a.action_id actionId,a.action_kind actionKind,a.attempt_count attempt,a.status execution,${receipt} receipt,
    CASE WHEN a.action_kind='provider.send' AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via') IS NULL
@@ -93,10 +95,21 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
 function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
-  return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => ({
-    ...j,
-    providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
-  }));
+  return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => {
+    let sourceStatus = j.sourceStatus;
+    if (sourceStatus === "available") {
+      try {
+        harnessText(j.reply, 4096);
+      } catch {
+        sourceStatus = "unverified";
+      }
+    }
+    return {
+      ...j,
+      sourceStatus,
+      providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
+    };
+  });
 }
 function logged(items: readonly JobView[]) {
   return [

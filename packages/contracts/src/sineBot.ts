@@ -106,6 +106,9 @@ const jobView = Schema.Struct({
   issue: optionalText,
   actionId: optionalText,
   actionKind: optionalText,
+  sourceStatus: Schema.optional(
+    Schema.NullOr(Schema.Literals(["available", "stale", "unverified"])),
+  ),
   providerThreadId: optionalText,
   attempt: Schema.NullOr(Schema.Number),
   execution: optionalText,

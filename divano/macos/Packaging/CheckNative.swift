@@ -4951,6 +4951,16 @@ import SwiftUI
     precondition(input["adopt"] as? String == "auto" && input["engine"] as? String == "model")
     precondition(offline.input(goal,jobId:nil,adopt:"domain")["draft"] as? String == goal)
     precondition(online.input(goal,jobId:"history",adopt:"auto")["goal"] == nil)
+    let currentSource: DeskObject = [
+      "id":"current", "botId":"b0", "status":"completed", "actionKind":"provider.send",
+      "reply":"历史来源", "sourceStatus":"available"]
+    precondition(SineItem(currentSource).usableTrialSource(for:"b0"))
+    precondition(!SineItem(currentSource).usableTrialSource(for:"b1"))
+    for state in ["stale","unverified",""] {
+      var ineligible = currentSource
+      ineligible["sourceStatus"] = state
+      precondition(!SineItem(ineligible).usableTrialSource(for:"b0"))
+    }
     let unknown = SineItem(["actionKind":"harness.model","trialId":"trial","attempt":1])
     precondition(unknown.verificationNotice.contains("不会自动重发"))
     var lanes = [groups[0].job]

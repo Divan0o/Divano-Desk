@@ -216,6 +216,8 @@ const blockedReasons = new Map([
 ]);
 function displayJob(item) {
   const job = pick(item, jobKeys);
+  if (["available", "stale", "unverified"].includes(item.sourceStatus))
+    job.sourceStatus = item.sourceStatus;
   if (job.trialId && job.reply) job.reply = readable(job.reply, 8192);
   const issue = job.status === "blocked" && blockedReasons.get(job.issue);
   return issue ? { ...job, statusNote: safeIssue(localError(issue)) } : job;

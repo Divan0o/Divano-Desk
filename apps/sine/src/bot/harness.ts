@@ -16,7 +16,13 @@ import {
   safeIssue,
   experienceFull,
 } from "./guards.ts";
-import { decodeEvo, decodeTrial, harnessText, requestHash } from "./harnessInput.ts";
+import {
+  decodeEvo,
+  decodeTrial,
+  harnessText,
+  requestHash,
+  sourceStatusSql,
+} from "./harnessInput.ts";
 import { assertAction, claimAction, settle, stageProbe } from "./ledger.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { NodeCrypto } from "./platform.ts";
@@ -96,24 +102,17 @@ function sourceDraft(
 ): string {
   need(jobId, invalid);
   const src = jobFor(e.s, jobId);
-  const sc = src.scope_json ? parseObject(src.scope_json) : {};
+  const source = e.s.get<{ state: string | null }>(
+    `SELECT ${sourceStatusSql} state FROM job_runs j WHERE j.job_id=?`,
+    jobId,
+  );
   need(
     src.bot_id === botId &&
       src.auth_generation === gen &&
-      src.status === "completed" &&
-      sc !== undefined &&
-      sc.harness === undefined &&
+      source?.state === "available" &&
       (model ? sameBinding(src, botFor(e.s, botId)) : authorized(e.s, src, e.provider)),
     stale,
   );
-  const sent = actionsFor(e.s, src.job_id).some(
-    (a) =>
-      a.action_kind === "provider.send" &&
-      a.status === "confirmed_success" &&
-      typeof a.receipt_json === "string" &&
-      parseObject(a.receipt_json)?.reply === src.summary_md,
-  );
-  need(sent, stale);
   return harnessText(src.summary_md, 4096);
 }
 

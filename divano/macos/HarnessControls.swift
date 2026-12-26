@@ -24,6 +24,12 @@ enum HarnessEngine: String, CaseIterable {
 }
 
 extension SineItem {
+  func usableTrialSource(for botId: String) -> Bool {
+    self["botId"] == botId && self["status"] == "completed"
+      && self["actionKind"] == "provider.send" && self["sourceStatus"] == "available"
+      && !self["reply"].trimmed.isEmpty
+  }
+
   var trialPublication: String {
     let target =
       [

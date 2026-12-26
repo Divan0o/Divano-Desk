@@ -1624,3 +1624,54 @@ for (const mode of ["parallel", "sequential"]) {
     },
   );
 }
+
+NodeTest.test(
+  "the history picker follows the same generation, account, model and receipt as trial admission",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      calls = fake(f);
+    const id = f.run();
+    await approveLive(e, id);
+    const view = () => e.trackSnapshot().data.jobs.find((job) => job.id === id);
+    const request = () => {
+      const { goal: _, ...data } = modelRequest(f, { jobId: id });
+      return data;
+    };
+    NodeAssert.equal(view().sourceStatus, "available");
+    const good = startTrial(e, request());
+    NodeAssert.ok(f.ticket().prompt.includes(f.receipt.reply));
+    cancelTrial(e, good);
+    for (const field of ["connection_stamp", "account_stamp", "model_id", "summary_md"]) {
+      const old = f.job(id)[field];
+      e.s.run("UPDATE job_runs SET " + field + "=? WHERE job_id=?", "changed", id);
+      NodeAssert.equal(view().sourceStatus, field === "summary_md" ? "unverified" : "stale");
+      NodeAssert.throws(() => startTrial(e, request()));
+      e.s.run("UPDATE job_runs SET " + field + "=? WHERE job_id=?", old, id);
+      NodeAssert.equal(view().sourceStatus, "available");
+    }
+    e.configure({ ...settings, fanout: 8 }, f.botId, 1);
+    NodeAssert.equal(view().sourceStatus, "stale");
+    NodeAssert.throws(() => startTrial(e, { ...request(), generation: 2, k: 2 }));
+    NodeAssert.equal(calls.length, 1);
+    const events = [];
+    const desk = {
+      extra: new Set(),
+      emit: (name, data) => events.push({ name, data }),
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        request: async () => e.trackSnapshot(),
+      },
+    };
+    await openBots(desk);
+    const projected = events
+      .findLast((v) => v.name === "botInbox")
+      .data.jobs.find((j) => j.id === id);
+    NodeAssert.equal(projected.sourceStatus, "stale");
+    NodeAssert.doesNotMatch(
+      JSON.stringify(projected),
+      /account_stamp|auth_generation|connection_stamp/u,
+    );
+  },
+);
