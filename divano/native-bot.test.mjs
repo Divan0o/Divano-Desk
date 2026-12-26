@@ -38,7 +38,7 @@ import { safeIssue, DesktopStore } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { botViews, listJobs, jobDetail, pending } from "../apps/sine/src/bot/projections.ts";
 
-import { approveLive, fixture, native, plan, receipt, settings } from "./bot-fixture.mjs";
+import { approveLive, fixture, native, plan, project, receipt, settings } from "./bot-fixture.mjs";
 
 NodeTest.test(
   "upgrade real v1 in place twice without losing a job, approval, receipt or cursor",
@@ -378,6 +378,9 @@ NodeTest.test("isolated file IO, protected names, traversal and RUNLOG crash rep
     "SOUL.md",
     "sOuL.Md",
     "RUNLOG.md",
+    "MEMORY.md",
+    "EXPERIENCE.md",
+    "ＥＸＰＥＲＩＥＮＣＥ.md",
     "x.command",
     "script.sh",
     "task.js",
@@ -994,7 +997,8 @@ NodeTest.test(
     const root = NodeFS.mkdtempSync(NodePath.join(f.home, "isolated-"));
     const out = NodePath.join(f.home, "outside.txt");
     NodeFS.writeFileSync(out, "original");
-    NodeFS.writeFileSync(NodePath.join(root, "SOUL.md"), "protected");
+    for (const name of ["SOUL.md", "EXPERIENCE.md", "Memory.md", "runlog.MD"])
+      NodeFS.writeFileSync(NodePath.join(root, name), "protected");
     NodeFS.symlinkSync(out, NodePath.join(root, "shortcut.txt"));
     const box = new Seatbelt();
     const old = process.env.SINE_FIXTURE_KEY;
@@ -1013,11 +1017,10 @@ const forbidden=op=>assert.throws(op,e=>e.code==="EPERM"||e.code==="EACCES");
 assert.equal(process.env.SINE_FIXTURE_KEY,undefined);
 assert.equal(process.env.HOME,undefined);
 assert.equal(process.env.PATH,"/nonexistent");
-for(const path of ["../outside.txt","shortcut.txt"]){
+for(const path of ["../outside.txt","shortcut.txt","SOUL.md","EXPERIENCE.md","Memory.md","runlog.MD"]){
   forbidden(()=>fs.readFileSync(path));
   forbidden(()=>fs.writeFileSync(path,"changed"));
 }
-forbidden(()=>fs.writeFileSync("SOUL.md","changed"));
 forbidden(()=>fs.writeFileSync("../new.txt","changed"));
 forbidden(()=>fs.openSync(process.execPath,"r+"));
 assert.equal(cp.spawnSync("/usr/bin/true").error?.code,"EPERM");
@@ -1040,63 +1043,6 @@ if(!child)assert.equal(cp.spawnSync(process.execPath,["test.mjs","child"],{timeo
   },
 );
 
-function project(f, seed) {
-  const e = f.engine();
-  // A random basename can resemble a sensitive identifier in a merge preview.
-  const repo = NodePath.join(NodeFS.mkdtempSync(NodePath.join(f.home, "repo-")), "fixture");
-  NodeFS.mkdirSync(repo, { mode: 0o700 });
-  const git = (cwd, ...args) =>
-    NodeChildProcess.execFileSync(
-      "/usr/bin/git",
-      [
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "user.name=Offline",
-        "-c",
-        "user.email=offline@localhost.invalid",
-        ...args,
-      ],
-      {
-        cwd,
-        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    );
-  git(repo, "init", "-b", "main");
-  NodeFS.writeFileSync(
-    NodePath.join(repo, "build.mjs"),
-    'import fs from "node:fs";fs.writeFileSync("answer.txt","new\\n")',
-  );
-  NodeFS.writeFileSync(NodePath.join(repo, "answer.txt"), "old\n");
-  seed?.(repo);
-  git(repo, "add", ".");
-  git(repo, "commit", "-m", "fixture");
-  const head = git(repo, "rev-parse", "HEAD").trim();
-  e.projects = {
-    resolve: async (root) => ({ root, head, branch: "main" }),
-    baseline: async (cwd) => NodeAssert.equal(git(cwd, "rev-parse", "HEAD").trim(), head),
-    snapshot: async (cwd) => git(cwd, "diff", "HEAD"),
-  };
-  const start = async () => {
-    const id = dispatchCode(e, {
-      botId: f.botId,
-      repo,
-      key: NodeCrypto.randomUUID(),
-      check: "build",
-    });
-    await e.active.get(id);
-    return id;
-  };
-  return {
-    start,
-    git: (...args) => git(repo, ...args),
-    head,
-    repo,
-    read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
-  };
-}
 NodeTest.test(
   "sandbox unavailable never spawns an unconfined check, including after L2 approval",
   async (t) => {
@@ -2432,3 +2378,51 @@ NodeTest.test(
     NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "SOUL.md"), "utf8"), "不可写");
   },
 );
+
+for (const point of ["prepared", "published", "foreign"]) {
+  NodeTest.test(
+    "first explicit memory retry reconciles only its own stage · " + point,
+    async (t) => {
+      const f = fixture(t),
+        e = f.engine(),
+        source = f.run();
+      await approveLive(e, source);
+      const dir = e.s.vault(e.s.get("SELECT * FROM bots WHERE bot_id=?", f.botId)),
+        file = NodePath.join(dir, "MEMORY.md");
+      const base = "我的记忆\n",
+        addition = "核实附件",
+        target = base + addition + "\n";
+      NodeFS.writeFileSync(file, base, { mode: 0o600 });
+      const id = e.proposeMemory(source, addition);
+      f.approve();
+      const a = e.s.tx(() =>
+        claimAction(e.s, f.job(id), f.provider, f.action(id), "memory.append", f.now),
+      );
+      const stage = NodePath.join(dir, ".memory-" + a.action_id + ".tmp");
+      if (point === "published") NodeFS.writeFileSync(file, target);
+      NodeFS.writeFileSync(
+        stage,
+        point === "prepared" ? target : point === "published" ? base : "保留我",
+        { mode: 0o600 },
+      );
+      e.record(a);
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      await e.verifyJob(id, a.action_id, 1, "resend", new AbortController().signal);
+      await e.active.get(id);
+      NodeAssert.equal(f.action(id).attempt_count, 2);
+      if (point === "foreign") {
+        NodeAssert.equal(f.job(id).status, "needs_verification");
+        NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), base);
+        NodeAssert.equal(NodeFS.readFileSync(stage, "utf8"), "保留我");
+      } else {
+        NodeAssert.equal(f.action(id).status, "confirmed_success");
+        NodeAssert.equal(f.job(id).status, "completed");
+        NodeAssert.equal(NodeFS.existsSync(stage), false);
+        await f.restart();
+        NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), target);
+        NodeAssert.equal(f.action(id).attempt_count, 2);
+      }
+      NodeAssert.equal(f.sent.length, 1);
+    },
+  );
+}

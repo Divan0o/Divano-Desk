@@ -1,7 +1,16 @@
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { prepareProbe, type ProbeInput } from "./contrast.ts";
 import { actionsFor, authorized, botFor, jobFor, sameBinding, transition } from "./domain.ts";
-import { hash, invalid, need, protocolUUID, stale, unavailable } from "./guards.ts";
+import {
+  hash,
+  invalid,
+  need,
+  protocolUUID,
+  stale,
+  unavailable,
+  safeIssue,
+  experienceFull,
+} from "./guards.ts";
 import { decodeEvo, decodeTrial, harnessText } from "./harnessInput.ts";
 import { assertAction, claimAction, settle, stageProbe } from "./ledger.ts";
 import type { BotEngine } from "./orchestrator.ts";
@@ -21,6 +30,7 @@ type RunCtx = {
   planHashes: string[];
   plans: ProbePlan[];
   input: ProbeInput;
+  overCapacity: boolean;
   p: TrialInput;
 };
 
@@ -179,7 +189,7 @@ function finalizeTrial(e: BotEngine, ctx: RunCtx, outputs: readonly string[]) {
       );
     }
     need(outputs.length === SPECS.length, invalid);
-    composeTrial(e, root, ctx.p, ctx.input, outputs, e.clock());
+    composeTrial(e, root, ctx.p, ctx.input, outputs, e.clock(), ctx.overCapacity);
   });
 }
 
@@ -280,11 +290,21 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       p.draft !== undefined
         ? harnessText(p.draft)
         : sourceDraft(e, b.bot_id, b.auth_generation, p.jobId);
+    let prior: ProbeInput["prior"] = [],
+      overCapacity = false;
+    if (b.autonomy_tier !== "L0_READONLY") {
+      try {
+        prior = approvedRecipes(e, b.bot_id);
+      } catch (error) {
+        if (safeIssue(error) !== experienceFull) throw error;
+        overCapacity = true;
+      }
+    }
     const input: ProbeInput = {
       draft,
       material: p.material,
       checks: p.checks,
-      prior: b.autonomy_tier === "L0_READONLY" ? [] : approvedRecipes(e, b.bot_id),
+      prior,
     };
     const plans = SPECS.map((spec) => prepareProbe(input, spec.variant, p.k));
     const trialId = NodeCrypto.randomUUID();
@@ -355,7 +375,7 @@ export function startTrial(e: BotEngine, raw: unknown): string {
     return {
       duplicate: false as const,
       trialId,
-      ctx: { trialId, rootId, childIds, planHashes, plans, input, p },
+      ctx: { trialId, rootId, childIds, planHashes, plans, input, overCapacity, p },
     };
   });
   if (!res.duplicate) {

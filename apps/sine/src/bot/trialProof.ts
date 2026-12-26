@@ -116,8 +116,12 @@ export function checkedTrialProof(s: BotStore, j: Job) {
   );
   return proof;
 }
+// Keep legacy reports readable, but do not authorize new writes or reuse
+// from an evaluator that could discard nested obligations.
+export const evaluatorVersion = 2;
 export function validTrialProof(s: BotStore, j: Job) {
   try {
+    if (JSON.parse(j.scope_json).offer?.evaluator !== evaluatorVersion) return false;
     checkedTrialProof(s, j);
     return true;
   } catch {

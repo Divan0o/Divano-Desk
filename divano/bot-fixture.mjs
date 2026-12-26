@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
@@ -119,3 +120,61 @@ function approveLive(e, id) {
 }
 
 export { approveLive, fixture, native, plan, receipt, settings };
+
+export function project(f, seed) {
+  const e = f.engine();
+  // A random basename can resemble a sensitive identifier in a merge preview.
+  const repo = NodePath.join(NodeFS.mkdtempSync(NodePath.join(f.home, "repo-")), "fixture");
+  NodeFS.mkdirSync(repo, { mode: 0o700 });
+  const git = (cwd, ...args) =>
+    NodeChildProcess.execFileSync(
+      "/usr/bin/git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "user.name=Offline",
+        "-c",
+        "user.email=offline@localhost.invalid",
+        ...args,
+      ],
+      {
+        cwd,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null" },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+  git(repo, "init", "-b", "main");
+  NodeFS.writeFileSync(
+    NodePath.join(repo, "build.mjs"),
+    'import fs from "node:fs";fs.writeFileSync("answer.txt","new\\n")',
+  );
+  NodeFS.writeFileSync(NodePath.join(repo, "answer.txt"), "old\n");
+  seed?.(repo);
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "fixture");
+  const head = git(repo, "rev-parse", "HEAD").trim();
+  e.projects = {
+    resolve: async (root) => ({ root, head, branch: "main" }),
+    baseline: async (cwd) => NodeAssert.equal(git(cwd, "rev-parse", "HEAD").trim(), head),
+    snapshot: async (cwd) => git(cwd, "diff", "HEAD"),
+  };
+  const start = async () => {
+    const id = dispatchCode(e, {
+      botId: f.botId,
+      repo,
+      key: NodeCrypto.randomUUID(),
+      check: "build",
+    });
+    await e.active.get(id);
+    return id;
+  };
+  return {
+    start,
+    git: (...args) => git(repo, ...args),
+    head,
+    repo,
+    read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
+  };
+}

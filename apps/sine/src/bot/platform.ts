@@ -7,3 +7,6 @@ export * as NodeNet from "node:net";
 export * as NodeFS from "node:fs";
 export { default as NodePath } from "node:path";
 export * as NodeSqlite from "node:sqlite";
+// The private HTTPS listener pins a native descriptor and owns its TLS sockets.
+export * as NodeHttp from "node:http";
+export * as NodeHttps from "node:https";

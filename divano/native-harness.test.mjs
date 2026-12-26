@@ -20,6 +20,8 @@ import { delegate } from "../apps/sine/src/bot/handoff.ts";
 import { actionsFor, botFor } from "../apps/sine/src/bot/domain.ts";
 import { readIsolated, writeIsolated, memory } from "../apps/sine/src/bot/files.ts";
 import { claimAction } from "../apps/sine/src/bot/ledger.ts";
+import { validTrialProof } from "../apps/sine/src/bot/trialProof.ts";
+import { saveSkill } from "../apps/sine/src/bot/skills.ts";
 import { approvedRecipes } from "../apps/sine/src/bot/reflection.ts";
 
 const draft = "- 提交报告\n- 提交报告\n- 核查时间";
@@ -676,7 +678,7 @@ NodeTest.test(
             cancelTrial(e, p.trialId);
             return { ok: true };
           }
-          if (method === "approvals.decide") return { ok: true, id: e.decide(p) };
+          if (method === "approvals.decide") return { ok: true, id: e.decide(p).jobId };
           NodeAssert.fail("unexpected operation");
         },
       },
@@ -944,3 +946,265 @@ NodeTest.test(
     NodeAssert.deepEqual(NodeFS.readdirSync(root), ["fixture.md"]);
   },
 );
+
+NodeTest.test(
+  "only unambiguous flat leaves can improve a trial, including after reuse",
+  async (t) => {
+    const unsafe = [
+      "- 甲组\n  - 核对附件\n- 乙组\n  - 核对附件",
+      "- 打开报表\n  - 导出甲表\n- 打开报表\n  - 导出乙表",
+      "1. 上午\n   - [ ] 提交\n2. 下午\n   - [ ] 提交",
+      "- 检查\n- 检查\n  下一行",
+      "- 负责人：\n- 负责人：",
+      "- 第一步\n- 第一步",
+      "- 复核\n- 复核\n\n  - 后续",
+      "- 甲组\n  - 复核\n  - 复核",
+      "- 复核\n- 复核\n  ```\n  示例\n  ```",
+      "- 检查\n- 检查\n\n  下一行",
+      "- 检查\n- 检查\n继续一次",
+      "- [x] 确认\n- [x] 确认",
+      "1. 检查\n2. 检查",
+      "- 检查\n- 检查\n* 再试",
+      "- 检查\n- 核对\n- 检查",
+      "~~~\n- 保留\n- 保留\n~~~",
+      "@@ -1,2 +1 @@\n- 删除\n- 删除\n+ 留下",
+    ];
+    for (const source of unsafe) {
+      const p = { draft: source, checks: [], material: "", prior: ["dedupe"] };
+      for (const variant of ["reference", "general", "domain", "combined"])
+        NodeAssert.equal(probeText(prepareProbe(p, variant, 2)), source);
+      NodeAssert.equal(observe(p, source).duplicates, 0);
+      const lines = source.split("\n");
+      lines.splice(1, 1);
+      NodeAssert.equal(observe(p, lines.join("\n")).preserved, false);
+    }
+    const f = fixture(t),
+      e = f.engine();
+    const opts = { checks: [] };
+    const trialRow = await compare(f, { ...opts, draft: unsafe[0] });
+    NodeAssert.equal(trialRow.adopted_variant, "reference");
+    NodeAssert.equal(f.ticket(), undefined);
+    const flat = await compare(f, opts);
+    NodeAssert.equal(flat.adopted_variant, "general");
+    await approveLive(e, flat.root_job_id);
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), ["dedupe"]);
+    const later = await compare(f, { ...opts, draft: unsafe[0], adopt: "reference" });
+    NodeAssert.equal(f.job(later.ref_job_id).summary_md, unsafe[0]);
+    // Simulate an intact historical offer and receipt issued before the
+    // structural evaluator. Its report stays readable but cannot teach.
+    const job = f.job(flat.root_job_id),
+      scope = JSON.parse(job.scope_json);
+    NodeAssert.equal(validTrialProof(e.s, job), true);
+    delete scope.offer.evaluator;
+    const legacy = JSON.stringify(scope);
+    e.s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", legacy, job.job_id);
+    e.s.run(
+      "UPDATE action_executions SET payload_json=json_set(payload_json,'$.scope',?) WHERE job_id=?",
+      NodeCrypto.createHash("sha256").update(legacy).digest("hex"),
+      job.job_id,
+    );
+    NodeAssert.ok(getTrial(e.s, flat.trial_id));
+    NodeAssert.equal(validTrialProof(e.s, f.job(job.job_id)), false);
+    NodeAssert.deepEqual(approvedRecipes(e, f.botId), []);
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "a cold trial requires the exact live account, connection, provider and model",
+  async (t) => {
+    const f = fixture(t);
+    await f.restart();
+    const e = f.engine(),
+      pinned = f.binding;
+    for (const delta of [
+      null,
+      { account_stamp: "B" },
+      { connection_stamp: "D" },
+      { provider_id: "other" },
+      { model_id: "fallback" },
+    ]) {
+      f.binding = delta && { ...pinned, ...delta };
+      NodeAssert.throws(
+        () => startTrial(e, options(f, { once: true })),
+        (error) => safeIssue(error) === "无法核实原账号、连接或模型，任务已暂停。",
+      );
+      NodeAssert.equal(e.s.get("SELECT count(*) n FROM harness_trials").n, 0);
+    }
+    f.binding = pinned;
+    NodeAssert.equal((await compare(f, { draft: "复查目录", checks: [] })).status, "completed");
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+for (const scenario of [
+  "full template",
+  "protected wording",
+  "combined cron",
+  "combined fsevents",
+]) {
+  NodeTest.test("routine keeps measured reports without unsafe writes · " + scenario, async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    let fields;
+    if (scenario.startsWith("combined")) {
+      const source = f.run();
+      await approveLive(e, source);
+      const steps = "核".repeat(900);
+      const skillId = saveSkill(
+        s,
+        { jobId: source, title: "核验", steps, required_tools: ["provider.send"] },
+        f.now,
+      );
+      const files = scenario.endsWith("fsevents");
+      fields = {
+        skillId,
+        trigger_type: files ? "fsevents" : "cron",
+        prompt: "文".repeat(4096 - steps.length - 1 - (files ? 2 : 0)),
+      };
+      NodeAssert.throws(() =>
+        e.routines.upsert(plan(f, { ...fields, prompt: fields.prompt + "文" })),
+      );
+    } else fields = { prompt: scenario === "full template" ? "文".repeat(3600) : "记录脚本说明" };
+    const id = e.routines.upsert(plan(f, fields));
+    const comparePrompt = () => compare(f, { target: "prompt_template", routineId: id });
+    const read = () => s.get("SELECT * FROM bot_routines WHERE routine_id=?", id);
+    const initial = read();
+    const skipped = await comparePrompt();
+    NodeAssert.equal(skipped.status, "completed");
+    NodeAssert.equal(skipped.proposal_ticket_id, null);
+    const report = getTrial(s, skipped.trial_id);
+    NodeAssert.equal(report.variants.length, 4);
+    NodeAssert.match(report.summary, /例程.+未写入/u);
+    NodeAssert.deepEqual(read(), initial);
+    e.routines.upsert(plan(f, { id }));
+    const pending = await comparePrompt();
+    NodeAssert.ok(pending.proposal_ticket_id);
+    e.routines.upsert(plan(f, { id, ...fields }));
+    const before = read();
+    await approveLive(e, pending.root_job_id);
+    NodeAssert.deepEqual(read(), before);
+    NodeAssert.equal(
+      s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", pending.proposal_ticket_id)
+        .status,
+      "conflict",
+    );
+    NodeAssert.equal(f.action(pending.root_job_id).status, "cancelled");
+    NodeAssert.equal(f.job(pending.root_job_id).status, "blocked");
+    NodeAssert.equal(f.job(pending.root_job_id).error_code, "routine_prompt");
+    NodeAssert.equal(getTrial(s, pending.trial_id).variants.length, 4);
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.equal(
+      s.get("SELECT count(*) n FROM action_executions WHERE status='outcome_unknown'").n,
+      0,
+    );
+  });
+}
+
+NodeTest.test(
+  "an oversized experience library disables reuse and offers, but keeps every read-only comparison",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      file = NodePath.join(vault(f), "EXPERIENCE.md");
+    const rule = e.routines.upsert(plan(f));
+    const data = Buffer.alloc(16 * 1024 + 1, 0xff);
+    NodeFS.writeFileSync(file, data, { mode: 0o600 });
+    for (const target of ["EXPERIENCE.md", "MEMORY.md", "skills/*.md", "prompt_template"]) {
+      const row = await compare(f, {
+        target,
+        ...(target === "prompt_template" ? { routineId: rule } : {}),
+      });
+      NodeAssert.equal(row.status, "completed");
+      NodeAssert.equal(row.proposal_ticket_id, null);
+      NodeAssert.equal(f.job(row.ref_job_id).summary_md, draft);
+      NodeAssert.equal(f.job(row.root_job_id).status, "completed");
+      NodeAssert.match(getTrial(e.s, row.trial_id).summary, /超过 16 KB.*仅保留对照报告/u);
+    }
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.deepEqual(NodeFS.readFileSync(file), data);
+    NodeAssert.equal(f.sent.length, 0);
+    NodeFS.unlinkSync(file);
+    const outside = NodePath.join(f.root, "oversized.md");
+    NodeFS.writeFileSync(outside, data);
+    NodeFS.symlinkSync(outside, file);
+    NodeAssert.throws(() => startTrial(e, options(f, { once: true })));
+  },
+);
+
+for (const point of ["before approval", "during swap", "after swap crash", "foreign stage"]) {
+  NodeTest.test("oversized EXPERIENCE edit preserves the editor inode · " + point, async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      dir = vault(f),
+      file = NodePath.join(dir, "EXPERIENCE.md");
+    const data = Buffer.alloc(16385, 0xff);
+    NodeFS.writeFileSync(file, "原始版本\n", { mode: 0o600 });
+    const row = await compare(f),
+      id = row.root_job_id;
+    const editor = NodePath.join(dir, "editor.md");
+    NodeFS.writeFileSync(editor, data, { mode: 0o600 });
+    const identity = NodeFS.statSync(editor).ino;
+    if (point === "during swap") {
+      const swap = e.exchangeMemory.exchange;
+      let first = true;
+      e.exchangeMemory.exchange = (...args) => {
+        if (first) {
+          first = false;
+          NodeFS.renameSync(editor, file);
+        }
+        return swap(...args);
+      };
+      await approveLive(e, id);
+    } else if (point === "before approval") {
+      NodeFS.renameSync(editor, file);
+      await approveLive(e, id);
+    } else {
+      f.approve();
+      const action = e.s.tx(() =>
+        claimAction(e.s, f.job(id), f.provider, f.action(id), "experience.append", f.now),
+      );
+      const stage = NodePath.join(dir, ".memory-" + action.action_id + ".tmp");
+      if (point === "foreign stage") {
+        NodeFS.renameSync(editor, file);
+        NodeFS.writeFileSync(stage, "来自另一编辑器", { mode: 0o600 });
+      } else {
+        NodeFS.renameSync(editor, stage);
+        NodeFS.writeFileSync(
+          file,
+          "原始版本\n" + JSON.parse(f.job(id).scope_json).offer.addition + "\n",
+        );
+      }
+      await f.restart();
+    }
+    for (let i = 0; i < 2; i++) {
+      const staged = NodeFS.readdirSync(dir).filter((n) => n.endsWith(".tmp"));
+      NodeAssert.equal(NodeFS.statSync(file).ino, identity);
+      NodeAssert.deepEqual(NodeFS.readFileSync(file), data);
+      if (point === "foreign stage") {
+        NodeAssert.equal(f.job(id).status, "needs_verification");
+        NodeAssert.equal(staged.length, 1);
+        NodeAssert.equal(
+          NodeFS.readFileSync(NodePath.join(dir, staged[0]), "utf8"),
+          "来自另一编辑器",
+        );
+      } else {
+        NodeAssert.equal(f.job(id).status, "blocked");
+        NodeAssert.equal(f.job(id).error_code, "experience_capacity");
+        NodeAssert.equal(f.action(id).status, "cancelled");
+        NodeAssert.equal(
+          f
+            .engine()
+            .s.get("SELECT status FROM approval_tickets WHERE ticket_id=?", row.proposal_ticket_id)
+            .status,
+          "conflict",
+        );
+        NodeAssert.deepEqual(staged, []);
+      }
+      NodeAssert.equal(f.ticket(), undefined);
+      if (!i) await f.restart();
+    }
+  });
+}

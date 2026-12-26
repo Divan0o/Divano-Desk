@@ -11,6 +11,7 @@ import {
   connectionPlan,
   residentStatus,
 } from "./native/resident.mjs";
+import { guardNetwork, guardSettings } from "./native/networkPolicy.mjs";
 import { need, safeIssue } from "./native/store.mjs";
 
 function inUse(port, signal) {
@@ -219,6 +220,8 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
       const abortedOrClosed = () => closing || signal.aborted;
       const isStale = () => abortedOrClosed() || myEpoch !== epoch;
       try {
+        guardNetwork([], process.env);
+        guardSettings(home);
         const { loaded: attached, repair } = await connectionPlan(home, port);
         if (repair && !attached && !owned?.connected)
           need(!(await live(port, signal)), "常驻服务身份待核对，请先检查登录项。");
@@ -410,4 +413,12 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
   }, 5500);
   watch.unref();
 }
-if (import.meta.main) await serveDesktop();
+if (import.meta.main) {
+  try {
+    guardNetwork(process.argv.slice(2), process.env);
+    await serveDesktop();
+  } catch (error) {
+    process.stderr.write(safeStartupError(error) + "\n");
+    process.exitCode = 1;
+  }
+}

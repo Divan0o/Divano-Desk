@@ -31,12 +31,40 @@ export function botViews(s: BotStore, id?: string) {
 }
 
 export function pending(s: BotStore, now: number) {
-  return s.all<Snapshot["tickets"][number]>(
+  return pendingReviews(s, now).map(
+    ({
+      risk: _risk,
+      active: _active,
+      binding: _binding,
+      conflict: _conflict,
+      addition: _addition,
+      ...ticket
+    }) => ticket,
+  );
+}
+
+export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
+  return s.all<
+    Snapshot["tickets"][number] & {
+      risk: "L2" | "L3";
+      active: number;
+      binding: string;
+      conflict: number;
+      addition: string | null;
+    }
+  >(
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
-       coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
+       t.payload_sha256 binding,
+       EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
+       CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
+       t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
      FROM approval_tickets t JOIN job_runs j ON j.job_id=t.job_id JOIN bots b ON b.bot_id=t.bot_id
-     WHERE t.status='pending' AND t.expires_at>? AND t.auth_generation=b.auth_generation AND j.status='needs_approval' ORDER BY t.created_at`,
+     WHERE t.status='pending' AND t.expires_at>? AND t.auth_generation=b.auth_generation
+       AND j.status='needs_approval' AND j.bot_id=t.bot_id AND j.auth_generation=t.auth_generation
+       AND (? IS NULL OR t.ticket_id=?) ORDER BY t.created_at`,
     now,
+    ticketId ?? null,
+    ticketId ?? null,
   );
 }
 

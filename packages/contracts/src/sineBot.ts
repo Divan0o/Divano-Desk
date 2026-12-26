@@ -178,7 +178,33 @@ export const BotSnapshot = Schema.Struct({
   tickets: Schema.Array(ticketView),
   blockedCount: Schema.Int,
 });
+// Deliberately exclude remote management from every network-facing catalog.
+// Unknown payloads are checked for exact keys at the local transport boundary.
+const remoteResult = Schema.Struct({
+  ok: Schema.Boolean,
+  issue: Schema.optional(Schema.String),
+  enabled: Schema.optional(Schema.Boolean),
+  problem: Schema.optional(Schema.String),
+  origin: Schema.optional(Schema.String),
+  pairExpiresAt: Schema.optional(Schema.Int),
+  pair: Schema.optional(Schema.Struct({ code: Schema.String, expiresAt: Schema.Int })),
+  devices: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        createdAt: Schema.Int,
+        expiresAt: Schema.Int,
+      }),
+    ),
+  ),
+});
+const management = { payload: Schema.Unknown, success: remoteResult };
 export const SineBotRpcGroup = RpcGroup.make(
+  Rpc.make("remote.getStatus", management),
+  Rpc.make("remote.createPairSession", management),
+  Rpc.make("remote.listDevices", management),
+  Rpc.make("remote.revokeDevice", management),
   Rpc.make("bots.list", {
     payload: Schema.Struct({}),
     success: Schema.NullOr(Schema.Array(botView)),

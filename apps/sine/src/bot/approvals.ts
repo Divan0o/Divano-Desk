@@ -115,15 +115,24 @@ export function requestApproval(
   }
   s.event("ticket", id, "pending", now);
 }
-export function decide(s: BotStore, provider: Provider, input: Decision, clock: () => number) {
+// Mobile re-resolves the reviewed projection and the private token under the same
+// write lock. Transport provenance is never read from a decoded client object.
+export type DecisionRequest = Decision | ((now: number) => Decision);
+export function decide(
+  s: BotStore,
+  provider: Provider,
+  request: DecisionRequest,
+  clock: () => number,
+) {
   return s.tx(() => {
+    const input = typeof request === "function" ? request(clock()) : request;
     const now = clock();
     need(input.decision === "approve" || input.decision === "reject", invalid);
     const approved = input.decision === "approve";
     const status = approved ? "approved" : "rejected";
     const result = s.db
       .prepare(`UPDATE approval_tickets SET status=:status,decided_at=:now_ms,
-       decided_option_id=:decision,decided_via='desktop'
+       decided_option_id=:decision,decided_via=:via
        WHERE ticket_id=:id AND status='pending' AND decision_token=:token
        AND auth_generation=(SELECT auth_generation FROM bots WHERE bot_id=approval_tickets.bot_id AND status='active')
        AND expires_at > :now_ms
@@ -132,6 +141,7 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       .run({
         status,
         decision: input.decision,
+        via: typeof request === "function" ? "mobile_pwa" : "desktop",
         now_ms: now,
         id: input.ticketId,
         token: input.token,
@@ -143,7 +153,7 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
-      return j.job_id;
+      return { jobId: j.job_id, outcome: "rejected" as const };
     }
     if (
       !authorized(s, j, provider) ||
@@ -156,7 +166,7 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
       );
       s.event("ticket", t.ticket_id, "revoked", now);
       transition(s, j, "blocked", now, "checkpoint");
-      return j.job_id;
+      return { jobId: j.job_id, outcome: "revoked" as const };
     }
     const memory = t.action_kind === "memory.append";
     const trial = isTrialJob(j);
@@ -217,6 +227,6 @@ export function decide(s: BotStore, provider: Provider, input: Decision, clock: 
     transition(s, j, "running", now);
     s.event("action", id, "pending_exec", now);
     saveCheckpoint(s, j);
-    return j.job_id;
+    return { jobId: j.job_id, outcome: "approved" as const };
   });
 }

@@ -12,7 +12,12 @@ import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
 import { DPOP_REPLAY_MARKER_PREFIX } from "./dpop.ts";
 
-const REPLAY_MARKER_PREFIXES = [DPOP_REPLAY_MARKER_PREFIX, ...CLOUD_REPLAY_MARKER_PREFIXES];
+export const SINE_APPROVAL_REPLAY_PREFIX = "sine-approval-nonce-";
+const REPLAY_MARKER_PREFIXES = [
+  SINE_APPROVAL_REPLAY_PREFIX,
+  DPOP_REPLAY_MARKER_PREFIX,
+  ...CLOUD_REPLAY_MARKER_PREFIXES,
+];
 
 /**
  * A marker only matters while its proof can pass the time check (about 10 minutes

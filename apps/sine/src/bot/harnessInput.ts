@@ -1,4 +1,5 @@
-import { invalid, need, protocolUUID, text, unsafe } from "./guards.ts";
+import { mentionsProtected } from "./protected.ts";
+import { invalid, need, protocolUUID, strictObject, text, unsafe } from "./guards.ts";
 
 export type Target = "EXPERIENCE.md" | "MEMORY.md" | "skills/*.md" | "prompt_template";
 type TrialMode = "sequential" | "parallel";
@@ -59,11 +60,6 @@ const EVO_KEYS = new Set(["botId", "generation", "enabled"]);
 // There is no path or tool resolver in a trial. Reject private targets even
 // when mentioned in the draft, evidence lines or the previous job's output.
 const locked = [
-  "soulmd",
-  "rulesjson",
-  "autonomytier",
-  "capabilityjson",
-  "l3gate",
   "plugin",
   "credential",
   "powershell",
@@ -98,27 +94,8 @@ export function harnessText(value: unknown, max = 8192): string {
   const raw = text(value, max, true);
   const clean = raw.normalize("NFKC").toLowerCase();
   need(!/[\p{Cf}\u2028\u2029]/u.test(clean), unsafe);
-  const compact = clean.normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
-  need(
-    !locked.some((word) => compact.includes(word)) && !instructions.some((re) => re.test(clean)),
-    unsafe,
-  );
+  need(!mentionsProtected(clean, locked) && !instructions.some((re) => re.test(clean)), unsafe);
   return raw;
-}
-
-// Copy own enumerable data properties once into a null-proto record to block prototypes/accessors/TOCTOU.
-function strictObject(input: unknown, keys: ReadonlySet<string>): Record<string, unknown> {
-  need(typeof input === "object" && input !== null && !Array.isArray(input), invalid);
-  const proto = Object.getPrototypeOf(input);
-  need(proto === Object.prototype || proto === null, invalid);
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const k of Reflect.ownKeys(input)) {
-    need(typeof k === "string" && keys.has(k), invalid);
-    const d = Object.getOwnPropertyDescriptor(input, k);
-    need(d !== undefined && "value" in d && d.enumerable, invalid);
-    out[k] = d.value;
-  }
-  return out;
 }
 
 function strictArray(v: unknown, max: number): unknown[] {

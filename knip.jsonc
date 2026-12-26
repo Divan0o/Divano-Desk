@@ -58,6 +58,8 @@
       // Local macOS service and profile modules selected directly by esbuild.
       "entry": [
         "src/{main,adapters,clientIdentity,drivers,localDrivers,noTerminal,optional,undici}.ts!",
+        // The signed HTTPS server embeds both browser entry points by filename.
+        "src/remote/pwa/{app,worker}.js!",
       ],
       // Includes transitive imports from the shared engine. The bundler checks them.
       "ignoreIssues": { "package.json": ["dependencies"] },

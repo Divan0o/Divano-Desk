@@ -1,6 +1,7 @@
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
 import { regularChanges } from "./gitModes.ts";
+import { managedDocuments } from "./protected.ts";
 import { privateDirectoryId } from "./files.ts";
 import { hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
 
@@ -218,9 +219,15 @@ export class Worktree {
     need(files, invalid);
     for (const name of files) {
       need(
-        !/(^|\/)(?:\.git(?:modules|attributes)?|\.env[^/]*|soul\.md|memory\.md|experience\.md|runlog\.md)(\/|$)/iu.test(
-          name,
-        ),
+        name
+          .normalize("NFKC")
+          .toLowerCase()
+          .split("/")
+          .every(
+            (part) =>
+              !managedDocuments.includes(part) &&
+              !/^(?:\.git(?:modules|attributes)?|\.env.*)$/u.test(part),
+          ),
         invalid,
       );
       text(name, 512);
@@ -389,6 +396,15 @@ export class Worktree {
     }
   }
 }
+// Two workspaces may have the same basename, branch and contents. Provide
+// the same short label on Mac and phone without exposing the enclosing path.
+export function projectTarget(base: Base) {
+  const label = hash(base.identity ?? base.repo)
+    .slice(0, 10)
+    .toUpperCase()
+    .replace(/[0-9]/gu, (n) => String.fromCharCode(71 + Number(n)));
+  return "项目 " + NodePath.basename(base.repo) + " · " + label + " · " + base.branch;
+}
 export function preview(base: Base, diff: string) {
   // Only Git metadata is rendered symbolically. Preserve every hunk and
   // refuse the entire approval on unsafe content, never offer a partial patch.
@@ -404,9 +420,5 @@ export function preview(base: Base, diff: string) {
         .replace(/^ $/u, "␣");
     })
     .join("\n");
-  return text(
-    "合并到 " + NodePath.basename(base.repo) + " · " + base.branch + "\n" + body,
-    65536,
-    true,
-  );
+  return text("合并到 " + projectTarget(base) + "\n" + body, 65536, true);
 }

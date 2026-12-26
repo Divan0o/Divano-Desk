@@ -9,3 +9,4 @@ export function validateLabelText(text: string, options: { max: number; name: st
 export function sensitive(text: string): boolean;
 export function connectionStamp(home: string, provider: unknown): string;
 export function accountStamp(provider: unknown): string;
+export const botIssues: readonly [string, string, string, string, string, string, string, string];

@@ -1,15 +1,21 @@
+import { managedDocuments } from "./protected.ts";
+import { nativeHelper } from "./nativeHelper.ts";
 import { NodeCrypto, NodeFS, NodePath, NodeChildProcess } from "./platform.ts";
-import { localError, protocolUUID, recordId, need, text as checkedText } from "./guards.ts";
+import {
+  experienceFull,
+  localError,
+  protocolUUID,
+  recordId,
+  need,
+  text as checkedText,
+} from "./guards.ts";
 
 type Pin = { readonly dev: bigint; readonly ino: bigint };
 
 const RUNLOG_NAME = "RUNLOG.md";
 const ALLOWED_EXTS = new Set([".txt", ".md"]);
 const PROTECTED_FILES = new Set([
-  "soul.md",
-  "memory.md",
-  "experience.md",
-  "runlog.md",
+  ...managedDocuments,
   "agents.md",
   "claude.md",
   "identity.md",
@@ -79,8 +85,8 @@ function lstatIfExists(filePath: string) {
   }
 }
 
-function assertSafeFile(st: NodeFS.BigIntStats): void {
-  need(st.size <= 8388608n, "文件过大");
+function assertSafeFile(st: NodeFS.BigIntStats, metadataOnly = false): void {
+  if (!metadataOnly) need(st.size <= 8388608n, "文件过大");
   need(!st.isSymbolicLink(), "禁止访问链接文件");
   need(st.isFile(), "目标不是普通文件");
   need(st.nlink === 1n, "禁止访问硬链接文件");
@@ -159,19 +165,20 @@ function verifyPins(root: string, rootPin: Pin, pins: readonly { path: string; p
   }
 }
 
-function checkTarget(root: string, target: string): Pin | null {
+function checkTarget(root: string, target: string, metadataOnly = false) {
   const st = lstatIfExists(target);
   if (st === null) return null;
-  assertSafeFile(st);
+  assertSafeFile(st, metadataOnly);
   need(
     isStrictWithin(root, target) &&
       fsRun(() => NodeFS.realpathSync.native(target), "路径解析失败") === target,
     "目标路径无效",
   );
-  return { dev: st.dev, ino: st.ino };
+  return { dev: st.dev, ino: st.ino, size: st.size };
 }
 
-function readVerified(root: string, target: string, expected: Pin): Buffer {
+const experienceLimit = 16384n;
+function readVerified(root: string, target: string, expected: Pin, bounded = false): Buffer {
   const fd = fsRun(() => NodeFS.openSync(target, OPEN_READ), "文件打开失败");
   try {
     const fst = fsRun(() => NodeFS.fstatSync(fd, { bigint: true }), "文件状态检查失败");
@@ -182,6 +189,19 @@ function readVerified(root: string, target: string, expected: Pin): Buffer {
         fsRun(() => NodeFS.realpathSync.native(target), "路径解析失败") === target,
       "目标路径无效",
     );
+    if (bounded) {
+      // Read at most the pinned length. A concurrent growth is a new
+      // version, never permission to read the rest of a large file.
+      need(fst.size <= experienceLimit, "文件已变化");
+      const bytes = Buffer.alloc(Number(fst.size));
+      const read = fsRun(() => NodeFS.readSync(fd, bytes, 0, bytes.length, 0), "文件读取失败");
+      const after = fsRun(() => NodeFS.fstatSync(fd, { bigint: true }), "文件状态检查失败");
+      need(
+        read === bytes.length && after.size === fst.size && after.ctimeNs === fst.ctimeNs,
+        "文件已变化",
+      );
+      return bytes;
+    }
     return fsRun(() => NodeFS.readFileSync(fd), "文件读取失败");
   } finally {
     safeClose(fd);
@@ -255,47 +275,16 @@ export type MemoryExchange = (
 ) => void;
 
 export function nativeExchange(tool?: string) {
-  const issue = "无法核实文件交换组件。";
-  const resolve = () =>
-    fsRun(() => {
-      // Only use the helper alongside this app's signed Node. Standalone
-      // deployments must explicitly supply their own trusted binary.
-      if (!tool) need(process.execPath.endsWith(".app/Contents/MacOS/node"), issue);
-      const binary = tool ?? NodePath.join(NodePath.dirname(process.execPath), "SineRename");
-      const st = NodeFS.lstatSync(binary);
-      need(
-        NodePath.isAbsolute(binary) &&
-          NodeFS.realpathSync.native(binary) === binary &&
-          st.isFile() &&
-          st.nlink === 1 &&
-          (st.mode & 0o022) === 0,
-        issue,
-      );
-      return { binary, identity: [st.dev, st.ino, st.size, st.ctimeMs].join("/") };
-    }, issue);
-  // macOS may assess a newly installed executable on first launch. Never
-  // wait for that assessment inside a SQLite write transaction.
-  let ready: string | undefined;
-  async function prepare() {
-    const { binary, identity } = resolve();
-    if (ready === identity) return;
-    await new Promise<void>((done, fail) => {
-      NodeChildProcess.execFile(binary, ["probe"], { env: {}, timeout: 10000 }, (error) =>
-        error ? fail(localError(issue)) : done(),
-      );
-    });
-    ready = identity;
-  }
+  const helper = nativeHelper("SineRename", "无法核实文件交换组件。", tool);
   const exchange: MemoryExchange = (fd, stage, replace, name = "MEMORY.md") => {
-    const { binary, identity } = resolve();
-    need(identity === ready, issue);
+    const binary = helper.ready();
     NodeChildProcess.execFileSync(binary, [replace ? "exchange" : "exclusive", stage, name], {
       stdio: ["ignore", "ignore", "ignore", fd, fd],
       env: {},
       timeout: 1000,
     });
   };
-  return { prepare, exchange };
+  return { prepare: helper.prepare, exchange };
 }
 
 type Publication = { action: string; exchange: MemoryExchange; name?: LibraryFile };
@@ -325,11 +314,17 @@ export function reconcileMemory(
   base: string,
   target: string,
 ) {
-  const current = memory(root, publication.name);
+  const current = inspectLibrary(root, publication.name);
   const path = NodePath.join(root, stagedName(publication.action));
-  const staged = checkTarget(root, path);
+  const bounded = publication.name === "EXPERIENCE.md";
+  const staged = checkTarget(root, path, bounded);
   if (!staged) return current;
-  const digest = sha256(readVerified(root, path, staged));
+  // null means a proven oversized regular file. It cannot equal the
+  // approved base or target. Its inode can still be safely restored.
+  const digest =
+    bounded && staged.size > experienceLimit
+      ? null
+      : sha256(readVerified(root, path, staged, bounded));
   if (digest === target && current.digest !== target) {
     // Interrupted between temp fsync and publication.
     cleanupTmp(path, staged);
@@ -341,15 +336,16 @@ export function reconcileMemory(
     // The editor saved after the final check. Put its version back without
     // deleting either inode. Discard only our own exact staged bytes.
     publish(root, current.pin, publication, true);
-    const restored = memory(root, publication.name);
+    const restored = inspectLibrary(root, publication.name);
     const displaced = checkTarget(root, path);
     need(
       restored.prior &&
         samePin(restored.prior, staged) &&
+        restored.prior.size === staged.size &&
         restored.digest === digest &&
         displaced &&
         samePin(displaced, current.prior) &&
-        sha256(readVerified(root, path, displaced)) === target,
+        sha256(readVerified(root, path, displaced, bounded)) === target,
       "恢复时文件再次变化，请核对。",
     );
     fsyncDir(root, current.pin);
@@ -359,7 +355,7 @@ export function reconcileMemory(
     throw localError("恢复时文件再次变化，请核对。");
   }
   fsyncDir(root, current.pin);
-  return memory(root, publication.name);
+  return inspectLibrary(root, publication.name);
 }
 
 function atomicWrite(
@@ -408,7 +404,8 @@ function atomicWrite(
     fsRun(() => NodeFS.fsyncSync(tmpFd), "同步临时文件失败");
     safeClose(tmpFd);
     tmpFd = -1;
-    const readBack = readVerified(root, tmpPath, tmpPin);
+    const bounded = publication?.name === "EXPERIENCE.md";
+    const readBack = readVerified(root, tmpPath, tmpPin, bounded);
     need(readBack.length === bytes.length && sha256(readBack) === digest, "写入回读校验失败");
     verifyPins(root, rootPin, pins);
     const current = checkTarget(root, target);
@@ -419,7 +416,8 @@ function atomicWrite(
     );
     if (expectedDigest !== undefined)
       need(
-        sha256(current ? readVerified(root, target, current) : Buffer.alloc(0)) === expectedDigest,
+        sha256(current ? readVerified(root, target, current, bounded) : Buffer.alloc(0)) ===
+          expectedDigest,
         "目标文件已变化",
       );
     if (publication) {
@@ -569,16 +567,24 @@ export function markdownDigests(root: string) {
   verifyPins(root, pin, []);
   return result;
 }
-export function memory(root: string, name: LibraryFile = "MEMORY.md") {
+function inspectLibrary(root: string, name: LibraryFile = "MEMORY.md") {
   need(name === "MEMORY.md" || name === "EXPERIENCE.md", "目标文件无效");
   const pin = pinRoot(root);
   const path = NodePath.join(root, name);
-  if (name === "EXPERIENCE.md")
-    need((lstatIfExists(path)?.size ?? 0n) <= 16384n, "经验库已达容量上限。");
-  const prior = checkTarget(root, path);
-  const bytes = prior ? readVerified(root, path, prior) : Buffer.alloc(0);
+  const bounded = name === "EXPERIENCE.md";
+  const prior = checkTarget(root, path, bounded);
+  if (bounded && prior && prior.size > experienceLimit) {
+    verifyPins(root, pin, []);
+    return { pin, prior, digest: null, body: "" };
+  }
+  const bytes = prior ? readVerified(root, path, prior, bounded) : Buffer.alloc(0);
   verifyPins(root, pin, []);
   return { pin, prior, digest: sha256(bytes), body: decodeUtf8(bytes) };
+}
+export function memory(root: string, name: LibraryFile = "MEMORY.md") {
+  const current = inspectLibrary(root, name);
+  need(current.digest !== null, experienceFull);
+  return current;
 }
 export function commitMemory(
   root: string,

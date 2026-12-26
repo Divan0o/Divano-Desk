@@ -130,6 +130,7 @@ copy(process.execPath, NodePath.join(contents, "MacOS/node"));
 for (const [source, binary] of [
   ["sine.c", "sine"],
   ["AtomicRename.c", "SineRename"],
+  ["Tailnet.c", "SineTailnet"],
 ]) {
   NodeChildProcess.execFileSync(
     "/usr/bin/clang",

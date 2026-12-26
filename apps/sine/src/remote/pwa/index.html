@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f4f6f3" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Sine · 移动审批</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/sine.svg" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><img src="/sine.svg" alt="" width="34" height="34" />Sine</div>
+      <span id="link" role="status">尚未配对</span>
+    </header>
+    <main>
+      <aside id="notice" role="alert" hidden></aside>
+      <section id="pairing" aria-labelledby="pair-title">
+        <div class="illustration" aria-hidden="true">
+          <svg
+            viewBox="0 0 310 126"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path stroke-width="1.5" opacity=".3" stroke-dasharray="2 6" d="M113 63H212" />
+            <g stroke-width="2.8">
+              <rect x="24" y="30" width="96" height="60" rx="7" />
+              <path d="M16 97h112M60 97h24" />
+              <rect x="238" y="20" width="51" height="85" rx="10" />
+              <path d="M258 27h11M258 98h11" />
+              <path
+                stroke="#c1f784"
+                stroke-width="4"
+                d="M45 61c11 0 11-17 18-17s10 33 18 33 6-16 18-16M251 62c6 0 6-8 9-8s4 16 8 16 3-8 8-8"
+              />
+              <circle cx="180" cy="63" r="18" stroke="none" fill="#c1f784" />
+              <path
+                stroke="#064e3b"
+                stroke-width="2"
+                d="M175 61v-2a5 5 0 0 1 10 0v2M173 61h14v10h-14z"
+              />
+            </g>
+          </svg>
+        </div>
+        <h1 id="pair-title">连接到你的 Mac</h1>
+        <p class="intro">
+          两台设备需在同一 Tailscale 私网。请在 Mac 的 Sine 中打开「Bots →
+          远程审批」，输入一次性配对码。
+        </p>
+        <form id="pair-form" autocomplete="off">
+          <label for="code">配对码<span>2 分钟内有效</span></label>
+          <input
+            id="code"
+            name="code"
+            autocomplete="off"
+            autocapitalize="characters"
+            autocorrect="off"
+            spellcheck="false"
+            placeholder="XXXX  XXXX  XXXX"
+            required
+            minlength="12"
+            maxlength="16"
+          />
+          <button type="submit" class="primary">配对这台手机</button>
+        </form>
+        <p class="footnote">授权仅在当前页面有效，最长 15 分钟。请勿分享配对码。</p>
+      </section>
+      <div id="workspace" hidden>
+        <section id="inbox" aria-label="待处理">
+          <div class="heading">
+            <h1>需要你确认</h1>
+            <span id="count"></span>
+          </div>
+          <div id="tickets" class="stack"></div>
+        </section>
+        <section id="dispatch" aria-label="派单" hidden>
+          <div class="heading"><h1>派发任务</h1></div>
+          <form id="job-form" autocomplete="off">
+            <label for="bot">选择 Bot</label>
+            <select id="bot" required></select>
+            <label for="prompt">任务目标<span id="length">0 / 2048</span></label>
+            <textarea
+              id="prompt"
+              placeholder="你希望它完成什么？"
+              maxlength="2048"
+              rows="6"
+              required
+            ></textarea>
+            <p>只发送本次文字。派单后还需在待处理中批准，才会发送到模型。</p>
+            <button type="submit" class="primary">提交派单</button>
+          </form>
+        </section>
+        <section id="activity" aria-label="动态" hidden>
+          <div class="heading"><h1>任务动态</h1></div>
+          <div id="jobs" class="stack"></div>
+        </section>
+        <p class="footnote" id="session"></p>
+        <nav aria-label="工作台">
+          <button data-page="inbox" aria-current="page">
+            <svg viewBox="0 0 24 24">
+              <path d="M3 14 6 4h12l3 10v6H3zM3 14h5l2 3h4l2-3h5M9 9l2 2 4-4" /></svg
+            >待处理
+          </button>
+          <button data-page="dispatch">
+            <svg viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="5" />
+              <path d="M12 8v8M8 12h8" /></svg
+            >派单
+          </button>
+          <button data-page="activity">
+            <svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5" /></svg>动态
+          </button>
+        </nav>
+      </div>
+    </main>
+    <template id="review">
+      <article>
+        <div class="meta">
+          <span class="avatar"></span><strong></strong><span class="risk"></span>
+        </div>
+        <h2></h2>
+        <p class="target"></p>
+        <pre></pre>
+        <div class="decision">
+          <p class="time"></p>
+          <div class="actions">
+            <button class="reject">拒绝</button><button class="primary approve">批准一次</button>
+          </div>
+        </div>
+      </article>
+    </template>
+    <dialog id="confirm">
+      <h2></h2>
+      <p></p>
+      <div class="actions">
+        <button id="back">返回</button><button id="commit" class="primary">确认</button>
+      </div>
+    </dialog>
+  </body>
+</html>

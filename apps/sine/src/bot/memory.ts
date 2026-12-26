@@ -16,7 +16,16 @@ import {
   type LibraryFile,
   type MemoryExchange,
 } from "./files.ts";
-import { hash, need, invalid, text } from "./guards.ts";
+import {
+  hash,
+  need,
+  invalid,
+  text,
+  safeIssue,
+  routineUnavailable,
+  libraryFull,
+  experienceFull,
+} from "./guards.ts";
 import type { BotStore } from "./store.ts";
 import { requestApproval } from "./approvals.ts";
 
@@ -35,7 +44,22 @@ function target(j: Job) {
     kind,
   };
 }
-export const libraryFull = "追加后将超过 16 KB，未生成写入提案。";
+const capacityWarning = "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n";
+const addedLines = (addition: string) =>
+  addition
+    .split("\n")
+    .map((line) => "+ " + line)
+    .join("\n");
+
+// The new lines come from the signed-off offer, never from interpreting user
+// content in the existing file as a diff. Keep the desktop context local.
+export function experienceDelta(preview: string, addition: string | null) {
+  need(addition, invalid);
+  const header = (preview.startsWith(capacityWarning) ? capacityWarning : "") + "EXPERIENCE.md\n";
+  const added = addedLines(harnessText(addition));
+  need(preview.startsWith(header) && preview.endsWith("\n" + added), invalid);
+  return header + added;
+}
 function proposal(body: string, addition: string, name: LibraryFile) {
   const prefix = body && !body.endsWith("\n") ? body + "\n" : body;
   const next = prefix + addition + "\n";
@@ -49,10 +73,7 @@ function proposal(body: string, addition: string, name: LibraryFile) {
       .slice(0, -1)
       .map((line) => "  " + line + "\n")
       .join("") +
-    addition
-      .split("\n")
-      .map((line) => "+ " + line)
-      .join("\n");
+    addedLines(addition);
   return { next, diff: text(diff, 49152, true) };
 }
 export function previewAppend(
@@ -66,10 +87,7 @@ export function previewAppend(
   const base = memory(vault(s, j), name);
   if (isTrialJob(j) && base.body) harnessText(base.body, 16384);
   const { next, diff } = proposal(base.body, addition, name);
-  const warning =
-    name === "EXPERIENCE.md" && Buffer.byteLength(next) > 8192
-      ? "追加后将超过 8 KB，建议先整理经验库。硬上限为 16 KB。\n"
-      : "";
+  const warning = name === "EXPERIENCE.md" && Buffer.byteLength(next) > 8192 ? capacityWarning : "";
   return {
     change: { base: base.digest, target: hash(next), diff, conflict },
     preview: warning + diff,
@@ -95,13 +113,26 @@ export function reapprove(s: BotStore, j: Job, a: Action, now: number, proposeAg
   s.event("action", a.action_id, "cancelled", now);
   try {
     proposeAgain();
-  } catch {
+  } catch (error) {
     // Never project sensitive or oversized edits back into the inbox.
     s.run(
       "UPDATE approval_tickets SET status='revoked' WHERE job_id=? AND status='pending'",
       j.job_id,
     );
-    transition(s, j, "blocked", now, "checkpoint");
+    const reason = safeIssue(error);
+    transition(
+      s,
+      j,
+      "blocked",
+      now,
+      reason === routineUnavailable
+        ? "routine_prompt"
+        : reason === experienceFull
+          ? "experience_capacity"
+          : reason === libraryFull
+            ? "library_capacity"
+            : "checkpoint",
+    );
   }
   return false;
 }
@@ -117,6 +148,7 @@ export function applyMemory(
 ) {
   const { name, addition, kind } = target(jobFor(s, a.job_id));
   const resume = a.status === "executing";
+  const recovering = resume || a.attempt_count > 0;
   const claimed = resume
     ? a
     : s.tx(() => claimAction(s, jobFor(s, a.job_id), provider, a, kind, now));
@@ -131,13 +163,14 @@ export function applyMemory(
     const retry = () => reapprove(s, j, a, now, () => propose(s, j, now, true));
     let current;
     try {
-      current = resume ? reconcileMemory(root, publication, base, target) : memory(root, name);
+      current = recovering ? reconcileMemory(root, publication, base, target) : memory(root, name);
     } catch (error) {
       // An interrupted exchange may have displaced an independent edit.
       // Preserve both inodes for manual verification on ambiguous recovery.
-      if (resume || !isTrialJob(j)) throw error;
+      if (recovering || !isTrialJob(j)) throw error;
       return retry();
     }
+    if (current.digest === null) return retry();
     if (current.digest === base) {
       const { next } = proposal(current.body, addition, name);
       need(hash(next) === target, invalid);
@@ -148,7 +181,7 @@ export function applyMemory(
         if (latest.digest !== base) return retry();
         throw error;
       }
-    } else if (!resume || current.digest !== target) return retry();
+    } else if (!recovering || current.digest !== target) return retry();
     if (name === "MEMORY.md")
       s.run("UPDATE bots SET memory_sha256=? WHERE bot_id=?", target, j.bot_id);
     localReceipt(s, j, claimed, now);

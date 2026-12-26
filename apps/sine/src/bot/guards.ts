@@ -1,5 +1,10 @@
 import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
-import { need, sensitive, validateLabelText } from "../../../../divano/macos/native/botShared.mjs";
+import {
+  botIssues,
+  need,
+  sensitive,
+  validateLabelText,
+} from "../../../../divano/macos/native/botShared.mjs";
 export {
   need,
   localError,
@@ -15,12 +20,18 @@ export {
 } from "../../../../packages/client-runtime/src/divano/migration.ts";
 
 export const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-export const invalid = "任务内容或授权已变化，请重新核对。";
-export const unsafe = "任务包含无效字符或敏感内容，已停止处理。";
-export const stale = "审批已处理、过期或撤销，请刷新收件箱。";
-export const unavailable = "无法核实原账号、连接或模型，任务已暂停。";
+export const [
+  invalid,
+  stale,
+  unavailable,
+  unsafe,
+  badCheckpoint,
+  routineUnavailable,
+  experienceFull,
+  libraryFull,
+] = botIssues;
+export const knownIssues: readonly string[] = botIssues;
 export const badFolder = "隔离目录或文件不安全，操作已停止。";
-export const badCheckpoint = "无法核实原会话、工作区或执行记录，任务已暂停。";
 
 export function text(value: unknown, max = 4096, multiline = false): string {
   need(
@@ -61,4 +72,25 @@ export function directory(parent: string, ...parts: string[]) {
     if ((st.mode & 0o7777) !== 0o700) NodeFS.chmodSync(path, 0o700);
   }
   return path;
+}
+
+// Copy own enumerable data properties once into a null-proto record to block prototypes/accessors/TOCTOU.
+export function strictObject(input: unknown, keys: ReadonlySet<string>): Record<string, unknown> {
+  need(typeof input === "object" && input !== null && !Array.isArray(input), invalid);
+  const proto = Object.getPrototypeOf(input);
+  need(proto === Object.prototype || proto === null, invalid);
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Reflect.ownKeys(input)) {
+    need(typeof k === "string" && keys.has(k), invalid);
+    const d = Object.getOwnPropertyDescriptor(input, k);
+    need(d !== undefined && "value" in d && d.enumerable, invalid);
+    out[k] = d.value;
+  }
+  return out;
+}
+
+export function exact(input: unknown, ...keys: string[]) {
+  const record = strictObject(input, new Set(keys));
+  need(Object.keys(record).length === keys.length, invalid);
+  return record;
 }

@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
+  let remote = RemotePairing()
   private struct Projection {
     var tickets = [SineItem]()
     var jobs = [SineItem]()
@@ -80,6 +81,7 @@ import SwiftUI
     reading = ""
   }
   func disconnected() {
+    remote.clear()
     clearReader()
     comparing = false
     clearTrials()
@@ -91,6 +93,7 @@ import SwiftUI
   }
   func receive(_ event: String, _ data: SineItem, model: SineSession) {
     if event == "botResult" {
+      if remote.receive(data) { return }
       guard busy, data["requestId"] == pending else { return }
       pending = ""
       issue = data["issue"]
@@ -151,6 +154,7 @@ import SwiftUI
       return
     }
     if data.flag("reset") || !data["issue"].isEmpty {
+      remote.clear()
       clearReader()
       comparing = false
       clearTrials()
@@ -317,7 +321,7 @@ struct BotPanel: View {
               Button("查看任务记录") { bots.readJob(model,job) }
             }
             if bots.evidence(for:job)?.items("actions").isEmpty != false || job["status"] != "completed" {
-              Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
+              Text(verbatim: Self.statusLabel(job)).foregroundStyle(Ink.sub)
               if !job["receipt"].isEmpty { Text(verbatim: job.receiptLabel) }
             }
             if job.id != bots.target && !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
@@ -344,6 +348,10 @@ struct BotPanel: View {
         }
       }
     }.disabled(bots.busy || !model.online)
+  }
+  static func statusLabel(_ job: SineItem) -> String {
+    if job["status"] == "blocked" && !job["statusNote"].isEmpty { return job["statusNote"] }
+    return status[job["status"]] ?? "请核对任务状态"
   }
   private static let status = ["queued":"排队中","running":"正在执行","needs_approval":"等待批准",
     "needs_verification":"执行结果待核对","blocked":"已暂停，请核对原账号、模型、会话和工作区。",

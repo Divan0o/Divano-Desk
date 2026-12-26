@@ -15,7 +15,10 @@ import {
 } from "@t3tools/shared/desktopBootstrapToken";
 
 import * as ServerConfig from "../config.ts";
-import { MCP_APPROVAL_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
+import {
+  MCP_APPROVAL_SUBJECT_PREFIX,
+  SINE_APPROVAL_SUBJECT,
+} from "../persistence/AuthPairingLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 
@@ -210,6 +213,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
     ),
   );
 
+  it.effect(
+    "isolates Sine mobile approvals from desktop and other pairing grants in both directions",
+    () =>
+      Effect.gen(function* () {
+        const grants = yield* PairingGrantStore.PairingGrantStore;
+        const phone = yield* grants.issueOneTimeToken({
+          subject: SINE_APPROVAL_SUBJECT,
+          scopes: [],
+        });
+        const ordinary = yield* grants.issueOneTimeToken();
+        const mobile = { allowedSubject: SINE_APPROVAL_SUBJECT };
+        yield* Effect.flip(grants.consume(phone.credential));
+        yield* Effect.flip(
+          grants.consume(phone.credential, {
+            allowedSubject: `${MCP_APPROVAL_SUBJECT_PREFIX}auto`,
+          }),
+        );
+        yield* Effect.flip(grants.consume(ordinary.credential, mobile));
+        expect((yield* grants.consume(ordinary.credential)).subject).toBe("one-time-token");
+        const granted = yield* grants.consume(phone.credential, mobile);
+        expect(granted.scopes).toEqual([]);
+        expect(granted.subject).toBe(SINE_APPROVAL_SUBJECT);
+        yield* Effect.flip(grants.consume(phone.credential, mobile));
+      }).pipe(Effect.provide(layerPairingGrantStore())),
+  );
+
   it.effect("keeps credentials out of pairing lists and change events", () =>
     Effect.gen(function* () {
       const grants = yield* PairingGrantStore.PairingGrantStore;
@@ -217,6 +246,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
       yield* grants.streamChanges.pipe(
         Stream.runForEach((change) => Queue.offer(changes, change)),
         Effect.forkScoped({ startImmediately: true }),
+      );
+      // Sine approvals have a separate audience. The internal list may hold
+      // metadata, but neither issue nor spend broadcasts a public grant.
+      const phoneInput = { subject: SINE_APPROVAL_SUBJECT, scopes: [] };
+      const phone = yield* grants.issueOneTimeToken(phoneInput);
+      const meta = (yield* grants.listActive()).find((link) => link.id === phone.id);
+      expect(meta?.subject).toBe(SINE_APPROVAL_SUBJECT);
+      expect(meta?.scopes).toEqual([]);
+      expect(meta).not.toHaveProperty("credential");
+      expect(JSON.stringify(meta)).not.toContain(phone.credential);
+      yield* grants.consume(phone.credential, { allowedSubject: SINE_APPROVAL_SUBJECT });
+      const revoked = yield* grants.issueOneTimeToken(phoneInput);
+      expect(yield* grants.revoke(revoked.id)).toBe(true);
+      // A generic remove notification contains only the opaque id.
+      expect(yield* Queue.take(changes)).toEqual({ type: "pairingLinkRemoved", id: revoked.id });
+      expect((yield* grants.listActive()).map((link) => link.id)).not.toContain(revoked.id);
+      yield* Effect.flip(
+        grants.consume(revoked.credential, { allowedSubject: SINE_APPROVAL_SUBJECT }),
       );
       // An app approval code sends no update, issued or spent; the next belongs to a plain code.
       const approval = yield* grants.issueOneTimeToken({ mcpApproval: "auto" });

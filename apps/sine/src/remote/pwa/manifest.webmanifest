@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "Sine 移动审批",
+  "short_name": "Sine",
+  "description": "连接私网中的 Mac，审批、派单和查看任务动态。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "lang": "zh-Hans",
+  "theme_color": "#f4f6f3",
+  "background_color": "#f4f6f3",
+  "icons": [
+    { "src": "/sine.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

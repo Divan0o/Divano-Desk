@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import SineCards
 import Combine
 import Foundation
@@ -4581,6 +4582,65 @@ import SwiftUI
     print("PASS confirmation timeout keeps dispatched turns, blocks duplicates, ignores stale/cancelled nonces and revokes only failed dispatch tickets")
   }
 
+  static func checkPrivateApproval() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice, remote = bots.remote
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    precondition(!remote.enabled && remote.code.isEmpty && remote.image == nil)
+    remote.send(model,.status)
+    precondition(posted.last?["method"] == "remote.getStatus" && !bots.busy)
+    model.receive("botResult",["requestId":remote.pending,"remote":["enabled":false]])
+    let now = Date()
+    let deadline = now.addingTimeInterval(120).timeIntervalSince1970 * 1000
+    let code = "ABCD2345EFGH", id = UUID().uuidString.lowercased()
+    var payload: DeskObject = ["enabled":true,"origin":"https://mac.demo.ts.net:41874",
+      "pairExpiresAt":deadline,"code":code,"devices":[]]
+    remote.send(model,.enable)
+    precondition(posted.last?["method"] == "remote.createPairSession" && posted.last!.flag("enable"))
+    model.receive("botResult",["requestId":UUID().uuidString,"remote":payload])
+    precondition(!remote.enabled && remote.code.isEmpty)
+    model.receive("botResult",["requestId":remote.pending,"remote":payload])
+    precondition(remote.enabled && remote.image != nil && remote.code == code && remote.state["code"].isEmpty)
+    let qr = remote.image!.cgImage(forProposedRect:nil,context:nil,hints:nil)!
+    let detector = CIDetector(ofType:CIDetectorTypeQRCode,context:nil,options:nil)!
+    let found = detector.features(in:CIImage(cgImage:qr)).first as? CIQRCodeFeature
+    precondition(found?.messageString == "https://mac.demo.ts.net:41874/#pair=" + code)
+    let view = NSHostingView(rootView:RemoteDevices(model:model,remote:remote).frame(width:506))
+    precondition(view.fittingSize.height > 120)
+    remote.send(model,.devices)
+    payload["devices"] = [["id":id,"name":"iPhone","createdAt":deadline-110000,"expiresAt":deadline+790000]]
+    payload["pairExpiresAt"] = nil
+    model.receive("botResult",["requestId":remote.pending,"remote":payload])
+    precondition(remote.code.isEmpty && remote.image == nil && remote.devices.first?.id == id)
+    remote.send(model,.revoke(id))
+    precondition(posted.last?["method"] == "remote.revokeDevice" && posted.last?["deviceId"] == id)
+    payload["devices"] = []
+    model.receive("botResult",["requestId":remote.pending,"remote":payload])
+    for bad in ["ABCD2345EFG0","ABCD2345EFGI",code + "\n",code.lowercased(),code + "A",code] {
+      remote.send(model,.renew)
+      payload["pairExpiresAt"] = bad == code ? deadline + 1 : deadline
+      payload["code"] = bad
+      precondition(remote.receive(SineItem(["requestId":remote.pending,"remote":payload]),now:now))
+      precondition(remote.code.isEmpty && remote.image == nil)
+    }
+    remote.send(model,.renew)
+    payload["pairExpiresAt"] = deadline
+    precondition(remote.receive(SineItem(["requestId":remote.pending,"remote":payload]),now:Date(timeIntervalSince1970:deadline/1000)))
+    precondition(remote.code.isEmpty && remote.image == nil && remote.devices.isEmpty)
+    remote.send(model,.stop)
+    precondition(posted.last?.flag("all") == true)
+    model.receive("botResult",["requestId":remote.pending,"remote":["enabled":false]])
+    precondition(!remote.enabled)
+    remote.send(model,.enable)
+    let late = remote.pending
+    bots.disconnected()
+    model.receive("botResult",["requestId":late,"remote":payload])
+    precondition(remote.state.empty && remote.image == nil && !bots.busy)
+    print("PASS private approvals off by default, scannable one-use QR, expiry, device revoke, stop and stale receipts")
+  }
+
   static func checkBotInbox() {
     let host = Workbench()
     let model = host.session
@@ -4796,6 +4856,9 @@ import SwiftUI
   }
 
   static func checkHarness() {
+    let note = "例程内容已变更，未写入。"
+    precondition(BotPanel.statusLabel(SineItem(["status":"blocked","statusNote":note])) == note)
+    precondition(BotPanel.statusLabel(SineItem(["status":"completed","statusNote":note])) == "已完成")
     let host = Workbench()
     let model = host.session, bots = model.botSlice
     var posted = [SineItem]()
@@ -5021,6 +5084,7 @@ import SwiftUI
     precondition(SineRules.shared.skills == Set(BuiltInSkill.allCases.map(\.id)))
     precondition(
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
+    checkPrivateApproval()
     checkBotInbox()
     checkBotReader()
     checkRoutineRenewal()

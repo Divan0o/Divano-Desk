@@ -1,13 +1,16 @@
 import { need, safeIssue, localError, uuid } from "./store.mjs";
 import { isUUID } from "./proposal.mjs";
 import { isReadOnlyRoom } from "./timeline.mjs";
-
+import {
+  deviceLifetime,
+  deviceLimit,
+  issuedCode,
+  pairLifetime,
+  privateOrigin,
+} from "./remotePolicy.mjs";
+import { botIssues } from "./botShared.mjs";
 const messages = {
-  0: "任务内容或授权已变化，请重新核对。",
-  1: "审批已处理、过期或撤销，请刷新收件箱。",
-  2: "无法核实原账号、连接或模型，任务已暂停。",
-  3: "任务包含无效字符或敏感内容，已停止处理。",
-  4: "无法核实原会话、工作区或执行记录，任务已暂停。",
+  ...botIssues,
   unavailable: "无法连接任务库，请核对本机服务。",
 };
 const failed = "操作未确认，请刷新核对。没有自动重发。";
@@ -74,8 +77,14 @@ function displayTrial(t) {
     updatedAt,
   };
 }
-function displayJob({ providerThreadId: _thread, ...job }) {
-  return job;
+const blockedReasons = new Map([
+  ["routine_prompt", botIssues[5]],
+  ["experience_capacity", botIssues[6]],
+  ["library_capacity", botIssues[7]],
+]);
+function displayJob({ providerThreadId: _thread, statusNote: _note, ...job }) {
+  const issue = job.status === "blocked" && blockedReasons.get(job.issue);
+  return issue ? { ...job, statusNote: safeIssue(localError(issue)) } : job;
 }
 
 // Resolve only actual desktop conversation keys, including those older than
@@ -395,9 +404,92 @@ export function openBots(c) {
   c.extra.add(() => inbox.stop?.());
   return inbox.queue(() => inbox.snapshot(true));
 }
+const remoteMethods = new Set([
+  "remote.getStatus",
+  "remote.createPairSession",
+  "remote.listDevices",
+  "remote.revokeDevice",
+]);
+const remoteIssues = {
+  policy: "本机管理策略不允许远程审批。",
+  network: "当前无法核实 Tailscale 私网。请检查 Mac 客户端和网络。",
+  bind: "无法锁定私网接口，请核对 Tailscale 或端口占用。",
+  certificate: "无法取得私网证书，请检查 MagicDNS、HTTPS 和证书权限。",
+  request: "远程审批状态已变化，请刷新后再试。",
+  pair: "配对已失效或设备已满，请刷新设备列表。",
+  unavailable: messages.unavailable,
+};
+async function manageRemote(c, a) {
+  const { op: _op, method, requestId: _id, ...payload } = a;
+  const keys = Object.keys(payload);
+  need(
+    method === "remote.revokeDevice"
+      ? keys.length === 1 && (payload.all === true || isUUID(payload.deviceId))
+      : keys.length === 0 ||
+          (method === "remote.createPairSession" && keys.length === 1 && payload.enable === true),
+    messages[0],
+  );
+  const result = await c.rpc.request(method, payload);
+  need(
+    result?.ok === true && typeof result.enabled === "boolean",
+    Object.hasOwn(remoteIssues, result?.issue) ? remoteIssues[result.issue] : failed,
+  );
+  const { enabled, origin, pairExpiresAt, devices, pair, problem } = result;
+  if (!enabled)
+    return {
+      enabled,
+      devices: [],
+      notice: Object.hasOwn(remoteIssues, problem) ? remoteIssues[problem] : "",
+    };
+  need(privateOrigin(origin), failed);
+  const now = Date.now();
+  const display = { enabled, origin };
+  if (pairExpiresAt !== undefined) {
+    need(Number.isSafeInteger(pairExpiresAt) && pairExpiresAt <= now + pairLifetime, failed);
+    display.pairExpiresAt = pairExpiresAt;
+  }
+  if (method === "remote.createPairSession") {
+    need(
+      issuedCode(pair?.code) &&
+        pairExpiresAt > now &&
+        Number.isSafeInteger(pairExpiresAt) &&
+        pair.expiresAt === pairExpiresAt,
+      remoteIssues.pair,
+    );
+    display.code = pair.code;
+  }
+  if (method !== "remote.getStatus") {
+    need(Array.isArray(devices) && devices.length <= deviceLimit, failed);
+    display.devices = devices.map(({ id, name, createdAt, expiresAt }) => {
+      need(
+        isUUID(id) &&
+          ["iPhone", "iPad", "Android", "移动设备"].includes(name) &&
+          Number.isSafeInteger(createdAt) &&
+          Number.isSafeInteger(expiresAt) &&
+          expiresAt > createdAt &&
+          expiresAt - createdAt <= deviceLifetime,
+        failed,
+      );
+      return { id, name, createdAt, expiresAt };
+    });
+  }
+  return display;
+}
 export async function handleBot(c, a) {
   const inbox = connections.get(c);
   if (!isUUID(a.requestId)) return;
+  // Certificate acquisition must never stall approval deltas or a local stop.
+  if (remoteMethods.has(a.method)) {
+    let remote, issue;
+    try {
+      need(inbox && !c.closed && !c.waitingForHello, messages.unavailable);
+      remote = await manageRemote(c, a);
+    } catch (error) {
+      issue = safeIssue(error);
+    }
+    if (!c.closed) c.emit("botResult", { requestId: a.requestId, remote, issue });
+    return;
+  }
   let id, issue;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);

@@ -8,6 +8,7 @@ import * as NodeAssert from "node:assert";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
+import { unsafeLaunchCases, unsafeSettingCases, verifyTailnetHelper } from "./verify-tailnet.mjs";
 import { providerFixtures } from "./verify-providers.mjs";
 import { computerProbe } from "./verify-computer.mjs";
 import { collectThirdPartyLicenses } from "./macos/Packaging/licenses.mjs";
@@ -166,7 +167,7 @@ async function free() {
 async function until(fn, label) {
   const start = Date.now();
   do {
-    if (fn()) return;
+    if (await fn()) return;
     await wait(100);
   } while (Date.now() - start < 20000);
   throw new Error("Timed out during " + label);
@@ -431,7 +432,7 @@ async function verifyStartup(hasCodex, hasAgy) {
   const { fake, testAgy } = providerFixtures(home, both, { identityLog, bot: both });
   if (!hasCodex) NodeFS.chmodSync(fake, 0o600);
   if (!hasAgy) NodeFS.unlinkSync(testAgy);
-  let child, desk, rpc, state;
+  let child, desk, rpc, state, coldOwner;
   const events = [];
   const act = (a) => handle(desk, a);
   const emit = (name, value) => {
@@ -473,6 +474,20 @@ async function verifyStartup(hasCodex, hasAgy) {
     }
     if (!hasCodex && !hasAgy) {
       await verifyLocalIdentityAndHttp(home);
+      assert.equal((await rpc.request("remote.getStatus")).enabled, false);
+      assert.deepEqual((await rpc.request("remote.listDevices")).devices, []);
+      assert.equal(
+        (await rpc.request("remote.createPairSession", { enable: true, lan: true })).issue,
+        "request",
+      );
+      assert.equal((await rpc.request("remote.revokeDevice", { all: true })).enabled, false);
+      assert.equal(
+        (await fetch("http://127.0.0.1:" + port + "/remote-approval/v1/inbox")).status,
+        404,
+      );
+      console.log(
+        "PASS local-only remote management RPC, off by default, no phone API on loopback",
+      );
       // A valid generic client RPC must be absent from the Sine transport.
       await assert.rejects(rpc.request("server.getSettings"), (err) =>
         /Unknown request tag: server\.getSettings/.test(String(err)),
@@ -605,6 +620,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       const skillId = await bot("skills.save", draft);
       assert.equal((await rpc.request("skills.list"))[0].id, skillId);
       const owner = { botId, generation: 1 };
+      coldOwner = owner;
       const rule = await bot("routines.upsert", {
         ...owner,
         skillId,
@@ -888,6 +904,72 @@ async function verifyStartup(hasCodex, hasAgy) {
     assert.notEqual(child.signalCode, "SIGKILL");
     assert.equal(NodeFS.lstatSync(db + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
     console.log("PASS graceful daemon shutdown with empty WAL");
+
+    // No pending work, no bots.create or dispatch to warm the directory.
+    assert(coldOwner);
+    const restarted = await start(home, port, { codex: fake, agy: testAgy });
+    let fresh;
+    try {
+      fresh = await connect(await session(home, port), port, () => {});
+      const snapshot = await fresh.request("jobs.getTrackSnapshot");
+      assert(
+        !snapshot.data.jobs.some((j) =>
+          ["queued", "running", "needs_approval", "needs_verification"].includes(j.status),
+        ),
+      );
+      const request = () =>
+        fresh.request("harness.startTrial", {
+          ...coldOwner,
+          key: crypto.randomUUID(),
+          once: true,
+          draft: "- 核对归档",
+        });
+      const complete = async (label) => {
+        const opened = await request();
+        assert.equal(opened.ok, true, label);
+        await until(async () => {
+          const report = await fresh.request("harness.getTrial", { trialId: opened.id });
+          if (report.status === "queued" || report.status === "running") return false;
+          assert.equal(report.status, "completed");
+          assert.equal(report.adopted, "reference");
+          return true;
+        }, label);
+      };
+      await complete("first trial after idle restart");
+      // Leave both the executable and the account file untouched. A failed
+      // provider probe must not fall back to the warm, previously valid model.
+      const trialIds = async () =>
+        (await fresh.request("harness.listTrials", { botId: coldOwner.botId })).map(
+          (item) => item.id,
+        );
+      const unavailable = async (label) => {
+        const previous = await trialIds();
+        const blocked = await request();
+        assert.equal(blocked.ok, false, label);
+        assert.equal(blocked.issue, "2");
+        assert.deepEqual(await trialIds(), previous);
+      };
+      const peer = join(home, "peer.mjs");
+      NodeFS.renameSync(peer, peer + ".unavailable");
+      try {
+        await unavailable("an unavailable provider must not reuse a cached binding");
+      } finally {
+        NodeFS.renameSync(peer + ".unavailable", peer);
+      }
+      await complete("same provider recovers on the next explicit comparison");
+      console.log("PASS failed provider refresh creates no trial and recovers on the next request");
+      const auth = join(home, ".codex/auth.json");
+      NodeFS.renameSync(auth, auth + ".previous");
+      NodeFS.writeFileSync(auth, "{}");
+      await unavailable("a new account stamp must not rebind the original bot");
+      console.log(
+        "PASS cold first trial refreshes the pinned account and refuses changed identity",
+      );
+    } finally {
+      await fresh?.close();
+      await stopChild(restarted);
+      assert(!(await live(port)));
+    }
   }
 }
 // Measure from a real desktop cancellation through the packaged RPC to
@@ -985,10 +1067,24 @@ function verifyLicenseCollector() {
 }
 try {
   verifyLicenseCollector();
+  const tailnetHelper = join(app, "Contents/MacOS/SineTailnet");
+  NodeChildProcess.execFileSync("/usr/bin/codesign", [
+    "--verify",
+    "--strict",
+    '-R=identifier "com.divano.desk.mac.tailnet"',
+    tailnetHelper,
+  ]);
+  await verifyTailnetHelper(tailnetHelper);
+  console.log("PASS signed Tailnet helper preflight, loopback and address mismatch refusal");
   await free();
   const args = ["--base-dir", work, "--host", "127.0.0.1", "--port", String(port), "--no-browser"];
   for (const [a, env] of [
     [["--help"], {}],
+    [[...args, "--lan"], {}],
+    [args.map((v) => (v === "127.0.0.1" ? "0.0.0.0" : v)), {}],
+    [args.map((v) => (v === "127.0.0.1" ? "::" : v)), {}],
+    [args, { T3CODE_HOST: "0.0.0.0" }],
+    [args, { SINE_BIND_ADDRESS: "::" }],
     [args.slice(0, -1), {}],
     [args, { DIVANO_DESK: "off" }],
     [args, { T3CODE_LAN: "1" }],
@@ -1003,6 +1099,52 @@ try {
     });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Sine local service/);
+  }
+  for (const script of ["divano/start.mjs", "divano/macos/host.mjs"]) {
+    const result = NodeChildProcess.spawnSync(process.execPath, [join(root, script), "--lan"], {
+      cwd: work,
+      env: { HOME: work },
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /网络设置不安全/u);
+    assert.ok(!result.stderr.includes(work));
+  }
+  const native = join(app, "Contents/MacOS/DivanoDesk");
+  for (const [argv, flags] of unsafeLaunchCases) {
+    const result = NodeChildProcess.spawnSync(native, argv, {
+      cwd: work,
+      env: { HOME: work, CFFIXED_USER_HOME: work, ...flags },
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /网络设置不安全/u);
+    assert.ok(!result.stderr.includes(work));
+  }
+  console.log(
+    `PASS native launcher rejects ${unsafeLaunchCases.length} unsafe network overrides before child environment filtering`,
+  );
+  const unsafeHome = NodeFS.mkdtempSync(join(work, "bad-config-"));
+  NodeFS.mkdirSync(join(unsafeHome, "userdata"));
+  for (const config of unsafeSettingCases) {
+    NodeFS.writeFileSync(join(unsafeHome, "userdata/settings.json"), JSON.stringify(config), {
+      mode: 0o600,
+    });
+    const check = NodeChildProcess.spawnSync(
+      process.execPath,
+      [entry, ...args.map((v) => (v === work ? unsafeHome : v))],
+      {
+        cwd: work,
+        env: { HOME: unsafeHome, DIVANO_DESK: "local" },
+        encoding: "utf8",
+        timeout: 6000,
+      },
+    );
+    assert.equal(check.status, 1);
+    assert.match(check.stderr, /网络设置不安全/u);
+    assert.ok(!check.stderr.includes(unsafeHome));
   }
   console.log("PASS rejects other commands and remote listener settings");
   const home = NodeFS.mkdtempSync(join(work, "cancel-"));

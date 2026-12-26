@@ -7,7 +7,38 @@ import SwiftUI
 #endif
 @MainActor
 struct Launcher {
+  // The GUI deliberately strips arguments and most environment variables from
+  // its child. Reject network overrides here before that could hide them.
+  private static func allowsLaunch() -> Bool {
+    func wildcard(_ text: String) -> Bool {
+      let zero4 = #"(?:0{1,3}\.){3}0{1,3}"#
+      let zero6 = #"(?:0{0,4}:){2,7}(?:0{0,4}|(?:ffff:)?\#(zero4)|ffff:0{1,4}:0{1,4})"#
+      let any = #"^(?:\#(zero6)|(?:\*|\#(zero4)|\[\#(zero6)\])(?::\d+)?)$"#
+      return text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        .range(of:any, options:.regularExpression) != nil
+    }
+    for arg in CommandLine.arguments.dropFirst() {
+      let parts = arg.split(separator:"=",maxSplits:1,omittingEmptySubsequences:false)
+      if ["--lan","--host","--bind","--listen","--tailscale-serve","--tailscale-serve-port"]
+        .contains(parts.first?.lowercased() ?? "") || wildcard(String(parts.last ?? "")) { return false }
+    }
+    let prefix = #"^(?:SINE|T3CODE|DIVANO)(?:_(?:BOT|SERVER|REMOTE|REMOTE_APPROVAL))?_"#
+    for (key,value) in ProcessInfo.processInfo.environment {
+      if ["HOST","BIND","LISTEN","BIND_ADDRESS","LISTEN_ADDRESS"].contains(key), wildcard(value) { return false }
+      if key == "T3CODE_BOOTSTRAP_FD" || key == "T3CODE_TAILSCALE_SERVE_PORT" { return false }
+      if key == "LAN" || key.range(of:prefix + #"(?:LAN|TAILSCALE_SERVE|TAILSCALE_SERVE_ENABLED|REMOTE_ENABLED|REMOTE_APPROVAL|REMOTE_APPROVAL_ENABLED)$"#,options:.regularExpression) != nil {
+        if !["","0","false","off","no"].contains(value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()) { return false }
+      }
+      if key.range(of:prefix + #"(?:HOST|BIND|LISTEN|ADDRESS|BIND_ADDRESS|LISTEN_ADDRESS|BIND_HOST|LISTEN_HOST)$"#,options:.regularExpression) != nil, value != "127.0.0.1" { return false }
+    }
+    return true
+  }
+
   static func main() {
+    guard allowsLaunch() else {
+      FileHandle.standardError.write(Data("网络设置不安全，已拒绝启动。请移除监听覆盖配置。\n".utf8))
+      exit(1)
+    }
     signal(SIGPIPE, SIG_IGN)
     let app = NSApplication.shared
     let delegate = Workbench()

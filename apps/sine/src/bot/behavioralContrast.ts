@@ -105,7 +105,7 @@ export function behavioralContrast(
     );
     const items: string[] = [];
     if (win.duplicates < base.duplicates)
-      items.push("删除同一清单内重复的条目，保留首次出现的位置");
+      items.push("仅合并平面无序清单中连续且完全相同的单行条目，保留层级和顺序");
     if (win.covered > base.covered) items.push("仅用材料中的原句补齐遗漏的检查项");
     items.push("逐行核对原文与补丁，确保没有遗漏");
     instruction = text(`${items.join("。")}。`, 200, true);
@@ -137,7 +137,7 @@ export function behavioralContrast(
     `${p.mode === "parallel" ? "并行" : "串行"}，k=${p.k} · 复用已批准经验 ${priorText}`,
     ...VARIANTS.map((v) => {
       const m = metrics[v];
-      return `${LABEL[v]}（${steps[v]}） · 命中 ${m.covered}/${m.total}，重复 ${count(m.duplicates)}，补丁 ${count(m.patchLines)}/${count(m.patchTotal)}，原文${m.preserved ? "保留" : "未保留"}，${count(m.lines)} 行`;
+      return `${LABEL[v]}（${steps[v]}） · 字面命中 ${m.covered}/${m.total}，重复 ${count(m.duplicates)}，补丁 ${count(m.patchLines)}/${count(m.patchTotal)}，原文${m.preserved ? "保留" : "未保留"}，${count(m.lines)} 行`;
     }),
     reason,
     ...(actionLabels.length

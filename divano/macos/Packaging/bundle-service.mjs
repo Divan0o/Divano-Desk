@@ -5,6 +5,7 @@ import { collectThirdPartyLicenses } from "./licenses.mjs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { mobileAssets } from "../../../apps/sine/src/remote/assets.ts";
 import { sdkRequire } from "./bundle-agent.mjs";
 
 const OPTIONAL_WS_ACCELERATORS = new Set(["bufferutil", "utf-8-validate"]);
@@ -274,6 +275,7 @@ export async function bundleService(root, resources) {
     },
     external: Array.from(OPTIONAL_WS_ACCELERATORS),
     define: {
+      __SINE_APPROVAL_ASSETS__: JSON.stringify(mobileAssets()),
       __T3CODE_BUILD_CHANNEL__: JSON.stringify("latest"),
       __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(""),
       __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),

@@ -249,3 +249,139 @@ NodeTest.test(
     NodeAssert.ok(!JSON.stringify(events).includes(token));
   },
 );
+
+NodeTest.test(
+  "local pairing bridge restricts request and presentation fields and never republishes a pairing code",
+  async (t) => {
+    const now = 1700000000000;
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const calls = [],
+      results = [];
+    const device = NodeCrypto.randomUUID();
+    const origin = "https://mac.demo.ts.net:41874";
+    const pair = { code: "ABCD2345EFGH", expiresAt: now + 120000 };
+    const result = {
+      ok: true,
+      enabled: true,
+      origin,
+      pair,
+      pairExpiresAt: pair.expiresAt,
+      token: "not-for-display",
+      devices: [
+        {
+          id: device,
+          name: "iPhone",
+          createdAt: 1700000000000,
+          expiresAt: 1700000900000,
+          secret: "not-for-display",
+        },
+      ],
+    };
+    const c = {
+      extra: new Set(),
+      emit: (event, data) => {
+        if (event === "botResult") results.push(data);
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        async request(method, payload) {
+          if (method === "jobs.getTrackSnapshot")
+            return { daemon_epoch: NodeCrypto.randomUUID(), cursor_seq: 1, data: { tickets: [] } };
+          calls.push({ method, payload });
+          return result;
+        },
+      },
+    };
+    await openBots(c);
+    const send = async (method, extra = {}) => {
+      await handleBot(c, {
+        op: "bot",
+        requestId: NodeCrypto.randomUUID(),
+        method: "remote." + method,
+        ...extra,
+      });
+      return results.at(-1);
+    };
+    for (const args of [
+      ["getStatus", { host: "::" }],
+      ["createPairSession", { enable: true, lan: true }],
+      ["revokeDevice", { all: true, deviceId: device }],
+      ["listDevices", { token: "x" }],
+    ])
+      NodeAssert.ok((await send(...args)).issue);
+    NodeAssert.equal(calls.length, 0);
+    const paired = await send("createPairSession", { enable: true });
+    NodeAssert.equal(paired.remote.code, pair.code);
+    NodeAssert.deepEqual(calls[0].payload, { enable: true });
+    NodeAssert.equal((await send("getStatus")).remote.code, undefined);
+    const list = await send("listDevices");
+    NodeAssert.ok(!JSON.stringify(list).includes(pair.code));
+    NodeAssert.equal(list.remote.devices[0].id, device);
+    await send("revokeDevice", { deviceId: device });
+    NodeAssert.deepEqual(calls.at(-1).payload, { deviceId: device });
+    for (const code of [
+      "ABCD2345EFG0",
+      "ABCD2345EFGI",
+      pair.code + "\n",
+      pair.code.toLowerCase(),
+      pair.code + "A",
+    ]) {
+      result.pair = { ...pair, code };
+      NodeAssert.ok((await send("createPairSession")).issue);
+    }
+    for (const expiresAt of [now, now + 120001]) {
+      result.pair = { ...pair, expiresAt };
+      result.pairExpiresAt = expiresAt;
+      NodeAssert.ok((await send("createPairSession")).issue);
+    }
+    result.pair = pair;
+    result.pairExpiresAt = pair.expiresAt;
+    result.devices[0].expiresAt++;
+    NodeAssert.ok((await send("listDevices")).issue);
+    result.devices[0].expiresAt--;
+    for (const value of [
+      "https://malformed.invalid/?private-not-for-display",
+      origin + "/",
+      origin.replace("41874", "443"),
+      origin.replace("mac", "user@mac"),
+      origin.replace("mac", "-mac"),
+      origin.replace("mac.demo", ("m".repeat(63) + ".").repeat(3) + "s".repeat(63)),
+    ]) {
+      result.origin = value;
+      NodeAssert.ok((await send("getStatus")).issue);
+    }
+    result.origin = origin;
+    result.devices[0].name = "/private/Users/not-for-display";
+    NodeAssert.ok((await send("listDevices")).issue);
+    NodeAssert.ok(!JSON.stringify(results).includes("not-for-display"));
+  },
+);
+
+NodeTest.test("blocked proposal notes use only the desktop allowlist", async () => {
+  const signals = [];
+  const jobs = ["routine_prompt", "experience_capacity", "library_capacity", "checkpoint"].map(
+    (issue) => ({ id: NodeCrypto.randomUUID(), status: "blocked", issue, statusNote: "untrusted" }),
+  );
+  const c = {
+    extra: new Set(),
+    emit: (event, value) => signals.push({ event, value }),
+    rpc: {
+      supportsBots: true,
+      subscribe: () => () => {},
+      request: async () => ({
+        daemon_epoch: NodeCrypto.randomUUID(),
+        cursor_seq: 1,
+        data: { jobs, tickets: [] },
+      }),
+    },
+  };
+  await openBots(c);
+  const projected = signals.find((s) => s.event === "botInbox").value.jobs;
+  NodeAssert.match(projected[0].statusNote, /例程.+未写入/u);
+  NodeAssert.match(projected[1].statusNote, /经验库.+16 KB/u);
+  NodeAssert.match(projected[2].statusNote, /未生成写入提案/u);
+  NodeAssert.equal(projected[3].statusNote, undefined);
+  NodeAssert.ok(!JSON.stringify(projected).includes("untrusted"));
+  for (const close of c.extra) await close();
+});

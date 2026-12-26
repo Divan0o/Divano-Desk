@@ -1,14 +1,10 @@
 // Derived from T3 Code (MIT License, see LICENSES/T3-Code-MIT.txt).
 // Dedicated lightweight entrypoint for the local Sine macOS service bundle.
 // Intentionally excludes bin/binMain/binCli and all non-local CLI subcommands.
+import { guardNetwork, guardSettings } from "../../../divano/macos/native/networkPolicy.mjs";
+import { safeIssue } from "./bot/guards.ts";
 import packageJson from "../package.json" with { type: "json" };
 import { enableCliCompileCache } from "../../server/src/cliCompileCache.ts";
-
-function isTruthyEnv(value: string | undefined): boolean {
-  if (value === undefined) return false;
-  const normalized = value.trim().toLowerCase();
-  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
-}
 
 function isValidBaseDir(value: string): boolean {
   return value.length > 0 && !value.startsWith("-");
@@ -52,12 +48,6 @@ function validateLocalEnvironment(): string | undefined {
   if (process.env.DIVANO_DESK !== "local") {
     return "Sine local service requires DIVANO_DESK=local.";
   }
-  if (isTruthyEnv(process.env.T3CODE_LAN)) {
-    return "Sine local service forbids T3CODE_LAN and only binds to loopback.";
-  }
-  if (isTruthyEnv(process.env.T3CODE_TAILSCALE_SERVE)) {
-    return "Sine local service forbids Tailscale Serve.";
-  }
   if ((process.env.VITE_DEV_SERVER_URL ?? "").trim().length > 0) {
     return "Sine local service forbids VITE_DEV_SERVER_URL.";
   }
@@ -74,6 +64,7 @@ async function runSineCli(): Promise<void> {
     return;
   }
 
+  guardSettings(args[0] === "pair" ? args[2]! : args[1]!);
   const envError = validateLocalEnvironment();
   if (envError !== undefined) {
     process.stderr.write(`${envError}\n`);
@@ -158,6 +149,7 @@ async function runSineCli(): Promise<void> {
 
 // Packaged builds may load this graph without top-level await.
 export async function runSineMain(): Promise<void> {
+  guardNetwork(process.argv.slice(2), process.env);
   const command = process.argv[2];
   // Install socket guards before importing code that can open outbound connections.
   const { extendConnectionAttemptTimeout, ignoreMacosTypeOfServiceEinval } =
@@ -198,6 +190,6 @@ export async function runSineMain(): Promise<void> {
 }
 
 void runSineMain().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.stderr.write(`Sine local service · ${safeIssue(error)}\n`);
   process.exitCode = process.exitCode || 1;
 });
