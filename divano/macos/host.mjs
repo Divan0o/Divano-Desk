@@ -5,7 +5,12 @@ import * as NodeNet from "node:net";
 import { base, live, localPort, origin, root, session, start, stopChild } from "../start.mjs";
 import { identityFor, probeRuntime } from "./runtime.mjs";
 import { Workspace } from "./native/workspace.mjs";
-import { installResident, stopResident, resident, verifyResident } from "./native/resident.mjs";
+import {
+  installResident,
+  stopResident,
+  connectionPlan,
+  residentStatus,
+} from "./native/resident.mjs";
 import { need, safeIssue } from "./native/store.mjs";
 
 function inUse(port, signal) {
@@ -210,9 +215,10 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
       const abortedOrClosed = () => closing || signal.aborted;
       const isStale = () => abortedOrClosed() || myEpoch !== epoch;
       try {
-        const attached = resident(home, port);
+        const { loaded: attached, repair } = await connectionPlan(home, port);
+        if (repair && !attached && !owned?.connected)
+          need(!(await live(port, signal)), "常驻服务身份待核对，请先检查登录项。");
         if (attached) {
-          verifyResident();
           for (let i = 0; i < 120 && !isStale() && !(await live(port, signal)); i++)
             await NodeTimersPromises.setTimeout(350, undefined, { signal });
         }
@@ -229,6 +235,7 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
             await stopChild(previousChild);
             if (isStale()) return;
           }
+          need(!residentStatus(home, port).loaded, "登录项已变化，请重新连接。");
           owned = await start(home, port, binaries, onComputer, { onSpawn, signal });
           if (isStale()) {
             if (abortedOrClosed()) await finish();
@@ -283,13 +290,32 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
             },
           });
           createdDesktop.resident = attached;
+          createdDesktop.residentRepair = repair;
           createdDesktop.setResident = async (enabled) => {
             need(
-              !switching && !isStale() && desktop === createdDesktop && enabled !== attached,
+              !switching &&
+                !isStale() &&
+                desktop === createdDesktop &&
+                (enabled !== attached || (createdDesktop.residentRepair && !enabled)),
               "服务状态已变化，请重新核对。",
             );
             switching = true;
             try {
+              const state = residentStatus(home, port);
+              need(
+                state.loaded === attached && state.repair === createdDesktop.residentRepair,
+                "服务状态已变化，请重新核对。",
+              );
+              const current = await rpc.request("jobs.getTrackSnapshot");
+              need(
+                current?.data &&
+                  !current.data.jobs.some((job) =>
+                    ["running", "queued", "needs_approval", "needs_verification"].includes(
+                      job.status,
+                    ),
+                  ),
+                "请先结束任务并处理待核对项，再切换常驻服务。",
+              );
               if (enabled) {
                 need(owned?.connected, "请先退出外部启动器，再启用常驻服务。");
                 await installResident(home, port, async () => {
@@ -297,7 +323,10 @@ export async function serveDesktop(home = base, port = localPort, binaries = {})
                   owned = undefined;
                   await stopChild(previous, 25000);
                 });
-              } else await stopResident(home, port);
+              } else {
+                await stopResident(home, port);
+                createdDesktop.residentRepair = false;
+              }
             } finally {
               switching = false;
               if (!closing && (!ready || !(await live(port, signal)))) {

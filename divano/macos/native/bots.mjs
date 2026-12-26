@@ -45,7 +45,12 @@ class Inbox {
     this.cursor = cursor;
     this.c.loggedThreads = new Set(snapshot.loggedThreads);
     this.tickets = next;
-    this.c.emit("botInbox", { ...snapshot, tickets, resident: this.c.resident === true });
+    this.c.emit("botInbox", {
+      ...snapshot,
+      tickets,
+      resident: this.c.resident === true,
+      residentRepair: this.c.residentRepair === true,
+    });
     if (subscribe) {
       this.stop?.();
       const source = {};

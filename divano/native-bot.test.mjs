@@ -7,7 +7,14 @@ import * as NodeTest from "node:test";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
 import { extract, saveSkill } from "../apps/sine/src/bot/skills.ts";
-import { agentPlist, validatePlist, resident } from "./macos/native/resident.mjs";
+import { duringSwitch, requireIdle } from "./macos/Packaging/activate.mjs";
+import {
+  agentPlist,
+  validatePlist,
+  resident,
+  residentPlan,
+  suspendRegistration,
+} from "./macos/native/resident.mjs";
 import { openBots, handleBot } from "./macos/native/bots.mjs";
 import { eligible } from "./macos/native/archive.mjs";
 import * as NodeChildProcess from "node:child_process";
@@ -1698,5 +1705,99 @@ NodeTest.test(
     NodeAssert.equal(f.job(id).status, "completed");
     NodeAssert.equal(f.action(id).attempt_count, 2);
     NodeAssert.equal(f.sent.length, 1);
+  },
+);
+
+NodeTest.test(
+  "inactive and moved login items are repairable, foreign jobs cannot be attached",
+  () => {
+    const here = "/Applications/Sine.app/Contents/Resources",
+      old = "/Applications/Sine & Co.app/Contents/Resources";
+    const report = (root) => {
+      const binary = NodePath.join(root, "../MacOS/node");
+      return [
+        "path = " +
+          NodePath.join(NodeOS.homedir(), "Library/LaunchAgents/com.divano.sine.daemon.plist"),
+        "program = " + binary,
+        "arguments = {",
+        binary,
+        root + "/divano/macos/native/resident.mjs",
+        "}",
+      ].join("\n");
+    };
+    NodeAssert.deepEqual(residentPlan(here, null, null), { loaded: false, repair: false });
+    for (const dir of [here, old]) {
+      NodeAssert.deepEqual(residentPlan(here, agentPlist(dir), null), {
+        loaded: false,
+        repair: true,
+      });
+      NodeAssert.deepEqual(residentPlan(here, agentPlist(dir), report(dir)), {
+        loaded: true,
+        repair: dir !== here,
+      });
+    }
+    for (const [xml, job] of [
+      [null, report(here)],
+      [agentPlist(old), report(here)],
+      [agentPlist(here).replace("resident.mjs", "alt.mjs"), null],
+      [agentPlist(here), report(here).replace("}", "extra\n}")],
+    ])
+      NodeAssert.throws(() => residentPlan(here, xml, job));
+  },
+);
+NodeTest.test(
+  "a failed exchange or interrupted WAL drain restores the existing opt-in exactly once",
+  async () => {
+    for (const fault of ["before", "wal", "swap", "none"]) {
+      const calls = [];
+      const step = (name) => () => {
+        calls.push(name);
+        if (fault === name) throw new Error("fixture");
+      };
+      const pause = () =>
+        suspendRegistration({
+          validate: step("before"),
+          unload: step("pause"),
+          drained: step("wal"),
+          reload: step("restore"),
+        });
+      const attempt = duringSwitch(pause, step("swap"));
+      if (fault === "none") await attempt;
+      else await NodeAssert.rejects(attempt);
+      NodeAssert.deepEqual(
+        calls,
+        fault === "before"
+          ? ["before"]
+          : fault === "wal"
+            ? ["before", "pause", "wal", "restore"]
+            : ["before", "pause", "wal", "swap", "restore"],
+      );
+    }
+  },
+);
+NodeTest.test(
+  "activation requires both task stores idle, including an in-flight daemon WAL",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      s = e.s;
+    const idle = () => requireIdle(f.home, NodePath.join(f.home, "Sine.app"));
+    idle();
+    const id = f.run();
+    NodeAssert.throws(idle, /仍有任务/u);
+    f.approve();
+    for (const state of ["running", "queued", "blocked", "needs_verification", "needs_approval"]) {
+      s.run("UPDATE job_runs SET status=? WHERE job_id=?", state, id);
+      NodeAssert.throws(idle, /仍有任务/u);
+    }
+    s.run("UPDATE job_runs SET status='cancelled' WHERE job_id=?", id);
+    for (const state of ["executing", "outcome_unknown", "pending_exec"]) {
+      s.run("UPDATE action_executions SET status=? WHERE job_id=?", state, id);
+      NodeAssert.throws(idle, /仍有任务/u);
+    }
+    s.run("UPDATE action_executions SET status='cancelled' WHERE job_id=?", id);
+    idle();
+    s.checkpoint();
+    idle();
   },
 );

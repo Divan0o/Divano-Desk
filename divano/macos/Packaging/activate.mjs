@@ -58,8 +58,14 @@ const controls = [
 ];
 export const hash = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const readJson = (path) => JSON.parse(read(path, "utf8"));
+// Recovery also runs without the app's modules. Only display locally
+// minted, fixed notices if the switch fails before a bundle is available.
+const trustedIssues = new WeakMap();
 const need = (value, message) => {
-  if (!value) throw new Error(message);
+  if (value) return;
+  const issue = new Error(message);
+  trustedIssues.set(issue, message);
+  throw issue;
 };
 function real(path) {
   need(NodeFS.realpathSync(path) === resolve(path), "检测到链接或路径变化，已停止版本切换。");
@@ -150,9 +156,32 @@ export function requireIdle(data, target) {
     !programs.split("\n").some((p) => p.trim() === join(target, "Contents/MacOS/DivanoDesk")),
     "请先保存工作并用 ⌘Q 退出工作台。不会自动关闭应用。",
   );
-  const db = join(data, "userdata/statev2.sqlite");
+  // Both stores can be open under launchd. The access is read-only and
+  // aggregate-only, including when the legacy task store does not exist.
+  idleStore(
+    join(data, "sine-daemon/sine-daemon.sqlite"),
+    "SELECT (SELECT COUNT(*) FROM job_runs WHERE status NOT IN ('completed','failed','cancelled','expired')) + " +
+      "(SELECT COUNT(*) FROM action_executions WHERE status IN ('pending_exec','executing','outcome_unknown')) + " +
+      "(SELECT COUNT(*) FROM approval_tickets WHERE status='pending');",
+  );
+  idleStore(
+    join(data, "userdata/statev2.sqlite"),
+    "SELECT (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed','interrupted','failed','cancelled','rolled_back')) + " +
+      "(SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests WHERE status='pending') + " +
+      "(SELECT COUNT(*) FROM workflow_runs WHERE status IN ('running','waiting','paused'));",
+  );
+}
+function idleStore(db, sql) {
   if (!exists(db)) return;
   real(db);
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const st = stat(db + suffix, { throwIfNoEntry: false });
+    if (st)
+      need(
+        st.isFile() && st.nlink === 1 && st.uid === process.getuid(),
+        "任务库身份已变化，已停止版本切换。",
+      );
+  }
   // A clean exit checkpoints WAL and removes its sidecars. macOS sqlite3
   // otherwise tries to create them even for -readonly and returns SQLITE_CANTOPEN.
   // Only inspect the standalone file as immutable while its identity and state
@@ -165,13 +194,7 @@ export function requireIdle(data, target) {
   const before = standalone() ? fingerprint() : null;
   const source = before === null ? db : NodeURL.pathToFileURL(db).href + "?mode=ro&immutable=1";
   // Aggregate flags only. Never access message bodies, account data or keys.
-  const count = run("/usr/bin/sqlite3", [
-    "-readonly",
-    source,
-    "SELECT (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed','interrupted','failed','cancelled','rolled_back')) + " +
-      "(SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests WHERE status='pending') + " +
-      "(SELECT COUNT(*) FROM workflow_runs WHERE status IN ('running','waiting','paused'));",
-  ]);
+  const count = run("/usr/bin/sqlite3", ["-readonly", source, sql]);
   need(
     before === null || (standalone() && fingerprint() === before),
     "任务数据库正在变化，请保持工作台空闲后重试。",
@@ -331,18 +354,8 @@ export async function activate({ source, target, repo, data, port, restore = fal
   }
   const client = join(repo, "apps/web/dist");
   const repoEntry = join(repo, to.entryRelative);
-  // The recovery copy is self-contained. Only use the signed, currently
-  // installed bundle for teardown, never a module from the staging directory.
-  const residentModule = join(from.res, "divano/macos/native/resident.mjs");
-  if (
-    data === join(NodeOS.homedir(), "Library/Application Support/Divano Desk T3") &&
-    exists(residentModule)
-  ) {
-    real(residentModule);
-    const { stopResident } = await import(NodeURL.pathToFileURL(residentModule).href);
-    await stopResident(data, port);
-  }
-  const active = await sameVersion(port, from.index);
+  const manager = await switchManager(from, data, port);
+  const active = !manager && (await sameVersion(port, from.index));
   if (active)
     need(
       exists(client) &&
@@ -384,40 +397,89 @@ export async function activate({ source, target, repo, data, port, restore = fal
     if (exists(client)) stageUI(client, from, to);
     requireIdle(data, target);
     need(describe(target).id === from.id, "当前应用已变化，请重新检查。");
-    swap(target, next);
-    switched = true;
-    if (target !== installed) {
-      renameExclusive(target, installed);
-      renamed = true;
-    }
-    if (exists(client))
-      for (const file of controls) {
-        publish(join(to.web, file), join(client, file));
-        published.push(file);
+    // All staging and preflight checks precede quiescence. Recheck on
+    // the stopped WAL before any resource or application is exchanged.
+    await duringSwitch(manager, async () => {
+      try {
+        if (manager) {
+          requireIdle(data, target);
+          need(!(await sameVersion(port, from.index)), "常驻服务仍在运行，已停止版本切换。");
+          need(describe(target).id === from.id, "当前应用已变化，请重新检查。");
+        }
+        swap(target, next);
+        switched = true;
+        if (target !== installed) {
+          renameExclusive(target, installed);
+          renamed = true;
+        }
+        if (exists(client))
+          for (const file of controls) {
+            publish(join(to.web, file), join(client, file));
+            published.push(file);
+            need(
+              hash(read(join(client, file))) === hash(read(join(to.web, file))),
+              "界面入口文件核对失败，恢复上一版。",
+            );
+          }
         need(
-          hash(read(join(client, file))) === hash(read(join(to.web, file))),
-          "界面入口文件核对失败，恢复上一版。",
+          describe(installed).id === to.id && describe(next).id === from.id,
+          "切换后签名校验失败。",
         );
+        if (active) need(await sameVersion(port, to.index), "切换过程中旧服务离线。");
+        if (!exists(record)) move(staging, record);
+        else {
+          need(describe(join(record, from.name)).id === from.id, "旧版备份被修改，停止切换。");
+          NodeFS.rmSync(staging, { recursive: true });
+        }
+      } catch (error) {
+        if (switched) {
+          if (renamed) renameExclusive(installed, target);
+          const original = join(next, "Contents/Resources/apps/web/dist");
+          for (const file of published.reverse()) publish(join(original, file), join(client, file));
+          swap(target, next);
+          switched = false;
+        }
+        throw error;
       }
-    need(describe(installed).id === to.id && describe(next).id === from.id, "切换后签名校验失败。");
-    if (active) need(await sameVersion(port, to.index), "切换过程中旧服务离线。");
-    if (!exists(record)) move(staging, record);
-    else {
-      need(describe(join(record, from.name)).id === from.id, "旧版备份被修改，停止切换。");
-      NodeFS.rmSync(staging, { recursive: true });
-    }
-    console.log("PASS", from.version, "→", to.version, "· 已核验应用、静态资源和回退版本。");
-  } catch (error) {
-    if (switched) {
-      if (renamed) renameExclusive(installed, target);
-      const original = join(next, "Contents/Resources/apps/web/dist");
-      for (const file of published.reverse()) publish(join(original, file), join(client, file));
-      swap(target, next);
-      switched = false;
-    }
+    });
+  } finally {
     if (!switched && exists(staging)) NodeFS.rmSync(staging, { recursive: true });
-    throw error;
   }
+  console.log("PASS", from.version, "→", to.version, "· 已核验应用、静态资源和回退版本。");
+}
+
+export async function duringSwitch(manager, exchange) {
+  const resume = await manager?.();
+  try {
+    await exchange();
+  } finally {
+    if (resume) {
+      try {
+        await resume();
+      } catch {
+        need(false, "已保留常驻选择，请打开工作台核对版本并修复登录项。");
+      }
+    }
+  }
+}
+
+// Never import launch control code from a candidate or the development tree.
+async function switchManager(from, data, port) {
+  if (data !== join(NodeOS.homedir(), "Library/Application Support/Divano Desk T3")) return null;
+  const module = join(from.res, "divano/macos/native/resident.mjs");
+  if (exists(module)) {
+    real(module);
+    const manager = await import(NodeURL.pathToFileURL(module).href);
+    if (manager.prepareResidentSwitch) return manager.prepareResidentSwitch(data, port);
+  }
+  // A legacy bundle cannot attest or restore another version's login item.
+  need(
+    !stat(join(NodeOS.homedir(), "Library/LaunchAgents/com.divano.sine.daemon.plist"), {
+      throwIfNoEntry: false,
+    }),
+    "此旧版无法安全管理登录项，请先在工作台停用常驻服务。",
+  );
+  return null;
 }
 
 if (import.meta.main) {
@@ -443,9 +505,7 @@ if (import.meta.main) {
     if (restore) run("/usr/bin/open", [workingApp(dirname(target))]);
   } catch (error) {
     console.error(
-      error.code || error.stderr
-        ? "版本切换未完成，请检查应用签名、工作目录和可用空间。"
-        : error.message,
+      trustedIssues.get(error) ?? "版本切换未完成，请检查应用签名、工作目录和可用空间。",
     );
     process.exitCode = 1;
   }

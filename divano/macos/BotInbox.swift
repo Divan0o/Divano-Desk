@@ -10,6 +10,7 @@ import SwiftUI
     var skills = [SineItem]()
     var handoffs = [SineItem]()
     var resident = false
+    var residentRepair = false
   }
   @Published private var projection = Projection()
   var tickets: [SineItem] { projection.tickets }
@@ -19,6 +20,7 @@ import SwiftUI
   var skills: [SineItem] { projection.skills }
   var handoffs: [SineItem] { projection.handoffs }
   var resident: Bool { projection.resident }
+  var residentRepair: Bool { projection.residentRepair }
   @Published var draft: SkillDraft.BotSteps?
   @Published private(set) var pending = ""
   @Published private(set) var issue = ""
@@ -78,7 +80,7 @@ import SwiftUI
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     projection = Projection(tickets: data.items("tickets"), jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
-      handoffs: data.items("handoffs"), resident: data.flag("resident"))
+      handoffs: data.items("handoffs"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
   }

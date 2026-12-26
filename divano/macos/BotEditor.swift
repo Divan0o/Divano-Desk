@@ -108,10 +108,18 @@ private struct ResidentControl: View {
   @ObservedObject var bots: BotSlice
   @SineState private var confirm = false
   var body: some View {
-    Button(bots.resident ? "停用常驻服务…" : "启用常驻服务…") { confirm = true }
+    if bots.residentRepair {
+      Text(bots.resident ? "登录项指向旧位置。请先停用，再用当前位置启用。" : "登录项未加载。当前服务随应用退出，可重新启用或移除旧记录。").foregroundStyle(Ink.warning)
+    }
+    Button(bots.resident ? "停用常驻服务…" : bots.residentRepair ? "修复登录项…" : "启用常驻服务…") { confirm = true }
       .confirmationDialog("服务会重启，请先保存工作并等待任务结束。", isPresented: $confirm, titleVisibility: .visible) {
         Button(bots.resident ? "卸载登录项，随应用退出" : "添加登录项，退出应用后继续运行") {
           bots.send(model, "daemon.setResident", ["enabled": !bots.resident])
+        }
+        if bots.residentRepair && !bots.resident {
+          Button("移除未加载的登录项", role: .destructive) {
+            bots.send(model, "daemon.setResident", ["enabled": false])
+          }
         }
       }
   }
