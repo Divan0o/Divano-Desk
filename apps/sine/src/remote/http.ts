@@ -51,15 +51,24 @@ function header(req: Request, name: string) {
   need(!values || values.length === 1, denied);
   return values?.[0] ?? "";
 }
-function sameOrigin(req: Request, expected: string) {
+function allowedSource(req: Request, expected: string, asset: boolean) {
   const from = header(req, "origin");
   const site = header(req, "sec-fetch-site");
+  // Only the fixed, data-free launch document can be a cross-site navigation.
+  // Cookies from a different port are ignored for static GETs, rejected for APIs.
+  const navigation =
+    asset &&
+    req.url === "/" &&
+    (site === "same-site" || site === "cross-site") &&
+    header(req, "sec-fetch-mode") === "navigate" &&
+    header(req, "sec-fetch-dest") === "document";
   return (
     "https://" + header(req, "host") === expected &&
     (!from || from === expected) &&
-    (!site || site === "none" || site === "same-origin") &&
+    (!site || site === "none" || site === "same-origin" || navigation) &&
+    (asset || !Object.hasOwn(req.headers, "cookie")) &&
     !Object.keys(req.headers).some((k) =>
-      /^(?:forwarded|x-forwarded-.+|x-real-ip|upgrade|cookie|expect|proxy-authorization)$/u.test(k),
+      /^(?:forwarded|x-forwarded-.+|x-real-ip|upgrade|via|expect|proxy-authorization)$/u.test(k),
     )
   );
 }
@@ -126,13 +135,14 @@ function events(ctx: Channel, res: Response, access: Access, epoch: string, afte
 export async function remoteRequest(ctx: Channel, req: Request, res: Response, peer: string) {
   let status = 401;
   try {
-    if (!ctx.connected() || !sameOrigin(req, ctx.origin)) return refuse(res);
+    if (!ctx.connected()) return refuse(res);
     const url = req.url ?? "";
     const get = req.method === "GET",
       post = req.method === "POST";
     if (get && (header(req, "content-length") || header(req, "transfer-encoding")))
       return refuse(res);
     const asset = get && mobileAsset(url);
+    if (!allowedSource(req, ctx.origin, !!asset)) return refuse(res);
     if (asset) {
       res.writeHead(200, { ...headers, "Content-Type": asset.type });
       res.end(asset.body);

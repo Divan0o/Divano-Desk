@@ -967,3 +967,56 @@ NodeTest.test(
     NodeAssert.equal(r.server.listening, false);
   },
 );
+
+NodeTest.test(
+  "ambient cookies never authorize requests and only a top-level navigation may enter from another site",
+  async (t) => {
+    const r = rig(t);
+    const p = await r.enable();
+    const cookie = "same_host=ambient";
+    const get = (url, headers) => r.call(url, null, { headers });
+    for (const url of [
+      "/",
+      "/app.css",
+      "/app.js",
+      "/worker.js",
+      "/manifest.webmanifest",
+      "/sine.svg",
+    ]) {
+      const page = await get(url, { cookie });
+      NodeAssert.equal(page.status, 200, url);
+      privateHeaders(page);
+      NodeAssert.equal(page.headers["set-cookie"], undefined);
+      NodeAssert.ok(!page.body.includes(cookie));
+    }
+    for (const site of ["cross-site", "same-site"]) {
+      const nav = {
+        cookie,
+        "sec-fetch-site": site,
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+      };
+      NodeAssert.equal((await get("/", nav)).status, 200);
+      for (const bad of [
+        { "sec-fetch-site": site },
+        { ...nav, "sec-fetch-mode": "cors" },
+        { ...nav, "sec-fetch-dest": "iframe" },
+        { ...nav, origin: "https://other.invalid" },
+        { ...nav, host: "example.invalid" },
+        { ...nav, forwarded: "for=peer" },
+        { ...nav, via: "proxy" },
+      ])
+        NodeAssert.equal((await get("/", bad)).status, 403);
+      for (const url of ["/app.js", "/worker.js", "/debug", "inbox", "events"])
+        NodeAssert.equal((await get(url, nav)).status, 403);
+    }
+    NodeAssert.equal(
+      (await r.call("pair/exchange", { code: p.code }, { headers: { cookie } })).status,
+      403,
+    );
+    await r.pair(p);
+    NodeAssert.equal((await get("inbox", { cookie })).status, 403);
+    NodeAssert.equal((await get("inbox", { "sec-fetch-site": "same-site" })).status, 403);
+    NodeAssert.equal((await get("inbox", {})).status, 200);
+  },
+);

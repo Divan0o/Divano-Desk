@@ -80,12 +80,20 @@ NodeTest.test(
         prompt: "对照本周发布清单，整理已通过的验收项，标注仍需人工核对的部分。",
       });
     const old = send();
-    await page.goto(origin + "/#pair=" + first.code);
+    // A cookie from another service on this host has no port boundary.
+    await context.addCookies([{ name: "unrelated", value: "ambient", url: origin, secure: true }]);
+    const opening = await page.goto(origin + "/#pair=" + first.code);
+    NodeAssert.equal(opening.status(), 200);
+    NodeAssert.equal(await opening.request().headerValue("cookie"), "unrelated=ambient");
     const find = (selector) => page.locator(selector);
     await find("#pair-form button").waitFor();
     NodeAssert.equal(page.url(), origin + "/");
     NodeAssert.equal(await find("#code").inputValue(), first.code);
+    const exchange = page.waitForRequest(
+      (req) => req.url() === origin + "/remote-approval/v1/pair/exchange",
+    );
     await find("#pair-form button").click();
+    NodeAssert.equal(await (await exchange).headerValue("cookie"), null);
     await find(".approve").waitFor();
     NodeAssert.ok(await page.evaluate(() => window.isSecureContext));
     NodeAssert.equal(
