@@ -31,6 +31,7 @@ export type Access = {
   stream?: { close: () => void; send: () => void; at: number };
   requests: number[];
   seen: Set<string>;
+  refusedThrough: number;
   deadline: number;
 };
 
@@ -150,6 +151,7 @@ export class RemoteSessions {
       abort: new AbortController(),
       requests: [],
       seen: new Set(),
+      refusedThrough: 0,
       deadline: this.elapsed() + deviceLifetime,
     });
     return { token, device: device.id.slice(0, 6), expiresAt: device.expiresAt };
@@ -183,15 +185,18 @@ export class RemoteSessions {
     // Reserve by random component before yielding, even when two requests
     // race for the last slot. Over-quota traffic must not create disk files.
     const key = hash(`${access.device.id}:${match[2]}`);
-    need(!access.seen.has(key), denied);
+    const issued = Number(match[1]);
+    need(issued > access.refusedThrough && !access.seen.has(key), denied);
     const retryAfter = spend(access.requests, this.elapsed(), 90);
-    // The bearer lasts 15 minutes. Accepted reservations are bounded by the
-    // rolling budget. Bound additional refusal records under flooding too.
-    if (!retryAfter || access.seen.size < 2048) access.seen.add(key);
+    // Always remember accepted UUIDs (at most 15 minutes of quota). On
+    // refusal overflow, close the freshness window through that timestamp.
+    // A throttled write cannot become valid as the rate window rolls over.
+    if (retryAfter && access.seen.size >= 2048) access.refusedThrough = issued;
+    else access.seen.add(key);
     if (retryAfter) return { access, retryAfter };
     need(await this.auth.mark(key), denied);
     this.check(access);
-    need(fresh(this.clock(), Number(match[1])), denied);
+    need(fresh(this.clock(), issued), denied);
     return { access, retryAfter };
   }
   private drop(access: Access) {

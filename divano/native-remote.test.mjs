@@ -1143,6 +1143,41 @@ NodeTest.test(
 );
 
 NodeTest.test(
+  "a full throttle cache cannot turn a rejected nonce into a delayed write",
+  async (t) => {
+    const clock = { now: 1700000000000 },
+      auth = grants(clock);
+    const mark = t.mock.method(auth, "mark");
+    const s = new RemoteSessions(
+      auth,
+      () => clock.now,
+      () => clock.now,
+    );
+    const grant = await s.pair(),
+      paired = await s.exchange(grant.code, peer, "");
+    const check = (value = nonce(clock.now)) =>
+      s.authenticate("Bearer " + paired.token, value, peer);
+    for (let i = 0; i < 2048; i++) {
+      const reply = await check();
+      NodeAssert.equal(reply.retryAfter, i < 90 ? 0 : 60);
+    }
+    clock.now += 59999;
+    const last = nonce(clock.now);
+    const limited = await check(last);
+    NodeAssert.equal(limited.retryAfter, 1);
+    NodeAssert.equal(limited.access.seen.size, 2048);
+    await NodeAssert.rejects(check(last));
+    clock.now++;
+    await NodeAssert.rejects(check(last));
+    NodeAssert.equal(mark.mock.callCount(), 90);
+    NodeAssert.equal((await check()).retryAfter, 0);
+    NodeAssert.equal(mark.mock.callCount(), 91);
+    NodeAssert.equal(s.devicesView().length, 1);
+    s.close();
+  },
+);
+
+NodeTest.test(
   "only safe repository headers in a real merge may include relative paths; counts stay readable",
   () => {
     const fraction = "重复 1→0，命中 0/2→2/2，补丁 0/0→0/0";
