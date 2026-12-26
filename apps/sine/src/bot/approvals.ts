@@ -1,3 +1,4 @@
+import { sameExperience, withExperience } from "./experience.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
@@ -38,7 +39,9 @@ export function requestApproval(
   op?: LocalAction,
 ) {
   const id = NodeCrypto.randomUUID();
+  const send = !change && !op ? withExperience(j) : j;
   const payload = JSON.stringify({
+    ...(send !== j ? { scope: hash(j.scope_json), preview: send.objective_digest } : {}),
     ...(op
       ? { kind: op.kind, scope: hash(j.scope_json), preview: hash(text(op.preview, 65536, true)) }
       : {}),
@@ -85,7 +88,13 @@ export function requestApproval(
     hash(payload),
     change?.base ?? null,
     JSON.stringify(
-      op ? { diff: op.preview } : change ? { diff: change.diff } : { model: j.model_id },
+      op
+        ? { diff: op.preview }
+        : change
+          ? { diff: change.diff }
+          : send !== j
+            ? { model: j.model_id, diff: send.input_prompt }
+            : { model: j.model_id },
     ),
     JSON.stringify(card),
     JSON.stringify(options),
@@ -150,6 +159,9 @@ export function decide(
     const t = s.get<Ticket>("SELECT * FROM approval_tickets WHERE ticket_id=?", input.ticketId);
     need(t, stale);
     const j = jobFor(s, t.job_id);
+    const { experience } = JSON.parse(j.scope_json);
+    const enriched = t.action_kind === "provider.send" && !!experience;
+    if (enriched) need(typeof request !== "function", stale);
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
@@ -158,6 +170,7 @@ export function decide(
     if (
       !authorized(s, j, provider) ||
       !validCheckpoint(s, j) ||
+      (enriched && !sameExperience(s, j.bot_id, experience)) ||
       (isTrialJob(j) && !validTrialProof(s, j))
     ) {
       s.run(
@@ -187,9 +200,13 @@ export function decide(
         stale,
       );
     need(
-      t.payload_sha256 === hash(t.payload_json) &&
+      (!enriched || JSON.parse(t.preview_json).diff === withExperience(j).input_prompt) &&
+        t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
+            ...(enriched
+              ? { scope: hash(j.scope_json), preview: withExperience(j).objective_digest }
+              : {}),
             ...(local
               ? {
                   kind: t.action_kind,

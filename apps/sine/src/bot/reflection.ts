@@ -1,9 +1,9 @@
-import { evaluatorVersion, readTrialProof, validTrialProof } from "./trialProof.ts";
+import { evaluatorVersion, readTrialProof } from "./trialProof.ts";
 import { requestApproval } from "./approvals.ts";
 import { behavioralContrast } from "./behavioralContrast.ts";
 import type { ProbeInput, Recipe } from "./contrast.ts";
 import { botFor, jobFor, transition, type Job, type Action } from "./domain.ts";
-import { memory } from "./files.ts";
+import { library } from "./experience.ts";
 import {
   hash,
   invalid,
@@ -36,48 +36,8 @@ type Offer = {
   routineId?: string;
 };
 
-// Text edited by a human, even if phrased as an instruction, never becomes
-// executable. Reuse only the two built-in transforms proven by this bot's
-// approved and receipted entries still present verbatim in the library.
 export function approvedRecipes(e: BotEngine, id: string): Recipe[] {
-  const { s } = e;
-  const bot = botFor(s, id);
-  const { body } = memory(s.vault(bot), "EXPERIENCE.md");
-  if (!body) return [];
-  const entries = new Set(harnessText(body, 16384).split("\n"));
-  const result = new Set<Recipe>();
-  for (const row of s.all<{
-    root: string;
-    scope: string;
-    digest: string;
-    receipt: string;
-    action: string;
-  }>(
-    `SELECT j.job_id root,j.scope_json scope,json_extract(a.payload_json,'$.scope') digest,
-      json_extract(a.receipt_json,'$.id') receipt,a.action_id action
-     FROM harness_trials t JOIN job_runs j ON j.job_id=t.root_job_id
-     JOIN approval_tickets p ON p.ticket_id=t.proposal_ticket_id AND p.job_id=j.job_id AND p.status='approved'
-     JOIN action_executions a ON a.ticket_id=p.ticket_id AND a.job_id=j.job_id AND a.payload_sha256=p.payload_sha256
-     WHERE t.bot_id=? AND t.status='completed' AND t.adopted_variant!='reference'
-       AND j.status='completed' AND j.auth_generation=? AND a.action_kind='experience.append'
-       AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via')='desktop'
-     ORDER BY t.created_at DESC LIMIT 128`,
-    id,
-    bot.auth_generation,
-  )) {
-    if (row.receipt !== row.action || hash(row.scope) !== row.digest) continue;
-    const offer: Offer = JSON.parse(row.scope).offer;
-    if (
-      offer.kind !== "experience.append" ||
-      !entries.has(offer.addition) ||
-      !validTrialProof(s, jobFor(s, row.root))
-    )
-      continue;
-    for (const rule of offer.recipes)
-      if (rule === "dedupe" || rule === "coverage") result.add(rule);
-    if (result.size === 2) break;
-  }
-  return [...result];
+  return library(e.s, id).recipes;
 }
 
 function skill(j: Job, offer: Offer) {

@@ -57,5 +57,10 @@ NodeTest.test(
       NodeAssert.deepEqual(getTrial(store, id).variants, original.variants);
       NodeAssert.equal(startTrial(f.engine(), request), id);
     }
+    const job = f.run();
+    NodeAssert.ok(f.ticket().prompt.includes("Ref →"));
+    NodeAssert.ok(JSON.parse(f.job(job).scope_json).experience.fileSha256);
+    await approveLive(f.engine(), job);
+    NodeAssert.equal(f.sent.length, 1);
   },
 );

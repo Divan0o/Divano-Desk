@@ -1,4 +1,5 @@
 import { recoverTrials } from "./harness.ts";
+import { attachExperience } from "./experience.ts";
 import { applyDraft } from "./reflection.ts";
 import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
 import { botViews, pending, recent } from "./projections.ts";
@@ -321,12 +322,13 @@ export class BotEngine extends Executions {
         transition(s, j, "blocked", now, "binding");
         return;
       }
+      attachExperience(s, j);
       transition(s, j, "running", now);
       const running = jobFor(s, id);
       requestApproval(s, running, now);
       return running;
     });
-    if (staged) {
+    if (staged && !JSON.parse(staged.scope_json).experience) {
       try {
         this.prepare(staged);
       } catch {
