@@ -6,6 +6,7 @@ import {
   botFor,
   delegable,
   jobFor,
+  isTrialJob,
   tier,
   transition,
   type Action,
@@ -32,6 +33,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     const target = botFor(s, botId);
     need(
       protocolUUID(key) &&
+        !isTrialJob(parent) &&
         ["running", "needs_approval"].includes(parent.status) &&
         botFor(s, parent.bot_id).status === "active" &&
         authorized(s, parent, e.provider) &&

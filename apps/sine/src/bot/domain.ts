@@ -11,6 +11,7 @@ export type Binding = {
 export type Bot = Binding & {
   bot_id: string;
   auto_trigger_enabled: number;
+  evo_enabled: number;
   slug: string;
   display_name: string;
   status: string;
@@ -148,6 +149,9 @@ export function transition(
   s.event("job", j.job_id, next, now);
   if (finished || next === "blocked" || next === "needs_verification")
     s.onEnd?.(j.job_id, next, now);
+}
+export function isTrialJob(j: Job) {
+  return Object.hasOwn(JSON.parse(j.scope_json), "harness");
 }
 export function sameBinding(a: Binding, b: Binding | undefined) {
   return (

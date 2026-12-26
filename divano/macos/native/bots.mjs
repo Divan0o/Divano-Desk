@@ -35,6 +35,45 @@ function existingRoom(c, job) {
   // An ambiguous match must not navigate to an unrelated room.
   return matching.length === 1 ? matching[0].id : undefined;
 }
+// Reports are read-only. Never forward the raw RPC object to the Swift pipe.
+function displayTrial(t) {
+  need(
+    isUUID(t?.id) &&
+      isUUID(t.botId) &&
+      isUUID(t.rootJobId) &&
+      isUUID(t.refJobId) &&
+      Array.isArray(t.candidateIds) &&
+      t.candidateIds.length === 2 &&
+      t.candidateIds.every(isUUID),
+    messages[0],
+  );
+  const {
+    id,
+    botId,
+    rootJobId,
+    refJobId,
+    candidateIds,
+    mode,
+    k,
+    status,
+    adopted,
+    createdAt,
+    updatedAt,
+  } = t;
+  return {
+    id,
+    botId,
+    rootJobId,
+    refJobId,
+    candidateIds,
+    mode,
+    k,
+    status,
+    adopted,
+    createdAt,
+    updatedAt,
+  };
+}
 function displayJob({ providerThreadId: _thread, ...job }) {
   return job;
 }
@@ -111,6 +150,7 @@ class Inbox {
       ...snapshot,
       reset: replace,
       jobs: snapshot.jobs?.map(displayJob),
+      trials: snapshot.trials?.map(displayTrial) ?? [],
       tickets,
       resident: this.c.resident === true,
       residentRepair: this.c.residentRepair === true,
@@ -193,6 +233,40 @@ class Inbox {
         );
         payload = { botId, ...appearance };
         break;
+      }
+      case "bots.setEvoEnabled":
+      case "harness.startTrial": {
+        const { op: _op, method: _method, requestId: _request, ...fields } = a;
+        need(isUUID(fields.botId), messages[0]);
+        // Keep extra keys intact for the daemon's strict rejection.
+        payload = fields;
+        break;
+      }
+      case "harness.cancelTrial":
+        need(isUUID(a.trialId), messages[0]);
+        payload = { trialId: a.trialId };
+        break;
+      case "harness.listTrials": {
+        need(isUUID(a.botId) && (a.beforeId === undefined || isUUID(a.beforeId)), messages[0]);
+        const list = await this.c.rpc.request(a.method, {
+          botId: a.botId,
+          beforeId: a.beforeId,
+          limit: 32,
+        });
+        need(Array.isArray(list) && list.every((t) => t.botId === a.botId), messages[0]);
+        return { trialHistory: list.map(displayTrial) };
+      }
+      case "harness.getTrial": {
+        need(isUUID(a.trialId), messages[0]);
+        const report = await this.c.rpc.request(a.method, { trialId: a.trialId });
+        need(report?.id === a.trialId && Array.isArray(report.variants), messages[0]);
+        return {
+          trial: {
+            ...displayTrial(report),
+            summary: report.summary,
+            variants: report.variants.map(({ id, output }) => ({ id, output })),
+          },
+        };
       }
       case "bots.setStatus":
         need(isUUID(a.botId) && ["active", "paused", "archived"].includes(a.status), messages[0]);
@@ -332,7 +406,15 @@ export async function handleBot(c, a) {
     issue = safeIssue(error);
   }
   // Historical reads do not mutate or refresh the live approval projection.
-  if (!["jobs.get", "jobs.list", "skills.extractFromJob"].includes(a.method)) {
+  if (
+    ![
+      "jobs.get",
+      "jobs.list",
+      "skills.extractFromJob",
+      "harness.listTrials",
+      "harness.getTrial",
+    ].includes(a.method)
+  ) {
     try {
       await inbox?.queue(() => inbox.snapshot());
     } catch (error) {
@@ -341,7 +423,7 @@ export async function handleBot(c, a) {
   }
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.draft || id?.detail || id?.page ? id : { id }),
+    ...(id?.draft || id?.detail || id?.page || id?.trial || id?.trialHistory ? id : { id }),
     issue,
   });
 }

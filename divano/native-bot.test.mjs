@@ -4,6 +4,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import * as NodeSqlite from "node:sqlite";
+import { migrationV1 } from "../apps/sine/src/bot/migration.ts";
+import { BotStore } from "../apps/sine/src/bot/store.ts";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
 import { extract, saveSkill } from "../apps/sine/src/bot/skills.ts";
@@ -29,111 +32,80 @@ import { Seatbelt } from "../apps/sine/src/bot/sandbox.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { claimAction } from "../apps/sine/src/bot/ledger.ts";
-import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
-import {
-  appendRunlog,
-  readIsolated,
-  writeIsolated,
-  nativeExchange,
-} from "../apps/sine/src/bot/files.ts";
+import { actionsFor } from "../apps/sine/src/bot/domain.ts";
+import { appendRunlog, readIsolated, writeIsolated } from "../apps/sine/src/bot/files.ts";
 import { safeIssue, DesktopStore } from "./macos/native/store.mjs";
 import { Workspace } from "./macos/native/workspace.mjs";
 import { botViews, listJobs, jobDetail, pending } from "../apps/sine/src/bot/projections.ts";
 
-const settings = { name: "示例", slug: "demo", model: "test", provider: "codex", files: true };
-const receipt = { id: "offline", outcome: "success", reply: "已完成" };
-let native;
-NodeTest.before(() => {
-  native = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-io-"));
-  NodeChildProcess.execFileSync("/usr/bin/clang", [
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "divano/macos/Packaging/AtomicRename.c",
-    "-o",
-    NodePath.join(native, "SineRename"),
-  ]);
-});
-NodeTest.after(() => {
-  if (native) NodeFS.rmSync(native, { recursive: true, force: true });
-});
-function fixture(t, cliHome = false) {
-  const root = NodeFS.mkdtempSync(
-    NodePath.join(
-      cliHome ? "/private/tmp" : NodeFS.realpathSync(NodeOS.tmpdir()),
-      cliHome === "long" ? "中文目录".repeat(8) : "sine-bot-",
-    ),
-  );
-  const home = cliHome ? NodePath.join(root, "Library/Application Support/Divano Desk T3") : root;
-  if (cliHome) NodeFS.mkdirSync(home, { recursive: true, mode: 0o700 });
-  const f = {
-    home,
-    root,
-    now: 1700000000000,
-    sent: [],
-    released: 0,
-    prepared: 0,
-    binding: { provider_id: "codex", model_id: "test", account_stamp: "A", connection_stamp: "C" },
-    receipt,
-  };
-  const provider = {
-    binding: () => f.binding,
-    prepare: () => {
-      f.prepared++;
-      return {
-        release: () => f.released++,
-        send: async (a) => {
-          f.sent.push(a.external_idem_key);
-          return f.receipt;
-        },
-      };
-    },
-  };
-  const open = () => {
-    const engine = new BotEngine(home, provider, () => f.now);
-    engine.exchangeMemory = nativeExchange(NodePath.join(native, "SineRename"));
-    return engine;
-  };
-  let e = open();
-  t.after(() => {
-    e.close();
-    NodeFS.rmSync(root, { recursive: true, force: true });
-  });
-  const botId = e.configure(settings);
-  const input = { botId, prompt: "离线测试", key: NodeCrypto.randomUUID() };
-  return Object.assign(f, {
-    botId,
-    input,
-    provider,
-    engine: () => e,
-    run: () => e.dispatch(input),
-    ticket: () => e.snapshot().tickets[0],
-    approval: () => {
-      const t = f.ticket();
-      return { ticketId: t.id, token: t.token, decision: "approve" };
-    },
-    approve: () => decide(e.s, provider, f.approval(), e.clock),
-    restart: async () => {
-      const projects = e.projects;
-      e.close();
-      e = open();
-      e.projects = projects;
-      e.recover();
-      await Promise.all(e.active.values());
-    },
-    job: (id) => jobFor(e.s, id),
-    action: (id) => actionsFor(e.s, id)[0],
-  });
-}
+import { approveLive, fixture, native, plan, receipt, settings } from "./bot-fixture.mjs";
 
 NodeTest.test(
-  "empty v1 initializes all dependencies and directly dispatches a manual job",
+  "upgrade real v1 in place twice without losing a job, approval, receipt or cursor",
+  (t) => {
+    const home = NodeFS.mkdtempSync(
+      NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-v1-"),
+    );
+    t.after(() => NodeFS.rmSync(home, { recursive: true, force: true }));
+    const dir = NodePath.join(home, "sine-daemon");
+    NodeFS.mkdirSync(dir, { mode: 0o700 });
+    const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "sine-daemon.sqlite"));
+    db.exec(migrationV1);
+    db.exec(`
+  INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at)
+    VALUES('first','bot','b','created','{}',1);
+  INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,provider_id,model_id,autonomy_tier,capability_json,budget_json,created_at,updated_at)
+    VALUES('b','legacy','原助手','active','legacy','codex','test','L0_READONLY','{}','{}',1,1);
+  INSERT INTO job_runs(job_id,bot_id,root_job_id,trigger_source,status,title,input_prompt,objective_digest,workspace_mode,auth_generation,provider_id,model_id,created_at,updated_at)
+    VALUES('j','b','j','desktop_chat','completed','手动任务','历史输入','digest','task_folder',1,'codex','test',2,3);
+  INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,preview_json,options_json,status,decision_token,auth_generation,expires_at,created_at)
+    VALUES('t','j','b','L3','provider.send','批准一次','已同意','{}','hash','{}','[]','approved','offline',1,3,2);
+  INSERT INTO action_executions(action_id,job_id,ticket_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,receipt_json,created_at,updated_at)
+    VALUES('a','j','t','b','provider.send','test','{}','hash','key',1,'confirmed_success','{"id":"done"}',2,3);`);
+    const rows = new Map(
+      ["bots", "job_runs", "approval_tickets", "action_executions", "daemon_events"].map((name) => [
+        name,
+        db.prepare("SELECT * FROM " + name).get(),
+      ]),
+    );
+    db.close();
+    for (let turn = 0; turn < 2; turn++) {
+      const s = new BotStore(home);
+      try {
+        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 2);
+        NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
+        NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
+        NodeAssert.equal(s.get("SELECT evo_enabled FROM bots").evo_enabled, 0);
+        for (const [name, row] of rows)
+          NodeAssert.deepEqual(
+            s.get("SELECT " + Object.keys(row).join(",") + " FROM " + name),
+            row,
+          );
+        const insert = (k, root = "j") =>
+          s.run(
+            "INSERT INTO harness_trials(trial_id,root_job_id,bot_id,mode,budget_k,status,candidate_ids_json,created_at,updated_at) VALUES('trial',?,'b','parallel',?,'queued','[]',1,1)",
+            root,
+            k,
+          );
+        for (const k of [0, 1.5, 3]) NodeAssert.throws(() => insert(k), /CHECK/);
+        NodeAssert.throws(() => insert(1, "gone"), /FOREIGN KEY/);
+        NodeAssert.equal(insert(2), 1);
+        s.run("DELETE FROM harness_trials");
+      } finally {
+        s.db.close();
+      }
+    }
+  },
+);
+
+NodeTest.test(
+  "empty v2 initializes all dependencies and directly dispatches a manual job",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
       s = e.s;
     const before = s.get("PRAGMA user_version");
-    NodeAssert.equal(before.user_version, 1);
+    NodeAssert.equal(before.user_version, 2);
     for (const [p, n] of Object.entries({
       foreign_keys: 1,
       busy_timeout: 4000,
@@ -156,6 +128,7 @@ NodeTest.test(
         "bots",
         "daemon_events",
         "handoff_edges",
+        "harness_trials",
         "job_runs",
         "runlog_entries",
       ],
@@ -507,28 +480,8 @@ NodeTest.test(
   },
 );
 
-function plan(f, overrides = {}) {
-  return {
-    botId: f.botId,
-    generation: 1,
-    name: "日报",
-    enabled: true,
-    trigger_type: "cron",
-    expression: "* * * * *",
-    timezone: "Asia/Shanghai",
-    missed_run_policy: "coalesce",
-    prompt: "整理摘要",
-    ...overrides,
-  };
-}
 function arm(f, enabled = true, queued_job_policy = "drain") {
   f.engine().routines.arm({ botId: f.botId, generation: 1, enabled, queued_job_policy });
-}
-function approveLive(e, id) {
-  const ticket = e.snapshot().tickets.find((row) => row.jobId === id);
-  NodeAssert.ok(ticket);
-  e.decide({ ticketId: ticket.id, token: ticket.token, decision: "approve" });
-  return e.active.get(id);
 }
 
 for (const policy of ["skip", "coalesce", "run_once"]) {

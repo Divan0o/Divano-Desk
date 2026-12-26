@@ -180,6 +180,16 @@ export class Routines {
       : "";
     return text([p.prompt, skill, body].filter(Boolean).join("\n"), 4096, true);
   }
+  // Validate the combined length and tool boundary without rescheduling.
+  checkPrompt(id: string, bot: Bot, prompt: string) {
+    const r = this.rule(id);
+    need(r.botId === bot.bot_id && r.generation === bot.auth_generation, stale);
+    this.compose(
+      { ...r, prompt: text(prompt, 3600, true) },
+      bot,
+      r.trigger_type === "fsevents" ? "文" : undefined,
+    );
+  }
   clearWaiting(botId: string) {
     this.engine.s.run(
       "UPDATE bot_routines SET trigger_config_json=json_remove(trigger_config_json,'$.waiting','$.last_outcome') WHERE bot_id=?",

@@ -27,6 +27,22 @@ function isValidId(value: unknown): value is string {
   return trimmed.length > 0 && trimmed === value;
 }
 
+// The count is cumulative for a root, including already-finished workers.
+export function fitsBudget(depth: number, count: number, limit = DEFAULT_LIMIT, additional = 1) {
+  return (
+    Number.isSafeInteger(depth) &&
+    depth >= MIN_DEPTH &&
+    depth <= MAX_DEPTH &&
+    Number.isSafeInteger(count) &&
+    count >= 0 &&
+    Number.isSafeInteger(additional) &&
+    additional > 0 &&
+    Number.isSafeInteger(limit) &&
+    limit >= MIN_LIMIT &&
+    limit <= MAX_LIMIT &&
+    count + additional <= limit
+  );
+}
 export function planHandoff(input: {
   caller: Level;
   target: Level;
@@ -50,9 +66,7 @@ export function planHandoff(input: {
     return null;
   }
   const depth = input.ancestors.length;
-  if (depth < MIN_DEPTH || depth > MAX_DEPTH) {
-    return null;
-  }
+  if (!fitsBudget(depth, input.count, input.limit, 1)) return null;
 
   const seen = new Set<string>();
   for (let i = 0; i < depth; i += 1) {
@@ -64,24 +78,6 @@ export function planHandoff(input: {
   }
 
   if (!isValidId(input.targetId) || seen.has(input.targetId)) {
-    return null;
-  }
-
-  if (typeof input.count !== "number" || !Number.isSafeInteger(input.count) || input.count < 0) {
-    return null;
-  }
-
-  const limit = input.limit === undefined ? DEFAULT_LIMIT : input.limit;
-  if (
-    typeof limit !== "number" ||
-    !Number.isSafeInteger(limit) ||
-    limit < MIN_LIMIT ||
-    limit > MAX_LIMIT
-  ) {
-    return null;
-  }
-
-  if (input.count >= limit) {
     return null;
   }
 

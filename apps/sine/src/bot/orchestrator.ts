@@ -1,3 +1,5 @@
+import { recoverTrials } from "./harness.ts";
+import { applyDraft } from "./reflection.ts";
 import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
 import { botViews, pending, recent } from "./projections.ts";
 import { updateUiSynth } from "./tracks.ts";
@@ -21,6 +23,7 @@ import {
   authorized,
   botFor,
   jobFor,
+  isTrialJob,
   sameBinding,
   tier as effectiveTier,
   transition,
@@ -70,7 +73,17 @@ export class BotEngine extends Executions {
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
     this.s.onEnd = (id, status, now) => {
-      if (status !== "completed") this.stopDescendants(id, now);
+      if (status !== "completed") {
+        const terminal = status === "cancelled" ? "cancelled" : "failed";
+        const trial = this.s.get<{ trial_id: string }>(
+          "UPDATE harness_trials SET status=?,updated_at=? WHERE root_job_id=? AND status IN ('queued','running') RETURNING trial_id",
+          terminal,
+          now,
+          id,
+        );
+        if (trial) this.s.event("harness_trial", trial.trial_id, terminal, now);
+        this.stopDescendants(id, now);
+      }
       this.s.afterCommit(() => {
         if (status === "needs_verification") super.release(id);
         else this.release(id);
@@ -101,7 +114,10 @@ export class BotEngine extends Executions {
       need(previous.auth_generation === generation, stale);
       if (previous.status === status) return;
       const now = this.clock();
-      if (status === "archived") this.stopBot(botId, now);
+      if (status === "archived") {
+        this.stopBot(botId, now);
+        this.s.run("UPDATE bots SET evo_enabled=0 WHERE bot_id=?", botId);
+      }
       if (status === "active") this.routines.resetSlots(botId, now);
       else this.routines.clearWaiting(botId);
       this.s.run("UPDATE bots SET status=?,updated_at=? WHERE bot_id=?", status, now, botId);
@@ -160,7 +176,7 @@ export class BotEngine extends Executions {
           !sameBinding(b, binding);
         if (revoke) {
           s.run(
-            "UPDATE bots SET auto_trigger_enabled=0,auto_trigger_meta=? WHERE bot_id=?",
+            "UPDATE bots SET auto_trigger_enabled=0,evo_enabled=0,auto_trigger_meta=? WHERE bot_id=?",
             JSON.stringify({
               operator: "system_revoke",
               scope: id,
@@ -254,7 +270,7 @@ export class BotEngine extends Executions {
 
     const old = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", input.key);
     if (old) {
-      need(old.bot_id === input.botId && old.input_prompt === prompt, invalid);
+      need(!isTrialJob(old) && old.bot_id === input.botId && old.input_prompt === prompt, invalid);
       return old.job_id;
     }
     const b = botFor(s, input.botId);
@@ -293,7 +309,7 @@ export class BotEngine extends Executions {
     const s = this.s;
     const staged = s.tx(() => {
       const j = jobFor(s, id);
-      if (j.status !== "queued") return;
+      if (j.status !== "queued" || isTrialJob(j)) return;
       const now = this.clock();
       if (!authorized(s, j, this.provider)) {
         transition(s, j, "blocked", now, "binding");
@@ -317,7 +333,18 @@ export class BotEngine extends Executions {
     const j = jobFor(s, id);
     need(["queued", "running", "needs_approval", "blocked"].includes(j.status), stale);
     const active = actionsFor(s, id).find((a) => a.status === "executing");
-    if (active) {
+    if (active?.action_kind === "harness.probe" && isTrialJob(j)) {
+      need(
+        s.run(
+          "UPDATE action_executions SET status='cancelled',updated_at=? WHERE action_id=? AND status='executing'",
+          now,
+          active.action_id,
+        ) === 1,
+        stale,
+      );
+      s.event("action", active.action_id, "cancelled", now);
+      transition(s, j, "cancelled", now);
+    } else if (active) {
       need(settle(s, j, active, now, null, false, "interrupted"), stale);
       s.afterCommit(() => this.release(id));
       transition(s, j, "needs_verification", now, "unknown");
@@ -352,7 +379,10 @@ export class BotEngine extends Executions {
     }
   }
   cancel(id: string) {
-    this.s.tx(() => this.stop(id, this.clock()));
+    this.s.tx(() => {
+      const job = jobFor(this.s, id);
+      this.stop(isTrialJob(job) ? job.root_job_id : id, this.clock());
+    });
   }
   block(id: string) {
     const s = this.s;
@@ -462,17 +492,26 @@ export class BotEngine extends Executions {
       escalate(this, job, last);
       return;
     }
-    if (last?.action_kind === "memory.append") {
-      if (job.status !== "running") return;
+    const trial = isTrialJob(job);
+    if (trial || last?.action_kind === "memory.append") {
+      if (job.status !== "running" || !last || (trial && job.depth !== 0)) return;
+      const file = last.action_kind === "experience.append" || last.action_kind === "memory.append";
+      need(
+        last.ticket_id &&
+          (file || last.action_kind === "skill.draft" || last.action_kind === "routine.prompt"),
+        invalid,
+      );
       await this.writers.write(vault(s, job), async () => {
         if (this.closing || jobFor(s, id).status !== "running") return;
-        if (last.status !== "confirmed_success") await this.exchangeMemory.prepare();
-        if (this.closing || jobFor(s, id).status !== "running") return;
-        if (
-          last.status === "confirmed_success" ||
-          applyMemory(s, this.provider, last, this.clock(), this.exchangeMemory.exchange)
-        )
-          this.complete(id);
+        if (last.status !== "confirmed_success") {
+          if (file) await this.exchangeMemory.prepare();
+          if (this.closing || jobFor(s, id).status !== "running") return;
+          const applied = file
+            ? applyMemory(s, this.provider, last, this.clock(), this.exchangeMemory.exchange)
+            : applyDraft(this, last);
+          if (!applied) return;
+        }
+        this.complete(id);
       });
       return;
     }
@@ -508,7 +547,12 @@ export class BotEngine extends Executions {
       if (j.status !== "running") return;
       if (!authorized(s, j, this.provider) || !validCheckpoint(s, j))
         transition(s, j, "blocked", this.clock(), "checkpoint");
-      else this.finish(j);
+      else if (isTrialJob(j)) {
+        // Preserve the adopted output. Trials never publish ordinary
+        // provider artifacts or append a RUNLOG as a side effect.
+        need(actionsFor(s, id).at(-1)?.status === "confirmed_success", stale);
+        transition(s, j, "completed", this.clock());
+      } else this.finish(j);
     });
   }
   schedule(id: string) {
@@ -572,6 +616,7 @@ export class BotEngine extends Executions {
     need(!failed, badCheckpoint);
   }
   recover() {
+    recoverTrials(this);
     this.tick();
     for (const j of this.s.all<Job>(
       "SELECT * FROM job_runs WHERE status IN ('queued','running','needs_approval','needs_verification')",

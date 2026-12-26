@@ -25,6 +25,30 @@ struct BotStudio: View {
   private var selection: SineItem? {
     tracks.first(where: { $0.id == bots.selectedBot }) ?? tracks.first
   }
+  struct GroupedClip: Identifiable {
+    let job: SineItem
+    let children: [SineItem]
+    var id: String { job.id }
+  }
+
+  // Delta order follows completion times. Keep each comparison together in
+  // its original Ref / general / domain order without hiding ordinary jobs.
+  static func clipGroups(_ jobs: [SineItem]) -> [GroupedClip] {
+    let trials = Dictionary(grouping: jobs.filter { !$0["trialId"].isEmpty }, by: { $0["trialId"] })
+    var seen = Set<String>()
+    return jobs.compactMap { job in
+      let id = job["trialId"]
+      guard !id.isEmpty, let group = trials[id],
+        let root = group.first(where: { $0["variant"] == "coordinator" })
+      else { return GroupedClip(job: job, children: []) }
+      guard seen.insert(id).inserted else { return nil }
+      let clips = ["reference", "general", "domain"].compactMap { role in
+        group.first { $0["variant"] == role && $0["botId"] == root["botId"] }
+      }
+      return GroupedClip(job: root, children: clips)
+    }
+  }
+
   static func animate(visible: Bool, reduceMotion: Bool, jobs: [SineItem]) -> Bool {
     visible && !reduceMotion && jobs.contains { $0["status"] == "running" }
   }
@@ -82,7 +106,7 @@ struct BotStudio: View {
                   model: model, bots: bots, bot: current,
                   bank: box.size.width * 0.778 < 930 ? secondBank : nil
                 ).id(current.id + "-" + String(current.count("generation")))
-                  .frame(height: min(267, max(250, box.size.height * 0.325)))
+                  .frame(height: min(314, max(279, box.size.height * 0.365)))
               }
             } else {
               VStack(spacing: 14) {
@@ -182,7 +206,7 @@ struct BotStudio: View {
               model: model, bots: bots, bot: bot, index: index + 1, jobs: jobs,
               chosen: current.id == bot.id, solo: $solo,
               animate: Self.animate(
-                visible: visible && model.panel == nil, reduceMotion: reduceMotion, jobs: jobs))
+                visible: visible && !bots.comparing && model.panel == nil, reduceMotion: reduceMotion, jobs: jobs))
           }
         }
       }
@@ -239,7 +263,10 @@ private struct MasterBus: View {
           }
           Divider().padding(.vertical, 6)
           Text("产物输出").font(.headline)
-          let output = bots.jobs.filter { !$0["artifact"].isEmpty || !$0["reply"].isEmpty }
+          let output = bots.jobs.filter {
+            ($0["trialId"].isEmpty || $0["variant"] == "coordinator")
+              && (!$0["artifact"].isEmpty || !$0["reply"].isEmpty)
+          }
           if output.isEmpty { Text("完成后的结果将显示在这里").foregroundStyle(StudioInk.sub) }
           ForEach(output) { item in
             entry(

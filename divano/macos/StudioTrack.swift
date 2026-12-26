@@ -123,10 +123,14 @@ struct StudioTrack: View {
       } else {
         ScrollView(.horizontal, showsIndicators: false) {
           LazyHStack(spacing: 6) {
-            ForEach(jobs) { job in
-              StudioClip(job: job, bot: bot, pending: bots.needsAttention(job.id), animate: animate)
-              {
-                bots.openClip(model, job.id)
+            ForEach(BotStudio.clipGroups(jobs)) { clip in
+              let job = clip.job
+              if clip.children.isEmpty {
+                StudioClip(job: job, bot: bot, pending: bots.needsAttention(job.id), animate: animate) {
+                  bots.openClip(model, job.id)
+                }
+              } else {
+                TrialClips(model: model, bots: bots, bot: bot, root: job, children: clip.children)
               }
             }
           }.padding(.horizontal, 10)

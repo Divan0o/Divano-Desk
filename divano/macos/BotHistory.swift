@@ -41,6 +41,9 @@ extension SineItem {
   }
   var verificationNotice: String {
     let prefix = "第 \(count("attempt")) 次执行未取得可靠回执。"
+    if !self["trialId"].isEmpty {
+      return prefix + "请核对本机内容并保留独立修改。不会自动重写。"
+    }
     switch self["actionKind"] {
     case "worktree.merge":
       return prefix + "请查看已批准的差异。Sine 将在本机核对目标分支、提交和差异，只有一致才能确认合并。"
@@ -80,7 +83,8 @@ extension BotSlice {
   }
   func verify(_ model: SineSession, _ job: SineItem, _ choice: String) {
     guard waiting.contains(where: { $0.matchesVersion(job) }), !job["actionId"].isEmpty,
-      job.count("attempt") > 0, ["abort","completed","resend"].contains(choice) else { return }
+      job.count("attempt") > 0, ["abort","completed","resend"].contains(choice),
+      job["trialId"].isEmpty || choice == "abort" else { return }
     send(model, "jobs.verifyUnknownAction",
       ["jobId":job.id, "actionId":job["actionId"], "attempt":job.count("attempt"), "choice":choice])
   }
@@ -115,7 +119,9 @@ struct JobEvidence: View {
 
   private static let actions = [
     "worktree.merge":"合并工作树", "sandbox.run":"沙箱检查", "provider.send":"发送至模型",
-    "handoff_escalation":"委派提权", "memory.append":"追加记忆"
+    "handoff_escalation":"委派提权", "memory.append":"追加记忆",
+    "harness.probe":"只读行为对照", "experience.append":"追加实测经验",
+    "skill.draft":"保存实测技能", "routine.prompt":"更新例程提示词"
   ]
   private static let states = [
     "cancelled":"已取消", "outcome_unknown":"待核对", "executing":"执行中", "pending_exec":"尚未执行",

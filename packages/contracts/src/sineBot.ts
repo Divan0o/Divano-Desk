@@ -72,6 +72,7 @@ const botView = Schema.Struct({
   generation: Schema.Number,
   tier: Schema.String,
   armed: Schema.Int,
+  evo_enabled: Schema.Int,
   status: Schema.String,
   thinking_level: Schema.String,
   ui_synth_json: Schema.Struct({
@@ -88,6 +89,8 @@ const jobView = Schema.Struct({
   createdAt: Schema.Int,
   updatedAt: Schema.Int,
   routineId: optionalText,
+  trialId: optionalText,
+  variant: optionalText,
   artifact: optionalText,
   depth: Schema.Int,
   workspaceMode: Schema.String,
@@ -139,7 +142,23 @@ const jobPage = Schema.Struct({
   beforeId: optionalText,
   loggedThreads: Schema.Array(Schema.String),
 });
+const trialFields = {
+  id: Schema.String,
+  botId: Schema.String,
+  rootJobId: Schema.String,
+  refJobId: Schema.String,
+  candidateIds: Schema.Array(Schema.String),
+  mode: Schema.Literals(["parallel", "sequential"]),
+  k: Schema.Int,
+  status: Schema.Literals(["queued", "running", "completed", "failed", "cancelled"]),
+  adopted: optionalText,
+  createdAt: Schema.Int,
+  updatedAt: Schema.Int,
+};
+const trials = Schema.Array(Schema.Struct(trialFields));
+const trialKey = Schema.Struct({ trialId: Schema.String });
 export const BotSnapshot = Schema.Struct({
+  trials,
   loggedThreads: Schema.Array(Schema.String),
   handoffs: Schema.Array(
     Schema.Struct({
@@ -189,6 +208,32 @@ export const SineBotRpcGroup = RpcGroup.make(
   }),
   // Preserve excess fields until the strict allowlist rejects them.
   Rpc.make("bots.updateUiSynth", { payload: Schema.Unknown, success: result }),
+  Rpc.make("bots.setEvoEnabled", { payload: Schema.Unknown, success: result }),
+  Rpc.make("harness.startTrial", { payload: Schema.Unknown, success: result }),
+  Rpc.make("harness.cancelTrial", { payload: trialKey, success: result }),
+  Rpc.make("harness.listTrials", {
+    payload: Schema.Struct({
+      botId: Schema.optional(Schema.String),
+      beforeId: Schema.optional(Schema.String),
+      limit: Schema.optional(Schema.Int),
+    }),
+    success: Schema.NullOr(trials),
+  }),
+  Rpc.make("harness.getTrial", {
+    payload: trialKey,
+    success: Schema.NullOr(
+      Schema.Struct({
+        ...trialFields,
+        summary: optionalText,
+        variants: Schema.Array(
+          Schema.Struct({
+            id: Schema.Literals(["reference", "general", "domain", "combined"]),
+            output: Schema.String,
+          }),
+        ),
+      }),
+    ),
+  }),
   Rpc.make("bots.setStatus", {
     payload: Schema.Struct({ ...owner, status: Schema.Literals(["active", "paused", "archived"]) }),
     success: result,

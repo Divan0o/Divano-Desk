@@ -182,3 +182,27 @@ CREATE TABLE IF NOT EXISTS runlog_entries (
 CREATE UNIQUE INDEX one_action_per_ticket ON action_executions(ticket_id) WHERE ticket_id IS NOT NULL;
 PRAGMA user_version=1;
 `;
+
+// Applied once, inside the same BEGIN IMMEDIATE as v1 and its compatibility columns.
+export const migrationV2 = `
+ALTER TABLE bots ADD COLUMN evo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (evo_enabled IN (0,1));
+CREATE TABLE harness_trials (
+  trial_id            TEXT PRIMARY KEY,
+  root_job_id         TEXT NOT NULL UNIQUE REFERENCES job_runs(job_id) ON DELETE CASCADE,
+  bot_id              TEXT NOT NULL REFERENCES bots(bot_id),
+  mode                TEXT NOT NULL CHECK (mode IN ('parallel','sequential')),
+  budget_k            INTEGER NOT NULL CHECK (typeof(budget_k)='integer' AND budget_k BETWEEN 1 AND 2),
+  status              TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+  ref_job_id          TEXT REFERENCES job_runs(job_id) ON DELETE SET NULL,
+  candidate_ids_json  TEXT NOT NULL CHECK (json_valid(candidate_ids_json) AND json_type(candidate_ids_json)='array'),
+  contrast_summary_md TEXT,
+  adopted_variant     TEXT CHECK (adopted_variant IN ('reference','general','domain','combined')),
+  proposal_ticket_id  TEXT REFERENCES approval_tickets(ticket_id) ON DELETE SET NULL,
+  composed_md         TEXT,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+);
+CREATE INDEX trial_bot_recent ON harness_trials(bot_id,created_at DESC);
+CREATE INDEX trial_status ON harness_trials(status);
+PRAGMA user_version=2;
+`;

@@ -1,6 +1,6 @@
 import { NodeCrypto } from "./platform.ts";
 import { botFor, jobFor, tier, type Bot } from "./domain.ts";
-import { readIsolated, writeIsolated } from "./files.ts";
+import { readIsolated, createSkillFile } from "./files.ts";
 import { directory, hash, need, invalid, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -13,7 +13,7 @@ type Skill = {
   generation: number;
 };
 type Draft = { jobId: string; title: string; steps: string; required_tools: readonly string[] };
-function dryRun(bot: Bot, tools: readonly string[]) {
+export function dryRun(bot: Bot, tools: readonly string[]) {
   need(
     tools.length > 0 &&
       tools.length <= 2 &&
@@ -68,29 +68,40 @@ export function extract(s: BotStore, jobId: string): Draft {
 export function saveSkill(s: BotStore, d: Draft, now: number) {
   return s.tx(() => {
     const { bot } = source(s, d.jobId);
-    dryRun(bot, d.required_tools);
-    const title = text(d.title, 64);
-    const steps = text(d.steps, 3600, true);
-    need(!steps.includes("〔已隐藏"), invalid);
-    const id = NodeCrypto.randomUUID();
-    const folder = directory(s.vault(bot), "skills");
-    const digest = writeIsolated(folder, id + ".md", steps);
-    s.run(
-      `INSERT INTO bot_skills(skill_id,bot_id,slug,title,file_path_rel,content_sha256,required_tools_json,max_risk_level,created_from_job_id,updated_at)
-      VALUES(?,?,?,?,?,?,?,'L3',?,?)`,
-      id,
-      bot.bot_id,
-      id,
-      title,
-      "skills/" + id + ".md",
-      digest,
-      JSON.stringify(d.required_tools),
-      d.jobId,
-      now,
-    );
-    s.event("skill", id, "created", now);
-    return id;
+    return installDraft(s, bot, d, now, NodeCrypto.randomUUID());
   });
+}
+export function installDraft(
+  s: BotStore,
+  bot: Bot,
+  d: Draft,
+  now: number,
+  id: string,
+  resume = false,
+) {
+  need(s.db.isTransaction, invalid);
+  dryRun(bot, d.required_tools);
+  const title = text(d.title, 64);
+  const steps = text(d.steps, 3600, true);
+  need(!steps.includes("〔已隐藏"), invalid);
+
+  const folder = directory(s.vault(bot), "skills");
+  const digest = createSkillFile(folder, id, steps, resume);
+  s.run(
+    `INSERT INTO bot_skills(skill_id,bot_id,slug,title,file_path_rel,content_sha256,required_tools_json,max_risk_level,created_from_job_id,updated_at)
+      VALUES(?,?,?,?,?,?,?,'L3',?,?)`,
+    id,
+    bot.bot_id,
+    id,
+    title,
+    "skills/" + id + ".md",
+    digest,
+    JSON.stringify(d.required_tools),
+    d.jobId,
+    now,
+  );
+  s.event("skill", id, "created", now);
+  return id;
 }
 export function skills(s: BotStore) {
   return s.all<Skill>(`SELECT skill_id id,k.bot_id botId,k.title,required_tools_json tools,content_sha256 digest,j.auth_generation generation

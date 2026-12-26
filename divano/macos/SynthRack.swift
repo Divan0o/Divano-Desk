@@ -10,23 +10,33 @@ struct SynthRack: View {
   private var rules: [SineItem] { bots.routines.filter { $0["botId"] == bot.id } }
   private var links: [SineItem] { bots.handoffs.filter { $0["fromBot"] == bot.id } }
   var body: some View {
-    GeometryReader { bounds in
-      let width = max(1, bounds.size.width - 40)
-      let half = max(1, (bounds.size.width - 24) * 0.5)
-      HStack(spacing: 8) {
-        if bank != true {
-          module("OSC · BOT", "waveform", bank == nil ? width * 0.29 : half) { oscillator }
-          module("LFO · ROUTINE", "metronome", bank == nil ? width * 0.235 : half) { routines }
-        }
-        if bank != false {
-          module("FILTER · GATE", "shield.lefthalf.filled", bank == nil ? width * 0.255 : half) {
-            filter
+    VStack(spacing: 0) {
+      EvoRack(model: model, bots: bots, bot: bot) {
+        bots.clearTrials()
+        bots.comparing = true
+        bots.send(model, "harness.listTrials", ["botId": bot.id])
+      }.padding(.horizontal, 8).padding(.top, 7)
+      GeometryReader { bounds in
+        let width = max(1, bounds.size.width - 40)
+        let half = max(1, (bounds.size.width - 24) * 0.5)
+        HStack(spacing: 8) {
+          if bank != true {
+            module("OSC · BOT", "waveform", bank == nil ? width * 0.29 : half) { oscillator }
+            module("LFO · ROUTINE", "metronome", bank == nil ? width * 0.235 : half) { routines }
           }
-          module("SEND MATRIX", "arrow.triangle.branch", bank == nil ? width * 0.22 : half) {
-            matrix
+          if bank != false {
+            module("FILTER · GATE", "shield.lefthalf.filled", bank == nil ? width * 0.255 : half) {
+              filter
+            }
+            module("SEND MATRIX", "arrow.triangle.branch", bank == nil ? width * 0.22 : half) {
+              matrix
+            }
           }
-        }
-      }.frame(height: max(1, bounds.size.height - 16)).padding(8)
+        }.frame(height: max(1, bounds.size.height - 16)).padding(8)
+      }
+    }
+    .sheet(isPresented: $bots.comparing, onDismiss: { bots.clearTrials() }) {
+      HarnessSheet(model: model, bots: bots, botId: bot.id)
     }
     .confirmationDialog(
       "确认更改 · " + bot["name"],

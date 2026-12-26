@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 
 @MainActor final class BotSlice: ObservableObject {
@@ -9,6 +10,7 @@ import SwiftUI
     var routines = [SineItem]()
     var skills = [SineItem]()
     var handoffs = [SineItem]()
+    var trials = [SineItem]()
     var blockedCount = 0
     var resident = false
     var residentRepair = false
@@ -20,6 +22,35 @@ import SwiftUI
   var routines: [SineItem] { projection.routines }
   var skills: [SineItem] { projection.skills }
   var handoffs: [SineItem] { projection.handoffs }
+  var trials: [SineItem] { projection.trials }
+  @Published private(set) var trialHistory = [SineItem]()
+  @Published private(set) var trial: SineItem?
+  @Published private(set) var nextTrial = ""
+  @Published var comparing = false
+  private var requestedTrial = ""
+  private var historyAnchor = ""
+  private var historyOwner = ""
+  private var focusTrial = ""
+  // Hold only a fingerprint across ambiguous replies and reconnects, never the draft.
+  private var trialRequest: (digest: SHA256.Digest, key: String)?
+  func clearTrials() {
+    focusTrial = ""
+    historyOwner = ""
+    trial = nil
+    trialHistory = []
+    nextTrial = ""
+    requestedTrial = ""
+    historyAnchor = ""
+  }
+  private func showFinishedTrial(_ model: SineSession) {
+    guard comparing, !busy, !focusTrial.isEmpty,
+      let current = trials.first(where: { $0.id == focusTrial }),
+      !["queued", "running"].contains(current["status"]) else { return }
+    focusTrial = ""
+    if current["status"] == "completed" {
+      send(model, "harness.getTrial", ["trialId": current.id])
+    }
+  }
   var resident: Bool { projection.resident }
   var residentRepair: Bool { projection.residentRepair }
   var blockedCount: Int { projection.blockedCount }
@@ -50,6 +81,8 @@ import SwiftUI
   }
   func disconnected() {
     clearReader()
+    comparing = false
+    clearTrials()
     pending = ""
     projection = Projection()
     granted = ""
@@ -62,7 +95,23 @@ import SwiftUI
       pending = ""
       issue = data["issue"]
       guard issue.isEmpty else { return }
-      if method == "jobs.get" {
+      if method == "harness.startTrial" {
+        trialRequest = nil
+        if comparing {
+          focusTrial = data.id
+          trial = nil
+          showFinishedTrial(model)
+        }
+      } else if method == "harness.getTrial" {
+        let report = data.child("trial")
+        if !requestedTrial.isEmpty && report.id == requestedTrial { trial = report }
+      } else if method == "harness.listTrials" {
+        let page = data.items("trialHistory")
+        guard !historyOwner.isEmpty, page.allSatisfy({ $0["botId"] == historyOwner }) else { return }
+        if historyAnchor.isEmpty { trialHistory = page }
+        else if historyAnchor == nextTrial { trialHistory += page }
+        nextTrial = page.count == 32 ? (page.last?.id ?? "") : ""
+      } else if method == "jobs.get" {
         let response = data.child("detail")
         let job = response.child("job")
         guard !reading.isEmpty, job.id == reading, job.id == target,
@@ -101,7 +150,11 @@ import SwiftUI
       }
       return
     }
-    if data.flag("reset") || !data["issue"].isEmpty { clearReader() }
+    if data.flag("reset") || !data["issue"].isEmpty {
+      clearReader()
+      comparing = false
+      clearTrials()
+    }
     if !data["issue"].isEmpty {
       projection = Projection()
       issue = data["issue"]
@@ -110,14 +163,31 @@ import SwiftUI
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     projection = Projection(tickets: data.items("tickets"), jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
-      handoffs: data.items("handoffs"),
+      handoffs: data.items("handoffs"), trials: data.items("trials"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
+    showFinishedTrial(model)
   }
   func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:]) {
     guard !busy, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
       !model.isAuthorizingOrConfirming else { return }
+    var body = fields
+    if operation == "harness.startTrial" {
+      guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
+      let digest = SHA256.hash(data: bytes)
+      if trialRequest?.digest != digest { trialRequest = (digest, UUID().uuidString.lowercased()) }
+      body["key"] = trialRequest?.key
+    }
+    if operation == "harness.getTrial" {
+      focusTrial = ""
+      requestedTrial = fields["trialId"] as? String ?? ""
+      trial = nil
+    }
+    if operation == "harness.listTrials" {
+      historyOwner = fields["botId"] as? String ?? ""
+      historyAnchor = fields["beforeId"] as? String ?? ""
+    }
     if operation == "jobs.get" { reading = fields["jobId"] as? String ?? "" }
     if operation == "jobs.list" {
       reading = "page"
@@ -126,7 +196,6 @@ import SwiftUI
     pending = UUID().uuidString.lowercased()
     issue = ""
     method = operation
-    var body = fields
     body["method"] = operation
     body["requestId"] = pending
     if !model.send("bot", body) { pending = "" }
@@ -252,7 +321,7 @@ struct BotPanel: View {
               if !job["receipt"].isEmpty { Text(verbatim: job.receiptLabel) }
             }
             if job.id != bots.target && !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
-            if job["status"] == "completed" && !job["reply"].isEmpty {
+            if job["trialId"].isEmpty && job["status"] == "completed" && !job["reply"].isEmpty {
               Button("提取技能草案") { bots.send(model, "skills.extractFromJob", ["jobId": job.id]) }
               if let gate = BotGate(rawValue:job["effective"]), gate != .read {
                 Button("将回复追加到记忆…") {
@@ -260,14 +329,16 @@ struct BotPanel: View {
                 }.disabled(job["reply"].utf16.count > 4096)
               }
             }
-            if ["running","needs_approval"].contains(job["status"]) {
+            if job["trialId"].isEmpty && ["running","needs_approval"].contains(job["status"]) {
               WorkerControls(model: model, bots: bots, job: job)
             }
             if ["needs_approval","needs_verification"].contains(job["status"]) {
               Button("前往核对") { bots.openClip(model, job.id) }
             }
             if ["queued","running","needs_approval","blocked"].contains(job["status"]) {
-              Button("取消任务") { bots.send(model, "jobs.cancel", ["jobId":job.id]) }
+              Button(job["trialId"].isEmpty ? "取消任务" : "取消本组对照") {
+                bots.send(model, "jobs.cancel", ["jobId":job.id])
+              }
             }
           }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
         }
@@ -294,11 +365,13 @@ private struct VerificationCard: View {
       if bots.target != job.id { Text(verbatim: job["prompt"]).textSelection(.enabled) }
       Text(verbatim: job.verificationNotice)
       JobEvidence(model:model, bots:bots, job:job)
-      Button(job.completionLabel) { verify("completed") }
-      Button(job["actionKind"] == "provider.send" ? "确认未发生并重发…" : "确认未完成并重试…") { confirming = true }
-        .confirmationDialog("重试可能重复执行或消耗额度", isPresented: $confirming, titleVisibility: .visible) {
-          Button("我已核对，重试一次", role: .destructive) { verify("resend") }
-        }
+      if job["trialId"].isEmpty {
+        Button(job.completionLabel) { verify("completed") }
+        Button(job["actionKind"] == "provider.send" ? "确认未发生并重发…" : "确认未完成并重试…") { confirming = true }
+          .confirmationDialog("重试可能重复执行或消耗额度", isPresented: $confirming, titleVisibility: .visible) {
+            Button("我已核对，重试一次", role: .destructive) { verify("resend") }
+          }
+      }
       Button("中止任务") { verify("abort") }
     }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
   }

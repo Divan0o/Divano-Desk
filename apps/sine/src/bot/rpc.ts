@@ -15,7 +15,8 @@ import { ServerConfig } from "../../../server/src/config.ts";
 import { ProviderRegistry } from "../../../server/src/provider/ProviderRegistry.ts";
 import type { AuthenticatedSession } from "../../../server/src/auth/EnvironmentAuth.ts";
 import { extract, saveSkill, skills } from "./skills.ts";
-import { botViews, listJobs, jobDetail, pending } from "./projections.ts";
+import { cancelTrial, setEvoEnabled, startTrial } from "./harness.ts";
+import { botViews, listJobs, jobDetail, pending, listTrials, getTrial } from "./projections.ts";
 import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
@@ -137,6 +138,11 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
       "bots.create": (input) => run((e) => e.configure(input)),
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
       "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
+      "bots.setEvoEnabled": (p) => run((e) => setEvoEnabled(e, p), false),
+      "harness.startTrial": (p) => run((e) => startTrial(e, p), false),
+      "harness.cancelTrial": ({ trialId }) => run((e) => cancelTrial(e, trialId), false),
+      "harness.listTrials": (p) => read((e) => listTrials(e.s, p)),
+      "harness.getTrial": ({ trialId }) => read((e) => getTrial(e.s, trialId)),
       "bots.setStatus": (input) => run((e) => e.setStatus(input), false),
       "jobs.dispatchCode": (input) => run((e) => dispatchCode(e, input)),
       "jobs.handoff": (input) => run((e) => delegate(e, input)),
