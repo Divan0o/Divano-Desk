@@ -1,12 +1,24 @@
 import SwiftUI
 
 @MainActor final class BotSlice: ObservableObject {
-  @Published private(set) var tickets = [SineItem]()
-  @Published private(set) var jobs = [SineItem]()
-  @Published private(set) var bots = [SineItem]()
-  @Published private(set) var routines = [SineItem]()
-  @Published private(set) var skills = [SineItem]()
-  @Published private(set) var resident = false
+  // Both readers observe exactly one replacement per cursor, including on disconnect.
+  private struct Projection {
+    var tickets = [SineItem]()
+    var jobs = [SineItem]()
+    var bots = [SineItem]()
+    var routines = [SineItem]()
+    var skills = [SineItem]()
+    var handoffs = [SineItem]()
+    var resident = false
+  }
+  @Published private var projection = Projection()
+  var tickets: [SineItem] { projection.tickets }
+  var jobs: [SineItem] { projection.jobs }
+  var bots: [SineItem] { projection.bots }
+  var routines: [SineItem] { projection.routines }
+  var skills: [SineItem] { projection.skills }
+  var handoffs: [SineItem] { projection.handoffs }
+  var resident: Bool { projection.resident }
   @Published var draft: SkillDraft.BotSteps?
   @Published private(set) var pending = ""
   @Published private(set) var issue = ""
@@ -24,13 +36,8 @@ import SwiftUI
 
   func disconnected() {
     pending = ""
-    tickets = []
-    jobs = []
-    bots = []
-    routines = []
-    skills = []
+    projection = Projection()
     granted = ""
-    resident = false
     draft = nil
     issue = ""
   }
@@ -64,17 +71,14 @@ import SwiftUI
       return
     }
     if !data["issue"].isEmpty {
-      tickets = []
+      projection = Projection()
       issue = data["issue"]
       return
     }
     let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
-    jobs = data.items("jobs")
-    bots = data.items("bots")
-    skills = data.items("skills")
-    routines = data.items("routines")
-    resident = data.flag("resident")
-    tickets = data.items("tickets")
+    projection = Projection(tickets: data.items("tickets"), jobs: data.items("jobs"),
+      bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
+      handoffs: data.items("handoffs"), resident: data.flag("resident"))
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
   }
@@ -97,8 +101,12 @@ import SwiftUI
     previousDispatch = (selectedBot, prompt)
     send(model, "jobs.dispatch", ["botId": selectedBot, "prompt": prompt, "key": dispatchKey])
   }
+  func isPaused(_ ticket: SineItem) -> Bool {
+    guard let task = jobs.first(where: { $0.id == ticket["jobId"] }) else { return false }
+    return bots.contains { $0.id == task["botId"] && $0["status"] == "paused" }
+  }
   func isAvailable(_ ticket: SineItem) -> Bool {
-    !busy && !ticket["ref"].isEmpty && ticket.date("expires") > Date()
+    !isPaused(ticket) && !busy && !ticket["ref"].isEmpty && ticket.date("expires") > Date()
       && tickets.contains { $0.id == ticket.id && $0["ref"] == ticket["ref"] }
   }
   func decide(_ model: SineSession, _ ticket: SineItem, _ decision: String) {
@@ -111,7 +119,7 @@ extension SineItem {
   var inboxTitle: String { "对话待处理 · " + topicLabel.or("打开原话题") }
 }
 
-private extension TopicDirectory {
+extension TopicDirectory {
   var inboxRooms: [SineItem] { attentionRooms.filter { $0.count("pending") > 0 } }
 }
 
@@ -127,6 +135,9 @@ struct BotSidebar: View {
       }
       SidebarFooterLink(title: "In Progress", symbol: "hourglass", badge: bots.active.count) {
         model.show("botJobs")
+      }
+      SidebarFooterLink(title: "多轨工作台", symbol: "slider.horizontal.3", badge: 0) {
+        model.switchStudio(true)
       }
       SidebarFooterLink(title: "Bots", symbol: "cpu", badge: bots.bots.count) {
         model.show("bots")
@@ -160,6 +171,10 @@ struct BotPanel: View {
       } else if mode == "botInbox" {
         let conversations = rooms.directory.inboxRooms
         if conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
+        if let selected = bots.jobs.first(where: { $0.id == bots.target }),
+           bots.tickets.contains(where: { $0["jobId"] == selected.id }) || selected["status"] == "needs_verification" {
+          ConversationStream.botContext(model, selected)
+        }
         if let selected = bots.tickets.first(where: { $0["jobId"] == bots.target }) {
           BotApprovalCard(model: model, bots: bots, ticket: selected)
         }
@@ -183,18 +198,22 @@ struct BotPanel: View {
         if let draft = bots.draft {
           BotSkillEditor(model: model, bots: bots, initial: draft).id(draft.jobId)
         }
-        ForEach(bots.jobs) { job in
+        ForEach(bots.jobs.sorted { $0.id == bots.target && $1.id != bots.target }) { job in
           VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: job["name"] + " · " + job["model"]).fontWeight(.medium)
-            Text(verbatim: job["prompt"]).lineLimit(3)
+            if job.id == bots.target {
+              ConversationStream.botContext(model, job)
+            } else {
+              Text(verbatim: job["prompt"]).lineLimit(3)
+            }
             Text(verbatim: Self.status[job["status"]] ?? "请核对任务状态").foregroundStyle(Ink.sub)
             if !job["receipt"].isEmpty {
               Text(job["receipt"] == "manual" ? "已记录人工核对" : "已保存模型回执")
             }
-            if !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
+            if job.id != bots.target && !job["reply"].isEmpty { Text(verbatim: job["reply"]).textSelection(.enabled) }
             if job["status"] == "completed" && !job["reply"].isEmpty {
               Button("提取技能草案") { bots.send(model, "skills.extractFromJob", ["jobId": job.id]) }
-              if ["L1A_FILE_IO","L1B_SANDBOX_EXEC"].contains(job["effective"]) {
+              if let gate = BotGate(rawValue:job["effective"]), gate != .read {
                 Button("将回复追加到记忆…") {
                   bots.send(model, "memory.propose", ["jobId": job.id, "addition": job["reply"]])
                 }.disabled(job["reply"].utf16.count > 4096)

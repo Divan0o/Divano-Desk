@@ -5,6 +5,23 @@ struct SineHome: View {
   @ObservedObject var model: SineSession
   var body: some View {
     GeometryReader { box in
+      Group {
+        if model.studioOpen {
+          BotStudio(model: model, bots: model.botSlice)
+        } else {
+          classic(box)
+        }
+      }.font(.system(size: 16)).foregroundStyle(Ink.text).tint(Ink.green)
+        .sheet(
+          isPresented: Binding(
+            get: { model.panel != nil }, set: { value in if !value { model.closePanel() } }),
+          onDismiss: { if !model.studioOpen && model.canEditDraft && model.panel == nil { model.focus += 1 } }
+        ) {
+          SinePanels(model: model)
+        }
+    }
+  }
+  private func classic(_ box: GeometryProxy) -> some View {
       HStack(spacing: 0) {
         SineSidebar(model: model).frame(width: min(288, max(242, box.size.width * 0.23)))
         Rectangle().fill(Ink.hairline).frame(width: 1)
@@ -64,15 +81,7 @@ struct SineHome: View {
           }.frame(maxWidth: 792).padding(.horizontal, box.size.width < 1020 ? 23 : 39)
             .padding(.top, 12).padding(.bottom, box.size.height < 655 ? 17 : 28)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.page)
-      }.font(.system(size: 16)).foregroundStyle(Ink.text).tint(Ink.green)
-        .sheet(
-          isPresented: Binding(
-            get: { model.panel != nil }, set: { value in if !value { model.closePanel() } }),
-          onDismiss: { if model.canEditDraft && model.panel == nil { model.focus += 1 } }
-        ) {
-          SinePanels(model: model)
-        }
-    }
+      }
   }
   private var header: some View {
     HStack(spacing: 12) {

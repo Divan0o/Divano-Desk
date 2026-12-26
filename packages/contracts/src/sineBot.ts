@@ -9,6 +9,8 @@ const settings = {
   provider: Schema.Literal("codex"),
   files: Schema.Boolean,
   sandbox: Schema.optional(Schema.Boolean),
+  controlled: Schema.optional(Schema.Boolean),
+  thinking_level: Schema.optional(Schema.Literals(["low", "medium", "high", "xhigh"])),
   fanout: Schema.optional(Schema.Int),
 };
 const result = Schema.Struct({
@@ -61,6 +63,17 @@ const draft = Schema.Struct({
 });
 export const BotSnapshot = Schema.Struct({
   loggedThreads: Schema.Array(Schema.String),
+  handoffs: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      fromJob: Schema.String,
+      toJob: Schema.String,
+      fromBot: Schema.String,
+      toBot: Schema.String,
+      status: Schema.String,
+      updatedAt: Schema.Int,
+    }),
+  ),
   routines,
   skills,
   bots: Schema.Array(
@@ -73,6 +86,13 @@ export const BotSnapshot = Schema.Struct({
       generation: Schema.Number,
       tier: Schema.String,
       armed: Schema.Int,
+      status: Schema.String,
+      thinking_level: Schema.String,
+      ui_synth_json: Schema.Struct({
+        waveform: Schema.String,
+        track_order: Schema.Int,
+        color: Schema.String,
+      }),
       fanout: Schema.Int,
     }),
   ),
@@ -81,6 +101,10 @@ export const BotSnapshot = Schema.Struct({
       prompt: Schema.String,
       botId: Schema.String,
       threadId: Schema.String,
+      createdAt: Schema.Int,
+      updatedAt: Schema.Int,
+      routineId: optionalText,
+      artifact: optionalText,
       depth: Schema.Int,
       workspaceMode: Schema.String,
       effective: Schema.String,
@@ -118,6 +142,12 @@ export const SineBotRpcGroup = RpcGroup.make(
   Rpc.make("bots.create", { payload: Schema.Struct(settings), success: result }),
   Rpc.make("bots.update", {
     payload: Schema.Struct({ ...settings, id: Schema.String, generation: Schema.Int }),
+    success: result,
+  }),
+  // Preserve excess fields until the strict allowlist rejects them.
+  Rpc.make("bots.updateUiSynth", { payload: Schema.Unknown, success: result }),
+  Rpc.make("bots.setStatus", {
+    payload: Schema.Struct({ ...owner, status: Schema.Literals(["active", "paused", "archived"]) }),
     success: result,
   }),
   Rpc.make("jobs.dispatchCode", {

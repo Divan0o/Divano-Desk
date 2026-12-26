@@ -6,6 +6,7 @@ import { accountStamp, connectionStamp, hash, need, unavailable } from "./guards
 // One explicitly approved, single-turn text request. Never start a shell, consume
 // launch arguments from a job, or inherit tools / hooks from the user's profile.
 export function stageText(binary: string, j: Job): Worker {
+  need(["low", "medium", "high", "xhigh"].includes(j.thinking_level), unavailable);
   const args = [
     "exec",
     "--ignore-user-config",
@@ -20,6 +21,8 @@ export function stageText(binary: string, j: Job): Worker {
     j.model_id,
     "-c",
     'model_provider="openai"',
+    "-c",
+    "model_reasoning_effort=" + JSON.stringify(j.thinking_level),
     "-c",
     "mcp_servers={}",
     "-c",

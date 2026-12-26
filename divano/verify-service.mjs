@@ -551,6 +551,31 @@ async function verifyStartup(hasCodex, hasAgy) {
       const ticket = inbox().tickets[0];
       assert.equal(ticket.jobId, jobId);
       assert(!("token" in ticket));
+      const appearance = { waveform: "noise", color: "#72D9AF", track_order: 3 };
+      await bot("bots.updateUiSynth", { botId, ...appearance });
+      assert.deepEqual(inbox().bots[0].ui_synth_json, appearance);
+      for (const key of [
+        "armed",
+        "auto_trigger_enabled",
+        "autonomy_tier",
+        "capability_json",
+        "budget_json",
+        "x",
+      ]) {
+        const unsafe = await rpc.request("bots.updateUiSynth", {
+          botId,
+          waveform: "square",
+          [key]: true,
+        });
+        assert.equal(unsafe.ok, false);
+      }
+      await bot("bots.setStatus", { botId, generation: 1, status: "paused" });
+      assert.equal(inbox().bots[0].status, "paused");
+      await bot("bots.setStatus", { botId, generation: 1, status: "active" });
+      assert.equal(inbox().bots[0].generation, 1);
+      assert.equal(inbox().tickets[0].ref, ticket.ref);
+      assert.deepEqual(inbox().bots[0].ui_synth_json, appearance);
+      console.log("PASS strict appearance RPC, track status and same live approval reference");
       await bot("approvals.decide", { ticketId: ticket.id, ref: ticket.ref, decision: "approve" });
       await until(() => inbox()?.jobs?.[0]?.status === "completed", "bot receipt");
       assert.equal(inbox().jobs[0].reply, "离线任务已完成");

@@ -16,12 +16,15 @@ export type Bot = Binding & {
   status: string;
   vault_dir_rel: string;
   auth_generation: number;
-  autonomy_tier: Level;
+  autonomy_tier: Level | "L2_CONTROLLED";
+  thinking_level: string;
+  ui_synth_json: string;
   budget_json: string;
 };
 export type Job = Binding & {
   job_id: string;
   bot_id: string;
+  thinking_level: string;
   parent_job_id: string | null;
   root_job_id: string;
   depth: number;
@@ -83,7 +86,10 @@ export const botFor = (s: BotStore, id: string) => {
   return b;
 };
 export const jobFor = (s: BotStore, id: string) => {
-  const j = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", id);
+  const j = s.get<Job>(
+    "SELECT j.*,b.thinking_level FROM job_runs j JOIN bots b USING(bot_id) WHERE j.job_id=?",
+    id,
+  );
   need(j, invalid);
   return j;
 };
@@ -149,7 +155,11 @@ export function sameBinding(a: Binding, b: Binding | undefined) {
     a.provider_id === b.provider_id
   );
 }
-export function tier(s: BotStore, j: Job): Level {
+// L2 is approval-only, never a source of silent execution rights.
+export function delegable(value: Bot["autonomy_tier"]): Level {
+  return value === "L2_CONTROLLED" ? "L1A_FILE_IO" : value;
+}
+export function tier(s: BotStore, j: Job): Bot["autonomy_tier"] {
   return JSON.parse(j.scope_json).effective ?? botFor(s, j.bot_id).autonomy_tier;
 }
 export function authorized(s: BotStore, j: Job, provider: Provider) {
@@ -165,7 +175,9 @@ export function authorized(s: BotStore, j: Job, provider: Provider) {
       return false;
   }
   return (
-    b.status === "active" &&
+    // Pausing stops admission. In-flight work may finish, and SQL still
+    // requires an active bot before accepting any pending decision.
+    (b.status === "active" || b.status === "paused") &&
     b.auth_generation === j.auth_generation &&
     sameBinding(j, b) &&
     sameBinding(j, provider.binding(j.provider_id, j.model_id))

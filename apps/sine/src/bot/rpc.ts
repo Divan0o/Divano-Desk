@@ -136,6 +136,8 @@ export function botHandlers(service: Service | null, session: AuthenticatedSessi
     SineBotRpcGroup.of({
       "bots.create": (input) => run((e) => e.configure(input)),
       "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
+      "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
+      "bots.setStatus": (input) => run((e) => e.setStatus(input), false),
       "jobs.dispatchCode": (input) => run((e) => dispatchCode(e, input)),
       "jobs.handoff": (input) => run((e) => delegate(e, input)),
       "jobs.grantCli": (input) => run((e) => e.grantCli(input.jobId)),

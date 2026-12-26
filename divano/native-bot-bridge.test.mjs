@@ -181,3 +181,67 @@ NodeTest.test(
     NodeAssert.ok(frames.slice(1).every((x) => x.tickets.length === 0 && x.jobs.length === 1));
   },
 );
+
+NodeTest.test(
+  "desktop rejects extra synth controls before RPC, repairs nested display fields and retains private ticket tokens",
+  async () => {
+    const calls = [],
+      events = [],
+      botId = NodeCrypto.randomUUID(),
+      token = NodeCrypto.randomUUID(),
+      id = NodeCrypto.randomUUID(),
+      epoch = NodeCrypto.randomUUID();
+    const c = {
+      extra: new Set(),
+      emit: (event, value) =>
+        events.push(JSON.parse(desktopPacket({ type: "desktop", event, value }))),
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        request: async (method, payload) => {
+          if (method === "jobs.getTrackSnapshot")
+            return {
+              daemon_epoch: epoch,
+              cursor_seq: 1,
+              data: {
+                tickets: [{ id, token }],
+                bots: [{ id: botId, name: "\ud800", ui_synth_json: { waveform: "square" } }],
+                handoffs: [{ id, fromBot: botId }],
+              },
+            };
+          calls.push({ method, payload });
+          return { ok: true, id: botId };
+        },
+      },
+    };
+    await openBots(c);
+    const send = (extra) =>
+      handleBot(c, {
+        method: "bots.updateUiSynth",
+        requestId: NodeCrypto.randomUUID(),
+        botId,
+        waveform: "square",
+        ...extra,
+      });
+    for (const key of [
+      "armed",
+      "auto_trigger_enabled",
+      "autonomy_tier",
+      "capability_json",
+      "budget_json",
+      "unknown",
+    ]) {
+      await send({ [key]: true });
+      NodeAssert.ok(events.at(-1).value.issue);
+    }
+    await send({});
+    NodeAssert.deepEqual(calls, [
+      { method: "bots.updateUiSynth", payload: { botId, waveform: "square" } },
+    ]);
+    const projected = events.findLast((e) => e.event === "botInbox").value;
+    NodeAssert.equal(projected.bots[0].name, "\ufffd");
+    NodeAssert.equal(projected.handoffs[0].fromBot, botId);
+    NodeAssert.equal(projected.tickets[0].ref, events[0].value.tickets[0].ref);
+    NodeAssert.ok(!JSON.stringify(events).includes(token));
+  },
+);

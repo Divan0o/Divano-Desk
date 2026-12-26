@@ -219,6 +219,9 @@ struct BotApprovalCard: View {
         displayName: nil, member: "codex", model: ticket["model"],
         route: "codex:" + ticket["model"], models: model.models))
       }
+      if bots.isPaused(ticket) {
+        Text("轨道已静音。恢复轨道后才能处理此审批。").foregroundStyle(Ink.warning)
+      }
       Text(verbatim: ticket["rationale"]).foregroundStyle(Ink.sub)
       Text(verbatim: ticket["prompt"]).textSelection(.enabled).card(Ink.page)
       Text("有效期至 \(ticket.date("expires").formatted(date: .omitted, time: .standard))")
